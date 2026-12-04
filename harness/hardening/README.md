@@ -49,10 +49,32 @@ sudo python3 harness/hardening/dm-log-writes-crash.py \
 ```
 
 Pass `--sibling-vol 1` for multi-volume containers to assert sibling-volume
-non-interference across every cut and mutation, and `--apfsck /path/to/apfsck`
-to add independent `apfsck` checks alongside `apfuse verify` and
-`apfuse space --check-allocation`.
-The runner prints its per-run results directory under `--work-dir`.
+non-interference across every cut and mutation, `--apfsck /path/to/apfsck`
+to add independent `apfsck` checks (`-uw` on crashed states and `-cuw` after
+clean RW-remount unmounts) alongside `apfuse verify` and
+`apfuse space --check-allocation`, and `--verify-rw-remount` to mount each
+recovered state read-write via a transient `dm-snapshot`, write and `fsync` a
+recovery probe, and re-verify offline and read-only.
+
+For passphrase-only (`ONEKEY`) encrypted volumes, pass `--mount-apfs` and
+`--passphrase-file` (passed via `--passphrase-fd` to `mount.apfs` and
+`--password_file` to `apfuse`):
+
+```sh
+sudo python3 harness/hardening/dm-log-writes-crash.py \
+  --work-dir /tmp/apfs-crash-onekey \
+  --image /path/to/disposable-encrypted.img \
+  --module /path/to/apfs.ko \
+  --mount-apfs /path/to/mount.apfs \
+  --passphrase-file /path/to/passphrase \
+  --apfuse /path/to/apfuse \
+  --vol 1 --sibling-vol 0 \
+  --workload create --verify-rw-remount
+```
+
+The runner prints its per-run results directory under `--work-dir`. A run that
+cannot unmount or remove its own mounts, mappers or loop devices fails and lists
+them under `cleanup_leftovers` in `guest.json`.
 
 ### `xfstests` on disposable loop devices (Linux, root)
 
