@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# Code generation matching the kernel's own Rust flags (KBUILD_RUSTFLAGS for
+# arm64): static relocations the module loader understands, frame pointers
+# for the unwinder, no unwind tables, pointer authentication on returns, and
+# no floating point or SIMD registers (the softfloat target).
+[build]
+target = "aarch64-unknown-none-softfloat"
+rustflags = [
+    "-Crelocation-model=static",
+    "-Cforce-frame-pointers=y",
+    "-Cforce-unwind-tables=n",
+    "-Csymbol-mangling-version=v0",
+    "-Zbranch-protection=pac-ret",
+    "-Zfunction-sections=n",
+]
+
+[unstable]
+build-std = ["core", "alloc"]

@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! The stub's System volume: Finish Installation and the two marker pairs
+//! that arm it.
+//!
+//! recoveryOS offers the app `.IAPhysicalMedia` names when that file is
+//! present and `SystemVersion.plist` is hidden (as `SystemVersion-disabled.plist`).
+//! `step2.sh` reverses both when it finishes, which is the installed state.
+
+use crate::error::{Result, refuse};
+use crate::plist;
+use crate::stub::{Role, Stub};
+
+pub const BOOT_BIN: &str = "Finish Installation.app/Contents/Resources/boot.bin";
+pub const STEP2: &str = "Finish Installation.app/Contents/Resources/step2.sh";
+pub const IAPM: &str = ".IAPhysicalMedia";
+pub const IAPM_OFF: &str = "IAPhysicalMedia-disabled.plist";
+pub const SV: &str = "System/Library/CoreServices/SystemVersion.plist";
+pub const SV_OFF: &str = "System/Library/CoreServices/SystemVersion-disabled.plist";
+pub const PLATFORM: &str = "System/Library/CoreServices/PlatformSupport.plist";
+pub const BOOTCACHES: &str = "usr/standalone/bootcaches.plist";
+
+/// The suffix of a staged file.
+pub const NEXT: &str = ".next";
+
+/// Apps a stub's recovery marker may launch.
+const APPS: [&str; 2] = ["Finish Installation.app", "Aurora Installer.app"];
+
+/// Which of a marker pair is present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pair {
+    /// Only the active name.
+    On,
+    /// Only the disabled name.
+    Off,
+    Both,
+    Neither,
+}
+
+impl Pair {
+    fn of(on: bool, off: bool) -> Self {
+        match (on, off) {
+            (true, false) => Pair::On,
+            (false, true) => Pair::Off,
+            (true, true) => Pair::Both,
+            (false, false) => Pair::Neither,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Markers {
+    /// Finish Installation has run: the stub boots its Stage 1.
+    Installed,
+    /// The next 1TR boot of the stub offers Finish Installation.
+    Armed,
+    Inconsistent,
+}
+
+pub struct SystemState {
+    pub iapm: Pair,
+    pub sv: Pair,
+    /// The app the recovery marker names.
+    pub app: Option<String>,
+    pub app_exists: bool,
+    pub boot_bin: Option<Vec<u8>>,
+    pub boot_bin_next: Option<Vec<u8>>,
+    pub step2: Option<String>,
+    pub step2_next: Option<String>,
+    /// ProductVersion and ProductBuildVersion, from whichever SystemVersion
+    /// is present.
+    pub version: Option<(String, String)>,
+    /// Version metadata staged by `update-firmware`.
+    pub staged: Vec<&'static str>,
+}
+
+impl SystemState {
+    pub fn read(stub: &Stub) -> Result<Self> {
+        let exists = |p: &str| -> Result<bool> { Ok(stub.find(Role::System, p)?.is_some()) };
+        let read = |p: &str| stub.read_optional(Role::System, p, 16 << 20);
+        let iapm = Pair::of(exists(IAPM)?, exists(IAPM_OFF)?);
+        let sv = Pair::of(exists(SV)?, exists(SV_OFF)?);
+        let marker = match iapm {
+            Pair::On => read(IAPM)?,
+            Pair::Off => read(IAPM_OFF)?,
+            _ => None,
+        };
+        let app = match marker {
+            Some(bytes) => plist::parse(&bytes)?
+                .string_at(&["AppName"])
+                .map(str::to_string),
+            None => None,
+        };
+        let app_exists = match &app {
+            Some(name) => stub.find(Role::System, name)?.is_some_and(|n| n.is_dir()),
+            None => false,
+        };
+        let version_file = match sv {
+            Pair::On => read(SV)?,
+            Pair::Off => read(SV_OFF)?,
+            _ => None,
+        };
+        let version = match version_file {
+            Some(bytes) => {
+                let v = plist::parse(&bytes)?;
+                let field = |k: &str| v.string_at(&[k]).map(str::to_string);
+                field("ProductVersion").zip(field("ProductBuildVersion"))
+            }
+            None => None,
+        };
+        let text = |b: Option<Vec<u8>>| b.map(|b| String::from_utf8_lossy(&b).into_owned());
+        let mut staged = Vec::new();
+        for f in [SV, PLATFORM, BOOTCACHES] {
+            if exists(&format!("{f}{NEXT}"))? {
+                staged.push(f);
+            }
+        }
+        Ok(Self {
+            iapm,
+            sv,
+            app,
+            app_exists,
+            boot_bin: read(BOOT_BIN)?,
+            boot_bin_next: read(&format!("{BOOT_BIN}{NEXT}"))?,
+            step2: text(read(STEP2)?),
+            step2_next: text(read(&format!("{STEP2}{NEXT}"))?),
+            version,
+            staged,
+        })
+    }
+
+    pub fn markers(&self) -> Markers {
+        match (self.iapm, self.sv) {
+            (Pair::Off, Pair::On) => Markers::Installed,
+            (Pair::On, Pair::Off) => Markers::Armed,
+            _ => Markers::Inconsistent,
+        }
+    }
+
+    pub fn build(&self) -> Option<&str> {
+        self.version.as_ref().map(|(_, b)| b.as_str())
+    }
+
+    /// Refuse unless Finish Installation is intact and belongs to this stub.
+    pub fn check_app(&self, stub: &Stub) -> Result<()> {
+        match &self.app {
+            Some(app) if APPS.contains(&app.as_str()) && self.app_exists => {}
+            Some(app) => refuse!("the recovery marker names {app:?}, which is not a stub app here"),
+            None => refuse!("no readable recovery marker (.IAPhysicalMedia)"),
+        }
+        let Some(step2) = &self.step2 else {
+            refuse!("{STEP2} is missing");
+        };
+        if let Some(vgid) = step2_value(step2, "VGID")
+            && !vgid.eq_ignore_ascii_case(&stub.vgid_text())
+        {
+            refuse!(
+                "step2.sh is for volume group {vgid}, not {}",
+                stub.vgid_text()
+            );
+        }
+        if let Some(preboot) = step2_value(step2, "PREBOOT")
+            && !preboot.eq_ignore_ascii_case(&crate::stub::uuid_text(&stub.vol(Role::Preboot).uuid))
+        {
+            refuse!("step2.sh names Preboot volume {preboot}, not this container's");
+        }
+        Ok(())
+    }
+}
+
+/// A `NAME="value"` assignment in step2.sh.
+pub fn step2_value<'a>(script: &'a str, name: &str) -> Option<&'a str> {
+    script
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix("=\"")?.strip_suffix('"'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_step2_assignments() {
+        let s =
+            "#!/bin/sh\nDISTRO=\"Asahi Linux\"\nVGID=\"11111111-2222-4333-8444-555555555555\"\n";
+        assert_eq!(step2_value(s, "DISTRO"), Some("Asahi Linux"));
+        assert_eq!(
+            step2_value(s, "VGID"),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+        assert_eq!(step2_value(s, "PREBOOT"), None);
+    }
+}

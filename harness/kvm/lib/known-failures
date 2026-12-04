@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# Failures already known for a particular module, which lib/results.py shows
+# as KNOWN rather than FAIL. Each line: the first 16 or more hex digits of the
+# module's SHA-256, a glob over result IDs, and why. Any other module that
+# fails the same check fails the run.
+#
+# cafdc2d319470 is the C module the suites were developed against, built at
+# work/apfs-large-index-XJwkc1d3/kguest/apfs.ko for 7.3.0-1-28-ARCH.
+cafdc2d3194706f5 fsck/*/block-zero the C module never writes the container superblock back to block zero, so apfsck -c sees every volume it wrote as not unmounted cleanly
+cafdc2d3194706f5 ns/ci/case-only-rename a rename that changes only case is a no-op: the new spelling looks up the old dentry, so the VFS sees source and target as one inode
+cafdc2d3194706f5 ns/*/normalisation-rename a rename between composed and decomposed forms is a no-op, as for case
+cafdc2d3194706f5 ns/*/long-names names are limited to 255 characters, not 255 bytes: a 256-byte name is made, which apfsck then rejects as too long
+cafdc2d3194706f5 enospc/data-* buffered writes get ENOSPC with a quarter to a half of the free space unused while their data is dirty (fsync after each chunk fills it all): dirty data reserves more than it takes

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+/target
+harness/corpus/*.img
+harness/corpus/*.dmg
+harness/corpus/*.sparseimage
+harness/vm/.build
+harness/vm/images
+*.raw
+target-linux/
+harness/vm/queue/
+harness/vm/apfusevm
+# Scratch images and state the harnesses leave behind.
+/*.img
+/*.state
+
+# Kernel module build output, and the engine library it links.
+crates/apfs-kmod/target/
+kmod/*.a
+kmod/*.o
+kmod/*.ko
+kmod/*.mod
+kmod/*.mod.c
+kmod/.*.cmd
+kmod/.*.o
+kmod/Module.symvers
+kmod/modules.order
+harness/tmp/
+__pycache__/
+
+# staged cross-build CLI binary (not source)
+.tmp-build-cli/
+kmod-*/
+harness/bench/native_bench

@@ -1,0 +1,173 @@
+SPDX-License-Identifier: GPL-2.0-only
+A patch to apfsprogs (https://github.com/linux-apfs/apfsprogs), which is GPL-2.0-only.
+
+diff --git i/apfsck/apfsck.h w/apfsck/apfsck.h
+index 271820a..7fa46e8 100644
+--- i/apfsck/apfsck.h
++++ w/apfsck/apfsck.h
+@@ -32,6 +32,43 @@ extern __attribute__((noreturn)) void system_error(void);
+ #include <apfs/raw.h>
+ #include <apfs/types.h>
+ 
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++/*
++ * Map part of a device for reading. A file mapping needs a page-aligned
++ * offset, which a 4 KiB block on a 16 KiB-page host does not have, so read
++ * the range into an anonymous mapping instead. Callers still munmap() it.
++ */
++static inline void *apfsck_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
++{
++	char *p;
++	size_t done = 0;
++
++	if (fd == -1 || (flags & MAP_ANONYMOUS))
++		return mmap(addr, len, prot, flags, fd, off);
++	p = mmap(addr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (p == MAP_FAILED)
++		return p;
++	while (done < len) {
++		ssize_t n = pread(fd, p + done, len - done, off + (off_t)done);
++		if (n < 0) {
++			munmap(p, len);
++			return MAP_FAILED;
++		}
++		if (n == 0) {
++			memset(p + done, 0, len - done);
++			break;
++		}
++		done += (size_t)n;
++	}
++	if (!(prot & PROT_WRITE))
++		mprotect(p, len, prot);
++	return p;
++}
++
++
+ /* Forwards the mmap() call to the proper device of a fusion drive */
+ static inline void *apfs_mmap(void *addr, size_t length, int prot, int flags, u64 offset)
+ {
+@@ -43,9 +80,9 @@ static inline void *apfs_mmap(void *addr, size_t length, int prot, int flags, u6
+ 		if (fd_tier2 == -1)
+ 			report(NULL, "Address in missing tier 2 device.");
+ 		offset -= APFS_FUSION_TIER2_DEVICE_BYTE_ADDR;
+-		return mmap(addr, length, prot, flags, fd_tier2, (off_t)offset);
++		return apfsck_mmap(addr, length, prot, flags, fd_tier2, (off_t)offset);
+ 	}
+-	return mmap(addr, length, prot, flags, fd_main, (off_t)offset);
++	return apfsck_mmap(addr, length, prot, flags, fd_main, (off_t)offset);
+ }
+ 
+ /* Forwards the pread() call to the proper device of a fusion drive */
+diff --git i/apfsck/btree.c w/apfsck/btree.c
+index da06f9a..8e0ca6c 100644
+--- i/apfsck/btree.c
++++ w/apfsck/btree.c
+@@ -71,6 +71,10 @@ static int node_min_table_size(struct node *node)
+ 	/* The footer of root nodes is ignored for some reason */
+ 	space = sb->s_blocksize - sizeof(struct apfs_btree_node_phys);
+ 	count = space / (key_size + val_size + toc_size);
++	/* Omap and free-queue keys are eight-byte aligned. Their four-byte
++	 * table entries are reserved in pairs on native 4K and 16K nodes. */
++	if (type == APFS_OBJECT_TYPE_OMAP || type == APFS_OBJECT_TYPE_SPACEMAN_FREE_QUEUE)
++		count &= ~1;
+ 	return count * toc_size;
+ }
+ 
+@@ -1343,7 +1347,7 @@ struct btree *parse_snap_meta_btree(u64 oid)
+ {
+ 	struct btree *snap;
+ 	struct key last_key = {0};
+-	char name_buf[256];
++	char name_buf[APFS_DREC_NAME_MAX];
+ 
+ 	snap = calloc(1, sizeof(*snap));
+ 	if (!snap)
+@@ -1369,7 +1373,7 @@ struct btree *parse_cat_btree(u64 oid, struct htable_entry **omap_table)
+ {
+ 	struct btree *cat;
+ 	struct key last_key = {0};
+-	char name_buf[256];
++	char name_buf[APFS_DREC_NAME_MAX];
+ 
+ 	cat = calloc(1, sizeof(*cat));
+ 	if (!cat)
+diff --git i/apfsck/extents.c w/apfsck/extents.c
+index 2ca1711..3e5ff09 100644
+--- i/apfsck/extents.c
++++ w/apfsck/extents.c
+@@ -295,7 +295,7 @@ static void verify_dstream_info_hash(struct listed_hash *info, struct dstream *d
+ 			report("Fext tree", "query failed.");
+ 
+ 		if (bno == 0) /* A hole */
+-			block = mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++			block = apfsck_mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 		else
+ 			block = apfs_mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE, bno * sb->s_blocksize);
+ 		if (block == MAP_FAILED)
+diff --git i/apfsck/key.c w/apfsck/key.c
+index fdd09b6..a0dab72 100644
+--- i/apfsck/key.c
++++ w/apfsck/key.c
+@@ -154,8 +154,12 @@ static void read_dir_rec_key(void *raw, int size, struct key *key)
+ 		}
+ 	}
+ 
+-	if (namelen > 256) {
+-		/* The name must fit in name_buf from parse_subtree() */
++	if (namelen > APFS_DREC_NAME_MAX) {
++		/*
++		 * The name must fit in name_buf from parse_subtree(). macOS
++		 * takes 255 UTF-16 code units, up to 765 bytes of UTF-8, and
++		 * the hashed key's ten-bit length field holds the NUL too.
++		 */
+ 		report("Directory record", "name is too long.");
+ 	}
+ 	if (strlen(key->name) + 1 != namelen) {
+diff --git i/apfsck/key.h w/apfsck/key.h
+index 9e3e909..7f16bfb 100644
+--- i/apfsck/key.h
++++ w/apfsck/key.h
+@@ -7,6 +7,9 @@
+ 
+ #include <apfs/types.h>
+ 
++/* The longest directory entry name apfsck holds, with its NUL, in bytes. */
++#define APFS_DREC_NAME_MAX	1024
++
+ struct super_block;
+ 
+ /*
+diff --git i/apfsck/super.c w/apfsck/super.c
+index 317da81..20727f0 100644
+--- i/apfsck/super.c
++++ w/apfsck/super.c
+@@ -75,7 +75,7 @@ static struct apfs_nx_superblock *read_super_copy(void)
+ 	 */
+ 	bsize_tmp = APFS_NX_DEFAULT_BLOCK_SIZE;
+ 
+-	msb_raw = mmap(NULL, bsize_tmp, PROT_READ, MAP_PRIVATE,
++	msb_raw = apfsck_mmap(NULL, bsize_tmp, PROT_READ, MAP_PRIVATE,
+ 		       fd_main, APFS_NX_BLOCK_NUM * bsize_tmp);
+ 	if (msb_raw == MAP_FAILED)
+ 		system_error();
+@@ -89,7 +89,7 @@ static struct apfs_nx_superblock *read_super_copy(void)
+ 	if (sb->s_blocksize != bsize_tmp) {
+ 		munmap(msb_raw, bsize_tmp);
+ 
+-		msb_raw = mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE,
++		msb_raw = apfsck_mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE,
+ 			       fd_main, APFS_NX_BLOCK_NUM * sb->s_blocksize);
+ 		if (msb_raw == MAP_FAILED)
+ 			system_error();
+@@ -119,7 +119,7 @@ static struct apfs_nx_superblock *read_latest_super(u64 base, u32 blocks)
+ 	for (bno = base; bno < base + blocks; ++bno) {
+ 		struct apfs_nx_superblock *current;
+ 
+-		current = mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE,
++		current = apfsck_mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE,
+ 			       fd_main, bno * sb->s_blocksize);
+ 		if (current == MAP_FAILED)
+ 			system_error();

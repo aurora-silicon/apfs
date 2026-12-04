@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[package]
+name = "aurora-stub"
+description = "Stage macOS stub updates for an Aurora Linux install, from Linux"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "aurora-stub"
+path = "src/main.rs"
+
+[dependencies]
+apfuse-compress = { workspace = true, features = ["std"] }
+apfuse-core = { workspace = true, features = ["std"] }
+apfuse-fs = { workspace = true, features = ["std"] }
+libc = "0.2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

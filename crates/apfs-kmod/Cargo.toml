@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[package]
+name = "apfs-kmod"
+description = "The APFS engine as the Linux kernel module links it: a freestanding static library with a C interface"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR GPL-2.0-only"
+repository = "https://github.com/aurora-silicon/apfs"
+authors = ["Aurora Silicon"]
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+apfuse-core = { path = "../apfuse-core", default-features = false }
+apfuse-crypto = { path = "../apfuse-crypto", default-features = false }
+apfuse-fs ={ path = "../apfuse-fs", default-features = false, features = ["ro", "rw", "encryption", "host-locks"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace]
+
+# The kernel's own settings for Rust code: no unwinding, frame pointers kept
+# (set in .cargo/config.toml with the rest of the code-generation flags).
+[profile.release]
+opt-level = 2
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+debug = 0
+overflow-checks = true
+
+[profile.dev]
+panic = "abort"

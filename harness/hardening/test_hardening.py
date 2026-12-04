@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+"""Offline unit tests for harness/hardening scripts."""
+import base64
+import importlib.util
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import unittest
+import uuid
+import zlib
+
+HARDENING_DIR = Path(__file__).resolve().parent
+import sys
+sys.path.insert(0, str(HARDENING_DIR))
+
+import log_mutations as lm  # noqa: E402
+from tree_manifest import manifest  # noqa: E402
+
+
+def _load_pack_seeds():
+    spec = importlib.util.spec_from_file_location(
+        'pack_seeds', HARDENING_DIR / 'syzkaller' / 'pack-seeds.py'
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _build_dm_log(path, entries, sector_size=512):
+    """Write a synthetic dm-log-writes v1 log file.
+
+    Each item in `entries` is `(sector, flags, payload_bytes, mark_str)`.
+    """
+    with Path(path).open('wb') as stream:
+        header = lm.HEADER.pack(lm.LOG_MAGIC, lm.LOG_VERSION, len(entries), sector_size)
+        stream.write(header.ljust(sector_size, b'\x00'))
+        for sector, flags, payload, mark in entries:
+            mark_bytes = (mark.encode('ascii') + b'\x00') if mark is not None else b''
+            if payload:
+                assert len(payload) % sector_size == 0
+                sectors = len(payload) // sector_size
+            else:
+                sectors = 0
+            rec = lm.ENTRY.pack(sector, sectors, flags, len(mark_bytes)) + mark_bytes
+            stream.write(rec.ljust(sector_size, b'\x00'))
+            if payload and not (flags & lm.LOG_DISCARD_FLAG):
+                stream.write(payload)
+
+
+def _build_gpt_image(path, container_bytes, first_lba=34):
+    """Wrap `container_bytes` in a minimal GPT disk image with an APFS partition."""
+    sector = 512
+    assert len(container_bytes) % sector == 0
+    part_sectors = len(container_bytes) // sector
+    last_lba = first_lba + part_sectors - 1
+    total_sectors = last_lba + 34
+    img = bytearray(total_sectors * sector)
+    # Protective header at LBA 1
+    entries_lba = 2
+    entry_count = 128
+    entry_size = 128
+    gpt_hdr = bytearray(92)
+    gpt_hdr[0:8] = b'EFI PART'
+    struct.pack_into('<QII', gpt_hdr, 72, entries_lba, entry_count, entry_size)
+    img[sector:sector + 92] = gpt_hdr
+    # First partition entry at LBA 2
+    ent_off = entries_lba * sector
+    img[ent_off:ent_off + 16] = lm.APFS_GPT_TYPE.bytes_le
+    img[ent_off + 16:ent_off + 32] = uuid.uuid4().bytes_le
+    struct.pack_into('<QQQ', img, ent_off + 32, first_lba, last_lba, 0)
+    # Container payload
+    img[first_lba * sector:first_lba * sector + len(container_bytes)] = container_bytes
+    Path(path).write_bytes(img)
+    return first_lba * sector
+
+
+class LogMutationsTest(unittest.TestCase):
+    def test_parse_apply_torn_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_path = tmp_path / 'writes.raw'
+            target = tmp_path / 'disk.raw'
+            baseline = tmp_path / 'base.raw'
+            baseline.write_bytes(b'\x00' * (16 * 512))
+            target.write_bytes(baseline.read_bytes())
+
+            p0 = b'A' * 512 + b'B' * 512 + b'C' * 512 + b'D' * 512
+            p1 = b'X' * 512 + b'Y' * 512
+            entries = [
+                (0, 0, p0, None),
+                (0, lm.LOG_FLUSH_FLAG, b'', None),
+                (0, lm.LOG_MARK_FLAG, b'', 'fsync-1'),
+                (4, 0, p1, None),
+                (2, 0, b'Z' * 1024, None),
+                (0, lm.LOG_FUA_FLAG, b'F' * 1024, None),
+            ]
+            _build_dm_log(log_path, entries, sector_size=512)
+
+            parsed = lm.parse_log(log_path)
+            self.assertEqual(parsed['sector_size'], 512)
+            self.assertEqual(len(parsed['entries']), 6)
+            self.assertEqual(parsed['entries'][2]['mark'], 'fsync-1')
+            self.assertEqual(lm.entry_payload(log_path, parsed, 0), p0)
+
+            # Overlapping pair: entry 0 covers sectors [0,4), entry 4 covers [2,4)
+            self.assertEqual(lm.overlapping_write_pairs(parsed['entries'], [0, 3, 4]), [[0, 4]])
+
+            # Tear entry 0 after 2 sectors (A, B persisted; C, D remain zero)
+            lm.apply_entries(log_path, target, parsed, [0, 3], torn={0: 2})
+            data = target.read_bytes()
+            self.assertEqual(data[0:1024], b'A' * 512 + b'B' * 512)
+            self.assertEqual(data[1024:2048], b'\x00' * 1024)
+            self.assertEqual(data[2048:3072], p1)
+
+            # Restore touched ranges from baseline
+            lm.copy_entry_ranges(baseline, target, parsed, range(6))
+            self.assertEqual(target.read_bytes(), baseline.read_bytes())
+
+            # Unknown torn index rejected
+            with self.assertRaises(ValueError):
+                lm.apply_entries(log_path, target, parsed, [3], torn={0: 1})
+
+            # Fingerprint changes when payload changes
+            fp1 = lm.trace_fingerprint(log_path, parsed, 6, [3, 4])
+            entries_mod = list(entries)
+            entries_mod[3] = (4, 0, b'Q' * 512 + b'Y' * 512, None)
+            log_path2 = tmp_path / 'writes2.raw'
+            _build_dm_log(log_path2, entries_mod, sector_size=512)
+            parsed2 = lm.parse_log(log_path2)
+            fp2 = lm.trace_fingerprint(log_path2, parsed2, 6, [3, 4])
+            self.assertNotEqual(fp1, fp2)
+
+    def test_variant_generators_and_sharding(self):
+        entries = [
+            {'index': 0, 'sector': 0, 'sectors': 4, 'flags': 0, 'mark': None},
+            {'index': 1, 'sector': 4, 'sectors': 2, 'flags': 0, 'mark': None},
+            {'index': 2, 'sector': 0, 'sectors': 0, 'flags': lm.LOG_FLUSH_FLAG, 'mark': None},
+            {'index': 3, 'sector': 8, 'sectors': 3, 'flags': 0, 'mark': None},
+            {'index': 4, 'sector': 12, 'sectors': 2, 'flags': 0, 'mark': None},
+            {'index': 5, 'sector': 16, 'sectors': 4, 'flags': 0, 'mark': None},
+        ]
+        epoch = [3, 4, 5]
+
+        sv = lm.single_write_variants(epoch)
+        self.assertEqual(len(sv), 2 * len(epoch))
+
+        tv = lm.sector_tear_variants(entries, epoch)
+        # (3-1) + (2-1) + (4-1) = 6
+        self.assertEqual(len(tv), 6)
+
+        tail = lm.tail_subset_variants(epoch, width=3)
+        self.assertEqual(len(tail), 8)
+
+        dbl = lm.double_omission_variants(epoch)
+        self.assertEqual(len(dbl), 3)
+
+        # Sharding covers every triple / double-tear / omission+tear exactly once
+        triples = (
+            lm.triple_omission_variants([0, 1, 3, 4, 5], 0, 2)
+            + lm.triple_omission_variants([0, 1, 3, 4, 5], 1, 2)
+        )
+        self.assertEqual(len(triples), 10)
+        self.assertEqual(len({v['name'] for v in triples}), 10)
+
+        dtears = sum(
+            (lm.double_sector_tear_variants(entries, epoch, s, 3) for s in range(3)), []
+        )
+        # pairs: (3,4)->2*1=2, (3,5)->2*3=6, (4,5)->1*3=3 => 11
+        self.assertEqual(len(dtears), 11)
+        self.assertEqual(len({v['name'] for v in dtears}), 11)
+
+        otears = sum(
+            (lm.omission_plus_tear_variants(entries, epoch, s, 4) for s in range(4)), []
+        )
+        # omit 3: tear 4 (1) + tear 5 (3) = 4
+        # omit 4: tear 3 (2) + tear 5 (3) = 5
+        # omit 5: tear 3 (2) + tear 4 (1) = 3 => 12
+        self.assertEqual(len(otears), 12)
+        self.assertEqual(len({v['name'] for v in otears}), 12)
+
+        pfl = lm.post_flush_write_loss_variants(entries, 3)
+        self.assertEqual(len(pfl), 2)
+        self.assertTrue(all(v['contract_violation'] for v in pfl))
+
+
+class TreeManifestTest(unittest.TestCase):
+    def test_manifest_captures_files_links_and_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'tree'
+            sub = root / 'sub'
+            sub.mkdir(parents=True)
+            f1 = sub / 'alpha'
+            f1.write_bytes(b'hello apfs')
+            os.chmod(f1, 0o640)
+            os.link(f1, sub / 'alpha-hard')
+            os.symlink('sub/alpha', root / 'alpha-sym')
+
+            m = manifest(root, xattrs=False)
+            self.assertIn('sub/alpha', m)
+            self.assertEqual(m['sub/alpha']['nlink'], 2)
+            self.assertEqual(m['sub/alpha']['mode'], 0o640)
+            self.assertEqual(m['sub/alpha']['sha256'], m['sub/alpha-hard']['sha256'])
+            self.assertEqual(m['alpha-sym']['target'], 'sub/alpha')
+
+        with self.assertRaises(FileNotFoundError):
+            manifest(Path(tmp) / 'does-not-exist')
+
+
+class SyzkallerPackSeedsTest(unittest.TestCase):
+    def _decode_syz_blob(self, syz_text):
+        match = re.search(r'&AUTO="\$([A-Za-z0-9+/=]+)"\)', syz_text)
+        self.assertIsNotNone(match, 'missing compressed_image payload')
+        return zlib.decompress(base64.b64decode(match.group(1)))
+
+    def test_pack_raw_and_gpt_roundtrip(self):
+        pack_seeds = _load_pack_seeds()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # Minimal fake raw APFS container with NXSB at byte 32
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            container[4096:4112] = b'PAYLOAD-CHECK-01'
+
+            raw_img = tmp_path / 'raw-container.img'
+            raw_img.write_bytes(container)
+            raw_seed = tmp_path / 'raw.syz'
+            info_raw = pack_seeds.encode_image_seed(raw_img, raw_seed)
+            self.assertEqual(info_raw['format'], 'raw')
+            self.assertEqual(info_raw['partition_offset'], 0)
+            self.assertEqual(info_raw['partition_bytes'], len(container))
+            self.assertEqual(self._decode_syz_blob(raw_seed.read_text()), bytes(container))
+
+            gpt_img = tmp_path / 'gpt-disk.img'
+            expected_off = _build_gpt_image(gpt_img, bytes(container), first_lba=40)
+            self.assertEqual(lm.find_apfs_partition_offset(gpt_img), expected_off)
+            gpt_seed = tmp_path / 'gpt.syz'
+            info_gpt = pack_seeds.encode_image_seed(gpt_img, gpt_seed)
+            self.assertEqual(info_gpt['format'], 'gpt')
+            self.assertEqual(info_gpt['partition_offset'], expected_off)
+            self.assertEqual(info_gpt['partition_bytes'], len(container))
+            self.assertEqual(self._decode_syz_blob(gpt_seed.read_text()), bytes(container))
+
+            # Non-APFS garbage rejected
+            bad = tmp_path / 'garbage.img'
+            bad.write_bytes(b'\x00' * 4096)
+            with self.assertRaises(ValueError):
+                pack_seeds.encode_image_seed(bad, tmp_path / 'bad.syz')
+
+            # Oversized container rejected
+            with self.assertRaises(ValueError):
+                pack_seeds.encode_image_seed(raw_img, tmp_path / 'big.syz', max_bytes=4096)
+
+
+class CrashRunnerInputSafetyTest(unittest.TestCase):
+    def test_input_does_not_collide_with_scratch_or_results(self):
+        for name in ('working.raw', 'results/guest.json'):
+            with self.subTest(name=name):
+                self._check_input_is_preserved(name)
+
+    def _check_input_is_preserved(self, name):
+        with tempfile.TemporaryDirectory() as tmp:
+            work_dir = Path(tmp) / 'work'
+            src_img = work_dir / name
+            src_img.parent.mkdir(parents=True)
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            container[4096:4112] = b'CALLER-INPUT-IMG'
+            src_img.write_bytes(container)
+            orig_bytes = src_img.read_bytes()
+
+            # Stub bin directory so modprobe succeeds, cp succeeds, and losetup fails cleanly
+            stub_bin = Path(tmp) / 'stub-bin'
+            stub_bin.mkdir()
+            for name, body in (
+                ('modprobe', '#!/bin/sh\nexit 0\n'),
+                ('cp', '#!/bin/sh\n# accept --sparse=always src dst\nwhile [ "$#" -gt 2 ]; do shift; done\n/bin/cp "$1" "$2"\n'),
+                ('losetup', '#!/bin/sh\necho stub-losetup-stop >&2\nexit 1\n'),
+            ):
+                p = stub_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env['PATH'] = f'{stub_bin}:{env.get("PATH", "")}'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'dm-log-writes-crash.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--no-apfuse',
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(src_img.is_file())
+            self.assertEqual(src_img.read_bytes(), orig_bytes)
+            self.assertEqual(len(list(work_dir.glob('results-*/guest.json'))), 1)
+            # Run-owned scratch directory must be cleaned up
+            leftover = [p for p in work_dir.iterdir() if p.name.startswith('run-')]
+            self.assertEqual(leftover, [])
+
+
+if __name__ == '__main__':
+    unittest.main()

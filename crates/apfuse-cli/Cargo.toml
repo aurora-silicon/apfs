@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[package]
+name = "apfuse-cli"
+description = "Command-line tools for inspecting and checking APFS containers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "apfuse"
+path = "src/main.rs"
+
+[dependencies]
+apfuse-compress = { workspace = true, features = ["std"] }
+apfuse-core = { workspace = true, features = ["std"] }
+apfuse-fs = { workspace = true, features = ["std"] }
+apfuse-crypto = { workspace = true, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+apfuse-crypto = { workspace = true }

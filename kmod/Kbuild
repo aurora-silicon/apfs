@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+obj-m += apfs.o
+apfs-y := super.o inode.o dir.o file.o ioctl.o xattr.o dev.o crypto.o rt.o \
+	  rt-locks.o apfs_engine.o
+
+# The engine is the Rust static library the Makefile builds with cargo,
+# linked here into one relocatable object. Every engine export starts
+# apfs_engine_; everything else is made local, the Rust runtime's own memcpy
+# and friends included, so that nothing in it can collide with the kernel's
+# symbols or stand in for them. The bitcode cargo embeds for LTO is dropped.
+quiet_cmd_engine = LD [E]  $@
+      cmd_engine = $(LD) -r -u apfs_engine_open -o $@ $< && \
+		   $(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd \
+			      --wildcard --keep-global-symbol='apfs_engine_*' $@
+
+$(obj)/apfs_engine.o: $(obj)/libapfs_kmod.a FORCE
+	$(call if_changed,engine)
+
+targets += apfs_engine.o

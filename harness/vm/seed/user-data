@@ -1,0 +1,73 @@
+#cloud-config
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# The guest takes work from a directory shared over virtiofs rather than over
+# the network, so the harness does not depend on DHCP or SSH being up.
+package_update: true
+packages:
+  - git
+  - python3
+  - e2fsprogs
+  - bc
+  - fio
+ssh_pwauth: false
+users:
+  - name: ubuntu
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: ubuntu
+
+write_files:
+  - path: /etc/systemd/system/mnt-share.mount
+    content: |
+      [Unit]
+      Description=Shared work directory
+      [Mount]
+      What=share
+      Where=/mnt/share
+      Type=virtiofs
+      Options=rw
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/bin/apfuse-agent
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Run whatever the host drops into the queue and hand back the output.
+      Q=/mnt/share/harness/vm/queue
+      mkdir -p "$Q"
+      git config --system --add safe.directory '*' 2>/dev/null || true
+      : > "$Q/ready"
+      while true; do
+          shopt -s nullglob
+          for job in "$Q"/*.cmd; do
+              id=$(basename "$job" .cmd)
+              bash "$job" > "$Q/$id.out" 2>&1
+              echo $? > "$Q/$id.rc"
+              rm -f "$job"
+          done
+          sleep 0.02
+      done
+  - path: /etc/systemd/system/apfuse-agent.service
+    content: |
+      [Unit]
+      Description=apfuse harness agent
+      # Ordering only against the mount: naming cloud-final here would put the
+      # unit after multi-user.target, which wants it, and systemd breaks the
+      # resulting cycle by dropping this service.
+      After=mnt-share.mount
+      Requires=mnt-share.mount
+      [Service]
+      # Tools run through the queue expect a home directory; without one git
+      # refuses to start.
+      Environment=HOME=/root
+      ExecStart=/usr/local/bin/apfuse-agent
+      Restart=always
+      RestartSec=1
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - [ systemctl, daemon-reload ]
+  - [ systemctl, enable, --now, mnt-share.mount ]
+  - [ systemctl, enable, --now, apfuse-agent.service ]

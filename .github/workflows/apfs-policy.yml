@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: macOS APFS overwrite policy
+on:
+  workflow_dispatch:
+  push:
+    branches: ['validation/apfs-policy-*']
+permissions:
+  contents: read
+jobs:
+  overwrite:
+    runs-on: macos-15
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: sw_vers
+      - run: sudo python3 harness/oracle/overwrite-policy.py

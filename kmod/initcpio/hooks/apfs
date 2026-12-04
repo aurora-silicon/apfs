@@ -1,0 +1,42 @@
+#!/usr/bin/ash
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+
+run_hook() {
+    if [ "${rootfstype:-}" = "apfs" ]; then
+        mount_handler="apfs_mount_handler"
+    fi
+}
+
+apfs_mount_handler() {
+    local dev="$root"
+    local opts="${rwopt:-ro}${rootflags:+,$rootflags}"
+
+    if dev="$(resolve_device "$root")"; then
+        :
+    else
+        dev="$root"
+    fi
+
+    modprobe -q apfs
+
+    msg ":: mounting '$dev' on real root"
+    if [ -n "${apfs_keyfile:-}" ]; then
+        if [ ! -r "$apfs_keyfile" ]; then
+            err "APFS keyfile '$apfs_keyfile' is not readable"
+        elif mount.apfs "$dev" "$1" -o "$opts" --passphrase-fd 3 3<"$apfs_keyfile"; then
+            return 0
+        fi
+    elif mount.apfs "$dev" "$1" -o "$opts"; then
+        return 0
+    fi
+
+    # shellcheck disable=SC2086
+    run_hookfunctions 'run_emergencyhook' 'emergency hook' $EMERGENCYHOOKS
+    err "Failed to mount '$dev' on real root"
+    echo "You are now being dropped into an emergency shell."
+    # shellcheck disable=SC2119
+    launch_interactive_shell
+    msg "Trying to continue (this will most likely fail) ..."
+}
+
+# vim: set ft=sh ts=4 sw=4 et:

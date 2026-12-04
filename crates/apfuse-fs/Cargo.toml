@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[package]
+name = "apfuse-fs"
+description = "APFS filesystem semantics: container mount, B-tree cursors, inodes, extents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["std"]
+
+# Read-only traversal: mount a container, walk the trees, read files. This is
+# the only feature a no_std build needs, and it is what m1n1 links.
+ro = ["dep:spin", "dep:hashbrown"]
+
+# The write path — allocator, space manager, transactions, B-tree writer. Needs
+# std: timestamps for setattr and the staging maps. `ro` builds omit it entirely.
+rw = ["ro"]
+
+# For a multithreaded freestanding binary such as a kernel: the engine's locks
+# become sleeping locks the binary provides through `apfuse_fs_mutex_*` and
+# `apfuse_fs_rwlock_*` hooks, and the block cache is sharded by the CPU count
+# it reports through `apfuse_fs_cpu_count`. Without it a no_std build is the
+# single-threaded bootloader and uses spin locks. No effect under `std`.
+host-locks = ["ro"]
+
+# Keybag handling and volume encryption. A bootloader reads an unencrypted
+# volume and does not need it; it is also the only user of apfuse-crypto.
+encryption = ["ro", "dep:apfuse-crypto"]
+
+std = ["ro", "rw", "encryption", "dep:libc", "apfuse-core/std", "apfuse-compress/std", "apfuse-crypto?/std"]
+
+[dependencies]
+apfuse-core = { workspace = true }
+apfuse-compress = { workspace = true }
+apfuse-crypto = { workspace = true, optional = true }
+# no_std replacements for std::sync and std::collections. Compiled but unused
+# under `std`, which keeps std's own Mutex (and its blocking behaviour) on the
+# hot cache path rather than a spin lock.
+spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "rwlock"], optional = true }
+hashbrown = { version = "0.15", default-features = false, features = ["default-hasher"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

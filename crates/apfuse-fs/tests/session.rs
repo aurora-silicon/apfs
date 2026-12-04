@@ -1,0 +1,716 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! What a session's readers see between checkpoints.
+//!
+//! Every read between two checkpoints goes through the open transaction, so
+//! what an operation did has to be there for the next request — names,
+//! attributes, contents staged with the checkpoint and contents written
+//! straight to the device — while the published checkpoint stays as it was
+//! until the session publishes.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use apfuse_core::jrec::ino::ROOT_DIR;
+use apfuse_fs::dir::Cookie;
+use apfuse_fs::ops::NewFile;
+use apfuse_fs::session::{Edit, Session};
+use apfuse_fs::{Container, Device, Volume};
+
+/// An image held in memory, so a test can write to it without touching disk.
+struct MemDevice(Mutex<Vec<u8>>);
+
+impl Device for MemDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let image = self.0.lock().expect("not poisoned");
+        let at = offset as usize;
+        let end = at
+            .checked_add(buf.len())
+            .filter(|&e| e <= image.len())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        buf.copy_from_slice(&image[at..end]);
+        Ok(())
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        let mut image = self.0.lock().expect("not poisoned");
+        let at = offset as usize;
+        let end = at
+            .checked_add(buf.len())
+            .filter(|&e| e <= image.len())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        image[at..end].copy_from_slice(buf);
+        Ok(())
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn size(&self) -> Option<u64> {
+        Some(self.0.lock().expect("not poisoned").len() as u64)
+    }
+}
+
+fn corpus(name: &str) -> Option<Vec<u8>> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../harness/corpus")
+        .join(name);
+    std::fs::read(p).ok()
+}
+
+const FILE: NewFile = NewFile {
+    mode: 0o100644,
+    uid: 0,
+    gid: 0,
+    rdev: 0,
+};
+
+#[test]
+fn readers_see_the_open_transaction_before_it_is_published() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("a real image opens"));
+    let (_, oid) = *cx.volume_slots().first().expect("a volume");
+    let before = Volume::open(&cx, oid).expect("the volume mounts").superblock().modified_by;
+    let session = Session::open(cx, oid, None, false).expect("the volume mounts");
+    let (generation, files) = {
+        let held = session.read();
+        (held.generation(), held.statfs().expect("statfs").files)
+    };
+
+    // Small enough to be staged with the checkpoint, and large enough to be
+    // written to the device as it arrives.
+    let small = vec![7u8; 5000];
+    let large: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"fresh", FILE)
+        })
+        .expect("a file is created");
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: small.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &small),
+        )
+        .expect("it is written");
+    let big = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"big", FILE)
+        })
+        .expect("a file is created");
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: large.len(),
+            },
+            |w, txn| w.write_at(txn, big, 0, &large),
+        )
+        .expect("it is written");
+    session
+        .change(Edit::Data, |w, txn| {
+            w.set_xattr(txn, id, b"user.note", b"kept", 0)
+        })
+        .expect("an attribute is set");
+    // A refusal leaves the batch as it was.
+    let again = session.change(Edit::Namespace, |w, txn| {
+        w.create(txn, ROOT_DIR, b"fresh", FILE)
+    });
+    assert_eq!(again.err(), Some(apfuse_core::Error::Exists));
+    assert!(!session.is_broken());
+
+    {
+        let held = session.read();
+        assert!(held.generation() > generation);
+        let vol = held.volume();
+        let entry = vol
+            .lookup(ROOT_DIR, b"fresh")
+            .expect("lookup")
+            .expect("visible before it is published");
+        assert_eq!(entry.file_id(), id);
+
+        let inode = vol.inode(id).expect("inode").expect("present");
+        assert_eq!(vol.stat(&inode).expect("stat").size, small.len() as u64);
+        let mut out = vec![0; small.len() + 10];
+        assert_eq!(vol.read(&inode, 0, &mut out).expect("read"), small.len());
+        assert_eq!(out[..small.len()], small[..]);
+
+        let inode = vol.inode(big).expect("inode").expect("present");
+        let mut out = vec![0; large.len()];
+        assert_eq!(vol.read(&inode, 0, &mut out).expect("read"), large.len());
+        assert!(out == large);
+
+        let mut value = Vec::new();
+        assert!(vol.xattr_read(id, b"user.note", &mut value).expect("xattr"));
+        assert_eq!(value, b"kept");
+
+        let mut names = Vec::new();
+        vol.readdir(ROOT_DIR, Cookie::START, |name, _, _| {
+            names.push(name.to_vec());
+            true
+        })
+        .expect("readdir");
+        assert!(names.iter().any(|n| n == b"fresh"));
+        assert!(names.iter().any(|n| n == b"big"));
+        assert_eq!(held.statfs().expect("statfs").files, files + 2);
+
+        assert!(
+            held.published()
+                .lookup(ROOT_DIR, b"fresh")
+                .expect("lookup")
+                .is_none()
+        );
+    }
+
+    session.sync().expect("the batch is published");
+    assert!(
+        session
+            .read()
+            .published()
+            .lookup(ROOT_DIR, b"fresh")
+            .expect("lookup")
+            .is_some()
+    );
+    assert_eq!(session.reap_orphans().expect("nothing left open"), 0);
+
+    // And it is what the device now holds.
+    let cx = Container::open(dev).expect("the image reopens");
+    let vol = Volume::open(&cx, oid).expect("the volume mounts");
+    let inode = vol.inode(big).expect("inode").expect("present");
+    let mut out = vec![0; large.len()];
+    assert_eq!(vol.read(&inode, 0, &mut out).expect("read"), large.len());
+    assert!(out == large);
+    let inode = vol.inode(id).expect("inode").expect("present");
+    let mut out = vec![0; small.len()];
+    assert_eq!(vol.read(&inode, 0, &mut out).expect("read"), small.len());
+    assert_eq!(out, small);
+
+    // The volume names this engine as the last to change it, in the
+    // checkpoint it published, with what changed it before one entry on.
+    let sb = vol.superblock();
+    let me = &sb.modified_by[0];
+    assert!(me.name().starts_with(b"apfs-linux-rs ("), "{:?}", me.name());
+    assert_eq!(me.last_xid.get(), sb.o.xid.get());
+    assert_ne!(me.timestamp.get(), 0);
+    assert_eq!(sb.modified_by[1].name(), before[0].name());
+    assert_eq!(sb.modified_by[1].last_xid.get(), before[0].last_xid.get());
+    if sb.cloneinfo_id_epoch.get() != 0 {
+        assert_eq!(sb.cloneinfo_xid.get(), me.last_xid.get());
+    }
+}
+
+#[test]
+fn session_snapshot_create_list_rw_delete_lifecycle() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    let v1: Vec<u8> = (0..16384u32).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let v2: Vec<u8> = (0..16384u32).map(|i| ((i * 13 + 9) % 241) as u8).collect();
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"doc", FILE))
+        .expect("create doc");
+    session
+        .change(Edit::Write { offset: 0, len: v1.len() }, |w, txn| {
+            w.write_at(txn, id, 0, &v1)
+        })
+        .expect("write v1");
+
+    // Snapshot 1 freezes v1 (publishing the dirty write first automatically).
+    let xid1 = session.create_snapshot(b"snap-1").expect("create snap-1");
+    assert!(xid1 > 0);
+    // Duplicate name is refused without breaking the session.
+    assert_eq!(
+        session.create_snapshot(b"snap-1").err(),
+        Some(apfuse_core::Error::Exists)
+    );
+    assert!(!session.is_broken());
+
+    // Modify doc to v2 and add a second file while snap-1 exists.
+    session
+        .change(Edit::Write { offset: 0, len: v2.len() }, |w, txn| {
+            w.write_at(txn, id, 0, &v2)
+        })
+        .expect("overwrite with v2");
+    let id2 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"extra", FILE))
+        .expect("create extra");
+    session
+        .change(Edit::Write { offset: 0, len: 4096 }, |w, txn| {
+            w.write_at(txn, id2, 0, &[0xAB; 4096])
+        })
+        .expect("write extra");
+
+    let xid2 = session.create_snapshot(b"snap-2").expect("create snap-2");
+    assert!(xid2 > xid1);
+
+    // Unlink doc on the live volume; both snapshots must preserve their copies.
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"doc"))
+        .expect("unlink doc");
+    session.sync().expect("sync unlink");
+
+    let snaps = session.snapshots().expect("list snapshots");
+    let names: Vec<&[u8]> = snaps.iter().map(|s| s.name.as_slice()).collect();
+    assert_eq!(names, vec![b"snap-1".as_slice(), b"snap-2".as_slice()]);
+    assert_eq!(snaps[0].xid, xid1);
+    assert_eq!(snaps[1].xid, xid2);
+
+    // Verify reopened container can mount both snapshots and read their frozen data.
+    {
+        let reopened = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+        let s1 = apfuse_fs::snapshot::named(&reopened, oid, b"snap-1")
+            .unwrap()
+            .expect("snap-1");
+        let sess1 = Session::open(Arc::clone(&reopened), oid, Some(&s1), true)
+            .expect("mount snap-1");
+        let held1 = sess1.read();
+        let vol1 = held1.volume();
+        let ino1 = vol1.inode(id).unwrap().expect("doc in snap-1");
+        let mut got1 = vec![0u8; v1.len()];
+        assert_eq!(vol1.read(&ino1, 0, &mut got1).unwrap(), v1.len());
+        assert_eq!(got1, v1);
+        assert!(vol1.lookup(ROOT_DIR, b"extra").unwrap().is_none());
+
+        let s2 = apfuse_fs::snapshot::named(&reopened, oid, b"snap-2")
+            .unwrap()
+            .expect("snap-2");
+        let sess2 = Session::open(Arc::clone(&reopened), oid, Some(&s2), true)
+            .expect("mount snap-2");
+        let held2 = sess2.read();
+        let vol2 = held2.volume();
+        let ino2 = vol2.inode(id).unwrap().expect("doc in snap-2");
+        let mut got2 = vec![0u8; v2.len()];
+        assert_eq!(vol2.read(&ino2, 0, &mut got2).unwrap(), v2.len());
+        assert_eq!(got2, v2);
+        assert!(vol2.lookup(ROOT_DIR, b"extra").unwrap().is_some());
+    }
+
+    // Delete missing snapshot fails cleanly without breaking session.
+    assert_eq!(
+        session.delete_snapshot(b"nonexistent").err(),
+        Some(apfuse_core::Error::NotFound)
+    );
+    assert!(!session.is_broken());
+
+    // Delete snap-1; snap-2 must remain intact.
+    session.delete_snapshot(b"snap-1").expect("delete snap-1");
+    let snaps = session.snapshots().expect("list after delete");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].name, b"snap-2");
+
+    // Delete snap-2; zero snapshots left.
+    session.delete_snapshot(b"snap-2").expect("delete snap-2");
+    assert!(session.snapshots().expect("list empty").is_empty());
+}
+
+#[test]
+fn written_clips_and_drops_blocks_past_truncated_size() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"raced", FILE))
+        .expect("create");
+    let free_before = session.read().statfs().expect("statfs").free;
+
+    // Simulate writeback mapped at block 100 while truncate_setsize() lowered
+    // i_size to 0 before ioend ran.
+    session.reserve(id, 100 * bs, 4 * bs).expect("reserve");
+    let t = session
+        .writeback_target(id, 100 * bs, 4 * bs, 104 * bs)
+        .expect("writeback_target");
+    assert!(t.held);
+    session
+        .written(id, t.first, t.count, t.paddr, 0)
+        .expect("written past truncated EOF");
+    assert_eq!(
+        session.read().statfs().expect("statfs").free,
+        free_before,
+        "held blocks past truncated EOF must be released"
+    );
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().expect("inode");
+        assert_eq!(ino.size(), 0);
+        assert_eq!(ino.allocated(), 0);
+    }
+
+    // Simulate a 4-block folio straddling a new size of 1 block: only block 0
+    // should be claimed; blocks 1..4 must be released.
+    session.reserve(id, 0, 4 * bs).expect("reserve");
+    let t = session
+        .writeback_target(id, 0, 4 * bs, 4 * bs)
+        .expect("writeback_target");
+    assert!(t.held);
+    let count = t.count.min(4);
+    assert!(count >= 2, "expected multi-block target");
+    if t.count > count {
+        session.release(t.paddr + count, t.count - count);
+    }
+    session
+        .written(id, t.first, count, t.paddr, bs)
+        .expect("written straddling EOF");
+    session.sync().expect("sync");
+
+    let cx = Container::open(dev).expect("reopen");
+    let vol = Volume::open(&cx, oid).expect("mount");
+    let ino = vol.inode(id).unwrap().expect("inode");
+    assert_eq!(ino.size(), bs);
+    assert_eq!(ino.allocated(), bs);
+}
+
+#[test]
+fn set_length_and_truncate_discard_post_eof_prealloc_at_same_size() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    for (name, use_set_length) in [(b"trim-setlen".as_slice(), true), (b"trim-trunc".as_slice(), false)] {
+        let id = session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create");
+        session
+            .change(Edit::Data, |w, txn| w.allocate(txn, id, 0, 65536, true))
+            .expect("allocate keep_size");
+        {
+            let held = session.read();
+            let ino = held.volume().inode(id).unwrap().expect("inode");
+            assert_eq!(ino.size(), 0);
+            assert_eq!(ino.allocated(), 65536);
+        }
+        session
+            .change(Edit::SetSize { inode: id, size: 0 }, |w, txn| {
+                if use_set_length {
+                    w.set_length(txn, id, 0)
+                } else {
+                    w.truncate(txn, id, 0)
+                }
+            })
+            .expect("truncate to 0");
+        let held = session.read();
+        let ino = held.volume().inode(id).unwrap().expect("inode");
+        assert_eq!(ino.size(), 0);
+        assert_eq!(ino.allocated(), 0);
+    }
+    session.sync().expect("sync");
+}
+
+#[test]
+fn fallocate_reclaims_queued_free_blocks_before_enospc() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    // Pick a size larger than half the container's available space so a second
+    // allocation after unlinking the first cannot succeed without reclaiming
+    // blocks from the APFS free queue.
+    let avail = session.read().statfs().expect("statfs").available;
+    let span = (avail * 3 / 5) * bs;
+    assert!(span > bs * 64, "container too small for reclaim test");
+
+    for (round, zero) in [(0usize, false), (1, false), (2, true)] {
+        let name = format!("falloc-{round}");
+        let id = session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+            })
+            .expect("create");
+        let edit = Edit::Fallocate {
+            inode: id,
+            offset: 0,
+            len: span,
+            keep_size: false,
+            zero,
+        };
+        session
+            .change(edit, |w, txn| {
+                if zero {
+                    w.zero_range(txn, id, 0, span, false)
+                } else {
+                    w.allocate(txn, id, 0, span, false)
+                }
+            })
+            .unwrap_or_else(|e| panic!("round {round} (zero={zero}) failed: {e:?}"));
+        session.sync().expect("sync");
+        session
+            .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, name.as_bytes()))
+            .expect("unlink");
+    }
+
+    // Requesting more than the container can hold still returns NoSpace cleanly.
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"too-big", FILE))
+        .expect("create");
+    let too_big = avail * 2 * bs;
+    let err = session.change(
+        Edit::Fallocate {
+            inode: id,
+            offset: 0,
+            len: too_big,
+            keep_size: false,
+            zero: false,
+        },
+        |w, txn| w.allocate(txn, id, 0, too_big, false),
+    );
+    assert_eq!(err.err(), Some(apfuse_core::Error::NoSpace));
+    assert!(!session.is_broken());
+}
+
+#[test]
+fn promised_blocks_excludes_already_allocated_extents() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    // 1. Overwriting already-written synced blocks adds 0 net blocks.
+    let f1 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"cow", FILE))
+        .expect("create f1");
+    let data = vec![0xaa; (4 * bs) as usize];
+    session
+        .change(Edit::Data, |w, txn| w.write_at(txn, f1, 0, &data))
+        .expect("write f1");
+    session.sync().expect("sync f1");
+    session.reserve(f1, 0, 4 * bs).expect("reserve f1 overwrite");
+    assert_eq!(session.promised_blocks(f1), 0);
+
+    // 2. Writing into a sparse hole after truncate counts the hole blocks.
+    let f2 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"hole", FILE))
+        .expect("create f2");
+    session
+        .change(Edit::Data, |w, txn| w.write_at(txn, f2, 0, &data))
+        .expect("write f2");
+    session
+        .change(Edit::SetSize { inode: f2, size: 8 * bs }, |w, txn| {
+            w.truncate(txn, f2, 8 * bs)
+        })
+        .expect("extend f2");
+    session.sync().expect("sync f2");
+    session.reserve(f2, 4 * bs, 4 * bs).expect("reserve f2 hole");
+    assert_eq!(session.promised_blocks(f2), 4);
+
+    // 3. Writing into an uncommitted fallocate range adds 0 net blocks, while
+    // extending past it counts only the unallocated tail.
+    let f3 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"prealloc", FILE))
+        .expect("create f3");
+    session
+        .change(Edit::Data, |w, txn| w.allocate(txn, f3, 0, 2 * bs, true))
+        .expect("fallocate f3");
+    session.reserve(f3, 0, 2 * bs).expect("reserve f3 prealloc");
+    assert_eq!(session.promised_blocks(f3), 0);
+    session.reserve(f3, bs, 3 * bs).expect("reserve f3 tail");
+    assert_eq!(session.promised_blocks(f3), 2);
+}
+
+#[test]
+fn snapshot_edits_publish_atomically_before_releasing_lock() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"raced", FILE))
+        .expect("create raced");
+    let before = vec![0x11; bs as usize];
+    session
+        .change(Edit::Write { offset: 0, len: before.len() }, |w, txn| {
+            w.write_at(txn, id, 0, &before)
+        })
+        .expect("write before snapshot");
+
+    // Snapshot creation must publish its own checkpoint before releasing the
+    // session lock, so no concurrent edit can enter the snapshot's xid after
+    // its extentref tree has already been frozen.
+    let snap_xid = session
+        .change(Edit::SnapshotCreate, |w, txn| {
+            w.create_snapshot(txn, b"snap-atomic")
+        })
+        .expect("create snap-atomic");
+    assert_eq!(
+        session.read().published().xid(),
+        snap_xid,
+        "Edit::SnapshotCreate must publish before returning"
+    );
+
+    // A write immediately following SnapshotCreate must land in a later xid
+    // and never appear in the frozen snapshot or have its blocks freed out
+    // from under the snapshot when the live file is unlinked.
+    let after = vec![0x22; (2 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: bs,
+                len: after.len(),
+            },
+            |w, txn| w.write_at(txn, id, bs, &after),
+        )
+        .expect("write after snapshot");
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"raced"))
+        .expect("unlink raced");
+    session.sync().expect("sync post-snapshot edits");
+
+    {
+        let reopened = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+        let snap = apfuse_fs::snapshot::named(&reopened, oid, b"snap-atomic")
+            .unwrap()
+            .expect("snap-atomic");
+        let snap_sess = Session::open(Arc::clone(&reopened), oid, Some(&snap), true)
+            .expect("mount snap-atomic");
+        let held = snap_sess.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().expect("raced in snap-atomic");
+        assert_eq!(
+            vol.stat_size(&ino).unwrap(),
+            bs,
+            "post-snapshot write leaked into snapshot's catalog xid"
+        );
+        let mut got = vec![0u8; bs as usize];
+        assert_eq!(vol.read(&ino, 0, &mut got).unwrap(), bs as usize);
+        assert_eq!(got, before);
+    }
+
+    // Snapshot deletion must likewise publish atomically before returning.
+    session
+        .change(Edit::SnapshotDelete, |w, txn| {
+            w.delete_snapshot(txn, b"snap-atomic")
+        })
+        .expect("delete snap-atomic");
+    assert!(
+        session.read().published().snapshots().unwrap().is_empty(),
+        "Edit::SnapshotDelete must publish before returning"
+    );
+}
+
+#[test]
+fn resource_fork_enospc_reverts_cleanly_and_interior_nul_xattr_rejected() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"rf", FILE))
+        .expect("create rf");
+
+    // Interior NUL bytes in xattr names must be refused before disk insertion.
+    let err = session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: 3,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| w.set_xattr(txn, id, b"user.a\0b", b"val", 0),
+        )
+        .expect_err("interior NUL xattr name must fail");
+    assert!(matches!(err, apfuse_core::Error::Invalid(_)), "unexpected {err:?}");
+
+    // Oversized ResourceFork setxattr that exceeds free space must fail with
+    // NoSpace and leave the session healthy (not broken).
+    let avail = session.read().statfs().expect("statfs").available;
+    let bs = session.block_size() as u64;
+    let huge = vec![0x55u8; ((avail + 64) * bs) as usize];
+    let err = session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: huge.len() as u64,
+                expands: true,
+                streamed: true,
+            },
+            |w, txn| w.set_linux_xattr(txn, id, b"com.apple.ResourceFork", &huge, 0),
+        )
+        .expect_err("huge ResourceFork must hit ENOSPC");
+    assert!(matches!(err, apfuse_core::Error::NoSpace), "unexpected {err:?}");
+
+    // Even when a streamed ResourceFork fails mid-write after staging edits
+    // inside the isolated transaction, the session must revert cleanly instead
+    // of permanently breaking.
+    let err = session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: 16,
+                expands: true,
+                streamed: true,
+            },
+            |w, txn| {
+                w.set_linux_xattr(txn, id, b"com.apple.ResourceFork", b"small-rf-payload", 0)?;
+                Err::<(), _>(apfuse_core::Error::NoSpace)
+            },
+        )
+        .expect_err("simulated mid-stream ENOSPC");
+    assert!(matches!(err, apfuse_core::Error::NoSpace), "unexpected {err:?}");
+
+    // The session must remain writable, healthy, and without the reverted xattr.
+    assert!(
+        session
+            .read()
+            .volume()
+            .xattr(id, b"com.apple.ResourceFork")
+            .unwrap()
+            .is_none(),
+        "reverted ResourceFork must not remain visible"
+    );
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: 4,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| w.set_linux_xattr(txn, id, b"user.after", b"good", 0),
+        )
+        .expect("subsequent setxattr after ENOSPC must succeed");
+    session.sync().expect("sync after ENOSPC");
+}

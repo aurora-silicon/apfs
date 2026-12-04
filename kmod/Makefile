@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+#
+# Build the apfs module: cargo builds the Rust engine as libapfs_kmod.a, and
+# Kbuild (see ./Kbuild) compiles the C glue and links the two. The kernel must
+# have been built with clang:
+#
+#	make -C kmod LLVM=1 [KDIR=/path/to/kernel/build]
+#
+# `make engine` builds the library alone; harness/kvm/build-module.sh builds
+# the whole module on another machine.
+
+KDIR ?= /lib/modules/$(shell uname -r)/build
+CARGO ?= cargo
+DESTDIR ?=
+SBINDIR ?= /sbin
+INITCPIODIR ?= /usr/lib/initcpio
+
+ENGINE := $(CURDIR)/../crates/apfs-kmod
+ENGINE_LIB := $(ENGINE)/target/aarch64-unknown-none-softfloat/release/libapfs_kmod.a
+
+all: modules mount.apfs
+
+# The engine's build uses unstable code-generation flags to match the
+# kernel's, hence RUSTC_BOOTSTRAP. The copy is kept only when it changed, so
+# an unchanged engine does not relink the module.
+engine:
+	cd $(ENGINE) && RUSTC_BOOTSTRAP=1 $(CARGO) build --release --target-dir $(ENGINE)/target
+	cmp -s $(ENGINE_LIB) libapfs_kmod.a || cp $(ENGINE_LIB) libapfs_kmod.a
+
+modules: engine
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+mount.apfs: mount.apfs.c
+	$(CC) -O2 -Wall -Wextra -Werror -o $@ $<
+
+install: all
+	install -D -m 0755 mount.apfs $(DESTDIR)$(SBINDIR)/mount.apfs
+	$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install INSTALL_MOD_PATH=$(DESTDIR)
+
+install-initcpio:
+	install -D -m 0644 initcpio/install/apfs $(DESTDIR)$(INITCPIODIR)/install/apfs
+	install -D -m 0644 initcpio/hooks/apfs $(DESTDIR)$(INITCPIODIR)/hooks/apfs
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
+	$(RM) mount.apfs libapfs_kmod.a
+
+.PHONY: all engine modules install install-initcpio clean

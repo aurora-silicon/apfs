@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: Independent APFS image check
+on:
+  workflow_call:
+    inputs:
+      directory:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  linux-checker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - if: hashFiles(format('{0}/**/*.img.gz', inputs.directory)) != ''
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: linux-apfs/apfsprogs
+          ref: b9c4cb404f88ffab6c4f260bbab29a8fb4784907
+          path: checker
+          persist-credentials: false
+      - if: hashFiles(format('{0}/**/*.img.gz', inputs.directory)) != ''
+        shell: bash
+        env:
+          IMAGE_DIRECTORY: ${{ inputs.directory }}
+        run: |
+          set -euo pipefail
+          make -C checker/apfsck -j2
+          shopt -s globstar
+          for image in "$IMAGE_DIRECTORY"/**/*.img.gz; do
+            echo "Checking $image"
+            gzip -dc "$image" > "$RUNNER_TEMP/result.img"
+            checker/apfsck/apfsck "$RUNNER_TEMP/result.img"
+          done

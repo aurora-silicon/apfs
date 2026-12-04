@@ -1,0 +1,179 @@
+# Encrypted APFS volumes with SEP and ANS inline crypto
+
+## In the Rust-engine module
+
+Status (2026-11-25): **reads; writes to volumes with one key; writes to
+volumes with a key for each file, not yet tried on hardware.**
+
+- Volumes protected by a passphrase alone are read and written in KVM and
+  agree with the userspace engine file for file (`encrypted-suite.sh`,
+  `encrypted-write-suite.sh`).
+- The Secure Enclave path read real volumes on a MacBook Neo (J700, stock
+  Fedora 7.3.0-41 kernel, 2026-11-25): the Data volume of the Fedora stub's
+  container, which has a key for each file and no password, unlocked
+  through SEP with no prompt and read whole, every node decrypting under the
+  volume key. The macOS Data volume on the same disk asked for its
+  passphrase, as a FileVault volume should, and was left alone.
+- A volume with a key for each file, which is how FileVault keeps a Data
+  volume on Apple silicon, can be mounted for writing (`-o experiment`, as
+  every write is). Each new regular file is class D, as the C module made
+  them; its first block gets it a key from the Secure Enclave
+  (`apple_sep_fv_new_file_key_v2`, through `apfs_sep_new_file_key`), kept in
+  a crypto state record (version 6, counted once) that the stream names as
+  its default key and every extent names as its crypto id, each block under
+  the tweak of its place in the file. The record goes when the last stream
+  naming the key does. Cloning on such a volume, and attributes too large
+  to keep inline, are refused rather than guessed at.
+  `crates/apfuse-fs/tests/file_keys.rs` holds all of this against a
+  software stand-in for the enclave that ciphers by key and DUN, so a block
+  under the wrong key or tweak reads back as noise. The enclave calls
+  themselves have not run on hardware: the only volumes with a key for each
+  file on the fleet's Macs are ones they boot from.
+
+### Who decides what
+
+The engine owns every APFS rule: which keybag records unlock a volume, which
+key each extent and each metadata block is read with, its tweak, and how a
+key's data units are numbered (`crates/apfs-kmod/src/crypto.rs`, and in
+`apfuse-fs` `keybag::unlock_with_enclave`, `file::Extent::cipher` and
+`Container::read_mapped`). The C side (`kmod/crypto.c`, `dev.c`, `file.c`)
+holds keys the way Linux does and makes the calls to the Secure Enclave.
+`kmod/apfs_engine.h` is the whole interface:
+
+| Function | Does |
+| --- | --- |
+| `apfs_key_raw` | a raw key: AES-XTS on the CPU through the crypto API |
+| `apfs_sep_media_key`, `apfs_sep_volume_key`, `apfs_sep_file_key` | ask SEP to unwrap a key; the result is an inline key (`BLK_CRYPTO_KEY_TYPE_HW_WRAPPED`) the controller uses |
+| `apfs_sep_load_class_keys`, `apfs_sep_unload_class_keys` | SEP holds a volume's class keys while it is mounted |
+| `apfs_key_free` | evict and wipe a key |
+| `apfs_dev_read_crypt` | read whole data units with a key, from a DUN |
+| `struct apfs_extent` `key`, `dun` | what iomap reads a mapped extent with |
+
+A container with a media keybag is an Apple-silicon disk, and its keys come
+from SEP. Any other encrypted volume has its key wrapped by the passphrase
+alone: the engine unwraps it (PBKDF2, RFC 3394) and gives the module the raw
+key. That key cannot be a blk-crypto key: APFS encrypts these volumes with
+AES-XTS over two 128-bit keys, and inline encryption, hardware or fallback,
+offers only AES-256-XTS. The module decrypts them with the crypto API's
+`xts(aes)` instead, in place after the read, in a worker for file data.
+
+### Tweaks and data units
+
+Every tweak is a block number; a DUN counts the key's data units.
+
+| What | Key | Tweak of its first block |
+| --- | --- | --- |
+| a node the volume's object map flags `OMAP_VAL_ENCRYPTED` | volume | its physical block |
+| an extent with `FEXT_CRYPTO_FLAG` | volume | the extent's crypto id |
+| an extent without it (one key per file) | the file's, from the crypto state its crypto id names | its logical block in the file |
+| a keybag on Apple silicon | media | its physical block |
+
+A raw key's data unit is 512 bytes, as APFS defines it on disk, so the DUN of
+a block is its tweak times block size / 512, and each 512 bytes take the next.
+An SEP key's data unit is the controller's 4 KiB block and its DUN is the
+tweak itself, as in the C module below; other block sizes are refused.
+Keybags of a passphrase-only container are XTS under their owner's UUID and
+the engine decrypts them itself.
+
+Only the nodes the object map flags are encrypted, and only those are read
+through the key: the NX superblock, checkpoint maps, ephemeral objects, space
+manager and bitmaps, the volume superblock, its object map, extent reference
+and snapshot trees stay as they lie. (`read_checked` still decrypts an
+unflagged block that fails its checksum, which the userspace writer's own
+reads rely on.) A writer must encrypt exactly the blocks it flags, with the
+volume key at the DUN of the block it writes them to, and set
+`OBJ_ENCRYPTED` in the header as well; see the format notes.
+
+The engine keeps the plaintext in its own block cache and file data lands in
+the page cache: the block device's own cache never holds decrypted bytes.
+Unmounting closes the engine in `put_super`, after the inodes are gone and
+while the device is still held: SEP unloads the class keys, then every key is
+evicted and freed with `kfree_sensitive`, the crypto API wiping its key
+schedule the same way. The passphrase is read from its descriptor at mount,
+used and wiped. A snapshot of an encrypted volume is refused for now.
+
+### Writing
+
+On a volume with one key, the engine numbers every run of file data it
+records by where it sits (`FEXT_CRYPTO_FLAG`, crypto id = its first block), as
+macOS does, so the DUN of any block written is its own block number in the
+key's units. Everything written is encrypted exactly as it is read:
+
+| What | Through |
+| --- | --- |
+| a node the engine flags `OBJ_ENCRYPTED` (the filesystem tree) | `KeyedIo::write_volume_blocks`, at commit, into `apfs_dev_write_crypt` |
+| file data the engine writes itself (preallocation, zeroing, expanding a compressed file) | the same |
+| file data the page cache writes back | the ioend's bio: an inline key as its crypto context, a raw key as an encrypted bounce copy written in its place (`apfs_crypt_submit_write`) |
+| the rest of a block a write only partly covers | read through the key first (`apfs_crypt_read_range_sync`) |
+
+The engine's caches and the page cache hold plaintext; nothing they keep is
+written without going through the key, and a copy made for the device is
+wiped when it is freed.
+
+### Testing
+
+`harness/kvm/encrypted-suite.sh` mounts the macOS-made `encrypted` fixture of
+`read-suite.sh` (a FileVault volume between two plain ones) and a copy that
+`encrypted-populate.sh` fills through the CLI's software encryption with a file
+of sixteen extents, holes, sizes on and off block boundaries, a hard link, a
+clone, a 64 KiB attribute in its own stream, and 160 long names. Each volume
+mounts through `mount.apfs --passphrase-fd`, and its listing, content digests
+included, must match `apfuse walk` with the passphrase, whose software
+decryption is the reference; the vault is read again by unaligned `pread`,
+`mmap` and eight tasks at once, and its sparse file's holes and data are
+where SEEK_DATA, SEEK_HOLE and FIEMAP say. The mount syscall checks that a
+mount without the passphrase, with a wrong one and with an empty one is
+refused (`ENOKEY`, `EACCES`, `EINVAL`), that the passphrase never shows among
+the options, and that the volume is refused again once unmounted. The module then unloads. `apfuse-fs`'s unit tests hold
+the record selection SEP is sent to a fake enclave, and the tweak rules to
+extents.
+
+### Validating on Apple silicon
+
+On the M2 Pro, running the kernel the module was built for, with the Aurora
+SEP driver up and no other APFS module loaded. Everything is read-only.
+While SEP's key store is still starting it answers `EAGAIN`, which
+`mount.apfs` waits out.
+
+1. Build: `harness/kvm/build-module.sh` and `make -C kmod mount.apfs`.
+2. Find the container and the volume: `lsblk -o NAME,PARTTYPENAME`, then
+   `target/release/apfuse info /dev/nvme0n1pN`; note the Data volume's slot.
+3. `sudo insmod kmod/apfs.ko`
+4. `sudo mkdir -p /mnt/fv && sudo kmod/mount.apfs /dev/nvme0n1pN /mnt/fv -o
+   ro,volume=SLOT`, and give a FileVault user's login password when asked. A
+   Data volume without FileVault mounts without asking.
+5. `dmesg | grep apfs` shows `mounted volume SLOT "Data"` and nothing else:
+   a checksum error means a metadata block was read with the wrong key or
+   DUN, `-EACCES` a refused password, `-ENODEV` or `-EAGAIN` SEP not ready.
+6. Read: `sudo ls -R /mnt/fv/Users/USER | wc -l`; `sha256sum` a few files and
+   compare with `shasum -a 256` of the same files in macOS; `head -c 16` of
+   a database under `~/Library` (one key per file) shows `SQLite format 3`.
+7. `sudo umount /mnt/fv`; `dmesg` must not show `did not unload the volume's
+   class keys`. Mounting again must ask for the password again; interrupt it.
+8. `sudo rmmod apfs`.
+
+## The C module before it
+
+Before the Rust engine, a C module read and wrote encrypted volumes on
+Apple silicon through the same split: Linux hands the volume's keybag
+records and the user's password to the Secure Enclave driver, the enclave
+returns keys that only the NVMe controller can use, and ordinary block-layer
+inline encryption carries each key and its DUN to the controller with every
+bio. Plaintext keys never reach Linux. A disposable encrypted volume passed
+concurrent create, append, rename, truncate, delete, remount and reboot
+checks with it (2026-09-13).
+
+What the engine needs from the platform is only the interface in
+`kmod/apfs_engine.h` above. The Secure Enclave and NVMe inline-crypto
+support live in the Aurora kernel's SEP and Apple NVMe drivers, not here.
+
+The on-disk side is plain APFS: the wrapped keys are in the container
+keybag and the volume keybag, as the Apple File System Reference describes,
+and the engine parses them (`apfuse-fs/src/keybag.rs`). On volumes with one
+key the extent's crypto ID is its physical block and the DUN base, with
+`FEXT_CRYPTO_FLAG` set; on volumes with a key for each file each protected
+file has a crypto-state record and its logical block number is the DUN.
+Rewritten encrypted metadata keeps the encrypted object bit and is written
+under the volume key; checkpoint maps, ephemeral container objects,
+allocation bitmaps and the NX superblock stay plaintext. A transaction waits
+for and flushes every payload write before it publishes the new checkpoint.

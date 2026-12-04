@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+
+build() {
+    add_module 'apfs' || return
+    add_module 'xts?'
+    add_module 'aes?'
+
+    add_binary 'mount.apfs' '/usr/bin/mount.apfs'
+
+    if declare -F add_systemd_unit &>/dev/null; then
+        add_binary '/usr/bin/systemd-ask-password'
+        map add_systemd_unit \
+            'systemd-ask-password-console.path' \
+            'systemd-ask-password-console.service'
+    else
+        add_runscript
+    fi
+}
+
+help() {
+    cat <<HELPEOF
+This hook adds the APFS kernel module and mount.apfs helper so an APFS
+volume can be mounted as the root filesystem.
+
+Pass rootfstype=apfs and any APFS mount options in rootflags= (for example
+rootflags=volume=1,experiment or rootflags=volume_uuid=<uuid>,experiment).
+FileVault-encrypted volumes prompt for their passphrase on the boot
+console via systemd-ask-password (with the systemd hook) or mount.apfs
+(with the udev hook). With the udev hook, apfs_keyfile=<path> supplies a
+passphrase file bundled in the initramfs via FILES=().
+HELPEOF
+}
+
+# vim: set ft=sh ts=4 sw=4 et:

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# Syzkaller filesystem description for apfs-linux-rs.
+
+syz_mount_image$apfs(fs ptr[in, string["apfs"]], dir ptr[in, filename], flags flags[mount_flags], opts ptr[in, fs_options[apfs_options]], chdir bool8, size len[img], img ptr[in, compressed_image]) fd_dir (timeout[SYZ_MOUNT_IMAGE_TIMEOUT], no_generate, no_minimize)
+
+apfs_options [
+	experiment	stringnoz["experiment"]
+	vol		fs_opt_dec["vol", int32[0:64]]
+	volume		fs_opt_dec["volume", int32[0:64]]
+] [varlen]

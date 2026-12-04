@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: macOS APFS round trip
+on:
+  workflow_dispatch:
+  push:
+    branches: ['validation/apfs-oracle-*']
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Format fixtures or check the Linux-written images
+        id: oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          dir="$RUNNER_TEMP/apfs-images"
+          mkdir "$dir"
+          if [[ -d reservation-input ]]; then
+            for image in reservation-input/*.img.gz; do
+              gzip -dc "$image" > "$dir/$(basename "$image" .gz)"
+            done
+            bash harness/oracle/kernel-roundtrip.sh check-reservations "$dir"
+          elif [[ -d oracle-input ]]; then
+            sets=(oracle-input)
+            if [[ ! -f oracle-input/sensitive.img.gz ]]; then sets=(oracle-input/*/); fi
+            for set in "${sets[@]}"; do
+              echo "Checking $set"
+              for mode in sensitive folding; do
+                gzip -dc "$set/$mode.img.gz" > "$dir/$mode.img"
+              done
+              bash harness/oracle/kernel-roundtrip.sh check "$dir"
+            done
+          else
+            tools="$RUNNER_TEMP/fscmp"
+            git init -q "$tools"
+            git -C "$tools" fetch -q --depth=1 https://github.com/Siguza/fscmp.git 905322c0e96c706e78b58237dab7e65c4f7a31f8
+            git -C "$tools" checkout -q --detach FETCH_HEAD
+            make -C "$tools"
+            FSCMP="$tools/fscmp" bash harness/oracle/kernel-roundtrip.sh create "$dir"
+            gzip -1 "$dir/"*.img
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save the macOS-created fixtures
+        if: steps.oracle.outputs.created == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-apfs-fixtures
+          path: ${{ runner.temp }}/apfs-images/*.img.gz
+          if-no-files-found: error
+          retention-days: 3
+  linux-checker:
+    uses: ./.github/workflows/apfs-check-images.yml
+    with:
+      directory: apfsck-input

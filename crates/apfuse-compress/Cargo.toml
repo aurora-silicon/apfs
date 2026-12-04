@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[package]
+name = "apfuse-compress"
+version.workspace = true
+edition.workspace = true
+license = "BSD-3-Clause AND (MIT OR GPL-2.0-only)"
+
+[features]
+default = ["std"]
+std = []

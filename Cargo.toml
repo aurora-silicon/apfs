@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+[workspace]
+resolver = "3"
+members = [
+    "crates/apfuse-core",
+    "crates/apfuse-compress",
+    "crates/apfuse-crypto",
+    "crates/apfuse-fs",
+    "crates/apfuse-cli",
+    "crates/apfuse-fuse",
+    "crates/aurora-stub",
+]
+# The kernel engine is freestanding and built only for the kernel's target;
+# kmod/Makefile builds it as a workspace of its own.
+exclude = ["crates/apfs-kmod"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR GPL-2.0-only"
+repository = "https://github.com/aurora-silicon/apfs"
+authors = ["Aurora Silicon"]
+
+[workspace.dependencies]
+apfuse-core = { path = "crates/apfuse-core", default-features = false }
+apfuse-compress = { path = "crates/apfuse-compress", default-features = false }
+apfuse-crypto = { path = "crates/apfuse-crypto", default-features = false }
+apfuse-fs = { path = "crates/apfuse-fs", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+# Benchmarks are ordinary binaries and cannot abort on panic, but the setting
+# is inherited rather than set here, which cargo warns about; spelling out the
+# whole profile keeps the build quiet.
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1

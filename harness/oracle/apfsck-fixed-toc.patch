@@ -1,0 +1,18 @@
+SPDX-License-Identifier: GPL-2.0-only
+A patch to apfsprogs (https://github.com/linux-apfs/apfsprogs), which is GPL-2.0-only.
+
+diff --git i/apfsck/btree.c w/apfsck/btree.c
+index da06f9a..60ff3e7 100644
+--- i/apfsck/btree.c
++++ w/apfsck/btree.c
+@@ -71,6 +71,10 @@ static int node_min_table_size(struct node *node)
+ 	/* The footer of root nodes is ignored for some reason */
+ 	space = sb->s_blocksize - sizeof(struct apfs_btree_node_phys);
+ 	count = space / (key_size + val_size + toc_size);
++	/* Omap and free-queue keys are eight-byte aligned. Their four-byte
++	 * table entries are reserved in pairs on native 4K and 16K nodes. */
++	if (type == APFS_OBJECT_TYPE_OMAP || type == APFS_OBJECT_TYPE_SPACEMAN_FREE_QUEUE)
++		count &= ~1;
+ 	return count * toc_size;
+ }
+ 

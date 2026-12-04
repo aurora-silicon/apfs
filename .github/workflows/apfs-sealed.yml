@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: Native macOS sealed System reads
+on:
+  workflow_dispatch:
+  push:
+    branches: ['validation/apfs-sealed-*']
+permissions:
+  contents: read
+jobs:
+  sealed:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p apfuse-cli
+      - run: sudo python3 harness/oracle/sealed-system.py target/release/apfuse
+      - if: hashFiles('snapshot-input/*.img.gz') != ''
+        run: bash harness/oracle/check-snapshot-views.sh snapshot-input
+  linux-snapshot-check:
+    uses: ./.github/workflows/apfs-check-images.yml
+    with:
+      directory: snapshot-input
