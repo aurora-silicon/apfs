@@ -3,6 +3,7 @@
 """Offline unit tests for harness/hardening scripts."""
 import base64
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -306,6 +307,95 @@ class CrashRunnerInputSafetyTest(unittest.TestCase):
             # Run-owned scratch directory must be cleaned up
             leftover = [p for p in work_dir.iterdir() if p.name.startswith('run-')]
             self.assertEqual(leftover, [])
+
+    def test_passphrase_fd_and_new_options_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work_dir = tmp_path / 'work'
+            src_img = tmp_path / 'enc.raw'
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            src_img.write_bytes(container)
+
+            pass_file = tmp_path / 'pass.txt'
+            pass_file.write_text('secret-test-passphrase')
+
+            # Missing passphrase file rejected early
+            proc_missing = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'dm-log-writes-crash.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--no-apfuse',
+                    '--passphrase-file', str(tmp_path / 'no-such-pass'),
+                ],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc_missing.returncode, 0)
+            self.assertIn('Missing passphrase file', proc_missing.stdout)
+
+            # Stub mount.apfs verifies it receives an open readable --passphrase-fd
+            # carrying the secret while keeping the secret off argv.
+            stub_bin = tmp_path / 'stub-bin'
+            stub_bin.mkdir()
+            captured = tmp_path / 'captured.txt'
+            for name, body in (
+                ('modprobe', '#!/bin/sh\nexit 0\n'),
+                ('cp', '#!/bin/sh\nwhile [ "$#" -gt 2 ]; do shift; done\n/bin/cp "$1" "$2"\n'),
+                ('losetup', '#!/bin/sh\nif [ "$1" = "-d" ]; then exit 0; fi\necho /dev/loop99\n'),
+                ('mount.apfs', (
+                    f'#!/usr/bin/env python3\n'
+                    f'import os, sys\n'
+                    f'argv = sys.argv[1:]\n'
+                    f'idx = argv.index("--passphrase-fd")\n'
+                    f'fd = int(argv[idx + 1])\n'
+                    f'secret = os.read(fd, 128).decode()\n'
+                    f'with open({str(captured)!r}, "w") as fh:\n'
+                    f'    fh.write(repr(argv) + "\\n" + secret)\n'
+                    f'sys.exit(1)\n'
+                )),
+            ):
+                p = stub_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env['PATH'] = f'{stub_bin}:{env.get("PATH", "")}'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'dm-log-writes-crash.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--no-apfuse',
+                    '--mount-apfs', str(stub_bin / 'mount.apfs'),
+                    '--passphrase-file', str(pass_file),
+                    '--vol', '1',
+                    '--rw-mount-opts', 'rw,experiment',
+                    '--verify-rw-remount',
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertTrue(captured.is_file())
+            argv_line, secret_line = captured.read_text().splitlines()
+            self.assertNotIn('secret-test-passphrase', argv_line)
+            self.assertIn('ro,volume=1', argv_line)
+            self.assertEqual(secret_line, 'secret-test-passphrase')
+
+            reports = list(work_dir.glob('results-*/guest.json'))
+            self.assertEqual(len(reports), 1)
+            report = json.loads(reports[0].read_text())
+            self.assertTrue(report['encrypted'])
+            self.assertTrue(report['verify_rw_remount'])
+            self.assertEqual(report['rw_mount_opts'], 'rw,experiment')
+            self.assertEqual(report['apfsck_flags'], ['-uw'])
 
 
 if __name__ == '__main__':

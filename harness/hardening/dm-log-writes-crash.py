@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -110,12 +111,32 @@ def main():
     ap.add_argument('--module',
                     help='Path to apfs.ko to insmod (reloads if apfs is already loaded). '
                          'If omitted, uses an already-loaded module or modprobe apfs.')
+    ap.add_argument('--mount-apfs',
+                    help='Path to mount.apfs helper (required with --passphrase-file or '
+                         '--sibling-passphrase-file; defaults to mount.apfs on PATH).')
+    ap.add_argument('--passphrase-file',
+                    help='Passphrase file for an encrypted target volume (passed via '
+                         'mount.apfs --passphrase-fd and apfuse --password_file).')
+    ap.add_argument('--sibling-passphrase-file',
+                    help='Optional passphrase file for an encrypted --sibling-vol.')
+    ap.add_argument('--rw-mount-opts', default='rw,experiment',
+                    help='Mount options for writable mounts (default: rw,experiment).')
     ap.add_argument('--apfuse',
                     help='Path to apfuse binary (defaults to apfuse on PATH).')
     ap.add_argument('--no-apfuse', action='store_true',
                     help='Skip apfuse verify/space checks (only if apfuse is unavailable).')
     ap.add_argument('--apfsck',
                     help='Optional path to independent apfsck binary.')
+    ap.add_argument('--apfsck-flags', default='-uw',
+                    help='Flags passed to --apfsck on crashed states (default: -uw; pass "" for none).')
+    ap.add_argument('--apfsck-clean-flags', default='-cuw',
+                    help='Flags passed to --apfsck after clean RW-remount unmount (default: -cuw).')
+    ap.add_argument('--verify-rw-remount', action='store_true',
+                    help='After RO verification passes on a non-contract-violation state, '
+                         'mount a transient dm-snapshot RW, write+fsync a probe file, '
+                         're-run offline verifiers, and verify RO read-back.')
+    ap.add_argument('--rw-cow-mib', type=int, default=32,
+                    help='Sparse COW backing size in MiB for --verify-rw-remount (default: 32).')
     ap.add_argument('--vol', type=int, default=0,
                     help='APFS volume slot under test (default: 0).')
     ap.add_argument('--sibling-vol', type=int, default=None,
@@ -144,10 +165,26 @@ def main():
     _, _, image_kind = find_apfs_partition_range(src_image, allow_raw=True)
     is_gpt = (image_kind == 'gpt')
 
+    pass_file = Path(args.passphrase_file).resolve() if args.passphrase_file else None
+    if pass_file is not None and not pass_file.is_file():
+        raise RuntimeError(f'Missing passphrase file: {pass_file}')
+    sib_pass_file = (Path(args.sibling_passphrase_file).resolve()
+                     if args.sibling_passphrase_file else None)
+    if sib_pass_file is not None and not sib_pass_file.is_file():
+        raise RuntimeError(f'Missing sibling passphrase file: {sib_pass_file}')
+    mount_apfs_bin = resolve_binary(args.mount_apfs, 'mount.apfs') if (
+        args.mount_apfs or pass_file or sib_pass_file
+    ) else None
+    if (pass_file or sib_pass_file) and mount_apfs_bin is None:
+        raise RuntimeError('mount.apfs not found; pass --mount-apfs PATH for encrypted volumes')
+
     apfuse_bin = None if args.no_apfuse else resolve_binary(args.apfuse, 'apfuse')
     if not args.no_apfuse and apfuse_bin is None:
         raise RuntimeError('apfuse not found; pass --apfuse PATH or --no-apfuse')
+    apfuse_pass_file = pass_file or sib_pass_file
     apfsck_bin = resolve_binary(args.apfsck, 'apfsck') if args.apfsck else None
+    apfsck_flags = shlex.split(args.apfsck_flags) if args.apfsck_flags else []
+    apfsck_clean_flags = shlex.split(args.apfsck_clean_flags) if args.apfsck_clean_flags else []
     apfs_ko = Path(args.module).resolve() if args.module else None
     if apfs_ko is not None and not apfs_ko.is_file():
         raise RuntimeError(f'Missing module: {apfs_ko}')
@@ -159,6 +196,7 @@ def main():
     baseline = scratch / 'replay-baseline.raw'
     cand = scratch / 'replay-cand.raw'
     log_path = scratch / 'writes.raw'
+    cow_path = scratch / 'rw-cow.raw'
 
     mp = scratch / 'mnt-main'
     mp.mkdir(mode=0o755)
@@ -169,7 +207,9 @@ def main():
     mounted = False
     mounted_sib = False
     mapped = False
+    rw_mapped = False
     mapper = f'apfs-crash-{os.getpid()}'
+    rw_mapper = f'apfs-crash-rw-{os.getpid()}'
     campaigns = [c.strip() for c in args.campaigns.split(',') if c.strip()]
 
     result = {
@@ -179,6 +219,10 @@ def main():
         'image_kind': image_kind,
         'volume_slot': args.vol,
         'sibling_volume_slot': args.sibling_vol,
+        'encrypted': pass_file is not None,
+        'rw_mount_opts': args.rw_mount_opts,
+        'verify_rw_remount': bool(args.verify_rw_remount),
+        'apfsck_flags': apfsck_flags,
         'kernel': os.uname().release,
         'page_size': os.sysconf('SC_PAGE_SIZE'),
         'module_sha256': sha256_file(apfs_ko) if apfs_ko else None,
@@ -186,9 +230,10 @@ def main():
         'mutations': [],
     }
 
-    def run(cmd, check=True):
+    def run(cmd, check=True, pass_fds=()):
         proc = subprocess.run([str(x) for x in cmd], text=True,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              pass_fds=pass_fds)
         with (out / 'commands.log').open('a') as log_fh:
             log_fh.write(f'{cmd!r}\nEXIT {proc.returncode}\n{proc.stdout}\n')
         if check and proc.returncode:
@@ -209,15 +254,27 @@ def main():
             raise RuntimeError(f'Expected 1 APFS partition on {dev}, got {parts}')
         return parts[0]
 
-    def mount_ro(dev, vol, target):
+    def mount_vol(dev, vol, target, opts, pf=None, check=False):
         nonlocal mounted, mounted_sib
-        proc = run(['mount', '-t', 'apfs', '-o', f'ro,vol={vol}', dev, target], check=False)
+        if pf is not None:
+            fd = os.open(pf, os.O_RDONLY)
+            try:
+                proc = run([mount_apfs_bin, dev, target, '-o', f'{opts},volume={vol}',
+                            '--passphrase-fd', str(fd)], check=check, pass_fds=(fd,))
+            finally:
+                os.close(fd)
+        else:
+            proc = run(['mount', '-t', 'apfs', '-o', f'{opts},vol={vol}', dev, target],
+                       check=check)
         if proc.returncode == 0:
             if target == mp:
                 mounted = True
             else:
                 mounted_sib = True
         return proc
+
+    def mount_ro(dev, vol, target, pf=None):
+        return mount_vol(dev, vol, target, 'ro', pf=pf, check=False)
 
     def unmount_one(target):
         nonlocal mounted, mounted_sib
@@ -228,12 +285,17 @@ def main():
             mounted_sib = False
 
     seed_v0 = None
+    baseline_v0 = None
     seed_v1 = None
+    baseline_v1 = None
+    cand_sectors = None
+    cow_dev = None
 
-    def verify_state(dev, required_files, expect_sibling=False, contract_violation=False):
+    def check_offline(dev, clean=False):
         row = {}
         if apfsck_bin is not None:
-            ck = run([apfsck_bin, dev], check=False)
+            ck_flags = apfsck_clean_flags if clean else apfsck_flags
+            ck = run([apfsck_bin, *ck_flags, dev], check=False)
             row['apfsck_exit'] = ck.returncode
             if ck.returncode != 0:
                 row['apfsck_output'] = ck.stdout[-1500:]
@@ -241,8 +303,9 @@ def main():
             row['apfsck_exit'] = None
 
         if apfuse_bin is not None:
-            af_v = run([apfuse_bin, 'verify', dev], check=False)
-            af_s = run([apfuse_bin, 'space', '--check-allocation', dev], check=False)
+            pw_flag = [f'--password_file={apfuse_pass_file}'] if apfuse_pass_file else []
+            af_v = run([apfuse_bin, 'verify', *pw_flag, dev], check=False)
+            af_s = run([apfuse_bin, 'space', '--check-allocation', *pw_flag, dev], check=False)
             row['apfuse_verify_exit'] = af_v.returncode
             row['apfuse_space_exit'] = af_s.returncode
             if af_v.returncode != 0:
@@ -252,41 +315,150 @@ def main():
         else:
             row['apfuse_verify_exit'] = None
             row['apfuse_space_exit'] = None
+        return row
+
+    def check_target_tree(root, required_files):
+        if seed_v0 is not None:
+            seed_ok = (manifest(root / args.seed_dir) == seed_v0)
+        elif baseline_v0 is not None:
+            current = manifest(root)
+            seed_ok = all(current.get(k) == v for k, v in baseline_v0.items())
+        else:
+            seed_ok = True
+        durable = {}
+        for fname, expected in required_files.items():
+            fp = root / fname
+            actual = sha256_file(fp) if fp.is_file() else None
+            durable[fname] = (actual == expected)
+        return seed_ok, durable
+
+    def check_sibling_ro(dev):
+        res = {}
+        m1 = mount_ro(dev, vol=args.sibling_vol, target=mp_sib, pf=sib_pass_file)
+        res['sibling_mount_exit'] = m1.returncode
+        if m1.returncode == 0:
+            try:
+                if seed_v1 is not None:
+                    res['sibling_seed_preserved'] = (
+                        manifest(mp_sib / args.seed_dir) == seed_v1
+                    )
+                elif baseline_v1 is not None:
+                    res['sibling_seed_preserved'] = (manifest(mp_sib) == baseline_v1)
+                else:
+                    res['sibling_seed_preserved'] = True
+            except OSError as exc:
+                res['sibling_read_error'] = {'errno': exc.errno, 'message': str(exc)}
+            finally:
+                unmount_one(mp_sib)
+        return res
+
+    def verify_rw_remount(dev, required_files, expect_sibling=False):
+        nonlocal mounted, mounted_sib, rw_mapped
+        rw = {}
+        probe_name = 'crash-recovery-probe'
+        probe_data = b'APFS-CRASH-RECOVERY-PROBE-' * 640  # 16640 bytes
+        probe_sha = hashlib.sha256(probe_data).hexdigest()
+        dmesg_before = run(['dmesg'], check=False).stdout.splitlines()
+        run(['dmsetup', 'create', rw_mapper, '--table',
+             f'0 {cand_sectors} snapshot {dev} {cow_dev} N 8'])
+        rw_mapped = True
+        snap_dev = f'/dev/mapper/{rw_mapper}'
+        try:
+            m_rw = mount_vol(snap_dev, vol=args.vol, target=mp,
+                             opts=args.rw_mount_opts, pf=pass_file, check=False)
+            rw['rw_mount_exit'] = m_rw.returncode
+            if m_rw.returncode == 0:
+                try:
+                    seed_ok, durable = check_target_tree(mp, required_files)
+                    rw['rw_pre_seed_preserved'] = seed_ok
+                    rw['rw_pre_durable_files'] = durable
+                    probe_path = mp / probe_name
+                    with probe_path.open('wb') as stream:
+                        stream.write(probe_data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    fsync_dir(mp)
+                    rw['rw_write_ok'] = True
+                except OSError as exc:
+                    rw['rw_write_ok'] = False
+                    rw['rw_write_error'] = {'errno': exc.errno, 'message': str(exc)}
+                finally:
+                    unmount_one(mp)
+            if rw.get('rw_write_ok'):
+                off = check_offline(snap_dev, clean=True)
+                rw['rw_apfsck_exit'] = off['apfsck_exit']
+                rw['rw_apfuse_verify_exit'] = off['apfuse_verify_exit']
+                rw['rw_apfuse_space_exit'] = off['apfuse_space_exit']
+                for k in ('apfsck_output', 'apfuse_verify_out', 'apfuse_space_out'):
+                    if k in off:
+                        rw[f'rw_{k}'] = off[k]
+                m_ro = mount_ro(snap_dev, vol=args.vol, target=mp, pf=pass_file)
+                rw['rw_post_ro_mount_exit'] = m_ro.returncode
+                if m_ro.returncode == 0:
+                    try:
+                        req_plus = dict(required_files)
+                        req_plus[probe_name] = probe_sha
+                        seed_ok, durable = check_target_tree(mp, req_plus)
+                        rw['rw_post_seed_preserved'] = seed_ok
+                        rw['rw_post_durable_files'] = durable
+                    except OSError as exc:
+                        rw['rw_post_read_error'] = {'errno': exc.errno, 'message': str(exc)}
+                    finally:
+                        unmount_one(mp)
+                if expect_sibling and args.sibling_vol is not None:
+                    sib = check_sibling_ro(snap_dev)
+                    rw['rw_sibling_mount_exit'] = sib.get('sibling_mount_exit')
+                    rw['rw_sibling_seed_preserved'] = sib.get('sibling_seed_preserved')
+        finally:
+            if mounted:
+                run(['umount', mp], check=False)
+                mounted = False
+            if mounted_sib:
+                run(['umount', mp_sib], check=False)
+                mounted_sib = False
+            if rw_mapped:
+                run(['dmsetup', 'remove', '--retry', rw_mapper], check=False)
+                rw_mapped = False
+        dmesg_after = run(['dmesg'], check=False).stdout.splitlines()
+        rw['rw_kernel_findings'] = kernel_findings(dmesg_after[len(dmesg_before):])
+        rw_ok = (
+            rw.get('rw_mount_exit') == 0
+            and rw.get('rw_pre_seed_preserved') is True
+            and all(rw.get('rw_pre_durable_files', {}).values())
+            and rw.get('rw_write_ok') is True
+            and rw.get('rw_apfsck_exit') in (None, 0)
+            and rw.get('rw_apfuse_verify_exit') in (None, 0)
+            and rw.get('rw_apfuse_space_exit') in (None, 0)
+            and rw.get('rw_post_ro_mount_exit') == 0
+            and rw.get('rw_post_seed_preserved') is True
+            and all(rw.get('rw_post_durable_files', {}).values())
+            and (
+                not (expect_sibling and args.sibling_vol is not None)
+                or (rw.get('rw_sibling_mount_exit') == 0
+                    and rw.get('rw_sibling_seed_preserved') is True)
+            )
+            and not rw['rw_kernel_findings']
+        )
+        rw['rw_status'] = 'pass' if rw_ok else 'fail'
+        return rw
+
+    def verify_state(dev, required_files, expect_sibling=False, contract_violation=False):
+        row = check_offline(dev)
 
         dmesg_before = run(['dmesg'], check=False).stdout.splitlines()
-        m0 = mount_ro(dev, vol=args.vol, target=mp)
+        m0 = mount_ro(dev, vol=args.vol, target=mp, pf=pass_file)
         row['mount_exit'] = m0.returncode
         if m0.returncode == 0:
             try:
-                if seed_v0 is not None:
-                    row['seed_preserved'] = (manifest(mp / args.seed_dir) == seed_v0)
-                else:
-                    row['seed_preserved'] = True
-                durable = {}
-                for fname, expected in required_files.items():
-                    fp = mp / fname
-                    actual = sha256_file(fp) if fp.is_file() else None
-                    durable[fname] = (actual == expected)
+                seed_ok, durable = check_target_tree(mp, required_files)
+                row['seed_preserved'] = seed_ok
                 row['durable_files'] = durable
             except OSError as exc:
                 row['read_error'] = {'errno': exc.errno, 'message': str(exc)}
             finally:
                 unmount_one(mp)
         if expect_sibling and args.sibling_vol is not None:
-            m1 = mount_ro(dev, vol=args.sibling_vol, target=mp_sib)
-            row['sibling_mount_exit'] = m1.returncode
-            if m1.returncode == 0:
-                try:
-                    if seed_v1 is not None:
-                        row['sibling_seed_preserved'] = (
-                            manifest(mp_sib / args.seed_dir) == seed_v1
-                        )
-                    else:
-                        row['sibling_seed_preserved'] = True
-                except OSError as exc:
-                    row['sibling_read_error'] = {'errno': exc.errno, 'message': str(exc)}
-                finally:
-                    unmount_one(mp_sib)
+            row.update(check_sibling_ro(dev))
 
         dmesg_after = run(['dmesg'], check=False).stdout.splitlines()
         new_lines = dmesg_after[len(dmesg_before):]
@@ -297,7 +469,7 @@ def main():
             # Containment model: never oops/BUG/KASAN/lockdep; clean reject or clean valid mount.
             row['status'] = 'pass' if not row['kernel_findings'] else 'fail'
         else:
-            ok = (
+            ro_ok = (
                 (row['apfsck_exit'] in (None, 0))
                 and (row['apfuse_verify_exit'] in (None, 0))
                 and (row['apfuse_space_exit'] in (None, 0))
@@ -311,7 +483,12 @@ def main():
                 )
                 and not row['kernel_findings']
             )
-            row['status'] = 'pass' if ok else 'fail'
+            if ro_ok and args.verify_rw_remount:
+                rw = verify_rw_remount(dev, required_files, expect_sibling=expect_sibling)
+                row['rw_remount'] = rw
+                row['status'] = 'pass' if rw['rw_status'] == 'pass' else 'fail'
+            else:
+                row['status'] = 'pass' if ro_ok else 'fail'
         return row
 
     try:
@@ -323,21 +500,26 @@ def main():
         elif not Path('/sys/module/apfs').is_dir():
             run(['modprobe', 'apfs'])
 
-        run(['cp', '--sparse=always', src_image, working])
-        run(['cp', '--sparse=always', src_image, baseline])
+        run(['cp', '--reflink=auto', '--sparse=always', src_image, working])
+        run(['cp', '--reflink=auto', '--sparse=always', src_image, baseline])
         device = loop_for(working, partition=is_gpt)
 
         # Baseline read check on target volume (and optional sibling volume).
-        if mount_ro(device, vol=args.vol, target=mp).returncode != 0:
+        if mount_ro(device, vol=args.vol, target=mp, pf=pass_file).returncode != 0:
             raise RuntimeError(f'Baseline vol={args.vol} mount failed')
         if (mp / args.seed_dir).is_dir():
             seed_v0 = manifest(mp / args.seed_dir)
+        else:
+            baseline_v0 = manifest(mp)
         unmount_one(mp)
         if args.sibling_vol is not None:
-            if mount_ro(device, vol=args.sibling_vol, target=mp_sib).returncode != 0:
+            if mount_ro(device, vol=args.sibling_vol, target=mp_sib,
+                        pf=sib_pass_file).returncode != 0:
                 raise RuntimeError(f'Baseline sibling vol={args.sibling_vol} mount failed')
             if (mp_sib / args.seed_dir).is_dir():
                 seed_v1 = manifest(mp_sib / args.seed_dir)
+            else:
+                baseline_v1 = manifest(mp_sib)
             unmount_one(mp_sib)
 
         # Record writes through dm-log-writes.
@@ -350,8 +532,8 @@ def main():
         mapped = True
         dmdev = f'/dev/mapper/{mapper}'
 
-        run(['mount', '-t', 'apfs', '-o', f'rw,experiment,vol={args.vol}', dmdev, mp])
-        mounted = True
+        mount_vol(dmdev, vol=args.vol, target=mp, opts=args.rw_mount_opts,
+                  pf=pass_file, check=True)
 
         promises = {}
         stage_names = []
@@ -413,7 +595,7 @@ def main():
                 promises[name] = hashlib.sha256(data).hexdigest()
 
         unmount_one(mp)
-        run(['dmsetup', 'remove', mapper])
+        run(['dmsetup', 'remove', '--retry', mapper])
         mapped = False
         run(['losetup', '-d', logdev])
         loops.remove(logdev)
@@ -450,9 +632,15 @@ def main():
                for v in ordering.values()):
             raise RuntimeError(f'fsync lacks preceding writes or FLUSH/FUA boundary: {ordering}')
 
-        run(['cp', '--sparse=always', baseline, cand])
+        run(['cp', '--reflink=auto', '--sparse=always', baseline, cand])
         base_dev = loop_for(baseline, partition=is_gpt)
         cand_dev = loop_for(cand, partition=is_gpt)
+        cand_sectors = run(['blockdev', '--getsz', cand_dev]).stdout.strip()
+        if args.verify_rw_remount:
+            run(['modprobe', 'dm-snapshot'], check=False)
+            with cow_path.open('wb') as cow_fh:
+                cow_fh.truncate(args.rw_cow_mib * 1024 * 1024)
+            cow_dev = loop_for(cow_path, partition=False)
 
         def reset_cand():
             copy_entry_ranges(base_dev, cand_dev, parsed, range(count))
@@ -591,9 +779,11 @@ def main():
             })
             result['mutations'].append(row)
             if (idx + 1) % 25 == 0 or row['status'] != 'pass':
+                rw_st = row.get('rw_remount', {}).get('rw_status')
+                rw_txt = f' rw={rw_st}' if rw_st is not None else ''
                 print(f'  mutation {idx + 1}/{len(variants)} {var["name"]}: {row["status"]} '
                       f'(apfsck={row["apfsck_exit"]} apfuse_v={row["apfuse_verify_exit"]} '
-                      f'apfuse_s={row["apfuse_space_exit"]} mnt={row["mount_exit"]})',
+                      f'apfuse_s={row["apfuse_space_exit"]} mnt={row["mount_exit"]}{rw_txt})',
                       flush=True)
 
         compress(log_path, out / 'writes.raw.gz')
@@ -620,11 +810,13 @@ def main():
             run(['umount', mp], check=False)
         if mounted_sib:
             run(['umount', mp_sib], check=False)
+        if rw_mapped:
+            run(['dmsetup', 'remove', '--retry', rw_mapper], check=False)
         if mapped:
-            run(['dmsetup', 'remove', mapper], check=False)
+            run(['dmsetup', 'remove', '--retry', mapper], check=False)
         for lp in reversed(loops):
             run(['losetup', '-d', lp], check=False)
-        for tmp_path in (working, cand, baseline, log_path):
+        for tmp_path in (working, cand, baseline, log_path, cow_path):
             if tmp_path.is_file() and not tmp_path.is_symlink():
                 tmp_path.unlink()
         for path in (mp, mp_sib, scratch):
