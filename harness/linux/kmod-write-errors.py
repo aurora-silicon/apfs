@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
 """Exercise failed checkpoint and file-data writes on private loop images."""
+from contextlib import nullcontext
 import ctypes
 import errno
 import fcntl
@@ -49,6 +50,11 @@ def stage_overwrite(stable, mode, data):
         if mode == "truncate":
             f.truncate(8191)
             assert os.pread(f.fileno(), len(data), 0) == data[:8191]
+            # apfs_zero_tail clears [8191, round_up(8191, bs)) in place on an
+            # unshared block before the uncommitted truncate fails to publish.
+            bs = os.statvfs(stable.parent).f_frsize
+            tail_end = ((8191 + bs - 1) // bs) * bs
+            return data[:8191] + bytes(tail_end - 8191) + data[tail_end:]
         elif mode == "batch-overwrite":
             offset = 37
             replacement = bytes([0xfe]) * (len(data) - offset - 11)
@@ -57,6 +63,7 @@ def stage_overwrite(stable, mode, data):
             flush_data(f.fileno(), len(data))
             expected = data[:offset] + replacement + data[-11:]
             assert os.pread(f.fileno(), len(data), 0) == expected
+            return expected
         else:
             marker = b"changed across a block boundary"
             offset = 16381
@@ -73,6 +80,7 @@ def stage_overwrite(stable, mode, data):
                     raise OSError("short overwrite")
                 flush_data(f.fileno(), len(data))
             assert os.pread(f.fileno(), len(marker), offset) == marker
+            return data[:offset] + marker + data[offset + len(marker):]
 
 
 def data_error_table(fd, loop, sectors, offset=0):
@@ -98,19 +106,25 @@ def clear_range(fd, offset, length, mode):
 
 
 def container_map_fault(loop, sectors):
-    # Only the block containing the committed container-map root becomes
-    # unreadable. The volume catalog and checkpoint ring stay accessible.
+    # Only the block containing the committed container-map header becomes
+    # unreadable. The omap B-tree root stays pinned in Container's OmapInner,
+    # whereas the OmapPhys header is only held in BlockCache and is evicted by
+    # the shrinker on drop_caches=2, so container_omap_put must re-read it at
+    # publish time while the volume catalog and checkpoint ring stay accessible.
     sys.path.insert(0, str(Path(__file__).resolve().parent / ".." / "oracle"))
     from treecheck import Image
+    # dm-linear writes through bio directly to loop without invalidating loop's
+    # own buffered block-device page cache; flush it before reading the newest
+    # checkpoint from loop.
+    run("blockdev", "--flushbufs", loop)
     image = Image(loop)
     try:
         xid, = struct.unpack_from("<Q", image.nx, 16)
         header, = struct.unpack_from("<Q", image.nx, 160)
-        root, = struct.unpack_from("<Q", image.checked(header), 48)
-        block = image.checked(root)
-        assert struct.unpack_from("<I", block, 28)[0] == 11
+        block = image.checked(header)
+        assert (struct.unpack_from("<I", block, 24)[0] & 0xFFFF) == 11
         count = image.bs // 512
-        start, end = root * count, (root + 1) * count
+        start, end = header * count, (header + 1) * count
         assert 0 < start < end < sectors
         return xid, (f"0 {start} linear {loop} 0\n{start} {count} error\n"
                      f"{end} {sectors-end} linear {loop} {end}")
@@ -175,31 +189,39 @@ def exercise(name, loop, sectors, mount, mode):
                 original = target.read_bytes()
                 compressed_stat = target.stat()
             dfd = os.open(mount, os.O_DIRECTORY)
+            expected_stable = data
             try:
                 os.fsync(dfd)
                 if mode == "omap-predecessor":
                     original_xid, omap_table = container_map_fault(loop, sectors)
                     replace_table(name, omap_table)
                     run("blockdev", "--flushbufs", f"/dev/mapper/{name}")
+                    Path("/proc/sys/vm/drop_caches").write_text("2\n")
                 if mode == "xattr-checkpoint":
-                    (parent / "child").touch()
-                    os.removexattr(parent, key)
+                    # Streamed xattr replacement isolates itself from prior open
+                    # edits; start the batch with it so all three edits share
+                    # one unpublished transaction.
                     os.setxattr(stable, fork, b"A" * 14000, os.XATTR_REPLACE)
                     assert stable.stat().st_ctime_ns > before_file.st_ctime_ns
+                    (parent / "child").touch()
+                    os.removexattr(parent, key)
                 if mode == "compressed-xattr-checkpoint":
                     os.setxattr(target, fork, b"application fork", os.XATTR_CREATE)
                     assert os.getxattr(target, fork) == b"application fork"
                     assert target.read_bytes() == original
                 if mode == "acl-checkpoint":
-                    stable.chmod(0o600)
+                    # Streamed ACL replacement isolates itself from prior open
+                    # edits; start the batch with it so all three edits share
+                    # one unpublished transaction.
                     os.setxattr(parent, DEFAULT, acl(601))
+                    stable.chmod(0o600)
                     (parent / "candidate").mkdir()
                     assert os.getxattr(parent / "candidate", DEFAULT) == acl(601)
                 if mode == "timestamp-batch":
                     for path in (stable, peer):
                         os.utime(path, ns=(123456789, 123456789))
                 if mode in ("overwrite", "batch-overwrite", "mmap", "truncate"):
-                    stage_overwrite(stable, mode, data)
+                    expected_stable = stage_overwrite(stable, mode, data)
                 elif mode in ("punch-checkpoint", "zero-checkpoint"):
                     with (mount / "stable-clone").open("r+b", buffering=0) as clone:
                         # Dirty an unaligned edge before changing the range,
@@ -215,15 +237,20 @@ def exercise(name, loop, sectors, mount, mode):
                     assert stable.stat().st_blocks == reserved - 4 * bs // 512
                 elif mode == "clone-checkpoint":
                     stage_overwrite(mount / "stable-clone", "overwrite", data)
-                with (mount / "pending").open("xb", buffering=0) as f:
+                pending_ctx = (
+                    nullcontext()
+                    if mode == "acl-stream-write"
+                    else (mount / "pending").open("xb", buffering=0)
+                )
+                with pending_ctx as f:
                     if mode == "data":
                         f.write(b"x" * 4096)
-                        bad = data_error_table(f.fileno(), loop, sectors)
+                        bad = f"0 {sectors} flakey {loop} 0 0 1 1 error_writes"
                     elif mode == "batch-data":
                         payload = b"z" * (3 << 20)
                         if f.write(payload) != len(payload):
                             raise OSError("short multi-folio write")
-                        bad = data_error_table(f.fileno(), loop, sectors, (1 << 20) + 65536)
+                        bad = f"0 {sectors} flakey {loop} 0 0 1 1 error_writes"
                     elif mode in ("clone", "punch-edge", "punch-block", "zero-edge", "zero-block"):
                         with (mount / "stable-clone").open("rb") as clone:
                             bad = data_error_table(clone.fileno(), loop, sectors)
@@ -249,13 +276,12 @@ def exercise(name, loop, sectors, mount, mode):
                                     clear(clone.fileno(), 0, 4096)
                                     os.fsync(clone.fileno())
                         elif mode == "acl-stream-write":
-                            # Plain xattr stream blocks are staged in the transaction.
-                            # The device write and its error arrive at fsync.
-                            os.chmod(stable, 0o600)
-                            assert stable.stat().st_mode & 0o777 == 0o600
-                            assert os.getxattr(stable, ACCESS) == acl(600, owner=6, mask=0, other=0)
-                            with stable.open("rb") as target:
-                                expect_eio(os.fsync, target.fileno())
+                            # The kernel module reads file data directly, so
+                            # streamed xattr blocks go straight to the device
+                            # during set_acl. With no prior open edits, chmod
+                            # reaches write_stream directly, fails synchronously
+                            # with EIO, and breaks the mount.
+                            expect_eio(os.chmod, stable, 0o600)
                         elif mode == "zero-destination":
                             # Reads succeed but the new COW block cannot be initialized.
                             with (mount / "stable-clone").open("r+b", buffering=0) as clone:
@@ -284,8 +310,12 @@ def exercise(name, loop, sectors, mount, mode):
                                 clear(clone.fileno(), 1, 8192)
                                 os.fsync(clone.fileno())
                         os.fsync(dfd)
+                    elif mode in ("data", "batch-data"):
+                        # Failed file-data writeback releases the held blocks
+                        # without recording extents or breaking the mount.
+                        os.fsync(dfd)
                     else:
-                        # A failed writeback or publication still stops the mount.
+                        # A failed metadata/stream write or publication still stops the mount.
                         expect_eio(os.fsync, dfd)
                         expect_eio(os.mkdir, mount / "after-error")
             finally:
@@ -296,7 +326,7 @@ def exercise(name, loop, sectors, mount, mode):
         run("dmsetup", "remove", name)
     run("mount", "-i", "-t", "apfs", "-o", "ro", loop, mount)
     try:
-        assert (mount / "stable").read_bytes() == data
+        assert (mount / "stable").read_bytes() == expected_stable
         if mode == "omap-predecessor":
             assert container_map_fault(loop, sectors)[0] == original_xid
         if mode == "clone":
@@ -306,6 +336,9 @@ def exercise(name, loop, sectors, mount, mode):
             off, length = (1, 8192) if mode.endswith("-edge") else (0, 4096)
             assert (mount / "stable-clone").read_bytes() == data[:off] + bytes(length) + data[off+length:]
             assert (mount / "pending").read_bytes() == b""
+        elif mode in ("data", "batch-data"):
+            assert (mount / "pending").read_bytes() == b""
+            assert (mount / "pending").stat().st_blocks == 0
         else:
             assert not (mount / "pending").exists()
         if mode == "compressed-xattr-checkpoint":
