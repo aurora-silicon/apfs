@@ -39,9 +39,15 @@ Mounting and writing
   again (`crates/apfuse-fs/src/session.rs`, `broken`).
 
 Encrypted volumes
-- **Passphrase-only volumes:** read and written in KVM only
-  (`harness/kvm/encrypted-suite.sh`, `encrypted-write-suite.sh`); untested
-  on hardware.
+- **Passphrase-only volumes:** read and written in KVM
+  (`harness/kvm/encrypted-suite.sh`, `encrypted-write-suite.sh`), and on a
+  MacBook Air M2 (J413) at c1531d5 with a disposable loop image: a read-only
+  mount matched `apfuse walk`; a `rw,experiment` mount passed the write
+  workloads (basic, fallocate, clone, mmap, dirty, open files, names,
+  fsx 3000); after a cold remount every entry still matched `apfuse walk`,
+  `apfuse verify` and `space --check-allocation` were clean, and a
+  relocated encryption-tweak extent (the apfs-linux-rs#37 fix) decrypted
+  correctly.
 - **Apple silicon, Secure Enclave:** a Data volume with no password (the
   Fedora stub's) unlocked through the Secure Enclave and read in full on a
   MacBook Neo (J700, 2026-11-25,
@@ -58,15 +64,31 @@ Encrypted volumes
   file is refused on these volumes, and so is cloning a range of a file's
   own-key extents to a different offset; volume-key extents clone normally
   (`ops.rs` `clone_file`, `data.rs`). These rules are tested against a
-  software stand-in for the enclave (`tests/file_keys.rs`), not on a Mac.
+  software stand-in for the enclave (`tests/file_keys.rs`). The one
+  hardware receipt is partial: on a J413, before this repository's history
+  starts (apfs-linux-rs#6, private archive), macOS 27.2.1 `fsck_apfs` found
+  0 errors and 0 warnings and read back bit for bit the files, symlink and
+  xattrs Linux had written on two disposable volumes, one with a hardware
+  key and one with a passphrase. That run overrode the 0x40 refusal below
+  locally and predates apfs-linux-rs#37, so it does not cover the current
+  code.
 - A writable kernel mount of an encrypted volume whose keys the platform
   cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
+- **Snapshots of encrypted volumes** cannot be mounted yet; the kernel
+  module refuses them with `EOPNOTSUPP` (`crates/apfs-kmod/src/mount.rs`,
+  `select`).
 
 Other limits
 - **Compression:** zlib, LZVN and LZFSE files are read; LZBITMAP and other
   codecs return an error. Nothing is written compressed: writing to a
   compressed file expands it and stores it uncompressed
   (`crates/apfs-kmod/src/data.rs`, `make_writable`).
+- **Volumes made by macOS 27 cannot be written.** macOS 27 sets
+  incompatible feature 0x40 on every volume it creates, its own Data
+  volume and FileVault Data volumes included. Reading ignores it, but a
+  writable mount refuses the volume with `EOPNOTSUPP` until the feature is
+  understood (`crates/apfuse-fs/src/volume.rs`). Mount such a volume with
+  `-o ro`.
 - **Sealed System volumes** are read-only; writing one is refused.
 - **Snapshots made by Linux are new.** Creating and deleting snapshots from
   Linux is covered by the KVM suites and checked with macOS's `fsck_apfs`

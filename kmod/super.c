@@ -6,7 +6,8 @@
  * snapshots. Writing is not finished: a writable mount takes the
  * `experiment` option, and is refused without it. An encrypted volume takes
  * its passphrase from a file descriptor, which mount.apfs passes as
- * passphrase_fd, and is mounted read-only for now.
+ * passphrase_fd; it can be written like any other, and its snapshots cannot
+ * be mounted yet.
  *
  * A writable mount does some of its work in the background, on a workqueue
  * of its own: it records data writes as they complete, takes away files

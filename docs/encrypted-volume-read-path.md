@@ -16,7 +16,10 @@ volumes with a key for each file, not yet tried on hardware.**
   passphrase, as a FileVault volume should, and was left alone.
 - A volume with a key for each file, which is how FileVault keeps a Data
   volume on Apple silicon, can be mounted for writing (`-o experiment`, as
-  every write is). New regular files do not get a key of their own: they
+  every write is), but not if macOS 27 made it: macOS 27 sets incompatible
+  feature 0x40 on the volumes it creates, FileVault Data volumes included,
+  and a writable mount refuses it (`crates/apfuse-fs/src/volume.rs`,
+  `EOPNOTSUPP`); such a volume mounts read-only. New regular files do not get a key of their own: they
   are created as protection class C and written under the volume key
   (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`), and the module logs that it does so
   (`crates/apfuse-fs/src/ops.rs`, `crates/apfs-kmod/src/mount.rs`).
