@@ -245,6 +245,42 @@ pub fn check_not_live_boot_disk(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Return `true` only when `path` is a block device sharing a whole disk with
+/// the running system's active `/`, `/boot`, `/boot/efi`, or `/efi` mounts.
+pub fn is_on_live_boot_disk(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_block_device() {
+        return false;
+    }
+    let dev_id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    let Some((target_disk, _)) = whole_disk_for_dev_id(&dev_id) else {
+        return false;
+    };
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let resolve_source = |src: &str| -> Option<String> {
+        let m = fs::metadata(src).ok()?;
+        if !m.file_type().is_block_device() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}",
+            libc::major(m.rdev()),
+            libc::minor(m.rdev())
+        ))
+    };
+    find_live_boot_disk_conflict(
+        &target_disk,
+        &mountinfo,
+        &resolve_source,
+        &backing_whole_disks_for_dev_id,
+    )
+    .is_some()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     System,

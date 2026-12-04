@@ -65,14 +65,15 @@ any bytes to `--device`:
     (plus `--board-id`, `--chip-id`, `--security-domain`, `--ap-nonce`,
     `--sep-nonce` as needed).
 - **Strict system-firmware pre-flight:**
-  - `create` always verifies that the target IPSW is no newer than the Mac's
-    installed system firmware, read from `--isc` (`SFR/current/SystemVersion.plist`)
-    or supplied explicitly via `--system-firmware <version>`. Host
-    `/proc/device-tree/chosen/asahi,system-fw-version` (and
-    `/proc/device-tree/chosen/asahi,iboot1-version` for point-release iBoot1
-    checks) are consulted only when the invocation identifies the running Mac as
-    the target; cross-provisioning for another Mac always requires target
-    firmware evidence via `--isc` or `--system-firmware`.
+  - `create` always verifies that the target IPSW is no newer than the target
+    Mac's installed system firmware, supplied directly by target evidence via
+    `--isc` (`SFR/current/SystemVersion.plist`) or `--system-firmware <version>`.
+    Host `/proc/device-tree/chosen/asahi,system-fw-version` is never used as a
+    substitute for target firmware evidence. When `--isc` is a partition on the
+    running Mac's live boot disk (with matching DT device class and no explicit
+    target identity overrides), `create` additionally compares
+    `/proc/device-tree/chosen/asahi,iboot1-version` against the IPSW's `iBoot`
+    IM4P version string to catch point-release mismatches.
   - Missing system-firmware information is refused rather than silently
     bypassed. When the IPSW is newer than the system firmware, the refusal
     names both remediation paths: updating macOS, or performing a non-erase

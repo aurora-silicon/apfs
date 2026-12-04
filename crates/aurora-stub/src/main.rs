@@ -62,7 +62,7 @@ commands:
       --tss-cacert <pem>       CA bundle for HTTPS --tss-url (default: bundled Apple Root CAs for gs.apple.com)
       --no-personalize         skip TSS personalization and boot/<nsih> creation
       --system-firmware <ver>  target Mac system firmware version for offline builds
-                               (required when neither --isc nor /chosen provides it)
+                               (required when --isc does not provide SFR/current/SystemVersion.plist)
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)

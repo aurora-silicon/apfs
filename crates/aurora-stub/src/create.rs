@@ -19,7 +19,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -633,21 +633,25 @@ struct TargetFirmwareEvidence {
     system_iboot: Option<String>,
 }
 
-/// Resolve target system firmware and Stage 1 iBoot1 versions.
+/// Resolve target system firmware and optional Stage 1 iBoot1 versions.
 ///
-/// Explicit `--system-firmware` and target `--isc` (`SFR/current/SystemVersion.plist`)
-/// are target evidence. Host `/proc/device-tree/chosen` properties are used only
-/// when the invocation identifies the running Mac as the target (matching DT
-/// device class, no explicit target identity/ticket flags, and either no `--isc`
-/// or a local block-device `--isc`). Cross-provisioning for another Mac never
-/// borrows the host's `/chosen` release.
+/// Target system firmware MUST come from explicit target evidence:
+/// `--system-firmware` or `--isc` (`SFR/current/SystemVersion.plist`).
+/// Host `/proc/device-tree/chosen/asahi,system-fw-version` is never accepted
+/// as target evidence on its own.
+///
+/// Host `/proc/device-tree/chosen/asahi,iboot1-version` is consulted only as an
+/// additional point-release check when `--isc` positively belongs to the
+/// running Mac (shares the live boot disk, matches the host DT device class,
+/// carries its own matching SFR version, and has no explicit target identity
+/// overrides).
 #[allow(clippy::too_many_arguments)]
 fn resolve_target_firmware(
     args: &CreateArgs,
     target_device_class: &str,
     explicit_sfr: Option<String>,
     isc_sfr: Option<String>,
-    isc_is_block: bool,
+    isc_on_live_boot_disk: bool,
     host_device_class: Option<&str>,
     chosen_sfr: Option<&str>,
     chosen_iboot: Option<&str>,
@@ -660,16 +664,8 @@ fn resolve_target_firmware(
         || args.apticket.is_some();
     let local_matches_target = host_device_class
         .is_some_and(|local_dc| local_dc.eq_ignore_ascii_case(target_device_class));
-    let running_mac_is_target =
-        local_matches_target && !explicit_target_override && (args.isc.is_none() || isc_is_block);
-
-    let fallback_chosen_sfr =
-        if explicit_sfr.is_none() && isc_sfr.is_none() && running_mac_is_target {
-            chosen_sfr.map(str::to_string)
-        } else {
-            None
-        };
-    let system_firmware = explicit_sfr.or(isc_sfr).or(fallback_chosen_sfr);
+    let has_isc_sfr = isc_sfr.is_some();
+    let system_firmware = explicit_sfr.or(isc_sfr);
 
     let same_fw_family = match (chosen_sfr, system_firmware.as_deref()) {
         (Some(c), Some(s)) => {
@@ -677,8 +673,9 @@ fn resolve_target_firmware(
         }
         _ => false,
     };
-    let system_iboot = if args.system_firmware.is_none() && running_mac_is_target && same_fw_family
-    {
+    let running_mac_isc =
+        isc_on_live_boot_disk && has_isc_sfr && local_matches_target && !explicit_target_override;
+    let system_iboot = if args.system_firmware.is_none() && running_mac_isc && same_fw_family {
         chosen_iboot.map(str::to_string)
     } else {
         None
@@ -755,11 +752,10 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     }
     let chosen_sfr_raw = firmware::system_firmware_from_chosen();
     let chosen_iboot_raw = firmware::system_iboot_from_chosen();
-    let isc_is_block = args
+    let isc_on_live_boot_disk = args
         .isc
-        .as_ref()
-        .and_then(|p| fs::metadata(p).ok())
-        .is_some_and(|m| m.file_type().is_block_device());
+        .as_deref()
+        .is_some_and(stub::is_on_live_boot_disk);
     let TargetFirmwareEvidence {
         system_firmware: sfr,
         system_iboot: sys_iboot,
@@ -768,7 +764,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         &device_class,
         explicit_sfr,
         isc_sfr,
-        isc_is_block,
+        isc_on_live_boot_disk,
         host_device_class.as_deref(),
         chosen_sfr_raw.as_deref(),
         chosen_iboot_raw.as_deref(),
@@ -3529,63 +3525,13 @@ mod tests {
             a
         };
 
-        // Local Mac (auto-detected device class, no foreign identity overrides,
-        // no --isc) may use host /chosen system firmware and iBoot1.
+        // Omitting all target flags and --isc (e.g. regular image with
+        // --no-personalize on an Apple Silicon host) must NEVER borrow host
+        // /chosen firmware or iBoot1 as target evidence.
         let local = make_local();
-        let ev = resolve_target_firmware(
-            &local,
-            "j413ap",
-            None,
-            None,
-            false,
-            Some("j413ap"),
-            Some("27.2"),
-            Some("mBoot-20457.80.1"),
-        );
-        assert_eq!(ev.system_firmware.as_deref(), Some("27.2"));
-        assert_eq!(ev.system_iboot.as_deref(), Some("mBoot-20457.80.1"));
-
-        // Local Mac with block-device --isc uses iSC SFR and checks /chosen iBoot1.
-        let mut local_isc = make_local();
-        local_isc.isc = Some(PathBuf::from("/dev/nvme0n1p1"));
-        let ev = resolve_target_firmware(
-            &local_isc,
-            "j413ap",
-            None,
-            Some("27.2.1".into()),
-            true,
-            Some("j413ap"),
-            Some("27.2"),
-            Some("mBoot-20457.80.1"),
-        );
-        assert_eq!(ev.system_firmware.as_deref(), Some("27.2.1"));
-        assert_eq!(ev.system_iboot.as_deref(), Some("mBoot-20457.80.1"));
-
-        // Cross-provisioning for a different device class on an Apple Silicon host
-        // must NOT borrow host /chosen firmware or iBoot1.
-        let mut other_class = make_local();
-        other_class.device_class = Some("j516sap".into());
-        let ev = resolve_target_firmware(
-            &other_class,
-            "j516sap",
-            None,
-            None,
-            false,
-            Some("j413ap"),
-            Some("27.2"),
-            Some("mBoot-20457.80.1"),
-        );
-        assert_eq!(ev.system_firmware, None);
-        assert_eq!(ev.system_iboot, None);
-
-        // Same device class with explicit --device-class, --ecid, --board-id,
-        // --chip-id, --security-domain, --apticket, or file-image --isc also
-        // must NOT borrow host /chosen firmware or iBoot1.
-        let mut same_class_explicit = make_local();
-        same_class_explicit.device_class = Some("j413ap".into());
         assert_eq!(
             resolve_target_firmware(
-                &same_class_explicit,
+                &local,
                 "j413ap",
                 None,
                 None,
@@ -3600,11 +3546,63 @@ mod tests {
             }
         );
 
-        let mut with_ecid = make_local();
-        with_ecid.ecid = Some("0x123456789abcde".into());
+        // Even an --isc on the live boot disk without an SFR SystemVersion.plist
+        // must NOT fall back to host /chosen firmware.
+        let mut local_isc = make_local();
+        local_isc.isc = Some(PathBuf::from("/dev/nvme0n1p1"));
         assert_eq!(
             resolve_target_firmware(
-                &with_ecid,
+                &local_isc,
+                "j413ap",
+                None,
+                None,
+                true,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        // Local Mac with live-boot-disk --isc carrying SFR SystemVersion.plist
+        // uses iSC SFR and checks /chosen iBoot1 for point-release mismatches.
+        let ev = resolve_target_firmware(
+            &local_isc,
+            "j413ap",
+            None,
+            Some("27.2.1".into()),
+            true,
+            Some("j413ap"),
+            Some("27.2"),
+            Some("mBoot-20457.80.1"),
+        );
+        assert_eq!(ev.system_firmware.as_deref(), Some("27.2.1"));
+        assert_eq!(ev.system_iboot.as_deref(), Some("mBoot-20457.80.1"));
+
+        // Non-live-boot-disk block --isc (e.g. USB disk or loopback from another
+        // Mac) uses only its own SFR plist, never host /chosen iBoot1 or SFR.
+        assert_eq!(
+            resolve_target_firmware(
+                &local_isc,
+                "j413ap",
+                None,
+                Some("27.2".into()),
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: Some("27.2".into()),
+                system_iboot: None,
+            }
+        );
+        assert_eq!(
+            resolve_target_firmware(
+                &local_isc,
                 "j413ap",
                 None,
                 None,
@@ -3615,6 +3613,49 @@ mod tests {
             ),
             TargetFirmwareEvidence {
                 system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        // Cross-provisioning for a different device class on an Apple Silicon host
+        // must NOT borrow host /chosen firmware or iBoot1.
+        let mut other_class = make_local();
+        other_class.device_class = Some("j516sap".into());
+        assert_eq!(
+            resolve_target_firmware(
+                &other_class,
+                "j516sap",
+                None,
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        // Explicit target overrides (--device-class, --ecid, --apticket) also
+        // never borrow host /chosen iBoot1 even when --isc is on live boot disk.
+        let mut with_ecid = make_local();
+        with_ecid.isc = Some(PathBuf::from("/dev/nvme0n1p1"));
+        with_ecid.ecid = Some("0x123456789abcde".into());
+        assert_eq!(
+            resolve_target_firmware(
+                &with_ecid,
+                "j413ap",
+                None,
+                Some("27.2".into()),
+                true,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: Some("27.2".into()),
                 system_iboot: None,
             }
         );
@@ -3634,43 +3675,6 @@ mod tests {
             ),
             TargetFirmwareEvidence {
                 system_firmware: None,
-                system_iboot: None,
-            }
-        );
-
-        // Regular-file --isc without SFR version must NOT fall back to host /chosen;
-        // regular-file --isc WITH SFR version uses only the file's SFR (never host iBoot1).
-        let mut file_isc = make_local();
-        file_isc.isc = Some(tmp.path().join("other-isc.img"));
-        assert_eq!(
-            resolve_target_firmware(
-                &file_isc,
-                "j413ap",
-                None,
-                None,
-                false,
-                Some("j413ap"),
-                Some("27.2"),
-                Some("mBoot-20457.80.1"),
-            ),
-            TargetFirmwareEvidence {
-                system_firmware: None,
-                system_iboot: None,
-            }
-        );
-        assert_eq!(
-            resolve_target_firmware(
-                &file_isc,
-                "j413ap",
-                None,
-                Some("26.2".into()),
-                false,
-                Some("j413ap"),
-                Some("27.2"),
-                Some("mBoot-20457.80.1"),
-            ),
-            TargetFirmwareEvidence {
-                system_firmware: Some("26.2".into()),
                 system_iboot: None,
             }
         );
