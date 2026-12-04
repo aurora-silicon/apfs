@@ -13,7 +13,7 @@
 //! recovery app bundle).
 //!
 //! This command never writes `iSCPreboot`. Paired-recovery LocalPolicy creation
-//! (`iSCPreboot/<vgid>/LocalPolicy`) is a separate Linux-side follow-up.
+//! (`iSCPreboot/<vgid>/LocalPolicy`) is the separate `aurora-stub policy` command.
 //! Permissive Security (`bputil`) and custom Stage 1 (`fuOS`) enrollment
 //! (`kmutil configure-boot`) remain One True recoveryOS (1TR) enrollment steps.
 
@@ -1251,8 +1251,8 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
         format!(
             "\nNext steps (container creation and Linux TSS personalization complete):\n  \
              1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
-             2. Paired-recovery LocalPolicy creation (`iSCPreboot/{vgid}/LocalPolicy`) is a separate\n     \
-                Linux-side follow-up; `aurora-stub create` does not write `iSCPreboot`.\n  \
+             2. Create the paired-recovery LocalPolicy (`iSCPreboot/{vgid}/LocalPolicy`) from Linux with the\n     \
+                separate `aurora-stub policy` command; `aurora-stub create` does not write `iSCPreboot`.\n  \
              3. Once the stub has a paired-recovery LocalPolicy, complete One True recoveryOS (1TR)\n     \
                 enrollment for \"{name}\" (shut down, wait 25 seconds, press and hold the power button\n     \
                 until \"Loading startup options...\" appears, select \"{name}\", and authenticate as a\n     \
@@ -3699,10 +3699,10 @@ mod tests {
             }
         );
 
-        // Handoff text keeps paired-recovery LocalPolicy creation as a Linux
-        // follow-up distinct from 1TR enrollment.
+        // Handoff text keeps paired-recovery LocalPolicy creation as its own
+        // Linux command, distinct from 1TR enrollment.
         let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true);
-        assert!(handoff.contains("separate") && handoff.contains("Linux-side follow-up"));
+        assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
     }
 }

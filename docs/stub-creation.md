@@ -27,7 +27,7 @@ For updating Stage 1 or OS firmware on an existing stub, see
 This tool is scoped to **APFS container creation, firmware staging, and
 Linux-side TSS personalization** (never requiring macOS or `bless`). Creating
 and signing the stub's paired-recovery LocalPolicy (`iSCPreboot/<vgid>/LocalPolicy`)
-is a separate Linux-side follow-up. Once that LocalPolicy is in place,
+is the separate `aurora-stub policy` command (below). Once that LocalPolicy is in place,
 Permissive Security and Stage 1 (`fuOS`) enrollment run in **One True
 recoveryOS (1TR)** after owner authentication:
 
@@ -40,7 +40,7 @@ recoveryOS (1TR)** after owner authentication:
 | Personalized boot directories (`Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, `boot/active`) | Linux (`aurora-stub create` via Apple TSS or `--apticket`) | Verified `System/Library/Caches/apticket.der`, all `bootcaches.plist` `bless2.BootObjects` stitched with the personalized `IM4M` (rewriting `Img4PayloadType` tags such as `dcpf` -> `dcp2`) or copied raw for `ManifestRule 0` objects, `ExtraPaths` payloads, Recovery `arm64eBaseSystem.dmg` relative symlink, and `boot/active` (`nsih` = uppercase SHA-384 of `apticket.der`) |
 | Recovery BaseSystem (`/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`) | Linux (`aurora-stub create`) | Paired UDIF `BaseSystem` from the IPSW (or decrypted `--basesystem`) |
 | System stub skeleton (armed) | Linux (`aurora-stub create`) | `/System/Library/CoreServices/SystemVersion-disabled.plist` (with `" (stub)"`), `/System/Library/CoreServices/PlatformSupport.plist`, `/usr/standalone/bootcaches.plist`, `/<RestoreBundlePath>` symlink -> `/Volumes/Preboot/<vgid>/<RestoreBundlePath>`, `/.IAPhysicalMedia`, plus optional `Finish Installation.app`, Stage 1 `boot.bin`, and `step2.sh` |
-| Paired-recovery LocalPolicy creation | **Follow-up PR (Linux-side SEP boot-policy client)** | `iSCPreboot/<vgid>/LocalPolicy` paired-recovery policy via SEP |
+| Paired-recovery LocalPolicy creation | Linux (`aurora-stub policy`, through the Secure Enclave via `/dev/sep-pnon` and the owner's password) | `iSCPreboot/<vgid>/LocalPolicy/<new nonce>.recovery.img4`, plus every existing group's policies re-signed under the new nonce (`<new nonce>.img4`, `.recovery.img4`, a copy of `.fuos.im4m`) beside the generation in force; then the local-policy nonce is committed |
 | Permissive Security + Stage 1 (`fuOS`) enrollment | **One True recoveryOS (1TR) only** (long-press power boot into `<Name>`, no macOS boot) | Owner authenticates in 1TR; `bputil -nc`/`-nca` sets Permissive Security; `kmutil configure-boot` signs and enrolls Stage 1 (`kernelcache.custom.<coih>`); Finish Installation flips `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and `SystemVersion-disabled.plist` -> `SystemVersion.plist` |
 
 > **Startup safety rule:** never set a Linux-built stub as the default startup
@@ -182,10 +182,33 @@ any bytes to `--device`:
    apfuse space --check-allocation /dev/nvme0n1pX
    ```
 
-4. Complete the remaining handoff steps printed at the end of `aurora-stub create`:
-   - **Paired-recovery LocalPolicy creation** (`iSCPreboot/<vgid>/LocalPolicy`)
-     is a separate Linux-side follow-up (`aurora-stub create` never writes
-     `iSCPreboot`).
+4. Create the stub's paired-recovery LocalPolicy from Linux (`aurora-stub
+   policy`). It needs a kernel with apple-sep's `/dev/sep-pnon`, `apfs.ko` with
+   owner records (`APFS_IOC_OWNER_RECORDS`), the macOS container's Preboot
+   mounted read only, and the macOS owner's password on a file descriptor:
+
+   ```sh
+   sudo mount -t apfs -o ro,volume=<Preboot slot> /dev/nvme0n1p2 /run/macos-preboot
+   # reads only: the nonces in force and every group's policies on iSCPreboot
+   sudo aurora-stub policy --device /dev/nvme0n1pX --isc /dev/nvme0n1p1
+   # each later phase includes the earlier ones; txn and write are undone at the end
+   sudo aurora-stub policy --device /dev/nvme0n1pX --isc /dev/nvme0n1p1 \
+       --owner-container /dev/nvme0n1p2 --owner-mount /run/macos-preboot \
+       --password-fd 3 --phase write --commit 3< password-file
+   # irreversible: commits the new local-policy nonce
+   ... --phase commit --commit
+   sudo umount /run/macos-preboot
+   ```
+
+   The phases: `plan` reads; `txn` proves the owner and has the enclave create
+   and re-sign every policy, then resets; `write` also puts the new generation
+   on iSCPreboot in one transaction, reads it back and has the enclave pair
+   every new main/recovery pair, then removes it and resets; `commit` also
+   commits the nonce and checks it is in force. A declined commit undoes the
+   files; a commit with no answer leaves everything for a person to look at.
+   Every owner-password attempt counts against that user in the enclave.
+
+5. Complete the remaining handoff step printed at the end of `aurora-stub create`:
    - **1TR enrollment** (once the stub has a paired-recovery LocalPolicy): shut
      down for 25 seconds, press and hold the power button until "Loading startup
      options..." appears, enter 1TR for `<Name>`, and authenticate as a Mac
@@ -227,6 +250,14 @@ any bytes to `--device`:
   `apfuse info` / `verify` / `space --check-allocation`, unmodified `apfsck
   -cuw`, and bare-metal `apfs.ko` + `apfuse-mount` read/write round-trips across
   all four volumes.
-- **Not yet verified on hardware:** pairing a live NVMe partition created by
-  `aurora-stub create` with a Linux-created paired-recovery LocalPolicy, then
-  booting it into 1TR and running `bputil` and `kmutil configure-boot` on it.
+- **`aurora-stub policy` tests:** a fake enclave and a synthetic iSCPreboot
+  container (iSCPreboot and xART volumes) cover each phase (plan and txn change
+  nothing and reset; write lands, reads back, pairs and removes the
+  generation, a new group's directory included; commit moves the nonce and
+  keeps both generations, files owned `0:0` `0644` as macOS owns them), a
+  declined commit undoing the files, a refused owner password beginning
+  nothing, and refusal of a group that already has policies.
+- **Not yet verified on hardware:** the `aurora-stub policy` command end to end
+  (its steps were run from Linux on T8112 with the earlier lab client, owner
+  proof through commit), and then booting that stub into 1TR and running
+  `bputil` and `kmutil configure-boot` on it.
