@@ -57,6 +57,7 @@ struct inode *apfs_alloc_inode(struct super_block *sb)
 	ai->parked = false;
 	ai->dio_ctx = NULL;
 	atomic64_set(&ai->extent_seq, 0);
+	atomic_set(&ai->remapping, 0);
 	return &ai->vfs_inode;
 }
 

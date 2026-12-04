@@ -85,6 +85,8 @@ struct apfs_inode_info {
 	struct apfs_dio_ctx *dio_ctx;
 	/* Bumped whenever the engine records or changes this inode's extents. */
 	atomic64_t extent_seq;
+	/* Non-zero while this inode is the source of an in-progress remap. */
+	atomic_t remapping;
 };
 
 static inline struct apfs_sb_info *APFS_SB(const struct super_block *sb)

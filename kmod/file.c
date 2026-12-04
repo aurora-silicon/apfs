@@ -1017,16 +1017,25 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct folio *folio = page_folio(vmf->page);
+	bool excl = false;
 	vm_fault_t ret;
 	int err;
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
 	filemap_invalidate_lock_shared(inode->i_mapping);
+	if (unlikely(atomic_read(&APFS_I(inode)->remapping))) {
+		filemap_invalidate_unlock_shared(inode->i_mapping);
+		filemap_invalidate_lock(inode->i_mapping);
+		excl = true;
+	}
 	err = apfs_reserve(inode, folio_pos(folio), folio_size(folio));
 	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
 							    &(struct apfs_crypt_map){});
-	filemap_invalidate_unlock_shared(inode->i_mapping);
+	if (excl)
+		filemap_invalidate_unlock(inode->i_mapping);
+	else
+		filemap_invalidate_unlock_shared(inode->i_mapping);
 	sb_end_pagefault(inode->i_sb);
 	return ret;
 }
@@ -1144,6 +1153,7 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
 	loff_t cur_src, cur_dst, rem, done = 0;
+	bool src_demoted = false;
 	loff_t ret;
 
 	if (remap_flags & REMAP_FILE_DEDUP)
@@ -1164,6 +1174,18 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 		goto out;
 	truncate_inode_pages_range(dst->i_mapping, round_down(dst_pos, PAGE_SIZE),
 				   round_up(dst_pos + len, PAGE_SIZE) - 1);
+	/*
+	 * Source dirty pages have been flushed and pending DIO drained. When
+	 * cloning between distinct inodes, demote the source locks to shared
+	 * so concurrent buffered and direct reads can proceed while the clone
+	 * runs; writers, truncates, and page_mkwrite faults still wait.
+	 */
+	if (src != dst) {
+		atomic_inc(&APFS_I(src)->remapping);
+		downgrade_write(&src->i_mapping->invalidate_lock);
+		downgrade_write(&src->i_rwsem);
+		src_demoted = true;
+	}
 	now = current_time(dst);
 	/*
 	 * A range the VFS let end short of a block ends at the source's end of
@@ -1207,6 +1229,14 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	}
 out:
 	ret = done ? done : ret;
+	if (src_demoted) {
+		atomic_dec(&APFS_I(src)->remapping);
+		filemap_invalidate_unlock_shared(src->i_mapping);
+		filemap_invalidate_unlock(dst->i_mapping);
+		inode_unlock_shared(src);
+		inode_unlock(dst);
+		return ret;
+	}
 	filemap_invalidate_unlock_two(src->i_mapping, dst->i_mapping);
 unlock:
 	unlock_two_nondirectories(src, dst);
