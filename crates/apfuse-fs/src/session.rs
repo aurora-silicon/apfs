@@ -405,6 +405,10 @@ impl Session {
     ) -> Result<T> {
         let mut st = self.editing()?;
 
+        if st.open.as_ref().is_some_and(|o| o.txn.queue_pressure()) {
+            st.drain_free_queue(self.oid)?;
+        }
+
         let open = st.open.as_ref().expect("just opened");
         let limited = open.writer.sb.space_policy().quota != 0;
         let isolated = limited
@@ -545,13 +549,14 @@ impl Session {
         // concurrent edit can land in the snapshot's own transaction after
         // its frozen extentref tree has already been split off.
         let publish_now = matches!(edit, Edit::SnapshotCreate | Edit::SnapshotDelete);
+        let pressured = st.open.as_ref().is_some_and(|o| o.txn.queue_pressure());
         let full = publish_now
             || st.open.as_ref().is_some_and(|o| {
-                o.txn.staged().len() >= DIRTY_LIMIT
-                    || o.txn.queue_pressure()
-                    || o.age() >= MAX_AGE
+                o.txn.staged().len() >= DIRTY_LIMIT || o.age() >= MAX_AGE
             });
-        if full {
+        if pressured {
+            st.drain_free_queue(self.oid)?;
+        } else if full {
             st.publish_or_revert(self.oid)?;
         }
         Ok(out)
@@ -611,9 +616,41 @@ impl Session {
         st.cx.record_clean_unmount()
     }
 
+    /// Retire one bounded batch of extents from a parked orphan inode, or
+    /// finish removing it once its stream is empty. Returns `Ok(None)` when
+    /// more extents remain so callers (such as the kernel module) can yield
+    /// outside `GFP_NOFS` between batches.
+    pub fn reap_step(&self, id: u64) -> Result<Option<bool>> {
+        self.change(Edit::Unlink, |w, txn| w.reap_batch(txn, id))
+    }
+
     /// Take away a file whose last name has gone, once nothing holds it open.
     pub fn reap(&self, id: u64) -> Result<bool> {
-        self.change(Edit::Unlink, |w, txn| w.reap(txn, id))
+        loop {
+            if let Some(reaped) = self.reap_step(id)? {
+                return Ok(reaped);
+            }
+        }
+    }
+
+    /// Remove a name, draining a regular file's extents in bounded batches if
+    /// it lost its last link.
+    pub fn unlink(&self, parent: u64, name: &[u8]) -> Result<()> {
+        let parked = self.change(Edit::Unlink, |w, txn| {
+            w.unlink_keeping(txn, parent, name, true)
+        })?;
+        if let Some(id) = parked {
+            self.reap(id)?;
+        }
+        Ok(())
+    }
+
+    /// Set a file's length, shrinking fragmented streams in bounded batches.
+    pub fn truncate(&self, id: u64, size: u64) -> Result<()> {
+        while !self.change(Edit::SetSize { inode: id, size }, |w, txn| {
+            w.truncate_batch(txn, id, size)
+        })? {}
+        Ok(())
     }
 
     /// List every snapshot on this volume, oldest first.
@@ -645,8 +682,15 @@ impl Session {
             return Ok(0);
         }
         let mut taken = 0;
-        for entry in ids {
-            if self.change(Edit::Unlink, |w, txn| w.reap_recovered(txn, entry))? {
+        for entry in &ids {
+            let reaped = loop {
+                if let Some(reaped) = self.change(Edit::Unlink, |w, txn| {
+                    w.reap_recovered_batch(txn, entry)
+                })? {
+                    break reaped;
+                }
+            };
+            if reaped {
                 taken += 1;
             }
         }
@@ -1015,6 +1059,30 @@ impl State {
             // Metadata retired by these checkpoints cannot keep the loop alive.
             self.publish_or_revert(oid)?;
             self.begin(oid)?;
+        }
+    }
+
+    /// Advance checkpoints until the main free queue is below pressure or
+    /// all currently queued releases have been reclaimed. Publishing a single
+    /// checkpoint is not enough because released runs remain queued for
+    /// `RETAINED_CHECKPOINTS` checkpoints before `Allocator::load` reclaims
+    /// them; sustained releases across consecutive transactions would
+    /// otherwise exceed the free queue's `tree_node_limit`.
+    fn drain_free_queue(&mut self, oid: Oid) -> Result<()> {
+        let until = self
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(self.reclaim_until.unwrap_or(0));
+        self.publish_or_revert(oid)?;
+        loop {
+            self.begin(oid)?;
+            let open = self.open.as_ref().expect("open for draining");
+            if !open.txn.queue_pressure() || open.txn.xid() >= until {
+                self.reclaim_until = Some(open.txn.reclaim_until());
+                return Ok(());
+            }
+            self.publish_or_revert(oid)?;
         }
     }
 

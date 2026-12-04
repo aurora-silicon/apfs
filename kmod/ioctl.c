@@ -18,6 +18,7 @@
 static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
+	struct apfs_sb_info *sbi = APFS_SB(sb);
 	struct apfs_ioctl_snap_name req;
 	size_t name_len;
 	int err;
@@ -46,13 +47,26 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	if (err)
 		return err;
 
-	scoped_guard(rwsem_write, &APFS_SB(sb)->swap_lock) {
-		if (atomic_read(&APFS_SB(sb)->swapfiles) > 0) {
+	scoped_guard(rwsem_write, &sbi->swap_lock) {
+		if (atomic_read(&sbi->swapfiles) > 0) {
 			err = -ETXTBSY;
 		} else {
+			/*
+			 * Block new writeback/direct-I/O mappings and drain any
+			 * in-flight writeback or direct-I/O writes and their
+			 * completions so an in-place overwrite cannot land on a
+			 * block after the snapshot freezes it.
+			 */
+			down_write(&sbi->snap_rwsem);
+			wait_event(sbi->inflight_wq,
+				   !atomic_read(&sbi->inflight_wb));
+			if (sbi->wq)
+				flush_workqueue(sbi->wq);
 			scoped_guard(apfs_nofs)
-				err = apfs_engine_snapshot_create(APFS_SB(sb)->engine,
-								  req.name, name_len);
+				err = apfs_engine_snapshot_create(sbi->engine,
+								  req.name,
+								  name_len);
+			up_write(&sbi->snap_rwsem);
 		}
 	}
 	mnt_drop_write_file(file);

@@ -280,7 +280,7 @@ pub trait ExtentTree {
 /// Bytes displaced and installed in the destination. APFS dstream allocated
 /// size includes recorded holes; Linux i_blocks counts only real storage.
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct CloneUsage {
     pub recorded_before: u64,
     pub data_before: u64,
@@ -572,6 +572,13 @@ pub fn copy_stream<T: ExtentTree>(tree: &mut T, bs: u64) -> Result<(), T::Error>
     Ok(())
 }
 
+/// Outcome of one bounded [`share_bounded`] step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareProgress {
+    pub bytes: u64,
+    pub usage: CloneUsage,
+}
+
 /// Share a range without reading its data. Each step ends at either a source
 /// or a destination record boundary. Retain first: replacing a range already
 /// backed by those blocks must never transiently free it.
@@ -617,6 +624,82 @@ pub fn share<T: ExtentTree>(
         to += take;
     }
     Ok(usage)
+}
+
+/// Like [`share`], but stops on a whole-block extent boundary once `max_steps`
+/// records have been processed or `stop(tree)` signals pressure, so large or
+/// fragmented clones can checkpoint, drain the free queue, and respond to
+/// signals.
+pub fn share_bounded<T: PunchTree>(
+    tree: &mut T,
+    mut from: u64,
+    mut to: u64,
+    mut bytes: u64,
+    bs: u64,
+    max_steps: usize,
+    mut stop: impl FnMut(&T) -> bool,
+) -> Result<ShareProgress, T::Error> {
+    if !bs.is_power_of_two()
+        || (from | to | bytes) & (bs - 1) != 0
+        || from.checked_add(bytes).is_none()
+        || to.checked_add(bytes).is_none()
+    {
+        return Err(tree.malformed());
+    }
+    let mut progress = ShareProgress::default();
+    let mut steps = 0usize;
+    while bytes != 0 {
+        let (source, _) = tree.lookup(true, from, bytes)?;
+        let (old, recorded) = tree.lookup(false, to, bytes)?;
+        let src = ExtentWindow::new(source.logical, source.len, from, bytes)
+            .ok_or_else(|| tree.malformed())?;
+        let dst =
+            ExtentWindow::new(old.logical, old.len, to, bytes).ok_or_else(|| tree.malformed())?;
+        let mut take = src.within.min(dst.within);
+        if !source.is_hole() {
+            let part = source
+                .slice(from, take, from, bs)
+                .ok_or_else(|| tree.malformed())?;
+            let blocks = tree.release_prefix(part.phys, take / bs)?;
+            if blocks == 0 || blocks > take / bs {
+                return Err(tree.malformed());
+            }
+            take = blocks * bs;
+        }
+        if !old.is_hole() {
+            let part = old
+                .slice(to, take, to, bs)
+                .ok_or_else(|| tree.malformed())?;
+            let blocks = tree.release_prefix(part.phys, take / bs)?;
+            if blocks == 0 || blocks > take / bs {
+                return Err(tree.malformed());
+            }
+            take = blocks * bs;
+        }
+        let new = source
+            .slice(from, take, to, bs)
+            .ok_or_else(|| tree.malformed())?;
+        if !new.is_hole() {
+            tree.retain(new.phys, take / bs)?;
+            progress.usage.data_after += take;
+        }
+        replace(tree, &old, recorded, &new, bs)?;
+        if recorded {
+            progress.usage.recorded_before += take;
+        }
+        if !old.is_hole() {
+            progress.usage.data_before += take;
+        }
+        progress.bytes += take;
+        bytes -= take;
+        from += take;
+        to += take;
+        steps += 1;
+        if bytes != 0 && (steps >= max_steps || stop(tree)) {
+            break;
+        }
+    }
+    Ok(progress)
 }
 
 #[cfg(test)]

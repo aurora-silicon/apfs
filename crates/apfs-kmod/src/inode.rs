@@ -340,13 +340,17 @@ impl Engine {
         } else {
             Edit::Data
         };
-        Ok(self.session.change_at(edit, attr.time()?, |w, txn| {
-            if resize {
-                w.set_length(txn, ino, attr.size)?;
+        let done = self.session.change_at(edit, attr.time()?, |w, txn| {
+            if resize && !w.set_length_batch(txn, ino, attr.size)? {
+                return Ok(None);
             }
             attr.apply(w, txn, ino, changes)?;
-            Ok(attr_of(&w.reader(txn), ino))
-        })??)
+            Ok(Some(attr_of(&w.reader(txn), ino)))
+        })?;
+        match done {
+            Some(attr) => attr,
+            None => Err(Errno::AGAIN),
+        }
     }
 
     /// Set an attribute with `setxattr`'s create and replace `flags`. Setting

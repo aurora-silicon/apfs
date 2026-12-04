@@ -133,13 +133,15 @@ void apfs_reap_work(struct work_struct *work)
 	if (list_empty(&reaps))
 		return;
 	list_for_each_entry_safe(reap, next, &reaps, list) {
-		scoped_guard(apfs_nofs)
-			err = apfs_engine_reap(sbi->engine, reap->ino);
+		do {
+			scoped_guard(apfs_nofs)
+				err = apfs_engine_reap(sbi->engine, reap->ino);
+			cond_resched();
+		} while (err == -EAGAIN);
 		if (err)
 			pr_err_ratelimited("apfs: inode %llu was not reaped: %d\n",
 					   reap->ino, err);
 		kfree(reap);
-		cond_resched();
 	}
 	if (!READ_ONCE(sbi->quiesced))
 		queue_delayed_work(sbi->wq, &sbi->flush, 0);
@@ -307,6 +309,7 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	loff_t oldsize = i_size_read(inode), newsize = iattr->ia_size;
 	loff_t bs = i_blocksize(inode);
+	bool progressed = false;
 	int err;
 
 	err = apfs_zero_tail(inode, min(newsize, oldsize), max(newsize, oldsize));
@@ -322,23 +325,32 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	}
 	attr->valid |= APFS_SET_SIZE;
 	attr->size = newsize;
-	err = apfs_retry_nospc(inode->i_sb,
-			       apfs_engine_setattr(engine, inode->i_ino,
-						   attr, out));
-	if (err) {
-		if (newsize < oldsize)
-			i_size_write(inode, oldsize);
-		return err;
-	}
-	atomic64_inc_return(&APFS_I(inode)->extent_seq);
-	if (newsize < oldsize) {
+	do {
+		err = apfs_retry_nospc(inode->i_sb,
+				       apfs_engine_setattr(engine, inode->i_ino,
+							   attr, out));
+		if (!err || err == -EAGAIN) {
+			progressed = true;
+			atomic64_inc_return(&APFS_I(inode)->extent_seq);
+		}
+		if (err != -EAGAIN)
+			break;
+		apfs_changed(inode->i_sb);
+		cond_resched();
+	} while (true);
+	if (progressed && newsize < oldsize) {
 		truncate_pagecache(inode, newsize);
 		scoped_guard(apfs_nofs)
 			apfs_engine_unreserve(engine, inode->i_ino,
 					      round_up(newsize, bs), U64_MAX);
-	} else {
-		truncate_setsize(inode, newsize);
 	}
+	if (err) {
+		if (!progressed && newsize < oldsize)
+			i_size_write(inode, oldsize);
+		return err;
+	}
+	if (newsize >= oldsize)
+		truncate_setsize(inode, newsize);
 	return 0;
 }
 

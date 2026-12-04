@@ -485,6 +485,20 @@ impl VolumeWriter {
         orphan::reap(&mut OrphanTree { writer: self, txn }, orphan, false)
     }
 
+    /// Bounded variant of [`reap`](Self::reap) that peels tail extents off an
+    /// exclusively owned regular orphan in checkpointable batches. Returns
+    /// `Ok(None)` while extents remain to be retired, or `Ok(Some(reaped))`
+    /// once the orphan has been completely removed (or was absent).
+    pub fn reap_batch(&mut self, txn: &mut Transaction, id: u64) -> Result<Option<bool>> {
+        let key = Orphan::new(id, dt::REG).ok_or(BAD_MARKER)?;
+        let mut buf = [0; orphan::MAX_NAME];
+        let Some((_, kind)) = self.lookup(txn, ino::PRIV_DIR, key.name(&mut buf))? else {
+            return Ok(Some(false));
+        };
+        let orphan = Orphan::new(id, kind).ok_or(BAD_MARKER)?;
+        self.reap_orphan_batch(txn, orphan, false)
+    }
+
     /// List canonical private orphan records in the current transaction.
     pub fn orphans(&self, txn: &Transaction) -> Result<Vec<u64>> {
         let mut out = Vec::new();
@@ -508,6 +522,42 @@ impl VolumeWriter {
         entry: crate::dir::RecoveryCandidate,
     ) -> Result<bool> {
         orphan::reap(&mut OrphanTree { writer: self, txn }, entry.orphan(), true)
+    }
+
+    /// Bounded variant of [`reap_recovered`](Self::reap_recovered) that retires
+    /// tail extents in checkpointable batches before dropping the orphan.
+    pub fn reap_recovered_batch(
+        &mut self,
+        txn: &mut Transaction,
+        entry: &crate::dir::RecoveryCandidate,
+    ) -> Result<Option<bool>> {
+        self.reap_orphan_batch(txn, entry.orphan(), true)
+    }
+
+    fn reap_orphan_batch(
+        &mut self,
+        txn: &mut Transaction,
+        orphan: Orphan,
+        checked_namespace: bool,
+    ) -> Result<Option<bool>> {
+        let mut buf = [0; orphan::MAX_NAME];
+        let name = orphan.name(&mut buf);
+        if self.lookup(txn, ino::PRIV_DIR, name)?.is_none() {
+            return Ok(Some(false));
+        }
+        let (val, _) = self.read_inode(txn, orphan.id())?;
+        let kind = file_type_of(val.mode);
+        if kind != orphan.kind() {
+            return Err(BAD_MARKER);
+        }
+        let count = u32::try_from(val.nchildren_or_nlink).map_err(|_| BAD_MARKER)?;
+        if count != 0 && (kind == dt::DIR || count != 1 || !checked_namespace) {
+            return Err(BAD_MARKER);
+        }
+        if self.drain_orphan_stream_batch(txn, orphan.id(), 128)? {
+            return Ok(None);
+        }
+        orphan::reap(&mut OrphanTree { writer: self, txn }, orphan, checked_namespace).map(Some)
     }
 
     /// Erase an inode and everything hanging off it.

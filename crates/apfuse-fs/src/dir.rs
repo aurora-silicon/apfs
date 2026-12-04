@@ -125,7 +125,7 @@ const NAME_KEY_LEN: usize = 5;
 pub struct RecoveryCandidate(apfuse_core::orphan::Orphan);
 #[cfg(feature = "rw")]
 impl RecoveryCandidate {
-    pub(crate) fn orphan(self) -> apfuse_core::orphan::Orphan {
+    pub(crate) fn orphan(&self) -> apfuse_core::orphan::Orphan {
         self.0
     }
 }

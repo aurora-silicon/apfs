@@ -1143,23 +1143,30 @@ fn dispatch_write(
             };
             let size = (arg.valid & abi::fattr::SIZE != 0).then_some(arg.size);
             let kill = arg.valid & abi::fattr::KILL_SUIDGID != 0;
-            let stat = mount
-                .change(
-                    size.map_or(Edit::Data, |size| Edit::SetSize {
-                        inode: nodeid,
-                        size,
-                    }),
-                    |w, txn| {
-                        if let Some(size) = size {
-                            w.truncate(txn, nodeid, size)?;
-                        }
-                        if kill {
-                            w.drop_setid(txn, nodeid)?;
-                        }
-                        w.setattr(txn, nodeid, &set)
-                    },
-                )
-                .map_err(errno)?;
+            let stat = loop {
+                if let Some(stat) = mount
+                    .change(
+                        size.map_or(Edit::Data, |size| Edit::SetSize {
+                            inode: nodeid,
+                            size,
+                        }),
+                        |w, txn| {
+                            if let Some(size) = size
+                                && !w.truncate_batch(txn, nodeid, size)?
+                            {
+                                return Ok(None);
+                            }
+                            if kill {
+                                w.drop_setid(txn, nodeid)?;
+                            }
+                            w.setattr(txn, nodeid, &set).map(Some)
+                        },
+                    )
+                    .map_err(errno)?
+                {
+                    break stat;
+                }
+            };
             pod::push(
                 reply,
                 &abi::AttrOut {
@@ -1298,7 +1305,7 @@ fn dispatch_write(
             }
             let shared = mount
                 .change(Edit::Data, |w, txn| {
-                    w.clone_range(txn, nodeid, arg.off_in, to, arg.off_out, len)
+                    w.clone_range_batch(txn, nodeid, arg.off_in, to, arg.off_out, len)
                 })
                 .map_err(errno)?;
             pod::push(

@@ -19,6 +19,7 @@
 #include <linux/sched/mm.h>
 #include <linux/spinlock.h>
 #include <linux/time64.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include "apfs_engine.h"
@@ -55,6 +56,10 @@ struct apfs_sb_info {
 	atomic_t swapfiles;
 	/* Background reaps and idle flushes are paused while frozen or RO. */
 	bool quiesced;
+	/* Quiesces in-place writeback and direct I/O across snapshot creation. */
+	struct rw_semaphore snap_rwsem;
+	atomic_t inflight_wb;
+	wait_queue_head_t inflight_wq;
 };
 
 struct apfs_dio_ctx;

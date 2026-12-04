@@ -714,3 +714,244 @@ fn resource_fork_enospc_reverts_cleanly_and_interior_nul_xattr_rejected() {
         .expect("subsequent setxattr after ENOSPC must succeed");
     session.sync().expect("sync after ENOSPC");
 }
+
+#[test]
+fn fragmented_reap_and_truncate_drain_free_queue() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    // 1024 contiguous blocks cloned to a second file whose even blocks are
+    // punched produces 512 alternating refcount=1 / refcount=2 physical spans.
+    // On written.img (SFQ_MAIN tree_node_limit = 1), retiring all 512 spans
+    // without draining the free queue overflows the single-node free queue.
+    const BLOCKS: usize = 1024;
+    let mut payload = vec![0u8; BLOCKS * bs as usize];
+    for b in 0..BLOCKS {
+        payload[b * bs as usize..(b + 1) * bs as usize].fill((b as u8).wrapping_mul(37).wrapping_add(1));
+    }
+
+    let f1 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"frag1", FILE))
+        .expect("create frag1");
+    session
+        .change(Edit::Write { offset: 0, len: payload.len() }, |w, txn| {
+            w.write_at(txn, f1, 0, &payload)
+        })
+        .expect("write frag1");
+    let f2 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"frag2", FILE))
+        .expect("create frag2");
+    session
+        .change(Edit::Data, |w, txn| {
+            w.clone_range(txn, f1, 0, f2, 0, payload.len() as u64)
+        })
+        .expect("clone frag1 -> frag2");
+    for b in (0..BLOCKS).step_by(2) {
+        let off = b as u64 * bs;
+        session
+            .change(Edit::Release, |w, txn| w.punch_hole_batch(txn, f2, off, bs))
+            .expect("punch alternating block");
+    }
+    session.sync().expect("sync alternating clone setup");
+
+    // Park frag1 as an orphan and drain it one bounded step at a time,
+    // verifying intermediate crash-consistency after the first batch.
+    let parked = session
+        .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, b"frag1", true))
+        .expect("park frag1");
+    assert_eq!(parked, Some(f1));
+
+    let mut reap_steps = 0usize;
+    loop {
+        reap_steps += 1;
+        match session.reap_step(f1).expect("reap_step frag1") {
+            None => {
+                if reap_steps == 1 {
+                    session.sync().expect("sync mid-reap checkpoint");
+                    let mid_cx = Container::open(Arc::clone(&dev)).expect("reopen mid-reap");
+                    apfuse_fs::allocator::Allocator::check_allocation(&mid_cx)
+                        .expect("mid-reap allocation valid");
+                    let mid_vol = Volume::open(&mid_cx, oid).expect("open mid-reap vol");
+                    let mid_ino = mid_vol.inode(f1).unwrap().expect("orphan still present mid-reap");
+                    assert!(
+                        mid_vol.stat_size(&mid_ino).unwrap() < payload.len() as u64,
+                        "mid-reap orphan size should shrink monotonically"
+                    );
+                }
+            }
+            Some(reaped) => {
+                assert!(reaped);
+                break;
+            }
+        }
+    }
+    assert!(reap_steps > 1, "expected multi-batch reap, got {reap_steps}");
+    assert!(!session.is_broken());
+
+    // Surviving clone must keep every odd block intact and even blocks zeroed.
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(f2).unwrap().expect("frag2");
+        let mut got = vec![0u8; payload.len()];
+        assert_eq!(vol.read(&ino, 0, &mut got).unwrap(), payload.len());
+        for b in 0..BLOCKS {
+            let slice = &got[b * bs as usize..(b + 1) * bs as usize];
+            let expected = if b % 2 == 0 {
+                0
+            } else {
+                (b as u8).wrapping_mul(37).wrapping_add(1)
+            };
+            assert!(
+                slice.iter().all(|&byte| byte == expected),
+                "frag2 block {b} mismatch after fragmented reap"
+            );
+        }
+    }
+
+    // Now exercise batched truncate(0) on the same alternating refcount layout.
+    let f3 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"frag3", FILE))
+        .expect("create frag3");
+    session
+        .change(Edit::Write { offset: 0, len: payload.len() }, |w, txn| {
+            w.write_at(txn, f3, 0, &payload)
+        })
+        .expect("write frag3");
+    let f4 = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"frag4", FILE))
+        .expect("create frag4");
+    session
+        .change(Edit::Data, |w, txn| {
+            w.clone_range(txn, f3, 0, f4, 0, payload.len() as u64)
+        })
+        .expect("clone frag3 -> frag4");
+    for b in (0..BLOCKS).step_by(2) {
+        let off = b as u64 * bs;
+        session
+            .change(Edit::Release, |w, txn| w.punch_hole_batch(txn, f4, off, bs))
+            .expect("punch frag4");
+    }
+    session.sync().expect("sync frag3/frag4");
+
+    let mut trunc_steps = 0usize;
+    loop {
+        trunc_steps += 1;
+        let done = session
+            .change(Edit::SetSize { inode: f3, size: 0 }, |w, txn| {
+                w.set_length_batch(txn, f3, 0)
+            })
+            .expect("set_length_batch frag3");
+        if trunc_steps == 1 {
+            assert!(!done, "expected first truncate batch to leave tail extents");
+            // Even before the remaining tail extents are peeled, the logical
+            // length must already be 0 so a crash or snapshot cannot observe
+            // an intermediate file size.
+            session.sync().expect("sync mid-truncate");
+            let held = session.read();
+            let vol = held.volume();
+            let ino = vol.inode(f3).unwrap().expect("frag3 mid-truncate");
+            assert_eq!(vol.stat_size(&ino).unwrap(), 0);
+            let mut buf = [0u8; 64];
+            assert_eq!(vol.read(&ino, 0, &mut buf).unwrap(), 0);
+        }
+        if done {
+            break;
+        }
+    }
+    assert!(trunc_steps > 1, "expected multi-batch truncate, got {trunc_steps}");
+    session.unmount().expect("clean unmount after fragmented reap + truncate");
+
+    let final_cx = Container::open(Arc::clone(&dev)).expect("reopen final");
+    apfuse_fs::allocator::Allocator::check_allocation(&final_cx).expect("final allocation valid");
+}
+
+#[test]
+fn clone_range_batch_splits_fragmented_clone_across_steps() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    // 320 blocks with alternating holes yields 320 separate file-extent
+    // records (> 128 per batch), requiring multiple clone_range_batch calls.
+    const BLOCKS: usize = 320;
+    let total = BLOCKS as u64 * bs;
+    let src = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"bsrc", FILE))
+        .expect("create bsrc");
+    let mut expected = vec![0u8; total as usize];
+    for b in (0..BLOCKS).step_by(2) {
+        let off = b as u64 * bs;
+        let byte = (b as u8).wrapping_mul(13).wrapping_add(5);
+        let blk = vec![byte; bs as usize];
+        expected[b * bs as usize..(b + 1) * bs as usize].fill(byte);
+        session
+            .change(Edit::Write { offset: off, len: blk.len() }, |w, txn| {
+                w.write_at(txn, src, off, &blk)
+            })
+            .expect("write bsrc block");
+    }
+    session.truncate(src, total).expect("extend bsrc to total");
+
+    let dst = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"bdst", FILE))
+        .expect("create bdst");
+    let mut off = 0u64;
+    let mut steps = 0usize;
+    while off < total {
+        let step = session
+            .change(Edit::Data, |w, txn| {
+                w.clone_range_batch(txn, src, off, dst, off, total - off)
+            })
+            .expect("clone_range_batch");
+        assert!(step > 0, "clone_range_batch must make forward progress");
+        off += step;
+        steps += 1;
+    }
+    assert_eq!(off, total);
+    assert!(steps > 1, "expected multi-batch clone, got {steps}");
+
+    // Self-clone past EOF in bounded batches must also succeed cleanly.
+    let mut self_off = 0u64;
+    let mut self_steps = 0usize;
+    while self_off < total {
+        let step = session
+            .change(Edit::Data, |w, txn| {
+                w.clone_range_batch(txn, dst, self_off, dst, total + self_off, total - self_off)
+            })
+            .expect("self clone_range_batch");
+        assert!(step > 0);
+        self_off += step;
+        self_steps += 1;
+    }
+    assert_eq!(self_off, total);
+    assert!(self_steps > 1, "expected multi-batch self-clone, got {self_steps}");
+
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(dst).unwrap().expect("bdst");
+        assert_eq!(vol.stat_size(&ino).unwrap(), 2 * total);
+        let mut got = vec![0u8; (2 * total) as usize];
+        assert_eq!(vol.read(&ino, 0, &mut got).unwrap(), 2 * total as usize);
+        assert_eq!(&got[..total as usize], &expected[..]);
+        assert_eq!(&got[total as usize..], &expected[..]);
+    }
+
+    session.unmount().expect("clean unmount after batched clone");
+    let final_cx = Container::open(Arc::clone(&dev)).expect("reopen final");
+    apfuse_fs::allocator::Allocator::check_allocation(&final_cx).expect("final allocation valid");
+}

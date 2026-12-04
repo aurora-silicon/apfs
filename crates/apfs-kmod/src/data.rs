@@ -321,8 +321,9 @@ pub unsafe extern "C" fn apfs_engine_promised(engine: *const Engine, ino: u64) -
         attr_of(&self.session.read().volume(), ino)
     }
 
-    /// Share `len` bytes of `src` from `src_pos` with `dst` at `dst_pos`.
-    /// Returns how many bytes were shared, and what `dst` has then.
+    /// Share up to one bounded batch of `len` bytes of `src` from `src_pos`
+    /// with `dst` at `dst_pos`. Returns how many bytes were shared in this
+    /// batch, and what `dst` has then.
     fn clone(
         &self,
         src: (u64, u64),
@@ -331,7 +332,7 @@ pub unsafe extern "C" fn apfs_engine_promised(engine: *const Engine, ino: u64) -
         time: u64,
     ) -> KResult<(u64, InodeAttr)> {
         Ok(self.session.change_at(Edit::Data, time, |w, txn| {
-            let shared = w.clone_range(txn, src.0, src.1, dst.0, dst.1, len)?;
+            let shared = w.clone_range_batch(txn, src.0, src.1, dst.0, dst.1, len)?;
             Ok(attr_of(&w.reader(txn), dst.0).map(|attr| (shared, attr)))
         })??)
     }

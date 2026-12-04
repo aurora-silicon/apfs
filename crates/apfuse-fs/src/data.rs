@@ -2264,6 +2264,27 @@ impl VolumeWriter {
     /// Set a file's length, freeing or reserving what that implies.
     #[cfg(feature = "rw")]
     pub fn truncate(&mut self, txn: &mut Transaction, id: u64, size: u64) -> Result<()> {
+        let _ = self.truncate_inner(txn, id, size, false)?;
+        Ok(())
+    }
+
+    /// Shrink or grow a file, stopping after a bounded batch of extent-reference
+    /// edits so large fragmented truncations can checkpoint and drain the free
+    /// queue. Returns `Ok(true)` once the file has reached `size`, or `Ok(false)`
+    /// when more tail extents remain to be retired.
+    #[cfg(feature = "rw")]
+    pub fn truncate_batch(&mut self, txn: &mut Transaction, id: u64, size: u64) -> Result<bool> {
+        self.truncate_inner(txn, id, size, true)
+    }
+
+    #[cfg(feature = "rw")]
+    fn truncate_inner(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        size: u64,
+        batch: bool,
+    ) -> Result<bool> {
         txn.select_volume_space(&self.sb)?;
         if size > MAX_FILE_SIZE {
             return Err(Error::Invalid("truncate length"));
@@ -2291,15 +2312,34 @@ impl VolumeWriter {
         let mut st = checked_stream(&fields)?;
         self.name_key_state(&mut st);
         let new_end = size.next_multiple_of(bs);
-        if st.size == size && st.alloced <= new_end {
-            return Ok(());
+        let has_tail = if st.alloced == 0 {
+            false
+        } else {
+            let mut last_end = 0u64;
+            self.walk_extents(txn, stream, u64::MAX, |e| {
+                last_end = e.end();
+                false
+            })?;
+            last_end > new_end
+        };
+        if st.size == size && !has_tail {
+            return Ok(true);
         }
 
+        let mut done = true;
         if size <= st.size {
             // Everything past the new end goes, including any record that
             // reaches beyond the old size: a stream can be longer than its
             // file, and what a shrink leaves behind a later grow would bury.
-            self.cut_extents(txn, stream, new_end, u64::MAX, &mut st)?;
+            // Update `st.size` immediately on the first batch so a crash or
+            // concurrent snapshot never observes an intermediate length.
+            if batch {
+                let (more, _) = self.shrink_stream_batch(txn, stream, new_end, &mut st, 128)?;
+                done = !more;
+            } else {
+                self.cut_extents(txn, stream, new_end, u64::MAX, &mut st)?;
+            }
+            st.size = size;
         } else {
             // Growing leaves a hole, but only over whole blocks: the tail of
             // the block the file ended in is cleared instead. What is already
@@ -2324,9 +2364,9 @@ impl VolumeWriter {
             if to > from {
                 self.punch_gap(txn, stream, from, to, &mut st)?;
             }
+            st.size = size;
         }
 
-        st.size = size;
         fields.set_stream(&st);
         if st.sparse > 0 {
             inode.internal_flags |= inode_flag::IS_SPARSE;
@@ -2340,7 +2380,128 @@ impl VolumeWriter {
         if !had_stream {
             self.put_dstream_id(txn, stream, 1)?;
         }
-        Ok(())
+        Ok(done)
+    }
+
+    /// Peel off at most `max_steps` physical extent-reference spans (or until
+    /// free-queue pressure) from the tail of `stream` down to `target_end`.
+    /// Returns `(more_remaining, remaining_end)`.
+    #[cfg(feature = "rw")]
+    pub(crate) fn shrink_stream_batch(
+        &mut self,
+        txn: &mut Transaction,
+        stream: u64,
+        target_end: u64,
+        st: &mut Stream,
+        max_steps: usize,
+    ) -> Result<(bool, u64)> {
+        let bs = txn.block_size() as u64;
+        let mut steps = 0usize;
+        while steps == 0 || (steps < max_steps && !txn.queue_pressure()) {
+            let mut last = None;
+            self.walk_extents(txn, stream, u64::MAX, |e| {
+                last = Some(e);
+                false
+            })?;
+            let Some(mut e) = last else {
+                return Ok((false, 0));
+            };
+            if e.end() <= target_end {
+                return Ok((false, e.end()));
+            }
+            let floor = e.logical.max(target_end);
+            if e.is_hole() {
+                let removed = e.end() - floor;
+                if floor == e.logical {
+                    self.remove_extent(txn, stream, e.logical)?;
+                } else {
+                    e.len = floor - e.logical;
+                    self.put_extent(txn, stream, &e)?;
+                }
+                st.alloced = st.alloced.saturating_sub(removed);
+                st.sparse = st.sparse.saturating_sub(removed);
+                steps += 1;
+            } else {
+                let min_blocks = (floor - e.logical) / bs;
+                let orig_blocks = e.len / bs;
+                let mut cur_blocks = orig_blocks;
+                while cur_blocks > min_blocks
+                    && (steps == 0 || (steps < max_steps && !txn.queue_pressure()))
+                {
+                    let start_phys = e.phys + min_blocks;
+                    let end_phys = e.phys + cur_blocks;
+                    let last_phys = end_phys - 1;
+                    let preceding = self.pext_preceding(txn, last_phys)?;
+                    let take_start = match preceding {
+                        Some(p) if last_phys < p.start + p.len => p.start.max(start_phys),
+                        Some(p) => {
+                            if !self.retains_snapshots() {
+                                return Err(Error::Malformed("blocks have no extent reference"));
+                            }
+                            (p.start + p.len).max(start_phys)
+                        }
+                        None => {
+                            if !self.retains_snapshots() {
+                                return Err(Error::Malformed("blocks have no extent reference"));
+                            }
+                            start_phys
+                        }
+                    };
+                    let take_blocks = end_phys - take_start;
+                    self.pext_release(txn, take_start, take_blocks)?;
+                    cur_blocks -= take_blocks;
+                    steps += 1;
+                }
+                let removed = (orig_blocks - cur_blocks) * bs;
+                if cur_blocks == 0 {
+                    self.remove_extent(txn, stream, e.logical)?;
+                } else {
+                    e.len = cur_blocks * bs;
+                    self.put_extent(txn, stream, &e)?;
+                }
+                st.alloced = st.alloced.saturating_sub(removed);
+            }
+        }
+        let mut last = None;
+        self.walk_extents(txn, stream, u64::MAX, |e| {
+            last = Some(e);
+            false
+        })?;
+        let remaining_end = last.map_or(0, |e| e.end());
+        Ok((remaining_end > target_end, remaining_end))
+    }
+
+    /// Retire one bounded batch of tail extents from a regular inode whose
+    /// stream is exclusively owned, leaving the inode accounting consistent
+    /// for checkpointing. Returns `Ok(true)` if extents still remain.
+    #[cfg(feature = "rw")]
+    pub(crate) fn drain_orphan_stream_batch(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        max_steps: usize,
+    ) -> Result<bool> {
+        txn.select_volume_space(&self.sb)?;
+        let (mut inode, blob) = self.read_inode(txn, id)?;
+        if !inode.is_reg() || inode.bsd_flags & UF_COMPRESSED != 0 {
+            return Ok(false);
+        }
+        let stream = inode.private_id;
+        if self.stream_refcnt(txn, stream)? > 1 {
+            return Ok(false);
+        }
+        let mut fields = Fields::parse(&blob)?;
+        if fields.get(ino_ext::DSTREAM).is_none() {
+            return Ok(false);
+        }
+        let mut st = checked_stream(&fields)?;
+        self.name_key_state(&mut st);
+        let (more, remaining_end) = self.shrink_stream_batch(txn, stream, 0, &mut st, max_steps)?;
+        if more {
+            st.size = st.size.min(remaining_end);
+            self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
+        }
+        Ok(more)
     }
 
     #[cfg(feature = "rw")]
@@ -2427,6 +2588,26 @@ impl VolumeWriter {
     /// clears the tail of the block the file ends in. Shrinking gives up the
     /// blocks past the new end; growing leaves a hole.
     pub fn set_length(&mut self, txn: &mut Transaction, id: u64, size: u64) -> Result<()> {
+        let _ = self.set_length_inner(txn, id, size, false)?;
+        Ok(())
+    }
+
+    /// Bounded variant of [`set_length`](Self::set_length) that shrinks tail
+    /// extents in checkpointable batches. Returns `Ok(true)` once `size` is
+    /// reached, or `Ok(false)` when more extents past `size` remain.
+    #[cfg(feature = "rw")]
+    pub fn set_length_batch(&mut self, txn: &mut Transaction, id: u64, size: u64) -> Result<bool> {
+        self.set_length_inner(txn, id, size, true)
+    }
+
+    #[cfg(feature = "rw")]
+    fn set_length_inner(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        size: u64,
+        batch: bool,
+    ) -> Result<bool> {
         txn.select_volume_space(&self.sb)?;
         if size > MAX_FILE_SIZE {
             return Err(Error::Invalid("truncate length"));
@@ -2448,20 +2629,37 @@ impl VolumeWriter {
         let mut st = checked_stream(&fields)?;
         self.name_key_state(&mut st);
         let (old_end, new_end) = (st.size.next_multiple_of(bs), size.next_multiple_of(bs));
-        if st.size == size && st.alloced <= new_end {
-            return Ok(());
+        let has_tail = if st.alloced == 0 {
+            false
+        } else {
+            let mut last_end = 0u64;
+            self.walk_extents(txn, stream, u64::MAX, |e| {
+                last_end = e.end();
+                false
+            })?;
+            last_end > new_end
+        };
+        if st.size == size && !has_tail {
+            return Ok(true);
         }
+        let mut done = true;
         if size <= st.size {
-            self.cut_extents(txn, stream, new_end, u64::MAX, &mut st)?;
+            if batch {
+                let (more, _) = self.shrink_stream_batch(txn, stream, new_end, &mut st, 128)?;
+                done = !more;
+            } else {
+                self.cut_extents(txn, stream, new_end, u64::MAX, &mut st)?;
+            }
+            st.size = size;
         } else {
             self.clear_gap(txn, stream, old_end, new_end, &mut st)?;
+            st.size = size;
         }
-        st.size = size;
         self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
         if !had_stream {
             self.put_dstream_id(txn, stream, 1)?;
         }
-        Ok(())
+        Ok(done)
     }
 
     #[cfg(feature = "rw")]
@@ -3199,6 +3397,37 @@ impl VolumeWriter {
         dst_off: u64,
         len: u64,
     ) -> Result<u64> {
+        self.clone_range_inner(txn, src, src_off, dst, dst_off, len, false)
+    }
+
+    /// Share a bounded prefix of `[src_off, src_off + len)` into `dst`, stopping
+    /// on a whole-block extent boundary once 128 records have been edited or the
+    /// free queue comes under pressure.
+    #[cfg(feature = "rw")]
+    pub fn clone_range_batch(
+        &mut self,
+        txn: &mut Transaction,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> Result<u64> {
+        self.clone_range_inner(txn, src, src_off, dst, dst_off, len, true)
+    }
+
+    #[cfg(feature = "rw")]
+    #[allow(clippy::too_many_arguments)]
+    fn clone_range_inner(
+        &mut self,
+        txn: &mut Transaction,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+        batch: bool,
+    ) -> Result<u64> {
         txn.select_volume_space(&self.sb)?;
         let bs = txn.block_size() as u64;
         if !src_off.is_multiple_of(bs) || !dst_off.is_multiple_of(bs) || !len.is_multiple_of(bs) {
@@ -3325,7 +3554,7 @@ impl VolumeWriter {
         if ns > gap {
             self.punch_gap(txn, stream, gap, ns, &mut st)?;
         }
-        let usage = apfuse_core::extent::share(
+        let progress = apfuse_core::extent::share_bounded(
             &mut CloneTree {
                 writer: self,
                 txn,
@@ -3336,21 +3565,25 @@ impl VolumeWriter {
             ns,
             len,
             bs,
+            if batch { 128 } else { usize::MAX },
+            |tree| batch && tree.txn.queue_pressure(),
         )?;
+        let shared = progress.bytes;
+        let usage = progress.usage;
         st.alloced = st
             .alloced
             .checked_sub(usage.recorded_before)
-            .and_then(|v| v.checked_add(len))
+            .and_then(|v| v.checked_add(shared))
             .ok_or(Error::Malformed("cloned stream allocated size"))?;
         st.sparse = st
             .sparse
             .checked_sub(usage.recorded_before - usage.data_before)
-            .and_then(|v| v.checked_add(len - usage.data_after))
+            .and_then(|v| v.checked_add(shared - usage.data_after))
             .ok_or(Error::Malformed("cloned stream sparse size"))?;
         st.size = st
             .size
-            .max((src_off + len).min(src_size) - src_off + dst_off);
-        st.written = st.written.saturating_add(len);
+            .max((src_off + shared).min(src_size) - src_off + dst_off);
+        st.written = st.written.saturating_add(shared);
         fields.set_stream(&st);
         if st.sparse > 0 {
             inode.internal_flags |= inode_flag::IS_SPARSE;
@@ -3372,7 +3605,7 @@ impl VolumeWriter {
             source.change_time = stamp;
             self.put_inode(txn, src, &source, &src_fields)?;
         }
-        Ok(len.min(src_size.saturating_sub(src_off)))
+        Ok(shared.min(src_size.saturating_sub(src_off)))
     }
 }
 

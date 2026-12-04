@@ -444,7 +444,8 @@ pub unsafe extern "C" fn apfs_engine_rename(
 }
 
 /// Take away a file kept after its last name went, now that nothing has it
-/// open.
+/// open. Returns `-EAGAIN` when a bounded batch of extents was retired and
+/// more work remains so the caller can yield outside `GFP_NOFS`.
 ///
 /// # Safety
 /// `engine` is open.
@@ -452,5 +453,12 @@ pub unsafe extern "C" fn apfs_engine_rename(
 pub unsafe extern "C" fn apfs_engine_reap(engine: *const Engine, ino: u64) -> i32 {
     // SAFETY: per the contract above.
     let engine = unsafe { &*engine };
-    status(engine.session.reap(ino).map(|_| ()).map_err(Errno::from))
+    let stepped = engine.session.reap_step(ino).map_err(Errno::from).and_then(|done| {
+        if done.is_some() {
+            Ok(())
+        } else {
+            Err(Errno::AGAIN)
+        }
+    });
+    status(stepped)
 }

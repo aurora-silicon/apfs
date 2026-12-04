@@ -378,6 +378,9 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	sb->s_fs_info = sbi;
 	init_rwsem(&sbi->swap_lock);
 	atomic_set(&sbi->swapfiles, 0);
+	init_rwsem(&sbi->snap_rwsem);
+	atomic_set(&sbi->inflight_wb, 0);
+	init_waitqueue_head(&sbi->inflight_wq);
 	sbi->dev.bdev = sb->s_bdev;
 	sbi->by_uuid = ctx->uuid_set;
 	if (ctx->snapshot) {

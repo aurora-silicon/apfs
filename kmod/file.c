@@ -29,6 +29,7 @@
 #include <linux/iomap.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
+#include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/uio.h>
 #include <linux/writeback.h>
@@ -336,23 +337,28 @@ static void apfs_end_bio(struct bio *bio)
 	struct iomap_ioend *ioend = iomap_ioend_from_bio(bio);
 	struct inode *inode = ioend->io_inode;
 	struct apfs_inode_info *ai = APFS_I(inode);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	unsigned long flags;
 
 	spin_lock_irqsave(&ai->ioend_lock, flags);
 	if (list_empty(&ai->ioends))
-		queue_work(APFS_SB(inode->i_sb)->wq, &ai->ioend_work);
+		queue_work(sbi->wq, &ai->ioend_work);
 	list_add_tail(&ioend->io_list, &ai->ioends);
 	spin_unlock_irqrestore(&ai->ioend_lock, flags);
+	if (atomic_dec_and_test(&sbi->inflight_wb))
+		wake_up(&sbi->inflight_wq);
 }
 
 static int apfs_writeback_submit(struct iomap_writepage_ctx *ctx, int error)
 {
 	struct apfs_writepage_ctx *wpc =
 		container_of(ctx, struct apfs_writepage_ctx, ctx);
+	struct apfs_sb_info *sbi = APFS_SB(ctx->inode->i_sb);
 	struct iomap_ioend *ioend = ctx->wb_ctx;
 
 	ioend->io_bio.bi_end_io = apfs_end_bio;
 	bio_clear_flag(&ioend->io_bio, BIO_COMPLETE_IN_TASK);
+	atomic_inc(&sbi->inflight_wb);
 	if (!error && wpc->key)
 		return apfs_crypt_submit_write(ctx, wpc->key, wpc->dun);
 	return iomap_ioend_writeback_submit(ctx, error);
@@ -366,6 +372,7 @@ static const struct iomap_writeback_ops apfs_writeback_ops = {
 static int apfs_writepages(struct address_space *mapping,
 			   struct writeback_control *wbc)
 {
+	struct apfs_sb_info *sbi = APFS_SB(mapping->host->i_sb);
 	struct apfs_writepage_ctx wpc = {
 		.ctx = {
 			.inode	= mapping->host,
@@ -373,9 +380,12 @@ static int apfs_writepages(struct address_space *mapping,
 			.ops	= &apfs_writeback_ops,
 		},
 	};
-	int err = iomap_writepages(&wpc.ctx);
+	int err;
 
+	down_read(&sbi->snap_rwsem);
+	err = iomap_writepages(&wpc.ctx);
 	apfs_release_unused(&wpc, wpc.ctx.iomap.offset + wpc.ctx.iomap.length);
+	up_read(&sbi->snap_rwsem);
 	return err;
 }
 
@@ -667,6 +677,7 @@ struct apfs_dio_ctx {
 	loff_t start_pos;
 	u64 mapped;
 	bool finished;
+	bool inflight;
 };
 
 static void apfs_dio_release_all(struct inode *inode, struct apfs_dio_ctx *ctx)
@@ -689,6 +700,7 @@ static int apfs_dio_write_begin(struct inode *inode, loff_t pos, loff_t length,
 				struct iomap *srcmap)
 {
 	struct apfs_dio_ctx *ctx = APFS_I(inode)->dio_ctx;
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	struct apfs_extent ext;
 	struct apfs_dio_ext *node;
@@ -698,6 +710,20 @@ static int apfs_dio_write_begin(struct inode *inode, loff_t pos, loff_t length,
 	node = kmalloc(sizeof(*node), GFP_NOFS);
 	if (!node)
 		return -ENOMEM;
+
+	/*
+	 * Register this DIO write as in-flight before the first extent map
+	 * (after iomap_dio_rw() has already flushed dirty pages via
+	 * kiocb_invalidate_pages() -> apfs_writepages()) and drop snap_rwsem
+	 * immediately so multi-extent DIO never re-acquires snap_rwsem while
+	 * holding an inflight_wb reference.
+	 */
+	if (!ctx->inflight) {
+		down_read(&sbi->snap_rwsem);
+		atomic_inc(&sbi->inflight_wb);
+		ctx->inflight = true;
+		up_read(&sbi->snap_rwsem);
+	}
 
 	length = min_t(loff_t, length, SZ_16M);
 	err = apfs_retry_nospc(inode->i_sb,
@@ -837,6 +863,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct apfs_inode_info *ai = APFS_I(inode);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	loff_t start_pos = iocb->ki_pos;
 	size_t count = iov_iter_count(from), len = count;
@@ -864,6 +891,8 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 
 	if (!ctx.finished)
 		apfs_dio_release_all(inode, &ctx);
+	if (ctx.inflight && atomic_dec_and_test(&sbi->inflight_wb))
+		wake_up(&sbi->inflight_wq);
 	if (ctx.mapped < len) {
 		scoped_guard(apfs_nofs)
 			apfs_engine_unreserve(engine, inode->i_ino,
@@ -1098,6 +1127,7 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	struct inode *src = file_inode(src_file), *dst = file_inode(dst_file);
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
+	loff_t cur_src, cur_dst, rem, done = 0;
 	loff_t ret;
 
 	if (remap_flags & REMAP_FILE_DEDUP)
@@ -1121,27 +1151,46 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	now = current_time(dst);
 	/*
 	 * A range the VFS let end short of a block ends at the source's end of
-	 * file. The engine shares whole blocks and returns how many bytes of
-	 * the source that covered.
+	 * file. The engine shares a bounded batch of whole blocks per call and
+	 * returns how many bytes of the source that covered, so large or
+	 * fragmented clones checkpoint, yield, and respond to fatal signals.
 	 */
-	ret = apfs_retry_nospc(dst->i_sb,
-			       apfs_engine_clone(APFS_ENGINE(dst), src->i_ino,
-						 src_pos, dst->i_ino, dst_pos,
-						 round_up(len, i_blocksize(dst)),
-						 apfs_time(now), &attr));
-	if (ret <= 0)
-		goto out;
-	atomic64_inc_return(&APFS_I(dst)->extent_seq);
-	apfs_changed(dst->i_sb);
-	if (dst_pos + ret > i_size_read(dst)) {
-		loff_t old_size = i_size_read(dst);
+	cur_src = src_pos;
+	cur_dst = dst_pos;
+	rem = len;
+	while (rem > 0) {
+		ret = apfs_retry_nospc(dst->i_sb,
+				       apfs_engine_clone(APFS_ENGINE(dst),
+							 src->i_ino, cur_src,
+							 dst->i_ino, cur_dst,
+							 round_up(rem, i_blocksize(dst)),
+							 apfs_time(now), &attr));
+		if (ret < 0)
+			goto out;
+		if (!ret)
+			break;
+		atomic64_inc_return(&APFS_I(dst)->extent_seq);
+		apfs_changed(dst->i_sb);
+		cur_src += ret;
+		cur_dst += ret;
+		done += ret;
+		rem -= ret;
+		if (cur_dst > i_size_read(dst)) {
+			loff_t old_size = i_size_read(dst);
 
-		i_size_write(dst, dst_pos + ret);
-		pagecache_isize_extended(dst, old_size, dst_pos + ret);
+			i_size_write(dst, cur_dst);
+			pagecache_isize_extended(dst, old_size, cur_dst);
+		}
+		inode_set_mtime_to_ts(dst, inode_set_ctime_to_ts(dst, now));
+		apfs_refresh(dst, &attr);
+		if (rem > 0 && fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out;
+		}
+		cond_resched();
 	}
-	inode_set_mtime_to_ts(dst, inode_set_ctime_to_ts(dst, now));
-	apfs_refresh(dst, &attr);
 out:
+	ret = done ? done : ret;
 	filemap_invalidate_unlock_two(src->i_mapping, dst->i_mapping);
 unlock:
 	unlock_two_nondirectories(src, dst);
