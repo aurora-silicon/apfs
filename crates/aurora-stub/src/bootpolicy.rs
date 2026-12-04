@@ -307,6 +307,9 @@ pub fn resigned_policy(rep: &[u8]) -> Result<&[u8], Error> {
     let body = ok_reply(rep)?;
     let short = || Error::Verify("re-sign reply too short".into());
     let n = u16::from_le_bytes(body.get(..2).ok_or_else(short)?.try_into().unwrap()) as usize;
+    if n == 0 {
+        return Err(Error::Verify("re-sign reply holds no policy".into()));
+    }
     body.get(2..2 + n).ok_or_else(short)
 }
 
@@ -341,7 +344,7 @@ pub fn created_policy(rep: &[u8]) -> Result<(&[u8], &[u8]), Error> {
         fields = &fields[at + len..];
     }
     match (policy, digest) {
-        (Some(p), Some(d)) if d.len() == 48 => Ok((p, d)),
+        (Some(p), Some(d)) if !p.is_empty() && d.len() == 48 => Ok((p, d)),
         _ => Err(bad()),
     }
 }
@@ -608,6 +611,13 @@ mod tests {
         let mut no_digest = 4u32.to_le_bytes().to_vec();
         no_digest.extend_from_slice(&[0x87, 2, 1, 2]);
         assert!(created_policy(&reply(0, &no_digest)).is_err());
+        // An empty policy is not a signed one.
+        let mut empty = vec![0x86, 48];
+        empty.extend_from_slice(&digest);
+        empty.extend_from_slice(&[0x87, 0]);
+        let mut empty_fields = (empty.len() as u32).to_le_bytes().to_vec();
+        empty_fields.extend_from_slice(&empty);
+        assert!(created_policy(&reply(0, &empty_fields)).is_err());
         assert!(matches!(
             created_policy(&reply(11, &fields)),
             Err(Error::Refused(_))
@@ -642,6 +652,7 @@ mod tests {
             &[1, 2, 3]
         );
         assert!(resigned_policy(&reply(0, &[9, 0, 1])).is_err());
+        assert!(resigned_policy(&reply(0, &[0, 0])).is_err());
         assert!(matches!(
             resigned_policy(&reply(17, &[0, 0])),
             Err(Error::Refused(_))
