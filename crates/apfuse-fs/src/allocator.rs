@@ -204,6 +204,7 @@ pub struct Committed {
 
 impl Allocator {
     /// Load the allocation state for a transaction at `xid`.
+    #[inline(never)]
     pub fn load(cx: &Container, xid: Xid) -> Result<Self> {
         let mut alloc = Self::read_state(cx, xid)?;
         // Account for older releases before this transaction edits a volume.

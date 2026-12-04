@@ -139,6 +139,7 @@ pub struct Transaction {
 
 impl Container {
     /// Open a transaction that will publish as the next checkpoint.
+    #[inline(never)]
     pub fn begin(self: &Arc<Self>) -> Result<Transaction> {
         if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
             return Err(Error::ReadOnly);
@@ -1057,7 +1058,8 @@ impl Transaction {
         // Whether a block is an encrypted node only matters to a volume with a
         // key, and a node sealed just now is a node without checking again.
         let ciphered = key.is_some() || keyed;
-        for (&paddr, StagedBlock { block, unsealed, raw }) in staged.iter_mut() {
+        for (paddr, StagedBlock { block, unsealed, raw }) in staged.iter_mut() {
+            let paddr = *paddr;
             let sealed_now = *unsealed;
             if sealed_now {
                 let node: &mut Block = Arc::make_mut(block);
@@ -1081,7 +1083,7 @@ impl Transaction {
             }
         }
         let mut writes = Writes::new(bs);
-        for (&paddr, StagedBlock { block, .. }) in &staged {
+        for &(paddr, StagedBlock { ref block, .. }) in &staged {
             if through_key.contains(&paddr) {
                 self.cx.write_keyed(paddr, block)?;
             } else {
@@ -1127,7 +1129,7 @@ impl Transaction {
             .map(|e| (e.oid, (e.ty, e.subtype, e.fs_oid, Arc::clone(&e.data))));
         Ok((
             self.xid,
-            Arc::new(self.cx.adopted(*self.nxsb, ephemeral)?),
+            Arc::new(self.cx.adopted(self.nxsb, ephemeral)?),
         ))
     }
 }

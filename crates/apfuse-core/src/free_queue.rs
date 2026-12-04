@@ -71,7 +71,7 @@ pub fn matches_summary(runs: impl Iterator<Item = (u64, u64)>, blocks: u64, olde
 /// Index queued runs by physical address. Different generations cannot both
 /// have freed the same block while the older release is still pending.
 pub fn index_by_address(runs: &mut [FreeRun]) -> Option<usize> {
-    runs.sort_unstable_by_key(|r| r.start);
+    crate::sort::heapsort_by_key(runs, |r| r.start);
     let mut used: usize = 0;
     for index in 0..runs.len() {
         let next = runs[index];
@@ -99,7 +99,7 @@ pub fn index_by_address(runs: &mut [FreeRun]) -> Option<usize> {
 /// Store the compacted runs in APFS free-queue key order.
 pub fn compact(runs: &mut [FreeRun]) -> Option<usize> {
     let n = index_by_address(runs)?;
-    runs[..n].sort_unstable_by_key(|r| (r.xid, r.start));
+    crate::sort::heapsort_by_key(&mut runs[..n], |r| (r.xid, r.start));
     Some(n)
 }
 

@@ -150,9 +150,12 @@ fn locks_are_made_on_first_use_and_freed_with_their_owner() {
             worker.join().expect("worker finished");
         }
 
-        // Concurrent inserts that lost none: the writers were kept apart.
+        // Concurrent inserts that lost none: the writers were kept apart,
+        // and draining returns every staged block in ascending address order.
         assert_eq!(staged.len(), 800);
-        assert_eq!(staged.drain().len(), 800);
+        let drained = staged.drain();
+        assert_eq!(drained.len(), 800);
+        assert!(drained.windows(2).all(|w| w[0].0 < w[1].0));
         // Sharded by the CPU count: one shard would have held 256 at most.
         assert!(cache.resident() > 256);
         assert_eq!(HELD.load(SeqCst), 0, "every lock taken was released");

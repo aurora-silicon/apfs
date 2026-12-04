@@ -714,6 +714,7 @@ impl Session {
     /// still open when their last name went, parked in the private directory.
     ///
     /// Returns how many there were.
+    #[inline(never)]
     pub fn reap_orphans(&self) -> Result<usize> {
         let ids = self.read().volume().recovery_candidates()?;
         if ids.is_empty() {

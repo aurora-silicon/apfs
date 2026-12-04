@@ -33,6 +33,7 @@ pub mod orphan;
 pub mod pod;
 pub mod sha256;
 pub mod snapshot;
+pub mod sort;
 pub mod space_budget;
 pub mod spaceman;
 pub mod symlink;
