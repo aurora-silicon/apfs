@@ -320,13 +320,9 @@ impl VolumeWriter {
     }
 
     /// Prepare to modify the volume in container slot `oid`.
+    #[inline(never)]
     pub fn open(cx: &Container, volume_oid: Oid) -> Result<Self> {
-        // Boxed from where it was returned, without a second copy on the
-        // stack.
-        let sb = match crate::Volume::superblock_of(cx, volume_oid, cx.xid()) {
-            Ok(ref sb) => pod::boxed(sb),
-            Err(err) => return Err(err),
-        };
+        let sb = crate::Volume::superblock_of(cx, volume_oid, cx.xid())?;
         if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
             return Err(Error::ReadOnly);
         }

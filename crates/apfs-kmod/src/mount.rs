@@ -127,6 +127,7 @@ impl Engine {
         Ok(engine)
     }
 
+    #[inline(never)]
     fn info(&self) -> VolumeInfo {
         let held = self.session.read();
         let vol = held.published();

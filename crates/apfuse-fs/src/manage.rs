@@ -740,7 +740,7 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         .ok_or(Error::NoSpace)?;
 
     // Resolve volume group membership and optional peer superblock update.
-    let mut peer_update: Option<(Oid, Paddr, ApfsSuperblock)> = None;
+    let mut peer_update: Option<(Oid, Paddr, alloc::boxed::Box<ApfsSuperblock>)> = None;
     let volume_group_id: [u8; 16] = if let Some(peer_sel) = opts.group_with {
         let (peer_slot, peer_oid) = resolve_slot(cx, peer_sel)?;
         let peer_paddr = cx.resolve(cx.omap(), peer_oid)?;
@@ -1095,7 +1095,7 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         let mut peer_block = (*txn.read(old_peer_paddr)?).clone();
         peer_sb.o.xid = U64::new(xid);
         peer_sb.last_mod_time = U64::new(opts.now_ns);
-        peer_block[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&peer_sb));
+        peer_block[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*peer_sb));
         checksum::seal(&mut peer_block);
         txn.stage(new_peer_paddr, peer_block)?;
         txn.container_omap_put(peer_oid, new_peer_paddr)?;
