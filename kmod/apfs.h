@@ -135,7 +135,7 @@ void apfs_free_reaps(struct apfs_sb_info *sbi);
 										\
 	scoped_guard(apfs_nofs)							\
 		__ret = (call);							\
-	if (__ret == -ENOSPC && apfs_flush_reaps(sb)) {				\
+	if ((__ret == -ENOSPC || __ret == -EDQUOT) && apfs_flush_reaps(sb)) {				\
 		scoped_guard(apfs_nofs)						\
 			__ret = (call);						\
 	}									\
