@@ -1,0 +1,1980 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! `create`: create a new Aurora boot stub container from nothing, from Linux.
+//!
+//! Formats an APFS container on a blank partition or image, creates the four
+//! stub volumes (Data and System in one volume group with
+//! `VOLGRP_SYSTEM_INO_SPACE`, plus Preboot and Recovery), writes the verified
+//! Restore bundle into Preboot, personalizes the stub's firmware from Linux via
+//! Apple's TSS (or a pre-fetched `--apticket`) to materialize
+//! `Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, and
+//! `boot/active`, writes the paired BaseSystem into Recovery, and populates the
+//! armed System volume skeleton (version/support plists, `bootcaches.plist`,
+//! `/Restore` symlink, `.IAPhysicalMedia`, and optional Stage 1 / `step2.sh` /
+//! recovery app bundle).
+//!
+//! Because Secure Enclave policy signing and custom Stage 1 (`fuOS`) enrollment
+//! are only allowed in One True recoveryOS (1TR), this never writes
+//! `iSCPreboot`. After creation, the only Mac-side step is booting into 1TR
+//! (never macOS) to sign the LocalPolicy, set Permissive Security (`bputil`),
+//! and enroll Stage 1 (`kmutil configure-boot`).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use apfuse_core::jrec::ino;
+use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MAX_FILE_SYSTEMS, NX_MINIMUM_CONTAINER_SIZE};
+use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
+use apfuse_core::volume_select::VolumeSelector;
+use apfuse_fs::Container;
+use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+use crate::boot::{self, short};
+use crate::edit::{self, Content, Op};
+use crate::error::{Result, refuse};
+use crate::firmware::{self, PlanPolicy, Target};
+use crate::m1n1::{self, Format};
+use crate::plist::{self, Value};
+use crate::stage1;
+use crate::stub::{self, Kind, Role, Stub, uuid_text};
+use crate::system::{APPS, BOOT_BIN, IAPM, Markers, STEP2, SV, SV_OFF, SystemState};
+use crate::tss::{self, PersonalizedBoot, TargetIdentity};
+
+/// Minimum volume slots required by an Aurora stub (Data, System, Preboot, Recovery).
+const STUB_MIN_VOLUMES: u64 = 4;
+
+/// Compute `nx_max_file_systems` matching Apple's `newfs_apfs` and `apfsck`
+/// rule (`ceil(container_bytes / 512 MiB)`), clamped to `[4, 100]` so all four
+/// stub volumes fit even on small test images.
+pub(crate) fn max_file_systems_for_size(bytes: u64) -> u32 {
+    bytes
+        .div_ceil(512 << 20)
+        .clamp(STUB_MIN_VOLUMES, NX_MAX_FILE_SYSTEMS as u64) as u32
+}
+
+/// Minimum metadata overhead reserved when checking whether a container can
+/// hold the planned stub files.
+const METADATA_RESERVE: u64 = 8 << 20;
+
+/// Recommended free space remaining after creation so 1TR `kmutil` can write
+/// the enrolled Stage 1 `kernelcache.custom.<coih>` (or a second boot dir if
+/// policy changes switch from personalized to global ticket).
+const RECOMMENDED_1TR_HEADROOM: u64 = 256 << 20;
+
+pub struct CreateArgs {
+    pub device: PathBuf,
+    pub container_uuid: Option<[u8; 16]>,
+    pub vgid: Option<[u8; 16]>,
+    pub name: String,
+    pub ipsw: String,
+    pub basesystem: Option<PathBuf>,
+    pub device_class: Option<String>,
+    pub board_id: Option<String>,
+    pub chip_id: Option<String>,
+    pub ecid: Option<String>,
+    pub security_domain: Option<String>,
+    pub ap_nonce: Option<String>,
+    pub sep_nonce: Option<String>,
+    pub apticket: Option<PathBuf>,
+    pub tss_url: Option<String>,
+    pub tss_cacert: Option<PathBuf>,
+    pub no_personalize: bool,
+    pub isc: Option<PathBuf>,
+    pub object: Option<PathBuf>,
+    pub format: Format,
+    pub esp_uuid: Option<String>,
+    pub chainload: Option<String>,
+    pub esp: Option<PathBuf>,
+    pub step2: Option<PathBuf>,
+    pub app_name: String,
+    pub app_dir: Option<PathBuf>,
+    pub force: bool,
+    pub commit: bool,
+}
+
+/// Extract a BuildManifest `DeviceClass` (such as `j413ap`) from a NUL-separated
+/// Linux device-tree `compatible` property (such as `apple,j413\0apple,t8112\0`).
+pub(crate) fn device_class_from_compatible(raw: &[u8]) -> Option<String> {
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(s) = core::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some(model) = s.strip_prefix("apple,") else {
+            continue;
+        };
+        if model.is_empty() || model == "arm-platform" {
+            continue;
+        }
+        let lower = model.to_ascii_lowercase();
+        return Some(if lower.ends_with("ap") {
+            lower
+        } else {
+            format!("{lower}ap")
+        });
+    }
+    None
+}
+
+fn detect_device_class() -> Option<String> {
+    let raw = fs::read("/proc/device-tree/compatible").ok()?;
+    device_class_from_compatible(&raw)
+}
+
+/// Build the `.IAPhysicalMedia` XML property list that causes recoveryOS to
+/// launch `app_name` on a 1TR boot.
+pub(crate) fn iaphysicalmedia_plist(app_name: &str) -> Vec<u8> {
+    let doc = Value::Dict(vec![
+        ("AppName".into(), Value::String(app_name.to_string())),
+        ("ProductBuildVersion".into(), Value::String("00A191".into())),
+        ("ProductVersion".into(), Value::String("12.1".into())),
+    ]);
+    plist::to_xml(&doc)
+}
+
+enum AppEntry {
+    Dir(String),
+    File(String, Vec<u8>, u16),
+    Link(String, String),
+}
+
+fn collect_app_tree(root: &Path, dest_prefix: &str, out: &mut Vec<AppEntry>) -> Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() {
+        refuse!("--app {} is not a directory", root.display());
+    }
+    out.push(AppEntry::Dir(dest_prefix.to_string()));
+    collect_app_dir(root, dest_prefix, out)
+}
+
+fn collect_app_dir(dir: &Path, prefix: &str, out: &mut Vec<AppEntry>) -> Result<()> {
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            refuse!("--app contains a non-UTF-8 entry under {}", dir.display());
+        };
+        if name.contains(['/', '\t', '\n', '\0']) {
+            refuse!("--app entry {name:?} contains a disallowed character");
+        }
+        entries.push((name.to_string(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path) in entries {
+        let rel = format!("{prefix}/{name}");
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            out.push(AppEntry::Dir(rel.clone()));
+            collect_app_dir(&path, &rel, out)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let Some(target) = target.to_str() else {
+                refuse!("symlink {} has a non-UTF-8 target", path.display());
+            };
+            out.push(AppEntry::Link(rel, target.to_string()));
+        } else if ft.is_file() {
+            let bytes = fs::read(&path)?;
+            let mode = if (meta.mode() & 0o111) != 0 {
+                0o755
+            } else {
+                0o644
+            };
+            out.push(AppEntry::File(rel, bytes, mode));
+        } else {
+            refuse!("--app contains a special file at {}", path.display());
+        }
+    }
+    Ok(())
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    let data_name = format!("{name} - Data");
+    if name.is_empty()
+        || data_name.len() >= APFS_VOLNAME_LEN
+        || name.contains(['/', '\0', '\t', '\n'])
+    {
+        refuse!("invalid stub volume name {name:?}");
+    }
+    Ok(())
+}
+
+fn prepare_stage1(args: &CreateArgs) -> Result<Option<Vec<u8>>> {
+    let Some(object_path) = &args.object else {
+        if args.esp_uuid.is_some() || args.chainload.is_some() || args.esp.is_some() {
+            refuse!("--esp-uuid, --chainload and --esp require --object");
+        }
+        return Ok(None);
+    };
+    let object = fs::read(object_path)?;
+    if object.len() > stage1::OBJECT_LIMIT {
+        refuse!(
+            "{} is {} bytes; a Stage 1 object is at most {}",
+            object_path.display(),
+            object.len(),
+            stage1::OBJECT_LIMIT
+        );
+    }
+    let vars = match &args.esp_uuid {
+        Some(raw) => {
+            let Some(parsed) = stub::parse_uuid(raw) else {
+                refuse!("--esp-uuid {raw:?} is not a UUID");
+            };
+            let esp_lower = uuid_text(&parsed).to_ascii_lowercase();
+            let chainload = args.chainload.as_deref().unwrap_or("m1n1/boot.bin");
+            if chainload.is_empty() || chainload.starts_with('/') || chainload.contains(['\n', '\0'])
+            {
+                refuse!("--chainload {chainload:?} must be a relative path on the ESP");
+            }
+            vec![
+                format!("chosen.asahi,efi-system-partition={esp_lower}"),
+                format!("chainload={esp_lower};{chainload}"),
+            ]
+        }
+        None => {
+            if args.chainload.is_some() {
+                refuse!("--chainload requires --esp-uuid");
+            }
+            let Some(carried) = m1n1::variables(&object).filter(|v| !v.is_empty()) else {
+                refuse!(
+                    "{} carries no STACKBOT variables; pass --esp-uuid <uuid> to append them",
+                    object_path.display()
+                );
+            };
+            carried
+        }
+    };
+    let prepared = m1n1::prepare(&object, args.format, &vars)?;
+    if args.esp.is_some() {
+        stage1::check_stage2(&vars, args.esp.as_deref())?;
+    }
+    println!(
+        "Stage 1: {} bytes, m1n1 {}",
+        prepared.len(),
+        m1n1::version(&prepared).unwrap_or_else(|| "unknown".into())
+    );
+    println!("  variables: {}", vars.join(" | "));
+    Ok(Some(prepared))
+}
+
+fn push_parent_dirs(path: &str, created: &mut BTreeSet<String>, ops: &mut Vec<Op>) {
+    let mut at = 0;
+    while let Some(i) = path[at..].find('/') {
+        let dir = &path[..at + i];
+        if !dir.is_empty() && created.insert(dir.to_lowercase()) {
+            ops.push(Op::Mkdir {
+                path: dir.to_string(),
+            });
+        }
+        at += i + 1;
+    }
+}
+
+fn build_system_ops(
+    plan: &firmware::Plan,
+    vgid_text: &str,
+    preboot_uuid_text: &str,
+    args: &CreateArgs,
+    app_entries: &[AppEntry],
+    stage1_bytes: Option<&[u8]>,
+    step2_template: Option<&str>,
+) -> Vec<Op> {
+    let mut ops = Vec::new();
+    let mut dirs = BTreeSet::new();
+
+    // Version metadata (armed: SystemVersion is hidden as SystemVersion-disabled.plist)
+    // plus PlatformSupport.plist and usr/standalone/bootcaches.plist.
+    for (path, bytes) in &plan.system {
+        let dest = if *path == SV { SV_OFF } else { *path };
+        push_parent_dirs(dest, &mut dirs, &mut ops);
+        ops.push(Op::Write {
+            path: dest.to_string(),
+            content: Content::Bytes(bytes.clone()),
+            mode: 0o644,
+        });
+    }
+
+    // Standard symlink from the System volume to the Restore bundle on Preboot.
+    ops.push(Op::Symlink {
+        path: "Restore".into(),
+        target: format!("/Volumes/Preboot/{vgid_text}/Restore"),
+    });
+
+    // Optional recovery app bundle copied from --app.
+    let override_boot = stage1_bytes.is_some();
+    let override_step2 = step2_template.is_some();
+    for entry in app_entries {
+        match entry {
+            AppEntry::Dir(dir) => {
+                push_parent_dirs(dir, &mut dirs, &mut ops);
+                if dirs.insert(dir.to_lowercase()) {
+                    ops.push(Op::Mkdir { path: dir.clone() });
+                }
+            }
+            AppEntry::File(path, bytes, mode) => {
+                if (override_boot && path.eq_ignore_ascii_case(BOOT_BIN))
+                    || (override_step2 && path.eq_ignore_ascii_case(STEP2))
+                {
+                    continue;
+                }
+                push_parent_dirs(path, &mut dirs, &mut ops);
+                ops.push(Op::Write {
+                    path: path.clone(),
+                    content: Content::Bytes(bytes.clone()),
+                    mode: *mode,
+                });
+            }
+            AppEntry::Link(path, target) => {
+                push_parent_dirs(path, &mut dirs, &mut ops);
+                ops.push(Op::Symlink {
+                    path: path.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+
+    // Optional Stage 1 boot object and step2.sh under Finish Installation.app.
+    if let Some(bytes) = stage1_bytes {
+        push_parent_dirs(BOOT_BIN, &mut dirs, &mut ops);
+        ops.push(Op::Write {
+            path: BOOT_BIN.into(),
+            content: Content::Bytes(bytes.to_vec()),
+            mode: 0o644,
+        });
+    }
+    if let Some(template) = step2_template {
+        let rendered = template
+            .replace("##DISTRO##", &args.name)
+            .replace("##VGID##", vgid_text)
+            .replace("##PREBOOT##", preboot_uuid_text);
+        push_parent_dirs(STEP2, &mut dirs, &mut ops);
+        ops.push(Op::Write {
+            path: STEP2.into(),
+            content: Content::Bytes(rendered.into_bytes()),
+            mode: 0o755,
+        });
+    }
+
+    // Recovery marker last: arms Finish Installation for the first 1TR boot.
+    ops.push(Op::Write {
+        path: IAPM.into(),
+        content: Content::Bytes(iaphysicalmedia_plist(&args.app_name)),
+        mode: 0o644,
+    });
+
+    ops
+}
+
+fn extra_bytes(
+    block: u64,
+    app_entries: &[AppEntry],
+    stage1_bytes: Option<&[u8]>,
+    step2_template: Option<&str>,
+) -> u64 {
+    let blocks = |n: u64| n.div_ceil(block) * block + block;
+    let app: u64 = app_entries
+        .iter()
+        .map(|e| match e {
+            AppEntry::File(_, b, _) => blocks(b.len() as u64),
+            AppEntry::Dir(_) | AppEntry::Link(..) => block,
+        })
+        .sum();
+    let s1 = stage1_bytes.map_or(0, |b| blocks(b.len() as u64));
+    let s2 = step2_template.map_or(0, |s| blocks(s.len() as u64));
+    app + s1 + s2 + blocks(1024)
+}
+
+pub fn run(args: &CreateArgs) -> Result<()> {
+    validate_name(&args.name)?;
+    if !APPS.contains(&args.app_name.as_str()) {
+        refuse!(
+            "--app-name must be one of {} (got {:?})",
+            APPS.join(", "),
+            args.app_name
+        );
+    }
+
+    let device_class = match &args.device_class {
+        Some(c) if !c.is_empty() => c.clone(),
+        Some(_) => refuse!("--device-class cannot be empty"),
+        None => match detect_device_class() {
+            Some(c) => {
+                println!("Detected device class {c} from /proc/device-tree/compatible");
+                c
+            }
+            None => refuse!(
+                "cannot detect device class from /proc/device-tree/compatible; pass --device-class <class>"
+            ),
+        },
+    };
+
+    let dev = stub::open_device(&args.device, args.commit)?;
+    let Some(dev_size) = dev.size() else {
+        refuse!("cannot determine size of {}", args.device.display());
+    };
+    if dev_size < NX_MINIMUM_CONTAINER_SIZE {
+        refuse!(
+            "{} is {} bytes, smaller than the minimum APFS container size ({})",
+            args.device.display(),
+            dev_size,
+            NX_MINIMUM_CONTAINER_SIZE
+        );
+    }
+    if !args.force {
+        if let Ok(existing) = Container::open(Arc::clone(&dev)) {
+            refuse!(
+                "{} already holds APFS container {}; pass --force to overwrite",
+                args.device.display(),
+                uuid_text(&existing.superblock().uuid)
+            );
+        }
+        let probe_len = usize::try_from(dev_size.min(64 << 10)).unwrap_or(64 << 10);
+        let mut probe = vec![0u8; probe_len];
+        dev.read_at(0, &mut probe)?;
+        if probe.iter().any(|&b| b != 0) {
+            refuse!(
+                "{} is not blank (non-zero bytes in first {} KiB); pass --force to overwrite",
+                args.device.display(),
+                probe_len >> 10
+            );
+        }
+    }
+
+    let isc_identity = match &args.isc {
+        Some(isc) => Some(tss::identity_from_isc(isc)?),
+        None => None,
+    };
+    let sfr = firmware::system_firmware_from_isc(args.isc.as_deref())?;
+    let target = Target {
+        device_class,
+        board: args
+            .board_id
+            .clone()
+            .or_else(|| isc_identity.as_ref().map(|i| format!("{:#x}", i.board_id))),
+        chip: args
+            .chip_id
+            .clone()
+            .or_else(|| isc_identity.as_ref().map(|i| format!("{:#x}", i.chip_id))),
+    };
+    let mut plan = firmware::plan_ipsw(
+        &args.ipsw,
+        &target,
+        args.basesystem.as_deref(),
+        &PlanPolicy {
+            installed: None,
+            system_firmware: sfr.as_deref(),
+            require_system_firmware: false,
+            check_kernel_os_firmware: false,
+            strict_gates: args.commit,
+        },
+    )?;
+
+    let personalized: Option<PersonalizedBoot> = if args.no_personalize {
+        if args.ecid.is_some()
+            || args.ap_nonce.is_some()
+            || args.sep_nonce.is_some()
+            || args.apticket.is_some()
+            || args.tss_url.is_some()
+            || args.tss_cacert.is_some()
+        {
+            refuse!(
+                "--no-personalize cannot be combined with --ecid, --ap-nonce, --sep-nonce, --apticket, --tss-url or --tss-cacert"
+            );
+        }
+        println!("Personalization: skipped (--no-personalize)");
+        None
+    } else {
+        let apticket_bytes = match &args.apticket {
+            Some(path) => Some(fs::read(path)?),
+            None => None,
+        };
+        let ecid = match &args.ecid {
+            Some(raw) => Some(tss::parse_u64(raw, "--ecid")?),
+            None => isc_identity.as_ref().map(|i| i.ecid),
+        };
+        let board_override = args
+            .board_id
+            .as_deref()
+            .map(|s| tss::parse_u64(s, "--board-id"))
+            .transpose()?
+            .or_else(|| isc_identity.as_ref().map(|i| i.board_id));
+        let chip_override = args
+            .chip_id
+            .as_deref()
+            .map(|s| tss::parse_u64(s, "--chip-id"))
+            .transpose()?
+            .or_else(|| isc_identity.as_ref().map(|i| i.chip_id));
+        let sdom_override = args
+            .security_domain
+            .as_deref()
+            .map(|s| tss::parse_u64(s, "--security-domain"))
+            .transpose()?
+            .or_else(|| isc_identity.as_ref().map(|i| i.security_domain));
+
+        let target_id = if let Some(ecid) = ecid {
+            let ap_nonce = match &args.ap_nonce {
+                Some(h) => tss::parse_hex_array::<32>(h, "--ap-nonce")?,
+                None => tss::random_bytes::<32>()?,
+            };
+            let sep_nonce = match &args.sep_nonce {
+                Some(h) => tss::parse_hex_array::<20>(h, "--sep-nonce")?,
+                None => tss::random_bytes::<20>()?,
+            };
+            Some(TargetIdentity {
+                ecid,
+                board_id: board_override,
+                chip_id: chip_override,
+                security_domain: sdom_override,
+                production_mode: isc_identity
+                    .as_ref()
+                    .is_none_or(|i| i.production_mode),
+                security_mode: isc_identity
+                    .as_ref()
+                    .is_none_or(|i| i.security_mode),
+                ap_nonce,
+                sep_nonce,
+            })
+        } else {
+            None
+        };
+        let tss_url = args.tss_url.as_deref().unwrap_or(tss::DEFAULT_TSS_URL);
+        let pb = tss::personalize(
+            &plan,
+            target_id.as_ref(),
+            apticket_bytes.as_deref(),
+            tss_url,
+            args.tss_cacert.as_deref(),
+        )?;
+        plan.bundle.push(firmware::Item::File(
+            pb.restore_ticket_name(&plan.release.device_class),
+            pb.ticket.clone(),
+        ));
+        println!(
+            "  personalized boot/{}…: {} stitched IMG4 objects (Preboot + Recovery)",
+            short(&pb.nsih),
+            pb.stitched_count
+        );
+        Some(pb)
+    };
+
+    let stage1_bytes = prepare_stage1(args)?;
+    let step2_template = match &args.step2 {
+        Some(path) => {
+            let text = fs::read_to_string(path)?;
+            if stage1_bytes.is_some() && !m1n1::step2_enrolls(&text, args.format) {
+                refuse!(
+                    "{} does not enroll a {:?} object (its kmutil flags differ)",
+                    path.display(),
+                    args.format
+                );
+            }
+            Some(text)
+        }
+        None => None,
+    };
+
+    let mut app_entries = Vec::new();
+    if let Some(app_dir) = &args.app_dir {
+        collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
+    }
+
+    let block = u64::from(NX_DEFAULT_BLOCK_SIZE);
+    let need = firmware::needed(&plan, block)
+        + personalized.as_ref().map_or(0, |p| p.needed_bytes(block))
+        + extra_bytes(
+            block,
+            &app_entries,
+            stage1_bytes.as_deref(),
+            step2_template.as_deref(),
+        )
+        + METADATA_RESERVE;
+    println!(
+        "  space: {} MB needed, {} MB container size",
+        need >> 20,
+        dev_size >> 20
+    );
+    if dev_size < need {
+        refuse!(
+            "{} is too small ({} MB) for this stub ({} MB needed)",
+            args.device.display(),
+            dev_size >> 20,
+            need >> 20
+        );
+    }
+    let headroom = dev_size - need;
+    if headroom < RECOMMENDED_1TR_HEADROOM {
+        println!(
+            "  note: only {} MB remains after creation; 1TR enrollment typically needs {} MB+ of headroom",
+            headroom >> 20,
+            RECOMMENDED_1TR_HEADROOM >> 20
+        );
+    }
+
+    let data_name = format!("{} - Data", args.name);
+    let (bs_source, bs_len) = plan
+        .basesystem
+        .as_ref()
+        .expect("create always requires a BaseSystem");
+
+    let max_volumes = max_file_systems_for_size(dev_size);
+
+    let build_preboot_ops = |vgid_str: &str| -> Vec<Op> {
+        let mut ops = vec![Op::Mkdir {
+            path: vgid_str.to_string(),
+        }];
+        ops.extend(firmware::bundle_ops(
+            &format!("{vgid_str}/Restore"),
+            &plan.bundle,
+        ));
+        if let Some(pb) = &personalized {
+            ops.extend(pb.preboot_ops(vgid_str));
+        }
+        ops
+    };
+
+    let build_recovery_ops = |vgid_str: &str| -> Vec<Op> {
+        let mut ops = vec![
+            Op::Mkdir {
+                path: vgid_str.to_string(),
+            },
+            Op::Mkdir {
+                path: format!("{vgid_str}/usr"),
+            },
+            Op::Mkdir {
+                path: format!("{vgid_str}/usr/standalone"),
+            },
+            Op::Mkdir {
+                path: format!("{vgid_str}/usr/standalone/firmware"),
+            },
+            Op::Write {
+                path: format!("{vgid_str}/{}", firmware::BASESYSTEM),
+                content: Content::Stream {
+                    len: *bs_len,
+                    fill: firmware::basesystem_fill(bs_source, args.ipsw.clone()),
+                },
+                mode: 0o644,
+            },
+        ];
+        if let Some(pb) = &personalized {
+            ops.extend(pb.recovery_ops(vgid_str));
+        }
+        ops
+    };
+
+    if !args.commit {
+        let vgid_preview = args
+            .vgid
+            .map(|u| uuid_text(&u))
+            .unwrap_or_else(|| "<generated-vgid>".into());
+        let preboot_preview = "<generated-preboot-uuid>";
+        println!("plan only: nothing is written without --commit");
+        println!(
+            "  format container {} ({} MB, block size {}, max volumes {})",
+            args.container_uuid
+                .map(|u| uuid_text(&u))
+                .unwrap_or_else(|| "<generated>".into()),
+            dev_size >> 20,
+            NX_DEFAULT_BLOCK_SIZE,
+            max_volumes
+        );
+        println!("  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview})");
+        println!(
+            "  create volume slot 1: {:?} (role System, grouped with slot 0, root 0:0 0755)",
+            args.name
+        );
+        println!("  create volume slot 2: \"Preboot\" (role Preboot)");
+        println!("  create volume slot 3: \"Recovery\" (role Recovery)");
+
+        let preboot_ops = build_preboot_ops(&vgid_preview);
+        let recovery_ops = build_recovery_ops(&vgid_preview);
+        let system_ops = build_system_ops(
+            &plan,
+            &vgid_preview,
+            preboot_preview,
+            args,
+            &app_entries,
+            stage1_bytes.as_deref(),
+            step2_template.as_deref(),
+        );
+        let preboot_label = if personalized.is_some() {
+            "populate Restore bundle and personalized boot/<nsih>"
+        } else {
+            "populate Restore bundle"
+        };
+        let recovery_label = if personalized.is_some() {
+            "populate BaseSystem and personalized boot/<nsih>"
+        } else {
+            "populate BaseSystem"
+        };
+        edit::print_plan(Role::Preboot, preboot_label, &preboot_ops);
+        edit::print_plan(Role::Recovery, recovery_label, &recovery_ops);
+        edit::print_plan(Role::System, "populate System stub (armed)", &system_ops);
+        return Ok(());
+    }
+
+    // 1. Format the APFS container with Data as the initial volume so its UUID
+    //    becomes the volume group UUID (matching Apple's convention).
+    let mut data_opts = VolumeOptions::new(&data_name);
+    data_opts.role = VolumeRole::DATA;
+    data_opts.uuid = args.vgid;
+    let cx = format_container(
+        Arc::clone(&dev),
+        FormatOptions {
+            block_size: NX_DEFAULT_BLOCK_SIZE,
+            block_count: None,
+            uuid: args.container_uuid,
+            max_file_systems: Some(max_volumes),
+            initial_volume: Some(data_opts),
+        },
+    )?;
+
+    // 2. Create System joined to Data's volume group (sets VOLGRP_SYSTEM_INO_SPACE
+    //    on both, starts System at SYSTEM_INO_SPACE_BASE + FIRST_USER_ID, and
+    //    leaves System's root inode root:wheel 0755).
+    let mut sys_opts = VolumeOptions::new(&args.name);
+    sys_opts.role = VolumeRole::SYSTEM;
+    sys_opts.group_with = Some(VolumeSelector {
+        slot: Some(0),
+        uuid: None,
+    });
+    let (sys_oid, cx) = create_volume(&cx, sys_opts)?;
+
+    // 3. Create Preboot and Recovery volumes.
+    let mut pre_opts = VolumeOptions::new("Preboot");
+    pre_opts.role = VolumeRole::PREBOOT;
+    let (pre_oid, cx) = create_volume(&cx, pre_opts)?;
+
+    let mut rec_opts = VolumeOptions::new("Recovery");
+    rec_opts.role = VolumeRole::RECOVERY;
+    let (rec_oid, cx) = create_volume(&cx, rec_opts)?;
+
+    let data_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 0)?;
+    let pre_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 2)?;
+    let vgid_text = uuid_text(&data_sb.volume_group_id);
+    let preboot_uuid_text = uuid_text(&pre_sb.vol_uuid);
+    let container_uuid_text = uuid_text(&cx.superblock().uuid);
+
+    println!(
+        "Formatted container {container_uuid_text} (volume group {vgid_text}, checkpoint {})",
+        cx.xid()
+    );
+
+    // 4. Populate Preboot: /<vgid>/Restore/... and (when personalized) /<vgid>/boot/<nsih>/... + boot/active.
+    let preboot_ops = build_preboot_ops(&vgid_text);
+    let preboot_label = if personalized.is_some() {
+        "populate Restore bundle and personalized boot/<nsih>"
+    } else {
+        "populate Restore bundle"
+    };
+    edit::print_plan(Role::Preboot, preboot_label, &preboot_ops);
+    let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Preboot, pre_oid, &preboot_ops)?;
+    println!("    committed as checkpoint {xid} and read back");
+
+    // 5. Populate Recovery: BaseSystem and (when personalized) /<vgid>/boot/<nsih>/... + symlink + boot/active.
+    let recovery_ops = build_recovery_ops(&vgid_text);
+    let recovery_label = if personalized.is_some() {
+        "populate BaseSystem and personalized boot/<nsih>"
+    } else {
+        "populate BaseSystem"
+    };
+    edit::print_plan(Role::Recovery, recovery_label, &recovery_ops);
+    let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Recovery, rec_oid, &recovery_ops)?;
+    println!("    committed as checkpoint {xid} and read back");
+
+    // 6. Populate System: plists, bootcaches, /Restore symlink, optional Stage 1
+    //    / step2.sh / app bundle, and armed .IAPhysicalMedia.
+    let system_ops = build_system_ops(
+        &plan,
+        &vgid_text,
+        &preboot_uuid_text,
+        args,
+        &app_entries,
+        stage1_bytes.as_deref(),
+        step2_template.as_deref(),
+    );
+    edit::print_plan(Role::System, "populate System stub (armed)", &system_ops);
+    let (xid, _, _) = edit::apply_volume(&dev, &cx, Role::System, sys_oid, &system_ops)?;
+    println!("    committed as checkpoint {xid} and read back");
+
+    // 7. Reopen through Stub::open and verify all stub invariants end to end.
+    let stub = Stub::open(dev)?;
+    let sys_vol = stub.volume(Role::System)?;
+    let root_ino = sys_vol.inode_required(ino::ROOT_DIR)?;
+    let root_stat = sys_vol.stat(&root_ino)?;
+    if root_stat.uid != 0 || root_stat.gid != 0 || (root_stat.mode & 0o7777) != 0o755 {
+        return Err(crate::Error::Verify(format!(
+            "System volume root is {}:{} {:04o}, expected 0:0 0755",
+            root_stat.uid,
+            root_stat.gid,
+            root_stat.mode & 0o7777
+        )));
+    }
+    firmware::check_bundle(&stub, &format!("{vgid_text}/Restore"), &plan)?;
+    if let Some(pb) = &personalized {
+        for role in [Role::Preboot, Role::Recovery] {
+            let active = boot::active(&stub, role)?;
+            if active.as_deref() != Some(pb.nsih.as_str()) {
+                return Err(crate::Error::Verify(format!(
+                    "{}:/{vgid_text}/boot/active is {:?}, expected {}",
+                    role.name(),
+                    active,
+                    pb.nsih
+                )));
+            }
+            let check = boot::check_dir(&stub, role, &pb.nsih)?;
+            if !check.named_by_ticket || !check.mismatched.is_empty() || check.objects != pb.stitched_count {
+                return Err(crate::Error::Verify(format!(
+                    "{}:/{vgid_text}/boot/{} failed check (named_by_ticket={}, objects={}, mismatched={:?})",
+                    role.name(),
+                    short(&pb.nsih),
+                    check.named_by_ticket,
+                    check.objects,
+                    check.mismatched
+                )));
+            }
+        }
+        let rec_vol = stub.volume(Role::Recovery)?;
+        let link_path = format!("{vgid_text}/boot/{}/{}", pb.nsih, firmware::BASESYSTEM);
+        let Some(link_node) = stub::find(&rec_vol, &link_path)? else {
+            return Err(crate::Error::Verify(format!(
+                "Recovery:/{link_path} BaseSystem symlink missing"
+            )));
+        };
+        if link_node.kind != Kind::Symlink
+            || rec_vol.readlink(link_node.id)?.as_deref()
+                != Some(tss::RECOVERY_BASESYSTEM_LINK.as_bytes())
+        {
+            return Err(crate::Error::Verify(format!(
+                "Recovery:/{link_path} BaseSystem symlink target mismatch"
+            )));
+        }
+    }
+    let sys_state = SystemState::read(&stub)?;
+    if sys_state.markers() != Markers::Armed {
+        return Err(crate::Error::Verify(format!(
+            "new stub markers are {:?}, expected Armed",
+            sys_state.markers()
+        )));
+    }
+    apfuse_fs::allocator::Allocator::check_allocation(&stub.cx)
+        .map_err(|e| crate::Error::Verify(format!("allocation maps: {e}")))?;
+
+    if let Some(pb) = &personalized {
+        println!(
+            "\nCreated personalized stub container {} (volume group {}) for macOS {} ({}), boot nsih {} ({} IMG4 objects).",
+            uuid_text(&stub.uuid),
+            vgid_text,
+            plan.release.version,
+            plan.release.build,
+            short(&pb.nsih),
+            pb.stitched_count
+        );
+    } else {
+        println!(
+            "\nCreated unpersonalized stub container {} (volume group {}) for macOS {} ({}), global ticket nsih {}.",
+            uuid_text(&stub.uuid),
+            vgid_text,
+            plan.release.version,
+            plan.release.build,
+            short(&plan.nsih)
+        );
+    }
+    println!("  Data     {}", uuid_text(&stub.vol(Role::Data).uuid));
+    println!("  System   {}", uuid_text(&stub.vol(Role::System).uuid));
+    println!("  Preboot  {}", uuid_text(&stub.vol(Role::Preboot).uuid));
+    println!("  Recovery {}", uuid_text(&stub.vol(Role::Recovery).uuid));
+    print_handoff_steps(&args.name, &vgid_text, personalized.is_some());
+    Ok(())
+}
+
+fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
+    if personalized {
+        println!(
+            "\nRemaining Mac-side step — One True recoveryOS (1TR) only (no macOS boot needed):\n  \
+             1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
+             2. Shut down, wait 25 seconds, and press and hold the power button until\n     \
+                \"Loading startup options...\" appears, then enter 1TR for \"{name}\".\n  \
+             3. Inside 1TR (via Finish Installation / step2.sh), authenticate as a Mac owner to:\n     \
+                - create and sign the stub's LocalPolicy in iSCPreboot/{vgid}/LocalPolicy via SEP\n       \
+                  and set Permissive Security (`bputil -nc -v {vgid}` or `bputil -nca -v {vgid}`),\n     \
+                - enroll Stage 1 (`kmutil configure-boot -c <stage1> -v \"/Volumes/{name}\"`,\n       \
+                  adding `--compress` on chips with an execute window), and\n     \
+                - flip `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and\n       \
+                  `SystemVersion-disabled.plist` -> `SystemVersion.plist`."
+        );
+    } else {
+        println!(
+            "\nNote: --no-personalize was set, so Preboot/{vgid}/boot/<nsih> and Recovery/{vgid}/boot/<nsih>\n  \
+             were not materialized. Re-run with --isc <iSCPreboot>, --ecid <hex>, or --apticket <im4m>\n  \
+             to personalize the stub's boot objects from Linux before entering 1TR."
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    use apfuse_core::volume::feature;
+    use apfuse_fs::FileDevice;
+
+    const SYSTEM_INO_SPACE_BASE: u64 = 0x0fff_ffff_0000_0000;
+    const TEST_ECID: u64 = 0x0012_3456_789A_BCDE;
+    const TEST_BOARD_ID: u64 = 0x0a;
+    const TEST_CHIP_ID: u64 = 0x8112;
+    const TEST_SECURITY_DOMAIN: u64 = 1;
+
+    use crate::hash::{hex_upper, sha384};
+    use crate::image4::tests::{boolean, im4m, im4p, int, int_u64, octets};
+    use crate::inspect;
+    use crate::session::{Options, Session};
+    use crate::zip::tests::archive;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "aurora-stub-create-test-{}-{}-{tag}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn udif_bytes(total_len: usize) -> Vec<u8> {
+        let mut out = vec![0x5au8; total_len.max(1024)];
+        let koly_at = out.len() - 512;
+        out[koly_at..koly_at + 4].copy_from_slice(b"koly");
+        out
+    }
+
+    #[derive(Default)]
+    struct FixtureOpts {
+        personalize_ecid: bool,
+        tamper_ibss: bool,
+        bad_basesystem: bool,
+        ota_marker: bool,
+    }
+
+    struct SyntheticDigests {
+        ibss: [u8; 48],
+        ibot: [u8; 48],
+        dcp2: [u8; 48],
+    }
+
+    fn write_synthetic_ipsw(path: &Path, opts: &FixtureOpts) -> SyntheticDigests {
+        let mut ibss = im4p(b"ibss", b"synthetic-ibss-firmware");
+        let ibss_digest = sha384(&ibss);
+        let ibot = im4p(b"ibot", b"synthetic-iboot-firmware");
+        let ibot_digest = sha384(&ibot);
+        let dcpf = im4p(b"dcpf", b"synthetic-dcp-firmware");
+        let dcp2_digest = crate::image4::Im4p::parse(&dcpf)
+            .unwrap()
+            .digest_as(*b"dcp2");
+
+        let mut manp: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"BORD", int_u64(TEST_BOARD_ID)),
+            (b"CHIP", int_u64(TEST_CHIP_ID)),
+            (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+        ];
+        if opts.personalize_ecid {
+            manp.push((b"ECID", int(0x42)));
+        }
+        let ticket = im4m(
+            &manp,
+            &[
+                (b"ibss", ibss_digest),
+                (b"ibot", ibot_digest),
+                (b"dcp2", dcp2_digest),
+            ],
+        );
+        if opts.tamper_ibss {
+            let last = ibss.len() - 1;
+            ibss[last] ^= 0xff;
+        }
+
+        let manifest = Value::Dict(vec![
+            ("ProductVersion".into(), Value::String("13.5".into())),
+            ("ProductBuildVersion".into(), Value::String("22G74".into())),
+            (
+                "BuildIdentities".into(),
+                Value::Array(vec![
+                    Value::Dict(vec![
+                        ("ApBoardID".into(), Value::String("0x0a".into())),
+                        ("ApChipID".into(), Value::String("0x8112".into())),
+                        ("ApSecurityDomain".into(), Value::String("0x1".into())),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![
+                                ("DeviceClass".into(), Value::String("j413ap".into())),
+                                ("RestoreBehavior".into(), Value::String("Erase".into())),
+                                ("Variant".into(), Value::String("macOS Customer".into())),
+                            ]),
+                        ),
+                        (
+                            "Manifest".into(),
+                            Value::Dict(vec![
+                                (
+                                    "iBSS".into(),
+                                    Value::Dict(vec![
+                                        ("Digest".into(), Value::Data(ibss_digest.to_vec())),
+                                        ("Trusted".into(), Value::Bool(true)),
+                                        (
+                                            "Info".into(),
+                                            Value::Dict(vec![(
+                                                "Path".into(),
+                                                Value::String("Firmware/dfu/iBSS.im4p".into()),
+                                            )]),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    "iBoot".into(),
+                                    Value::Dict(vec![
+                                        ("Digest".into(), Value::Data(ibot_digest.to_vec())),
+                                        ("Trusted".into(), Value::Bool(true)),
+                                        (
+                                            "Info".into(),
+                                            Value::Dict(vec![(
+                                                "Path".into(),
+                                                Value::String(
+                                                    "Firmware/all_flash/iBoot.j413.RELEASE.im4p"
+                                                        .into(),
+                                                ),
+                                            )]),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    "Ap,DCP2".into(),
+                                    Value::Dict(vec![
+                                        ("Digest".into(), Value::Data(dcp2_digest.to_vec())),
+                                        ("Trusted".into(), Value::Bool(true)),
+                                        (
+                                            "Info".into(),
+                                            Value::Dict(vec![
+                                                (
+                                                    "Path".into(),
+                                                    Value::String("Firmware/dcp/dcp.im4p".into()),
+                                                ),
+                                                (
+                                                    "Img4PayloadType".into(),
+                                                    Value::String("dcp2".into()),
+                                                ),
+                                            ]),
+                                        ),
+                                    ]),
+                                ),
+                                (
+                                    "BaseSystem".into(),
+                                    Value::Dict(vec![(
+                                        "Info".into(),
+                                        Value::Dict(vec![(
+                                            "Path".into(),
+                                            Value::String("012-34567-001.dmg".into()),
+                                        )]),
+                                    )]),
+                                ),
+                            ]),
+                        ),
+                    ]),
+                    // Second identity for another board to ensure reduction to 1 identity.
+                    Value::Dict(vec![
+                        ("ApBoardID".into(), Value::String("0x04".into())),
+                        ("ApChipID".into(), Value::String("0x8112".into())),
+                        ("ApSecurityDomain".into(), Value::String("0x1".into())),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![
+                                ("DeviceClass".into(), Value::String("j274ap".into())),
+                                ("RestoreBehavior".into(), Value::String("Erase".into())),
+                                ("Variant".into(), Value::String("macOS Customer".into())),
+                            ]),
+                        ),
+                        ("Manifest".into(), Value::Dict(vec![])),
+                    ]),
+                ]),
+            ),
+        ]);
+        let manifest_xml = plist::to_xml(&manifest);
+
+        let sys_ver = plist::to_xml(&Value::Dict(vec![
+            ("ProductBuildVersion".into(), Value::String("22G74".into())),
+            ("ProductName".into(), Value::String("macOS".into())),
+            ("ProductUserVisibleVersion".into(), Value::String("13.5".into())),
+            ("ProductVersion".into(), Value::String("13.5".into())),
+        ]));
+        let restore_ver = plist::to_xml(&Value::Dict(vec![(
+            "ProductBuildVersion".into(),
+            Value::String("22G74".into()),
+        )]));
+        let platform = plist::to_xml(&Value::Dict(vec![(
+            "SupportedModelProperties".into(),
+            Value::Array(vec![Value::String("j413ap".into())]),
+        )]));
+        let bootcaches = plist::to_xml(&Value::Dict(vec![(
+            "bless2".into(),
+            Value::Dict(vec![(
+                "BootObjects".into(),
+                Value::Dict(vec![
+                    (
+                        "iBoot".into(),
+                        Value::Dict(vec![
+                            (
+                                "DestinationPath".into(),
+                                Value::String("./usr/standalone/firmware/iBoot.img4".into()),
+                            ),
+                            ("ManifestRule".into(), Value::Integer(1)),
+                        ]),
+                    ),
+                    (
+                        "Ap,DCP2".into(),
+                        Value::Dict(vec![
+                            (
+                                "DestinationPath".into(),
+                                Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
+                            ),
+                            ("ManifestRule".into(), Value::Integer(1)),
+                        ]),
+                    ),
+                ]),
+            )]),
+        )]));
+        let basesystem = if opts.bad_basesystem {
+            vec![0u8; 4096]
+        } else {
+            udif_bytes(16 * 1024)
+        };
+
+        let mut members: Vec<(&str, &[u8], u32)> = vec![
+            ("BuildManifest.plist", &manifest_xml, 0o100644),
+            ("SystemVersion.plist", &sys_ver, 0o100644),
+            ("RestoreVersion.plist", &restore_ver, 0o100644),
+            ("PlatformSupport.plist", &platform, 0o100644),
+            ("usr/standalone/bootcaches.plist", &bootcaches, 0o100644),
+            ("Firmware/dfu/iBSS.im4p", &ibss, 0o100644),
+            ("Firmware/all_flash/iBoot.j413.RELEASE.im4p", &ibot, 0o100644),
+            ("Firmware/dcp/dcp.im4p", &dcpf, 0o100644),
+            (
+                "Firmware/Manifests/restore/macOS Customer/apticket.j413ap.im4m",
+                &ticket,
+                0o100644,
+            ),
+            ("BootabilityBundle/Restore/Bootability/", b"", 0o040755),
+            (
+                "BootabilityBundle/Restore/Bootability/Bootability.framework/",
+                b"",
+                0o040755,
+            ),
+            (
+                "BootabilityBundle/Restore/Bootability/Bootability.framework/Versions/",
+                b"",
+                0o040755,
+            ),
+            (
+                "BootabilityBundle/Restore/Bootability/Bootability.framework/Versions/A/",
+                b"",
+                0o040755,
+            ),
+            (
+                "BootabilityBundle/Restore/Bootability/Bootability.framework/Versions/A/Bootability",
+                b"bootability-bin",
+                0o100755,
+            ),
+            (
+                "BootabilityBundle/Restore/Bootability/Bootability.framework/Versions/Current",
+                b"A",
+                0o120755,
+            ),
+            (
+                "BootabilityBundle/Restore/Firmware/Bootability.dmg.trustcache",
+                b"trustcache-bytes",
+                0o100644,
+            ),
+            ("012-34567-001.dmg", &basesystem, 0o100644),
+        ];
+        if opts.ota_marker {
+            members.push(("AssetData/boot/BuildManifest.plist", &manifest_xml, 0o100644));
+        }
+        let zip_bytes = archive(&members);
+        fs::write(path, zip_bytes).expect("write synthetic ipsw");
+        SyntheticDigests {
+            ibss: ibss_digest,
+            ibot: ibot_digest,
+            dcp2: dcp2_digest,
+        }
+    }
+
+    fn blank_image(path: &Path, size: u64) {
+        let f = fs::File::create(path).expect("create image");
+        f.set_len(size).expect("size image");
+    }
+
+    /// Build a synthetic `iSCPreboot` APFS container image containing
+    /// `SFR/current/apticket.der` with the given hardware identity.
+    fn write_synthetic_isc(path: &Path, ecid: u64, board_id: u64, chip_id: u64, sdom: u64) {
+        use apfuse_fs::ops::NewFile;
+        use apfuse_fs::write::VolumeWriter;
+
+        // Build into a staging file and copy to `path` so the returned inode
+        // never held an exclusive flock across another test thread's fork/exec.
+        let stage = path.with_extension("staging");
+        blank_image(&stage, 4 << 20);
+        {
+            let dev: Arc<dyn apfuse_fs::Device> =
+                Arc::new(FileDevice::open(&stage, false).unwrap());
+            let mut isc_opts = VolumeOptions::new("iSCPreboot");
+            isc_opts.role = VolumeRole::PREBOOT;
+            let cx = format_container(
+                dev,
+                FormatOptions {
+                    block_size: NX_DEFAULT_BLOCK_SIZE,
+                    block_count: None,
+                    uuid: None,
+                    max_file_systems: Some(4),
+                    initial_volume: Some(isc_opts),
+                },
+            )
+            .unwrap();
+
+            let sfr_ticket = im4m(
+                &[
+                    (b"ECID", int_u64(ecid)),
+                    (b"BORD", int_u64(board_id)),
+                    (b"CHIP", int_u64(chip_id)),
+                    (b"SDOM", int_u64(sdom)),
+                    (b"CPRO", boolean(true)),
+                    (b"CSEC", boolean(true)),
+                ],
+                &[],
+            );
+            let vol_oid = cx.volume_slots()[0].1;
+            let (mut w, mut txn) = VolumeWriter::begin(&cx, vol_oid).unwrap();
+            let dir_attrs = NewFile {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let file_attrs = NewFile {
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let sfr_id = w.create(&mut txn, ino::ROOT_DIR, b"SFR", dir_attrs).unwrap();
+            let cur_id = w.create(&mut txn, sfr_id, b"current", dir_attrs).unwrap();
+            let file_id = w
+                .create(&mut txn, cur_id, b"apticket.der", file_attrs)
+                .unwrap();
+            w.write_at(&mut txn, file_id, 0, &sfr_ticket).unwrap();
+            let (oid, paddr) = w.finish(&mut txn).unwrap();
+            txn.container_omap_put(oid, paddr).unwrap();
+            txn.commit().unwrap();
+        }
+        fs::copy(&stage, path).unwrap();
+        let _ = fs::remove_file(&stage);
+    }
+
+    /// Spawn a one-shot local HTTP mock TSS server that reads the client's XML
+    /// plist request, signs the requested `ApNonce`/`ApECID`/`ApBoardID`/`ApChipID`
+    /// into a synthetic `ApImg4Ticket`, and returns a valid TSS response.
+    fn spawn_mock_tss_server(
+        digests: SyntheticDigests,
+        override_ecid: Option<u64>,
+        override_nonce: Option<[u8; 32]>,
+        status_error: Option<&'static str>,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let req = plist::parse(&body).unwrap();
+
+            let resp_body = if let Some(err_body) = status_error {
+                err_body.to_string()
+            } else {
+                let ecid = override_ecid.unwrap_or_else(|| {
+                    u64::try_from(req.get("ApECID").and_then(Value::as_int).unwrap()).unwrap()
+                });
+                let bord = u64::try_from(req.get("ApBoardID").and_then(Value::as_int).unwrap())
+                    .unwrap();
+                let chip =
+                    u64::try_from(req.get("ApChipID").and_then(Value::as_int).unwrap()).unwrap();
+                let sdom =
+                    u64::try_from(req.get("ApSecurityDomain").and_then(Value::as_int).unwrap())
+                        .unwrap();
+                let nonce = override_nonce
+                    .map(|n| n.to_vec())
+                    .unwrap_or_else(|| req.get("ApNonce").and_then(Value::as_data).unwrap().to_vec());
+
+                let ticket = im4m(
+                    &[
+                        (b"ECID", int_u64(ecid)),
+                        (b"BORD", int_u64(bord)),
+                        (b"CHIP", int_u64(chip)),
+                        (b"SDOM", int_u64(sdom)),
+                        (b"BNCH", octets(&nonce)),
+                        (b"CPRO", boolean(true)),
+                        (b"CSEC", boolean(true)),
+                    ],
+                    &[
+                        (b"ibss", digests.ibss),
+                        (b"ibot", digests.ibot),
+                        (b"dcp2", digests.dcp2),
+                    ],
+                );
+                let resp_xml = String::from_utf8(plist::to_xml(&Value::Dict(vec![(
+                    "ApImg4Ticket".into(),
+                    Value::Data(ticket),
+                )])))
+                .unwrap();
+                format!("STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING={resp_xml}")
+            };
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+        (format!("http://{addr}/TSS/controller?action=2"), handle)
+    }
+
+    fn base_args(device: PathBuf, ipsw: &Path) -> CreateArgs {
+        CreateArgs {
+            device,
+            container_uuid: None,
+            vgid: None,
+            name: "Aurora Linux".into(),
+            ipsw: ipsw.to_string_lossy().into_owned(),
+            basesystem: None,
+            device_class: Some("j413ap".into()),
+            board_id: None,
+            chip_id: None,
+            ecid: None,
+            security_domain: None,
+            ap_nonce: None,
+            sep_nonce: None,
+            apticket: None,
+            tss_url: None,
+            tss_cacert: None,
+            no_personalize: false,
+            isc: None,
+            object: None,
+            format: Format::Raw,
+            esp_uuid: None,
+            chainload: None,
+            esp: None,
+            step2: None,
+            app_name: "Finish Installation.app".into(),
+            app_dir: None,
+            force: false,
+            commit: false,
+        }
+    }
+
+    #[test]
+    fn parses_device_class_from_dt_compatible() {
+        assert_eq!(
+            device_class_from_compatible(b"apple,j413\0apple,t8112\0apple,arm-platform\0")
+                .as_deref(),
+            Some("j413ap")
+        );
+        assert_eq!(
+            device_class_from_compatible(b"apple,j414s\0apple,t6020\0").as_deref(),
+            Some("j414sap")
+        );
+        assert_eq!(
+            device_class_from_compatible(b"apple,j615ap\0").as_deref(),
+            Some("j615ap")
+        );
+        assert_eq!(
+            device_class_from_compatible(b"apple,arm-platform\0"),
+            None
+        );
+    }
+
+    #[test]
+    fn computes_max_file_systems_matching_newfs_apfs() {
+        assert_eq!(max_file_systems_for_size(32 << 20), 4);
+        assert_eq!(max_file_systems_for_size(2048 << 20), 4);
+        assert_eq!(max_file_systems_for_size(2500 << 20), 5);
+        assert_eq!(max_file_systems_for_size(2560 << 20), 5);
+        assert_eq!(max_file_systems_for_size(5800 << 20), 12);
+        assert_eq!(max_file_systems_for_size(100 << 30), 100);
+    }
+
+    #[test]
+    fn iaphysicalmedia_roundtrips() {
+        let xml = iaphysicalmedia_plist("Finish Installation.app");
+        let parsed = plist::parse(&xml).expect("valid xml plist");
+        assert_eq!(
+            parsed.string_at(&["AppName"]),
+            Some("Finish Installation.app")
+        );
+        assert_eq!(parsed.string_at(&["ProductBuildVersion"]), Some("00A191"));
+        assert_eq!(parsed.string_at(&["ProductVersion"]), Some("12.1"));
+    }
+
+    #[test]
+    fn dry_run_leaves_image_untouched() {
+        let tmp = TempDir::new("dry-run");
+        let ipsw = tmp.path().join("test.ipsw");
+        let img = tmp.path().join("stub.img");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        blank_image(&img, 32 << 20);
+
+        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(tss_url);
+        run(&args).expect("dry-run create succeeds");
+        server.join().unwrap();
+
+        let bytes = fs::read(&img).unwrap();
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "dry-run must not write a single byte"
+        );
+    }
+
+    #[test]
+    fn create_end_to_end_personalized_with_isc_and_lifecycle() {
+        let tmp = TempDir::new("e2e");
+        let ipsw = tmp.path().join("test.ipsw");
+        let isc_img = tmp.path().join("isc.img");
+        let img = tmp.path().join("stub.img");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        write_synthetic_isc(
+            &isc_img,
+            TEST_ECID,
+            TEST_BOARD_ID,
+            TEST_CHIP_ID,
+            TEST_SECURITY_DOMAIN,
+        );
+        blank_image(&img, 32 << 20);
+
+        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+
+        // Prepare a raw m1n1 object with STACKBOT marker, step2 template, and a tiny app bundle.
+        let m1n1_path = tmp.path().join("m1n1.bin");
+        let mut m1n1_bytes = b"m1n1-hdr##m1n1_ver##v1.4.20\0payload-body".to_vec();
+        m1n1_bytes.extend_from_slice(b"STACKBOT");
+        fs::write(&m1n1_path, &m1n1_bytes).unwrap();
+
+        let step2_path = tmp.path().join("step2.sh");
+        fs::write(
+            &step2_path,
+            "#!/bin/sh\nVGID=##VGID##\nPREBOOT=##PREBOOT##\nDISTRO=\"##DISTRO##\"\nkmutil configure-boot -c boot.bin --raw -v /Volumes/System\n",
+        )
+        .unwrap();
+
+        let esp_dir = tmp.path().join("esp");
+        fs::create_dir_all(esp_dir.join("m1n1")).unwrap();
+        fs::write(esp_dir.join("m1n1/boot.bin"), b"stage2-m1n1").unwrap();
+
+        let app_dir = tmp.path().join("Finish Installation.app");
+        fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+        fs::write(app_dir.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::write(app_dir.join("Contents/MacOS/run"), b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                app_dir.join("Contents/MacOS/run"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("Info.plist", app_dir.join("Contents/Link.plist")).unwrap();
+        }
+
+        let container_uuid = stub::parse_uuid("11111111-2222-3333-4444-555555555555").unwrap();
+        let vgid = stub::parse_uuid("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE").unwrap();
+        let mut args = base_args(img.clone(), &ipsw);
+        args.container_uuid = Some(container_uuid);
+        args.vgid = Some(vgid);
+        args.isc = Some(isc_img.clone());
+        args.tss_url = Some(tss_url);
+        args.object = Some(m1n1_path);
+        args.esp_uuid = Some("99999999-8888-7777-6666-555555555555".into());
+        args.esp = Some(esp_dir);
+        args.step2 = Some(step2_path);
+        args.app_dir = Some(app_dir);
+        args.commit = true;
+
+        run(&args).expect("create --commit succeeds");
+        server.join().unwrap();
+
+        // Verify on-disk container and volume group invariants directly.
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).expect("Stub::open succeeds on freshly created stub");
+        assert_eq!(stub.uuid, container_uuid);
+        assert_eq!(stub.vgid, vgid);
+        assert_eq!(stub.volumes.len(), 4);
+
+        let data_sb = apfuse_fs::Volume::superblock_in_slot(&stub.cx, 0).unwrap();
+        let sys_sb = apfuse_fs::Volume::superblock_in_slot(&stub.cx, 1).unwrap();
+        let pre_sb = apfuse_fs::Volume::superblock_in_slot(&stub.cx, 2).unwrap();
+        let rec_sb = apfuse_fs::Volume::superblock_in_slot(&stub.cx, 3).unwrap();
+        assert_eq!(VolumeRole(data_sb.role.get()), VolumeRole::DATA);
+        assert_eq!(VolumeRole(sys_sb.role.get()), VolumeRole::SYSTEM);
+        assert_eq!(VolumeRole(pre_sb.role.get()), VolumeRole::PREBOOT);
+        assert_eq!(VolumeRole(rec_sb.role.get()), VolumeRole::RECOVERY);
+        assert_eq!(data_sb.vol_uuid, vgid);
+        assert_eq!(data_sb.volume_group_id, vgid);
+        assert_eq!(sys_sb.volume_group_id, vgid);
+        assert_ne!(
+            data_sb.features.get() & feature::VOLGRP_SYSTEM_INO_SPACE,
+            0,
+            "Data volume must set VOLGRP_SYSTEM_INO_SPACE"
+        );
+        assert_ne!(
+            sys_sb.features.get() & feature::VOLGRP_SYSTEM_INO_SPACE,
+            0,
+            "System volume must set VOLGRP_SYSTEM_INO_SPACE"
+        );
+
+        let sys_vol = stub.volume(Role::System).unwrap();
+        let root = sys_vol.inode_required(ino::ROOT_DIR).unwrap();
+        let root_stat = sys_vol.stat(&root).unwrap();
+        assert_eq!(
+            (root_stat.uid, root_stat.gid, root_stat.mode & 0o7777),
+            (0, 0, 0o755)
+        );
+
+        let restore_link = stub
+            .find(Role::System, "Restore")
+            .unwrap()
+            .expect("/Restore exists");
+        assert_eq!(restore_link.kind, crate::stub::Kind::Symlink);
+        assert!(
+            restore_link.id >= SYSTEM_INO_SPACE_BASE,
+            "System volume inodes must live in SYSTEM_INO_SPACE_BASE"
+        );
+        assert_eq!(
+            sys_vol.readlink(restore_link.id).unwrap().as_deref(),
+            Some(b"/Volumes/Preboot/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Restore".as_slice())
+        );
+
+        // Verify personalized Preboot + Recovery boot/<nsih>, boot/active, stitched IMG4s,
+        // Recovery BaseSystem symlink, and Restore personalized ticket copy.
+        let active_pre = boot::active(&stub, Role::Preboot)
+            .unwrap()
+            .expect("Preboot boot/active must exist");
+        let active_rec = boot::active(&stub, Role::Recovery)
+            .unwrap()
+            .expect("Recovery boot/active must exist");
+        assert_eq!(active_pre, active_rec);
+        assert_eq!(active_pre.len(), 96);
+
+        let pre_dir = format!("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/boot/{active_pre}");
+        let rec_dir = format!("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/boot/{active_rec}");
+        let pre_check = boot::check_dir(&stub, Role::Preboot, &active_pre)
+            .expect("Preboot boot/<nsih> clean");
+        assert!(pre_check.named_by_ticket && pre_check.mismatched.is_empty());
+        let rec_check = boot::check_dir(&stub, Role::Recovery, &active_rec)
+            .expect("Recovery boot/<nsih> clean");
+        assert!(rec_check.named_by_ticket && rec_check.mismatched.is_empty());
+
+        let dcp_img4 = stub
+            .read(
+                Role::Preboot,
+                &format!("{pre_dir}/usr/standalone/firmware/FUD/DCP.img4"),
+                1 << 20,
+            )
+            .unwrap();
+        let parsed_dcp = crate::image4::Img4::parse(&dcp_img4).unwrap();
+        assert_eq!(&parsed_dcp.im4p.kind, b"dcp2");
+        assert_eq!(hex_upper(&sha384(parsed_dcp.im4m)), active_pre);
+
+        let restore_ticket = stub
+            .read(
+                Role::Preboot,
+                &format!(
+                    "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Restore/apticket.j413ap.{TEST_ECID:X}.im4m"
+                ),
+                1 << 20,
+            )
+            .unwrap();
+        assert_eq!(restore_ticket, parsed_dcp.im4m);
+
+        let rec_vol = stub.volume(Role::Recovery).unwrap();
+        let bs_link = stub
+            .find(
+                Role::Recovery,
+                &format!("{rec_dir}/{}", firmware::BASESYSTEM),
+            )
+            .unwrap()
+            .expect("Recovery boot/<nsih> BaseSystem symlink must exist");
+        assert_eq!(bs_link.kind, Kind::Symlink);
+        assert_eq!(
+            rec_vol.readlink(bs_link.id).unwrap().as_deref(),
+            Some(tss::RECOVERY_BASESYSTEM_LINK.as_bytes())
+        );
+
+        // Verify Stage 1 variables and step2.sh placeholder substitution.
+        let boot_bin = stub.read(Role::System, BOOT_BIN, 1 << 20).unwrap();
+        assert_eq!(boot_bin.len() % m1n1::PAGE, 0);
+        assert_eq!(
+            m1n1::variables(&boot_bin).unwrap(),
+            vec![
+                "chosen.asahi,efi-system-partition=99999999-8888-7777-6666-555555555555",
+                "chainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin",
+            ]
+        );
+        let step2 = String::from_utf8(stub.read(Role::System, STEP2, 1 << 20).unwrap()).unwrap();
+        assert!(step2.contains("VGID=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
+        assert!(step2.contains(&format!("PREBOOT={}", uuid_text(&pre_sb.vol_uuid))));
+        assert!(step2.contains("DISTRO=\"Aurora Linux\""));
+        assert!(!step2.contains("##"));
+
+        // Verify SystemVersion-disabled.plist carries "(stub)" suffix and Preboot BuildManifest has 1 identity.
+        let sv_off = plist::parse(&stub.read(Role::System, SV_OFF, 1 << 20).unwrap()).unwrap();
+        assert_eq!(
+            sv_off.string_at(&["ProductUserVisibleVersion"]),
+            Some("13.5 (stub)")
+        );
+        let reduced_bm = plist::parse(
+            &stub
+                .read(
+                    Role::Preboot,
+                    "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/Restore/BuildManifest.plist",
+                    1 << 20,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            reduced_bm
+                .get("BuildIdentities")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1)
+        );
+        assert!(
+            stub.find(
+                Role::Recovery,
+                "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/usr/standalone/firmware/arm64eBaseSystem.dmg"
+            )
+            .unwrap()
+            .is_some()
+        );
+        apfuse_fs::allocator::Allocator::check_allocation(&stub.cx)
+            .expect("allocation maps clean");
+        drop(stub);
+
+        // Verify follow-on commands work against the created stub: inspect, disarm, arm-finish.
+        let journal = tmp.path().join("stub.journal");
+        let inspect_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: None,
+                journal: Some(journal.clone()),
+                isc: Some(isc_img),
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s).expect("inspect works on newly created personalized stub");
+        drop(inspect_s);
+
+        let mut disarm_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: Some(container_uuid),
+                journal: Some(journal.clone()),
+                isc: None,
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        stage1::disarm(&mut disarm_s).expect("disarm works on newly created stub");
+        assert_eq!(
+            SystemState::read(&disarm_s.stub).unwrap().markers(),
+            Markers::Installed
+        );
+        drop(disarm_s);
+
+        let mut arm_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: Some(container_uuid),
+                journal: Some(journal),
+                isc: None,
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        stage1::arm(&mut arm_s).expect("arm-finish works on newly created stub");
+        assert_eq!(
+            SystemState::read(&arm_s.stub).unwrap().markers(),
+            Markers::Armed
+        );
+    }
+
+    #[test]
+    fn create_supports_offline_apticket_and_no_personalize() {
+        let tmp = TempDir::new("offline-and-nopers");
+        let ipsw = tmp.path().join("test.ipsw");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+
+        // 1. Offline pre-fetched --apticket mode (no TSS server needed).
+        let ticket = im4m(
+            &[
+                (b"ECID", int_u64(TEST_ECID)),
+                (b"BORD", int_u64(TEST_BOARD_ID)),
+                (b"CHIP", int_u64(TEST_CHIP_ID)),
+                (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+                (b"BNCH", octets(&[0x33; 32])),
+            ],
+            &[
+                (b"ibss", digests.ibss),
+                (b"ibot", digests.ibot),
+                (b"dcp2", digests.dcp2),
+            ],
+        );
+        let ticket_path = tmp.path().join("fetched.im4m");
+        fs::write(&ticket_path, &ticket).unwrap();
+
+        let img_offline = tmp.path().join("offline.img");
+        blank_image(&img_offline, 32 << 20);
+        let mut a = base_args(img_offline.clone(), &ipsw);
+        a.apticket = Some(ticket_path);
+        a.commit = true;
+        run(&a).expect("offline --apticket create succeeds");
+
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img_offline, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        assert_eq!(
+            boot::active(&stub, Role::Preboot).unwrap().as_deref(),
+            Some(hex_upper(&sha384(&ticket)).as_str())
+        );
+        assert_eq!(
+            boot::active(&stub, Role::Recovery).unwrap().as_deref(),
+            Some(hex_upper(&sha384(&ticket)).as_str())
+        );
+        drop(stub);
+
+        // 2. Explicit --no-personalize skips boot/<nsih> and boot/active.
+        let img_nopers = tmp.path().join("nopers.img");
+        blank_image(&img_nopers, 32 << 20);
+        let mut b = base_args(img_nopers.clone(), &ipsw);
+        b.no_personalize = true;
+        b.commit = true;
+        run(&b).expect("--no-personalize create succeeds");
+
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img_nopers, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        assert_eq!(boot::active(&stub, Role::Preboot).unwrap(), None);
+        assert_eq!(boot::active(&stub, Role::Recovery).unwrap(), None);
+    }
+
+    #[test]
+    fn refuses_unsafe_inputs_and_respects_force() {
+        let tmp = TempDir::new("refusals");
+        let good_ipsw = tmp.path().join("good.ipsw");
+        let digests = write_synthetic_ipsw(&good_ipsw, &FixtureOpts::default());
+
+        // 1. Non-blank image refused without --force, allowed with --force.
+        let dirty_img = tmp.path().join("dirty.img");
+        blank_image(&dirty_img, 32 << 20);
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&dirty_img).unwrap();
+            f.write_all(b"EXT4-MOCK-SUPERBLOCK").unwrap();
+        }
+        let mut args = base_args(dirty_img.clone(), &good_ipsw);
+        args.no_personalize = true;
+        args.commit = true;
+        assert!(
+            run(&args).is_err(),
+            "non-blank image must be refused without --force"
+        );
+        args.force = true;
+        run(&args).expect("--force allows overwriting non-blank image");
+
+        // 2. Existing APFS container refused without --force.
+        args.force = false;
+        let err = run(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("already holds APFS container"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Undersized image refused before writing anything.
+        let tiny_img = tmp.path().join("tiny.img");
+        blank_image(&tiny_img, 2 << 20);
+        let mut tiny_args = base_args(tiny_img.clone(), &good_ipsw);
+        tiny_args.no_personalize = true;
+        tiny_args.commit = true;
+        assert!(run(&tiny_args).is_err());
+        assert!(fs::read(&tiny_img).unwrap().iter().all(|&b| b == 0));
+
+        // 4. Personalized ECID ticket, tampered member, non-UDIF BaseSystem, and OTA archive all refused.
+        for (name, opts) in [
+            (
+                "ecid",
+                FixtureOpts {
+                    personalize_ecid: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "tamper",
+                FixtureOpts {
+                    tamper_ibss: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "bad-bs",
+                FixtureOpts {
+                    bad_basesystem: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ota",
+                FixtureOpts {
+                    ota_marker: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let bad_ipsw = tmp.path().join(format!("{name}.ipsw"));
+            let img = tmp.path().join(format!("{name}.img"));
+            write_synthetic_ipsw(&bad_ipsw, &opts);
+            blank_image(&img, 32 << 20);
+            let mut a = base_args(img.clone(), &bad_ipsw);
+            a.no_personalize = true;
+            a.commit = true;
+            assert!(run(&a).is_err(), "expected refusal for {name}");
+            assert!(
+                fs::read(&img).unwrap().iter().all(|&b| b == 0),
+                "{name} refusal must not touch target image"
+            );
+        }
+
+        // 5. Missing ECID/isc/apticket (without --no-personalize) refused before touching image.
+        let no_ecid_img = tmp.path().join("no-ecid.img");
+        blank_image(&no_ecid_img, 32 << 20);
+        let mut a = base_args(no_ecid_img.clone(), &good_ipsw);
+        a.commit = true;
+        let err = run(&a).unwrap_err();
+        assert!(err.to_string().contains("--ecid"));
+        assert!(fs::read(&no_ecid_img).unwrap().iter().all(|&b| b == 0));
+
+        // 6. --no-personalize combined with --ecid is refused.
+        let conflict_img = tmp.path().join("conflict.img");
+        blank_image(&conflict_img, 32 << 20);
+        let mut a = base_args(conflict_img.clone(), &good_ipsw);
+        a.no_personalize = true;
+        a.ecid = Some(format!("0x{TEST_ECID:x}"));
+        a.commit = true;
+        assert!(run(&a).is_err());
+        assert!(fs::read(&conflict_img).unwrap().iter().all(|&b| b == 0));
+
+        // 7. TSS STATUS=94 and mismatched ECID/BNCH tickets refused before touching image.
+        for (tag, override_ecid, override_nonce, status_err) in [
+            (
+                "tss-94",
+                None,
+                None,
+                Some("STATUS=94&MESSAGE=This device isn't eligible for the requested build."),
+            ),
+            ("wrong-ecid", Some(TEST_ECID + 1), None, None),
+            ("wrong-bnch", None, Some([0xee; 32]), None),
+        ] {
+            let img = tmp.path().join(format!("{tag}.img"));
+            blank_image(&img, 32 << 20);
+            let (tss_url, server) = spawn_mock_tss_server(
+                SyntheticDigests {
+                    ibss: digests.ibss,
+                    ibot: digests.ibot,
+                    dcp2: digests.dcp2,
+                },
+                override_ecid,
+                override_nonce,
+                status_err,
+            );
+            let mut a = base_args(img.clone(), &good_ipsw);
+            a.ecid = Some(format!("0x{TEST_ECID:x}"));
+            a.tss_url = Some(tss_url);
+            a.commit = true;
+            assert!(run(&a).is_err(), "{tag} must be refused");
+            server.join().unwrap();
+            assert!(
+                fs::read(&img).unwrap().iter().all(|&b| b == 0),
+                "{tag} refusal must not touch target image"
+            );
+        }
+
+        // 8. Mismatched step2.sh kmutil flags refused.
+        let img = tmp.path().join("bad-step2.img");
+        blank_image(&img, 32 << 20);
+        let m1n1_path = tmp.path().join("m1n1-raw.bin");
+        fs::write(&m1n1_path, b"raw-m1n1STACKBOT").unwrap();
+        let bad_step2 = tmp.path().join("step2-macho.sh");
+        fs::write(
+            &bad_step2,
+            "#!/bin/sh\nkmutil configure-boot -c boot.bin -v /Volumes/System\n",
+        )
+        .unwrap();
+        let mut a = base_args(img.clone(), &good_ipsw);
+        a.no_personalize = true;
+        a.object = Some(m1n1_path);
+        a.esp_uuid = Some("99999999-8888-7777-6666-555555555555".into());
+        a.step2 = Some(bad_step2);
+        a.format = Format::Raw;
+        a.commit = true;
+        assert!(
+            run(&a).is_err(),
+            "mismatched step2 kmutil flags must be refused"
+        );
+        assert!(fs::read(&img).unwrap().iter().all(|&b| b == 0));
+    }
+}

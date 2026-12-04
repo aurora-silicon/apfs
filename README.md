@@ -114,7 +114,7 @@ original names for compatibility.
 | `apfuse-crypto` | AES, AES-XTS, SHA-256, HMAC, PBKDF2, key unwrapping |
 | `apfuse-fuse` | `apfuse-mount`, the read-write mount for Linux |
 | `apfuse-cli` | `apfuse` inspection and checking tool |
-| `aurora-stub` | checks and updates an Aurora boot stub ([docs/stub-updates.md](docs/stub-updates.md)); creating a stub from Linux is tracked in [#1](https://github.com/aurora-silicon/apfs/issues/1) |
+| `aurora-stub` | creates, checks and updates an Aurora boot stub ([docs/stub-creation.md](docs/stub-creation.md), [docs/stub-updates.md](docs/stub-updates.md)) |
 
 The Rust-backed module has per-workload Linux measurements, macOS round-trip
 checks and checkpoint recovery tests. The validation report identifies the

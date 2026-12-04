@@ -12,11 +12,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use apfuse_core::jrec::{dt, ino};
 use apfuse_fs::ops::NewFile;
 use apfuse_fs::txn::Transaction;
 use apfuse_fs::write::VolumeWriter;
+use apfuse_fs::{Container, Device, Volume};
 
 use crate::error::{Error, Result, refuse};
 use crate::hash::{Sha256, hex};
@@ -192,6 +194,7 @@ pub fn apply(
     verify(stub, role, &done)?;
     apfuse_fs::allocator::Allocator::check_allocation(&stub.cx)
         .map_err(|e| Error::Verify(format!("allocation maps: {e}")))?;
+    stub.cx.record_clean_unmount()?;
     Ok((xid, done))
 }
 
@@ -384,13 +387,55 @@ fn expectations(done: &[Done]) -> BTreeMap<String, (String, Expect)> {
     out
 }
 
-/// Check that the volume shows what `done` should have left.
-pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
-    let vol = stub.volume(role)?;
+/// Apply `ops` in one APFS transaction on volume `oid` inside `cx`, commit it,
+/// reopen the container from `dev`, verify every written entry, and check the
+/// container's allocation maps.
+///
+/// Used by `create` while populating a newly formatted container before every
+/// volume has reached the complete stub layout [`Stub::open`] requires.
+pub fn apply_volume(
+    dev: &Arc<dyn Device>,
+    cx: &Arc<Container>,
+    role: Role,
+    oid: u64,
+    ops: &[Op],
+) -> Result<(u64, Arc<Container>, Vec<Done>)> {
+    for op in ops {
+        if op.paths().iter().any(|p| p.contains(['\t', '\n', '\0'])) {
+            refuse!("a path contains a tab, newline or NUL: {op}");
+        }
+    }
+    let (txn, done) = {
+        let before = Volume::open(cx, oid)?;
+        let (mut w, mut txn) = VolumeWriter::begin(cx, oid)?;
+        let mut done = Vec::with_capacity(ops.len());
+        for op in ops {
+            done.push(stage(&mut w, &mut txn, &before, op).map_err(|e| match e {
+                Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
+                Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
+                other => other,
+            })?);
+        }
+        let (vol_oid, paddr) = w.finish(&mut txn)?;
+        txn.container_omap_put(vol_oid, paddr)?;
+        (txn, done)
+    };
+    let (xid, _) = txn.commit()?;
+    let reopened = Arc::new(Container::open(Arc::clone(dev))?);
+    let vol = Volume::open(&reopened, oid)?;
+    verify_volume(&vol, role, &done)?;
+    apfuse_fs::allocator::Allocator::check_allocation(&reopened)
+        .map_err(|e| Error::Verify(format!("allocation maps: {e}")))?;
+    reopened.record_clean_unmount()?;
+    Ok((xid, reopened, done))
+}
+
+/// Check that `vol` shows what `done` should have left.
+pub fn verify_volume(vol: &Volume<'_>, role: Role, done: &[Done]) -> Result<()> {
     let fail =
         |path: &str, what: String| Err(Error::Verify(format!("{}:/{path}: {what}", role.name())));
     for (path, expect) in expectations(done).into_values() {
-        let found = stub::find(&vol, &path)?;
+        let found = stub::find(vol, &path)?;
         match (expect, found) {
             (Expect::Absent, None) => {}
             (Expect::Absent, Some(_)) => return fail(&path, "still present".into()),
@@ -411,12 +456,12 @@ pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
                                 format!("{:?} of {} bytes, mode {:04o}", n.kind, n.size, n.mode),
                             );
                         }
-                        if stub::sha256_of(&vol, &n)? != sha256 {
+                        if stub::sha256_of(vol, &n)? != sha256 {
                             return fail(&path, "content differs from what was written".into());
                         }
                     }
                     Expect::Link(target)
-                        if n.kind != Kind::Symlink || stub::readlink(&vol, &n)? != target =>
+                        if n.kind != Kind::Symlink || stub::readlink(vol, &n)? != target =>
                     {
                         return fail(&path, "not the link that was written".into());
                     }
@@ -426,6 +471,12 @@ pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check that the volume shows what `done` should have left.
+pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
+    let vol = stub.volume(role)?;
+    verify_volume(&vol, role, done)
 }
 
 /// Whether the volume shows what `done` should have left, for deciding if an

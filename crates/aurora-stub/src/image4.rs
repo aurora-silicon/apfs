@@ -163,6 +163,16 @@ impl<'a> Im4p<'a> {
         })
     }
 
+    /// Return the raw IM4P bytes with its four-character type rewritten to `tag`
+    /// when `tag` differs from `self.kind` (e.g. `dcpf` -> `dcp2`).
+    pub fn with_tag(&self, tag: [u8; 4]) -> Vec<u8> {
+        let mut copy = self.raw.to_vec();
+        if tag != self.kind {
+            copy[self.kind_at..self.kind_at + 4].copy_from_slice(&tag);
+        }
+        copy
+    }
+
     /// The SHA-384 a manifest records for this payload under `tag`.
     ///
     /// A manifest may sign a payload under a tag other than the one it was
@@ -172,10 +182,45 @@ impl<'a> Im4p<'a> {
         if tag == self.kind {
             return crate::hash::sha384(self.raw);
         }
-        let mut copy = self.raw.to_vec();
-        copy[self.kind_at..self.kind_at + 4].copy_from_slice(&tag);
-        crate::hash::sha384(&copy)
+        crate::hash::sha384(&self.with_tag(tag))
     }
+}
+
+fn push_der_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = (len as u64).to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let n = 8 - first;
+        out.push(0x80 | n as u8);
+        out.extend_from_slice(&bytes[first..]);
+    }
+}
+
+/// Stitch a DER-encoded `IM4P` payload and `IM4M` manifest into an `IMG4`
+/// container: `SEQUENCE { IA5String("IMG4"), IM4P, [0] EXPLICIT IM4M }`.
+pub fn stitch_img4(im4p: &[u8], im4m: &[u8]) -> Result<Vec<u8>, Error> {
+    Im4p::parse(im4p)?;
+    Manifest::parse(im4m)?;
+
+    // [0] EXPLICIT wrapping the IM4M element.
+    let mut ctx0 = Vec::with_capacity(1 + 9 + im4m.len());
+    ctx0.push(0xa0);
+    push_der_len(&mut ctx0, im4m.len());
+    ctx0.extend_from_slice(im4m);
+
+    // IA5String("IMG4") = 0x16 0x04 "IMG4"
+    let magic = b"\x16\x04IMG4";
+    let body_len = magic.len() + im4p.len() + ctx0.len();
+
+    let mut out = Vec::with_capacity(1 + 9 + body_len);
+    out.push(0x30);
+    push_der_len(&mut out, body_len);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(im4p);
+    out.extend_from_slice(&ctx0);
+    Ok(out)
 }
 
 /// A payload and the manifest it is bundled with.
@@ -222,6 +267,13 @@ impl Value {
     pub fn int(&self) -> Option<u64> {
         match self {
             Value::Int(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -335,11 +387,7 @@ pub(crate) mod tests {
 
     fn tlv(first: &[u8], value: &[u8]) -> Vec<u8> {
         let mut out = first.to_vec();
-        match value.len() {
-            n if n < 0x80 => out.push(n as u8),
-            n if n < 0x100 => out.extend([0x81, n as u8]),
-            n => out.extend([0x82, (n >> 8) as u8, n as u8]),
-        }
+        push_der_len(&mut out, value.len());
         out.extend_from_slice(value);
         out
     }
@@ -410,6 +458,21 @@ pub(crate) mod tests {
         tlv(&[0x02], &[n])
     }
 
+    pub fn int_u64(n: u64) -> Vec<u8> {
+        let bytes = n.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut out = Vec::new();
+        if bytes[first] & 0x80 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&bytes[first..]);
+        tlv(&[0x02], &out)
+    }
+
+    pub fn boolean(b: bool) -> Vec<u8> {
+        tlv(&[0x01], &[if b { 0xff } else { 0x00 }])
+    }
+
     pub fn octets(b: &[u8]) -> Vec<u8> {
         tlv(&[0x04], b)
     }
@@ -447,6 +510,30 @@ pub(crate) mod tests {
         let parsed = Im4p::parse(&dcpf).unwrap();
         assert_eq!(parsed.digest_as(*b"dcp2"), crate::hash::sha384(&dcp2));
         assert_eq!(parsed.digest_as(*b"dcpf"), crate::hash::sha384(&dcpf));
+    }
+
+    #[test]
+    fn stitch_img4_handles_large_payloads_and_tag_rewrite() {
+        let payload = vec![0x5au8; 70_000];
+        let dcpf = im4p(b"dcpf", &payload);
+        let parsed = Im4p::parse(&dcpf).unwrap();
+        let dcp2 = parsed.with_tag(*b"dcp2");
+        assert_eq!(crate::hash::sha384(&dcp2), parsed.digest_as(*b"dcp2"));
+
+        let manifest = im4m(
+            &[(b"CHIP", int_u64(0x8112)), (b"CPRO", boolean(true))],
+            &[(b"dcp2", parsed.digest_as(*b"dcp2"))],
+        );
+        let stitched = stitch_img4(&dcp2, &manifest).unwrap();
+        let img = Img4::parse(&stitched).unwrap();
+        assert_eq!(&img.im4p.kind, b"dcp2");
+        assert_eq!(img.im4p.payload.len(), 70_000);
+        assert_eq!(img.im4m, manifest.as_slice());
+
+        let m = Manifest::parse(img.im4m).unwrap();
+        assert_eq!(m.property("CHIP"), Some(&Value::Int(0x8112)));
+        assert_eq!(m.property("CPRO").and_then(Value::bool), Some(true));
+        assert_eq!(m.digest("dcp2"), Some(&crate::hash::sha384(img.im4p.raw)[..]));
     }
 
     #[test]

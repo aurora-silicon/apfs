@@ -1,0 +1,1164 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! Apple TSS personalization and `boot/<nsih>` materialization from Linux.
+//!
+//! Fetches a per-Mac personalized `ApImg4Ticket` (`IM4M`) from Apple's Ticket
+//! Signing Service (matching `libtatsu` / `idevicerestore` AP IMG4 requests),
+//! verifies its hardware properties and component digests, stitches each
+//! `bootcaches.plist` `bless2.BootObjects` payload into an `IMG4`, and prepares
+//! the `Preboot/<vgid>/boot/<nsih>` and `Recovery/<vgid>/boot/<nsih>` trees so
+//! the stub can enter One True recoveryOS (1TR) without booting macOS.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use apfuse_fs::{Container, Volume};
+
+use crate::edit::{Content, Op};
+use crate::error::{Result, refuse};
+use crate::firmware;
+use crate::hash::{hex_upper, sha384};
+use crate::image4::{self, Im4p, Manifest};
+use crate::plist::{self, Value};
+use crate::stub;
+
+/// Default Apple Ticket Signing Service endpoint.
+///
+/// Apple's HTTPS TSS host (`gs.apple.com:443`) chains to Apple's private
+/// `Apple Root CA`, which is not in standard Linux system trust stores.
+/// Plain HTTP avoids disabling TLS verification while `--tss-url` and
+/// `--tss-cacert` allow targeting HTTPS with an explicit CA bundle or a local
+/// mirror. Every returned `ApImg4Ticket` is cryptographically signed by
+/// Apple's Image4 CA and verified here against target identity and every
+/// component's SHA-384 digest.
+pub const DEFAULT_TSS_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
+
+const TSS_VERSION_INFO: &str = "libauthinstall-1033.0.2";
+const TSS_USER_AGENT: &str = "InetURL/1.0";
+
+/// Relative symlink target from
+/// `Recovery/<vgid>/boot/<nsih>/usr/standalone/firmware/arm64eBaseSystem.dmg`
+/// to `Recovery/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`.
+pub const RECOVERY_BASESYSTEM_LINK: &str =
+    "../../../../../usr/standalone/firmware/arm64eBaseSystem.dmg";
+
+/// Hardware identity extracted read-only from `iSCPreboot/SFR/current/apticket.der`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IscIdentity {
+    pub ecid: u64,
+    pub board_id: u64,
+    pub chip_id: u64,
+    pub security_domain: u64,
+    pub production_mode: bool,
+    pub security_mode: bool,
+}
+
+/// Target hardware parameters sent to Apple's TSS.
+#[derive(Clone, Debug)]
+pub struct TargetIdentity {
+    pub ecid: u64,
+    pub board_id: Option<u64>,
+    pub chip_id: Option<u64>,
+    pub security_domain: Option<u64>,
+    pub production_mode: bool,
+    pub security_mode: bool,
+    pub ap_nonce: [u8; 32],
+    pub sep_nonce: [u8; 20],
+}
+
+/// Personalized ticket and materialized `boot/<nsih>` files ready to commit
+/// into Preboot and Recovery.
+pub struct PersonalizedBoot {
+    pub ticket: Vec<u8>,
+    pub nsih: String,
+    pub ecid: u64,
+    pub files: Vec<(String, Vec<u8>)>,
+    pub stitched_count: usize,
+}
+
+impl PersonalizedBoot {
+    /// Filename Apple's Bootability uses inside `Preboot/<vgid>/Restore/`.
+    pub fn restore_ticket_name(&self, device_class: &str) -> String {
+        format!("apticket.{device_class}.{:X}.im4m", self.ecid)
+    }
+
+    /// Approximate container bytes required for both Preboot and Recovery
+    /// `boot/<nsih>` trees plus the personalized ticket copy in Restore.
+    pub fn needed_bytes(&self, block: u64) -> u64 {
+        let blocks = |n: u64| n.div_ceil(block) * block + block;
+        let one_dir: u64 = self.files.iter().map(|(_, b)| blocks(b.len() as u64)).sum();
+        // Preboot + Recovery copies, two boot/active markers, Recovery symlink,
+        // and the personalized ticket copy inside Restore.
+        one_dir * 2 + blocks(self.ticket.len() as u64) + blocks(96) * 2 + block * 4
+    }
+
+    /// Operations that write `<vgid>/boot/<nsih>/...` and `<vgid>/boot/active`
+    /// on Preboot.
+    pub fn preboot_ops(&self, vgid: &str) -> Vec<Op> {
+        self.boot_ops(vgid, false)
+    }
+
+    /// Operations that write `<vgid>/boot/<nsih>/...`, the BaseSystem symlink,
+    /// and `<vgid>/boot/active` on Recovery.
+    pub fn recovery_ops(&self, vgid: &str) -> Vec<Op> {
+        self.boot_ops(vgid, true)
+    }
+
+    fn boot_ops(&self, vgid: &str, with_recovery_basesystem_link: bool) -> Vec<Op> {
+        let boot_root = format!("{vgid}/boot");
+        let dir_root = format!("{boot_root}/{}", self.nsih);
+        let mut ops = vec![
+            Op::Mkdir {
+                path: boot_root.clone(),
+            },
+            Op::Mkdir {
+                path: dir_root.clone(),
+            },
+        ];
+        let mut dirs = BTreeSet::new();
+        dirs.insert(vgid.to_lowercase());
+        dirs.insert(boot_root.to_lowercase());
+        dirs.insert(dir_root.to_lowercase());
+
+        let mut push_parents = |full: &str, ops: &mut Vec<Op>| {
+            let mut at = 0;
+            while let Some(i) = full[at..].find('/') {
+                let dir = &full[..at + i];
+                if !dir.is_empty() && dirs.insert(dir.to_lowercase()) {
+                    ops.push(Op::Mkdir {
+                        path: dir.to_string(),
+                    });
+                }
+                at += i + 1;
+            }
+        };
+
+        let mut sorted: Vec<&(String, Vec<u8>)> = self.files.iter().collect();
+        sorted.sort_by_key(|a| a.0.to_lowercase());
+        for (rel, bytes) in sorted {
+            let full = format!("{dir_root}/{rel}");
+            push_parents(&full, &mut ops);
+            ops.push(Op::Write {
+                path: full,
+                content: Content::Bytes(bytes.clone()),
+                mode: 0o644,
+            });
+        }
+        if with_recovery_basesystem_link {
+            let link_path = format!("{dir_root}/{}", firmware::BASESYSTEM);
+            push_parents(&link_path, &mut ops);
+            ops.push(Op::Symlink {
+                path: link_path,
+                target: RECOVERY_BASESYSTEM_LINK.to_string(),
+            });
+        }
+        ops.push(Op::Write {
+            path: format!("{boot_root}/active"),
+            content: Content::Bytes(self.nsih.as_bytes().to_vec()),
+            mode: 0o644,
+        });
+        ops
+    }
+}
+
+/// Parse a hex (`0x...`) or decimal `u64`.
+pub fn parse_u64(text: &str, label: &str) -> Result<u64> {
+    let trimmed = text.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u64>()
+    };
+    parsed.map_err(|_| crate::Error::Refused(format!("invalid {label} {text:?}")))
+}
+
+/// Parse a hex string into a fixed-length byte array.
+pub fn parse_hex_array<const N: usize>(text: &str, label: &str) -> Result<[u8; N]> {
+    let hex = text
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| text.trim().strip_prefix("0X"))
+        .unwrap_or_else(|| text.trim());
+    if hex.len() != N * 2 || !hex.is_ascii() {
+        refuse!("{label} must be {} hex characters ({N} bytes)", N * 2);
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &hex[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16)
+            .map_err(|_| crate::Error::Refused(format!("invalid hex in {label}")))?;
+    }
+    Ok(out)
+}
+
+/// Read `N` cryptographically random bytes from `/dev/urandom`.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut buf = [0u8; N];
+    let mut f = File::open("/dev/urandom")?;
+    f.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn random_uuid_v4() -> Result<String> {
+    let mut b = random_bytes::<16>()?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(stub::uuid_text(&b))
+}
+
+/// Extract target hardware identity read-only from `iSCPreboot/SFR/current/apticket.der`.
+pub fn identity_from_isc(isc: &Path) -> Result<IscIdentity> {
+    let dev = stub::open_device(isc, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        let Some(node) = stub::find(&vol, "SFR/current/apticket.der")? else {
+            continue;
+        };
+        let bytes = stub::read(&vol, &node, 1 << 20)?;
+        return identity_from_apticket(&bytes);
+    }
+    refuse!(
+        "no SFR/current/apticket.der in iSCPreboot {}",
+        isc.display()
+    )
+}
+
+/// Extract `IscIdentity` from the `MANP` section of a personalized `IM4M`.
+pub fn identity_from_apticket(ticket: &[u8]) -> Result<IscIdentity> {
+    let m = Manifest::parse(ticket)?;
+    let req_int = |k: &str| -> Result<u64> {
+        m.property(k)
+            .and_then(image4::Value::int)
+            .ok_or_else(|| crate::Error::Refused(format!("apticket lacks {k} property")))
+    };
+    Ok(IscIdentity {
+        ecid: req_int("ECID")?,
+        board_id: req_int("BORD")?,
+        chip_id: req_int("CHIP")?,
+        security_domain: m
+            .property("SDOM")
+            .and_then(image4::Value::int)
+            .unwrap_or(1),
+        production_mode: m
+            .property("CPRO")
+            .and_then(image4::Value::bool)
+            .unwrap_or(true),
+        security_mode: m
+            .property("CSEC")
+            .and_then(image4::Value::bool)
+            .unwrap_or(true),
+    })
+}
+
+fn identity_hex_u64(identity: &Value, key: &str) -> Result<u64> {
+    let Some(s) = identity.string_at(&[key]) else {
+        refuse!("BuildManifest identity lacks {key}");
+    };
+    parse_u64(s, key)
+}
+
+fn apply_restore_request_rules(
+    tss_entry: &mut Vec<(String, Value)>,
+    rules: &[Value],
+    prod: bool,
+    sec: bool,
+) {
+    for rule in rules {
+        let Some(conds) = rule.get("Conditions").and_then(Value::as_dict) else {
+            continue;
+        };
+        let mut matched = true;
+        for (ck, cv) in conds {
+            let expected = match ck.as_str() {
+                "ApRawProductionMode" | "ApCurrentProductionMode" => Value::Bool(prod),
+                "ApRawSecurityMode" => Value::Bool(sec),
+                "ApRequiresImage4" => Value::Bool(true),
+                _ => {
+                    matched = false;
+                    break;
+                }
+            };
+            if *cv != expected {
+                matched = false;
+                break;
+            }
+        }
+        if !matched {
+            continue;
+        }
+        let Some(actions) = rule.get("Actions").and_then(Value::as_dict) else {
+            continue;
+        };
+        for (ak, av) in actions {
+            if let Some(b) = av.as_bool() {
+                tss_entry.retain(|(k, _)| k != ak);
+                tss_entry.push((ak.clone(), Value::Bool(b)));
+            }
+        }
+    }
+}
+
+/// Build an Apple TSS AP IMG4 XML plist request for `identity` and `target`.
+///
+/// Mirrors `libtatsu` (`tss_request_new`, `tss_parameters_add_from_manifest`,
+/// `tss_request_add_ap_img4_tags`, and `tss_request_add_ap_tags`).
+pub fn build_request(identity: &Value, target: &TargetIdentity) -> Result<Value> {
+    let board_id = identity_hex_u64(identity, "ApBoardID")?;
+    let chip_id = identity_hex_u64(identity, "ApChipID")?;
+    let identity_sdom = identity
+        .string_at(&["ApSecurityDomain"])
+        .map(|s| parse_u64(s, "ApSecurityDomain"))
+        .transpose()?
+        .unwrap_or(1);
+
+    if let Some(want) = target.board_id
+        && want != board_id
+    {
+        refuse!("target board {want:#x} does not match BuildManifest identity {board_id:#x}");
+    }
+    if let Some(want) = target.chip_id
+        && want != chip_id
+    {
+        refuse!("target chip {want:#x} does not match BuildManifest identity {chip_id:#x}");
+    }
+    let security_domain = target.security_domain.unwrap_or(identity_sdom);
+
+    let mut req: Vec<(String, Value)> = vec![
+        ("@HostPlatformInfo".into(), Value::String("mac".into())),
+        ("@VersionInfo".into(), Value::String(TSS_VERSION_INFO.into())),
+        ("@UUID".into(), Value::String(random_uuid_v4()?)),
+        ("@ApImg4Ticket".into(), Value::Bool(true)),
+        ("ApECID".into(), Value::Integer(i128::from(target.ecid))),
+        ("ApBoardID".into(), Value::Integer(i128::from(board_id))),
+        ("ApChipID".into(), Value::Integer(i128::from(chip_id))),
+        (
+            "ApSecurityDomain".into(),
+            Value::Integer(i128::from(security_domain)),
+        ),
+        ("ApProductionMode".into(), Value::Bool(target.production_mode)),
+        ("ApSecurityMode".into(), Value::Bool(target.security_mode)),
+        ("ApNonce".into(), Value::Data(target.ap_nonce.to_vec())),
+        ("SepNonce".into(), Value::Data(target.sep_nonce.to_vec())),
+    ];
+
+    if let Some(ubid) = identity.get("UniqueBuildID").and_then(Value::as_data) {
+        req.push(("UniqueBuildID".into(), Value::Data(ubid.to_vec())));
+    }
+    for key in [
+        "Ap,OSEnvironment",
+        "Ap,OSLongVersion",
+        "Ap,OSReleaseType",
+        "Ap,ProductMarketingVersion",
+        "Ap,ProductType",
+        "Ap,SDKPlatform",
+        "Ap,Target",
+        "Ap,TargetType",
+        "Ap,Timestamp",
+    ] {
+        if let Some(v) = identity.get(key) {
+            req.push((key.into(), v.clone()));
+        }
+    }
+    if !req.iter().any(|(k, _)| k == "Ap,Timestamp")
+        && let Some(ts) = identity.get("Info").and_then(|i| i.get("Ap,Timestamp"))
+    {
+        req.push(("Ap,Timestamp".into(), ts.clone()));
+    }
+
+    let Some(manifest) = identity.get("Manifest").and_then(Value::as_dict) else {
+        refuse!("BuildManifest identity has no Manifest");
+    };
+
+    const SKIP_COMPONENTS: [&str; 3] = ["BaseSystem", "RestoreRamDisk", "RestoreTrustCache"];
+    let mut component_count = 0usize;
+
+    for (key, entry) in manifest {
+        if SKIP_COMPONENTS.contains(&key.as_str()) || key.starts_with("Cryptex") {
+            continue;
+        }
+        let Some(entry_dict) = entry.as_dict() else {
+            continue;
+        };
+        let info = entry.get("Info");
+        if info
+            .and_then(|i| i.get("IsFTAB"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let trusted = entry
+            .get("Trusted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rules = info
+            .and_then(|i| i.get("RestoreRequestRules"))
+            .and_then(Value::as_array);
+        if rules.is_none() && !trusted {
+            continue;
+        }
+        if entry.get("Digest").is_none() && !trusted {
+            continue;
+        }
+
+        let mut tss_entry: Vec<(String, Value)> = entry_dict
+            .iter()
+            .filter(|(k, _)| k != "Info")
+            .cloned()
+            .collect();
+
+        if let Some(rules) = rules {
+            apply_restore_request_rules(
+                &mut tss_entry,
+                rules,
+                target.production_mode,
+                target.security_mode,
+            );
+        } else {
+            tss_entry.retain(|(k, _)| k != "EPRO" && k != "ESEC");
+            tss_entry.push(("EPRO".into(), Value::Bool(target.production_mode)));
+            tss_entry.push(("ESEC".into(), Value::Bool(target.security_mode)));
+        }
+        if trusted && !tss_entry.iter().any(|(k, _)| k == "Digest") {
+            tss_entry.push(("Digest".into(), Value::Data(Vec::new())));
+        }
+        if !tss_entry.is_empty() {
+            req.push((key.clone(), Value::Dict(tss_entry)));
+            component_count += 1;
+        }
+    }
+
+    if component_count == 0 {
+        refuse!("BuildManifest identity produced zero TSS personalization components");
+    }
+
+    Ok(Value::Dict(req))
+}
+
+/// Parse an Apple TSS HTTP response body (`STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=...`)
+/// and return the raw `ApImg4Ticket` DER bytes.
+pub fn parse_response(body: &[u8]) -> Result<Vec<u8>> {
+    let text = core::str::from_utf8(body)
+        .map_err(|_| crate::Error::Refused("TSS response is not UTF-8".into()))?;
+
+    let (header, request_string) = match text.split_once("&REQUEST_STRING=") {
+        Some((h, r)) => (h, Some(r)),
+        None => match text.strip_prefix("REQUEST_STRING=") {
+            Some(r) => ("", Some(r)),
+            None => (text, None),
+        },
+    };
+
+    let mut status: Option<&str> = None;
+    let mut message: Option<&str> = None;
+    for part in header.split('&') {
+        if let Some((k, v)) = part.split_once('=') {
+            match k.trim() {
+                "STATUS" => status = Some(v.trim()),
+                "MESSAGE" => message = Some(v.trim()),
+                _ => {}
+            }
+        }
+    }
+
+    if status != Some("0") {
+        refuse!(
+            "TSS refused personalization (STATUS={}, MESSAGE={})",
+            status.unwrap_or("missing"),
+            message.unwrap_or("unknown")
+        );
+    }
+
+    let Some(xml) = request_string else {
+        refuse!("TSS returned STATUS=0 without REQUEST_STRING");
+    };
+    let doc = plist::parse(xml.as_bytes())?;
+    let Some(ticket) = doc.get("ApImg4Ticket").and_then(Value::as_data) else {
+        refuse!("TSS response plist lacks ApImg4Ticket");
+    };
+    Ok(ticket.to_vec())
+}
+
+/// POST a TSS XML request to `url` using `curl` and extract `ApImg4Ticket`.
+pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result<Vec<u8>> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        refuse!("--tss-url must start with http:// or https:// (got {url:?})");
+    }
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--max-time",
+        "30",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "-H",
+        "Cache-Control: no-cache",
+        "-H",
+        "Content-Type: text/xml; charset=\"utf-8\"",
+        "-H",
+        "Expect:",
+        "-A",
+        TSS_USER_AGENT,
+        "--data-binary",
+        "@-",
+    ]);
+    if let Some(ca) = cacert {
+        cmd.arg("--cacert").arg(ca);
+    }
+    cmd.arg(url)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(xml_body)?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        refuse!(
+            "TSS request to {url} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    parse_response(&out.stdout)
+}
+
+/// Verify a personalized `ApImg4Ticket` against the target hardware and nonce.
+pub fn verify_ticket(
+    ticket: &[u8],
+    expected_board: u64,
+    expected_chip: u64,
+    expected_sdom: Option<u64>,
+    expected_ecid: Option<u64>,
+    expected_nonce: Option<&[u8]>,
+) -> Result<(Manifest, u64)> {
+    let manifest = Manifest::parse(ticket)?;
+    let prop_int = |k: &str| manifest.property(k).and_then(image4::Value::int);
+
+    if prop_int("BORD") != Some(expected_board) {
+        refuse!(
+            "personalized ticket BORD ({:?}) does not match target {expected_board:#x}",
+            prop_int("BORD")
+        );
+    }
+    if prop_int("CHIP") != Some(expected_chip) {
+        refuse!(
+            "personalized ticket CHIP ({:?}) does not match target {expected_chip:#x}",
+            prop_int("CHIP")
+        );
+    }
+    if let Some(sdom) = expected_sdom
+        && prop_int("SDOM") != Some(sdom)
+    {
+        refuse!(
+            "personalized ticket SDOM ({:?}) does not match target {sdom:#x}",
+            prop_int("SDOM")
+        );
+    }
+    let Some(ecid) = prop_int("ECID") else {
+        refuse!("ticket has no ECID property (expected a personalized ApImg4Ticket, not a global ticket)");
+    };
+    if let Some(want_ecid) = expected_ecid
+        && ecid != want_ecid
+    {
+        refuse!("personalized ticket ECID does not match target ECID");
+    }
+    if let Some(nonce) = expected_nonce {
+        let bnch = manifest.property("BNCH").and_then(image4::Value::bytes);
+        if bnch != Some(nonce) {
+            refuse!("personalized ticket BNCH does not match requested ApNonce");
+        }
+    }
+    Ok((manifest, ecid))
+}
+
+fn clean_boot_rel_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        refuse!("unsafe bootcaches.plist destination path {raw:?}");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Stitch every `bootcaches.plist` `bless2.BootObjects` entry present in
+/// `identity` and `bundle` against `ticket`, producing the contents of
+/// `boot/<nsih>/`.
+pub fn build_boot_dir(
+    bootcaches_xml: &[u8],
+    identity: &Value,
+    bundle: &[firmware::Item],
+    ticket: &[u8],
+    manifest: &Manifest,
+    ecid: u64,
+) -> Result<PersonalizedBoot> {
+    let bootcaches = plist::parse(bootcaches_xml)?;
+    let Some(bless2) = bootcaches.get("bless2") else {
+        refuse!("bootcaches.plist lacks bless2 dictionary");
+    };
+    let Some(boot_objects) = bless2.get("BootObjects").and_then(Value::as_dict) else {
+        refuse!("bootcaches.plist lacks bless2.BootObjects");
+    };
+    let Some(id_manifest) = identity.get("Manifest").and_then(Value::as_dict) else {
+        refuse!("BuildManifest identity lacks Manifest");
+    };
+
+    let mut bundle_files: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for item in bundle {
+        if let firmware::Item::File(path, bytes) = item {
+            bundle_files.insert(path.as_str(), bytes.as_slice());
+        }
+    }
+
+    let mut id_map: BTreeMap<&str, &Value> = BTreeMap::new();
+    for (k, v) in id_manifest {
+        id_map.insert(k.as_str(), v);
+    }
+
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut written_paths: BTreeSet<String> = BTreeSet::new();
+    let mut stitched_count = 0usize;
+
+    for (key, spec) in boot_objects {
+        let Some(entry) = id_map.get(key.as_str()) else {
+            continue;
+        };
+        let Some(src_path) = entry.string_at(&["Info", "Path"]) else {
+            continue;
+        };
+        let Some(raw) = bundle_files.get(src_path) else {
+            continue;
+        };
+        let Some(dest_raw) = spec.string_at(&["DestinationPath"]) else {
+            refuse!("bootcaches.plist BootObjects.{key} lacks DestinationPath");
+        };
+        let dest = clean_boot_rel_path(dest_raw)?;
+        let rule = spec
+            .get("ManifestRule")
+            .and_then(Value::as_int)
+            .unwrap_or(1);
+
+        let payload = match rule {
+            1 => {
+                let im4p = Im4p::parse(raw).map_err(|_| {
+                    crate::Error::Refused(format!("{src_path} is not a valid IM4P"))
+                })?;
+                let tag: [u8; 4] = match entry.string_at(&["Info", "Img4PayloadType"]) {
+                    Some(t) => t.as_bytes().try_into().map_err(|_| {
+                        crate::Error::Refused(format!("{key}: bad Img4PayloadType {t:?}"))
+                    })?,
+                    None => im4p.kind,
+                };
+                let normalized = im4p.with_tag(tag);
+                let digest = sha384(&normalized);
+                let tag_text = String::from_utf8_lossy(&tag);
+                if manifest.digest(&tag_text) != Some(&digest[..]) {
+                    refuse!(
+                        "personalized ticket does not sign {key} ({src_path}) as {tag_text}"
+                    );
+                }
+                stitched_count += 1;
+                image4::stitch_img4(&normalized, ticket)?
+            }
+            0 => raw.to_vec(),
+            other => refuse!("unsupported bootcaches.plist ManifestRule {other} for {key}"),
+        };
+
+        if written_paths.insert(dest.to_lowercase()) {
+            files.push((dest, payload));
+        }
+    }
+
+    if stitched_count == 0 {
+        refuse!("no bootcaches.plist BootObjects matched this BuildManifest identity");
+    }
+
+    // Copy any ExtraPaths (such as ./centauri/ -> ./usr/standalone/firmware/Centauri/)
+    // present in the bundle.
+    if let Some(extra_paths) = bless2.get("ExtraPaths").and_then(Value::as_array) {
+        for spec in extra_paths {
+            let (Some(src_raw), Some(dst_raw)) = (
+                spec.string_at(&["SourcePath"]),
+                spec.string_at(&["DestinationPath"]),
+            ) else {
+                continue;
+            };
+            let src_prefix = src_raw.trim().trim_start_matches("./");
+            let dst_prefix = dst_raw.trim().trim_start_matches("./").trim_end_matches('/');
+            if src_prefix.is_empty() || dst_prefix.is_empty() {
+                continue;
+            }
+            for (bpath, bytes) in &bundle_files {
+                if let Some(tail) = bpath.strip_prefix(src_prefix) {
+                    let dest = clean_boot_rel_path(&format!("{dst_prefix}/{tail}"))?;
+                    if written_paths.insert(dest.to_lowercase()) {
+                        files.push((dest, bytes.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+
+    files.push((
+        "System/Library/Caches/apticket.der".into(),
+        ticket.to_vec(),
+    ));
+
+    let nsih = hex_upper(&sha384(ticket));
+    Ok(PersonalizedBoot {
+        ticket: ticket.to_vec(),
+        nsih,
+        ecid,
+        files,
+        stitched_count,
+    })
+}
+
+/// Complete Linux-side personalization: either verify a pre-fetched `apticket`
+/// or query Apple's TSS, then stitch all `bootcaches.plist` objects.
+#[allow(clippy::too_many_arguments)]
+pub fn personalize(
+    plan: &firmware::Plan,
+    target: Option<&TargetIdentity>,
+    apticket_override: Option<&[u8]>,
+    tss_url: &str,
+    tss_cacert: Option<&Path>,
+) -> Result<PersonalizedBoot> {
+    let expected_board = identity_hex_u64(&plan.identity, "ApBoardID")?;
+    let expected_chip = identity_hex_u64(&plan.identity, "ApChipID")?;
+    let expected_sdom = target
+        .and_then(|t| t.security_domain)
+        .or_else(|| {
+            plan.identity
+                .string_at(&["ApSecurityDomain"])
+                .and_then(|s| parse_u64(s, "ApSecurityDomain").ok())
+        });
+
+    let (ticket, expected_ecid, expected_nonce) = match apticket_override {
+        Some(bytes) => (
+            bytes.to_vec(),
+            target.map(|t| t.ecid),
+            None,
+        ),
+        None => {
+            let Some(target) = target else {
+                refuse!(
+                    "personalization requires a target ECID: pass --isc <iSCPreboot>, --ecid <hex>, or --apticket <im4m> (or --no-personalize to skip boot directories)"
+                );
+            };
+            let req = build_request(&plan.identity, target)?;
+            let xml = plist::to_xml(&req);
+            println!(
+                "Personalizing via TSS ({tss_url}, board {expected_board:#x}, chip {expected_chip:#x})"
+            );
+            let ticket = send_request(tss_url, tss_cacert, &xml)?;
+            (ticket, Some(target.ecid), Some(target.ap_nonce.as_slice()))
+        }
+    };
+
+    let (manifest, ecid) = verify_ticket(
+        &ticket,
+        expected_board,
+        expected_chip,
+        expected_sdom,
+        expected_ecid,
+        expected_nonce,
+    )?;
+
+    build_boot_dir(
+        &plan.bootcaches,
+        &plan.identity,
+        &plan.bundle,
+        &ticket,
+        &manifest,
+        ecid,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use crate::image4::tests::{im4m, im4p, int, octets};
+
+    fn der_u64(v: u64) -> Vec<u8> {
+        let bytes = v.to_be_bytes();
+        let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut slice = bytes[first..].to_vec();
+        if slice[0] & 0x80 != 0 {
+            slice.insert(0, 0);
+        }
+        let mut out = vec![0x02, slice.len() as u8];
+        out.extend_from_slice(&slice);
+        out
+    }
+
+    fn der_bool(b: bool) -> Vec<u8> {
+        vec![0x01, 0x01, if b { 0xff } else { 0x00 }]
+    }
+
+    fn sample_identity(ibot_digest: [u8; 48], dcp2_digest: [u8; 48]) -> Value {
+        Value::Dict(vec![
+            ("ApBoardID".into(), Value::String("0x28".into())),
+            ("ApChipID".into(), Value::String("0x8112".into())),
+            ("ApSecurityDomain".into(), Value::String("0x01".into())),
+            ("UniqueBuildID".into(), Value::Data(vec![0x11; 20])),
+            (
+                "Ap,OSLongVersion".into(),
+                Value::String("26.2.123.0.0,0".into()),
+            ),
+            (
+                "Info".into(),
+                Value::Dict(vec![
+                    ("DeviceClass".into(), Value::String("j413ap".into())),
+                    ("RestoreBehavior".into(), Value::String("Erase".into())),
+                    ("Variant".into(), Value::String("macOS Customer".into())),
+                    ("Ap,Timestamp".into(), Value::Integer(1_700_000_000)),
+                ]),
+            ),
+            (
+                "Manifest".into(),
+                Value::Dict(vec![
+                    (
+                        "iBoot".into(),
+                        Value::Dict(vec![
+                            ("Digest".into(), Value::Data(ibot_digest.to_vec())),
+                            ("Trusted".into(), Value::Bool(true)),
+                            (
+                                "Info".into(),
+                                Value::Dict(vec![
+                                    (
+                                        "Path".into(),
+                                        Value::String(
+                                            "Firmware/all_flash/iBoot.j413.RELEASE.im4p".into(),
+                                        ),
+                                    ),
+                                    ("Personalize".into(), Value::Bool(true)),
+                                    (
+                                        "RestoreRequestRules".into(),
+                                        Value::Array(vec![
+                                            Value::Dict(vec![
+                                                (
+                                                    "Conditions".into(),
+                                                    Value::Dict(vec![
+                                                        (
+                                                            "ApRawProductionMode".into(),
+                                                            Value::Bool(true),
+                                                        ),
+                                                        (
+                                                            "ApRequiresImage4".into(),
+                                                            Value::Bool(true),
+                                                        ),
+                                                    ]),
+                                                ),
+                                                (
+                                                    "Actions".into(),
+                                                    Value::Dict(vec![(
+                                                        "EPRO".into(),
+                                                        Value::Bool(true),
+                                                    )]),
+                                                ),
+                                            ]),
+                                            Value::Dict(vec![
+                                                (
+                                                    "Conditions".into(),
+                                                    Value::Dict(vec![
+                                                        (
+                                                            "ApRawSecurityMode".into(),
+                                                            Value::Bool(true),
+                                                        ),
+                                                        (
+                                                            "ApRequiresImage4".into(),
+                                                            Value::Bool(true),
+                                                        ),
+                                                    ]),
+                                                ),
+                                                (
+                                                    "Actions".into(),
+                                                    Value::Dict(vec![(
+                                                        "ESEC".into(),
+                                                        Value::Bool(true),
+                                                    )]),
+                                                ),
+                                            ]),
+                                        ]),
+                                    ),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "Ap,DCP2".into(),
+                        Value::Dict(vec![
+                            ("Digest".into(), Value::Data(dcp2_digest.to_vec())),
+                            ("Trusted".into(), Value::Bool(true)),
+                            (
+                                "Info".into(),
+                                Value::Dict(vec![
+                                    (
+                                        "Path".into(),
+                                        Value::String("Firmware/dcp/ipad14dcp.im4p".into()),
+                                    ),
+                                    ("Img4PayloadType".into(), Value::String("dcp2".into())),
+                                    ("Personalize".into(), Value::Bool(true)),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                    (
+                        "BaseSystem".into(),
+                        Value::Dict(vec![(
+                            "Info".into(),
+                            Value::Dict(vec![(
+                                "Path".into(),
+                                Value::String("012-34567-001.dmg".into()),
+                            )]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ])
+    }
+
+    fn sample_bootcaches() -> Vec<u8> {
+        plist::to_xml(&Value::Dict(vec![(
+            "bless2".into(),
+            Value::Dict(vec![(
+                "BootObjects".into(),
+                Value::Dict(vec![
+                    (
+                        "iBoot".into(),
+                        Value::Dict(vec![
+                            (
+                                "DestinationPath".into(),
+                                Value::String("./usr/standalone/firmware/iBoot.img4".into()),
+                            ),
+                            ("ManifestRule".into(), Value::Integer(1)),
+                        ]),
+                    ),
+                    (
+                        "Ap,DCP2".into(),
+                        Value::Dict(vec![
+                            (
+                                "DestinationPath".into(),
+                                Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
+                            ),
+                            ("ManifestRule".into(), Value::Integer(1)),
+                        ]),
+                    ),
+                    (
+                        "SEP".into(),
+                        Value::Dict(vec![
+                            (
+                                "DestinationPath".into(),
+                                Value::String(
+                                    "./usr/standalone/firmware/sep-firmware.img4".into(),
+                                ),
+                            ),
+                            ("ManifestRule".into(), Value::Integer(1)),
+                        ]),
+                    ),
+                ]),
+            )]),
+        )]))
+    }
+
+    #[test]
+    fn builds_tss_request_and_applies_restore_request_rules() {
+        let ibot = im4p(b"ibot", b"iboot-payload");
+        let dcpf = im4p(b"dcpf", b"dcp-payload");
+        let ibot_d = sha384(&ibot);
+        let dcp2_d = Im4p::parse(&dcpf).unwrap().digest_as(*b"dcp2");
+        let id = sample_identity(ibot_d, dcp2_d);
+
+        let target = TargetIdentity {
+            ecid: 0x1234_5678_9abc,
+            board_id: Some(0x28),
+            chip_id: Some(0x8112),
+            security_domain: Some(1),
+            production_mode: true,
+            security_mode: true,
+            ap_nonce: [0xaa; 32],
+            sep_nonce: [0xbb; 20],
+        };
+
+        let req = build_request(&id, &target).unwrap();
+        assert_eq!(req.get("@ApImg4Ticket"), Some(&Value::Bool(true)));
+        assert_eq!(
+            req.get("ApECID"),
+            Some(&Value::Integer(0x1234_5678_9abc))
+        );
+        assert_eq!(req.get("ApBoardID"), Some(&Value::Integer(0x28)));
+        assert_eq!(req.get("ApChipID"), Some(&Value::Integer(0x8112)));
+        assert_eq!(req.get("ApSecurityDomain"), Some(&Value::Integer(1)));
+        assert_eq!(req.get("ApNonce"), Some(&Value::Data(vec![0xaa; 32])));
+        assert_eq!(req.get("BaseSystem"), None);
+
+        let iboot_req = req.get("iBoot").unwrap();
+        assert_eq!(iboot_req.get("Info"), None);
+        assert_eq!(iboot_req.get("EPRO"), Some(&Value::Bool(true)));
+        assert_eq!(iboot_req.get("ESEC"), Some(&Value::Bool(true)));
+
+        let dcp_req = req.get("Ap,DCP2").unwrap();
+        assert_eq!(dcp_req.get("EPRO"), Some(&Value::Bool(true)));
+        assert_eq!(dcp_req.get("ESEC"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn parses_tss_success_and_error_responses() {
+        let ticket_bytes = vec![0x30, 0x05, 0x16, 0x03, b'a', b'b', b'c'];
+        let xml = String::from_utf8(plist::to_xml(&Value::Dict(vec![
+            ("ApImg4Ticket".into(), Value::Data(ticket_bytes.clone())),
+            ("Note".into(), Value::String("a & b".into())),
+        ])))
+        .unwrap();
+        let body = format!("STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING={xml}");
+        assert_eq!(parse_response(body.as_bytes()).unwrap(), ticket_bytes);
+
+        let err = parse_response(b"STATUS=94&MESSAGE=This device isn't eligible for the requested build.");
+        assert!(err.is_err());
+        assert!(err.unwrap_err().to_string().contains("STATUS=94"));
+    }
+
+    #[test]
+    fn verifies_ticket_and_stitches_boot_dir_with_tag_rewrite() {
+        let ibot = im4p(b"ibot", b"iboot-payload");
+        let dcpf = im4p(b"dcpf", b"dcp-payload");
+        let ibot_d = sha384(&ibot);
+        let dcp2_d = Im4p::parse(&dcpf).unwrap().digest_as(*b"dcp2");
+        let id = sample_identity(ibot_d, dcp2_d);
+        let nonce = [0x42u8; 32];
+        let ecid = 0x1234_5678_9abc;
+
+        let ticket = im4m(
+            &[
+                (b"BORD", int(0x28)),
+                (b"CHIP", der_u64(0x8112)),
+                (b"SDOM", int(1)),
+                (b"ECID", der_u64(ecid)),
+                (b"BNCH", octets(&nonce)),
+                (b"CPRO", der_bool(true)),
+                (b"CSEC", der_bool(true)),
+            ],
+            &[(b"ibot", ibot_d), (b"dcp2", dcp2_d)],
+        );
+
+        let isc_id = identity_from_apticket(&ticket).unwrap();
+        assert_eq!(isc_id.ecid, ecid);
+        assert_eq!(isc_id.board_id, 0x28);
+        assert_eq!(isc_id.chip_id, 0x8112);
+        assert!(isc_id.production_mode);
+        assert!(isc_id.security_mode);
+
+        let (m, verified_ecid) =
+            verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&nonce)).unwrap();
+        assert_eq!(verified_ecid, ecid);
+
+        // Wrong ECID or wrong BNCH is refused.
+        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid + 1), Some(&nonce)).is_err());
+        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&[0x99; 32])).is_err());
+
+        let bundle = vec![
+            firmware::Item::File("Firmware/all_flash/iBoot.j413.RELEASE.im4p".into(), ibot),
+            firmware::Item::File("Firmware/dcp/ipad14dcp.im4p".into(), dcpf),
+        ];
+        let boot = build_boot_dir(&sample_bootcaches(), &id, &bundle, &ticket, &m, ecid).unwrap();
+        assert_eq!(boot.stitched_count, 2);
+        assert_eq!(boot.nsih, hex_upper(&sha384(&ticket)));
+
+        let dcp_file = boot
+            .files
+            .iter()
+            .find(|(p, _)| p == "usr/standalone/firmware/FUD/DCP.img4")
+            .unwrap();
+        let parsed = image4::Img4::parse(&dcp_file.1).unwrap();
+        assert_eq!(&parsed.im4p.kind, b"dcp2");
+        assert_eq!(parsed.im4m, ticket.as_slice());
+        assert_eq!(m.digest("dcp2"), Some(&sha384(parsed.im4p.raw)[..]));
+    }
+
+    #[test]
+    fn send_request_roundtrips_against_local_mock_tss_server() {
+        let ibot = im4p(b"ibot", b"mock-iboot");
+        let ibot_d = sha384(&ibot);
+        let nonce = [0x77u8; 32];
+        let ecid = 0xfeed_beef_0001;
+        let ticket = im4m(
+            &[
+                (b"BORD", int(0x28)),
+                (b"CHIP", der_u64(0x8112)),
+                (b"SDOM", int(1)),
+                (b"ECID", der_u64(ecid)),
+                (b"BNCH", octets(&nonce)),
+            ],
+            &[(b"ibot", ibot_d)],
+        );
+        let ticket_for_server = ticket.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let req = plist::parse(&body).unwrap();
+            assert_eq!(req.get("@ApImg4Ticket"), Some(&Value::Bool(true)));
+            assert_eq!(req.get("ApECID"), Some(&Value::Integer(i128::from(ecid))));
+
+            let resp_xml = String::from_utf8(plist::to_xml(&Value::Dict(vec![(
+                "ApImg4Ticket".into(),
+                Value::Data(ticket_for_server),
+            )])))
+            .unwrap();
+            let resp_body = format!("STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING={resp_xml}");
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        });
+
+        let req_xml = plist::to_xml(&Value::Dict(vec![
+            ("@ApImg4Ticket".into(), Value::Bool(true)),
+            ("ApECID".into(), Value::Integer(i128::from(ecid))),
+        ]));
+        let url = format!("http://{addr}/TSS/controller?action=2");
+        let got = send_request(&url, None, &req_xml).unwrap();
+        handle.join().unwrap();
+        assert_eq!(got, ticket);
+    }
+}

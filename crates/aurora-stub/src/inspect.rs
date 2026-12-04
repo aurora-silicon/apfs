@@ -57,11 +57,22 @@ pub fn run(s: &Session) -> Result<()> {
 
     let sys = SystemState::read(stub)?;
     let enrolled = boot::enrolled(stub)?;
-    let state = match (sys.markers(), &enrolled) {
-        (Markers::Inconsistent, _) => "INCONSISTENT (marker pairs disagree; nothing will write)",
-        (_, None) => "incomplete: no Stage 1 is enrolled",
-        (Markers::Armed, _) => "armed: the next 1TR boot of the stub offers Finish Installation",
-        (Markers::Installed, _) => "installed",
+    let preboot_active = boot::active(stub, Role::Preboot)?;
+    let state = match (sys.markers(), &enrolled, &preboot_active) {
+        (Markers::Inconsistent, _, _) => {
+            "INCONSISTENT (marker pairs disagree; nothing will write)"
+        }
+        (Markers::Armed, None, Some(_)) => {
+            "armed: personalized boot directories ready; awaiting 1TR Finish Installation"
+        }
+        (Markers::Armed, None, None) => {
+            "incomplete: armed without boot directories (unpersonalized)"
+        }
+        (_, None, _) => "incomplete: no Stage 1 is enrolled",
+        (Markers::Armed, _, _) => {
+            "armed: the next 1TR boot of the stub offers Finish Installation"
+        }
+        (Markers::Installed, _, _) => "installed",
     };
     println!("state: {state}");
 
@@ -175,7 +186,10 @@ pub fn run(s: &Session) -> Result<()> {
     match &s.isc {
         Some(isc) => {
             println!("LocalPolicy ({}, read only):", isc.display());
-            let p = boot::policies(isc, &vgid)?;
+            let Some(p) = boot::policies_opt(isc, &vgid)? else {
+                println!("  none (no {vgid}/LocalPolicy yet; awaiting 1TR)");
+                return Ok(());
+            };
             for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
                 let Some((name, m)) = policy else {
                     println!("  {label}: none");

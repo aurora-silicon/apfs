@@ -137,7 +137,13 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
     };
     for (path, node) in stub::walk(&vol, &dir)? {
         let file = path.rsplit('/').next().unwrap_or(&path);
-        if node.kind != Kind::File || file == "apticket.der" || file.starts_with(CUSTOM) {
+        if node.kind != Kind::File
+            || file == "apticket.der"
+            || file.starts_with(CUSTOM)
+            || file.ends_with(".im4m")
+            || file.ends_with(".dmg")
+            || file == "ftab.bin"
+        {
             continue;
         }
         check.objects += 1;
@@ -163,8 +169,9 @@ pub struct Policies {
 }
 
 /// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, which is opened read only.
-pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
+/// `path`, which is opened read only. Returns `Ok(None)` if `vgid/LocalPolicy`
+/// does not exist yet (e.g., on a newly created stub awaiting 1TR).
+pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
     let dev = stub::open_device(path, false)?;
     let cx = Arc::new(Container::open(dev)?);
     let dir = format!("{vgid}/LocalPolicy");
@@ -193,9 +200,16 @@ pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
                 out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
             }
         }
-        return Ok(out);
+        return Ok(Some(out));
     }
-    refuse!("no {dir} in {}", path.display())
+    Ok(None)
+}
+
+/// Read the policies for volume group `vgid` from the iSCPreboot container at
+/// `path`, refusing if `vgid/LocalPolicy` does not exist.
+pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
+    policies_opt(path, vgid)?
+        .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))
 }
 
 pub fn policy_hash(m: &Manifest, field: &str) -> Option<String> {

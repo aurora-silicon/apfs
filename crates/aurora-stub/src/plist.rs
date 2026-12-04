@@ -64,6 +64,20 @@ impl Value {
         }
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_int(&self) -> Option<i128> {
+        match self {
+            Value::Integer(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     /// Follow a path of dictionary keys to a string.
     pub fn string_at(&self, path: &[&str]) -> Option<&str> {
         path.iter().try_fold(self, |v, key| v.get(key))?.as_str()
