@@ -98,15 +98,15 @@ def stage_overwrite(stable, mode, data):
             return data[:offset] + marker + data[offset + len(marker):]
 
 
-def data_error_table(fd, loop, sectors, offset=0):
+def data_error_table(fd, loop, sectors, bs=4096, offset=0):
     # FIEMAP without FIEMAP_FLAG_SYNC leaves the new file's page dirty.
-    header = struct.pack("=QQIIII", offset, 4096, 0, 0, 1, 0)
+    header = struct.pack("=QQIIII", offset, bs, 0, 0, 1, 0)
     result = bytearray(header + bytes(56))
     fcntl.ioctl(fd, 0xC020660B, result)
     logical, physical, length = struct.unpack_from("=QQQ", result, len(header))
     assert struct.unpack_from("=I", result, 20)[0] == 1
     assert logical <= offset < logical + length and (physical + offset - logical) % 512 == 0
-    start, count = (physical + offset - logical) // 512, 8
+    start, count = (physical + offset - logical) // 512, bs // 512
     end = start + count
     assert 0 < start < end < sectors
     return (f"0 {start} linear {loop} 0\n{start} {count} error\n"
@@ -156,13 +156,13 @@ def exercise(name, loop, sectors, mount, mode):
     try:
         run("mount", "-i", "-t", "apfs", "-o", "rw,experiment", f"/dev/mapper/{name}", mount)
         try:
+            bs = os.statvfs(mount).f_frsize
             stable = mount / "stable"
             data = bytes(i % 251 for i in range(65536))
             if mode == "batch-overwrite":
                 data = data * 48 + data[:123]
             stable.write_bytes(data)
             if mode == "hidden-punch-checkpoint":
-                bs = os.statvfs(mount).f_frsize
                 hidden = len(data) + 4 * bs
                 with stable.open("r+b", buffering=0) as f:
                     clear_range(f.fileno(), hidden, 8 * bs, 0x11)
@@ -269,7 +269,7 @@ def exercise(name, loop, sectors, mount, mode):
                         bad = f"0 {sectors} flakey {loop} 0 0 1 1 error_writes"
                     elif mode in ("clone", "punch-edge", "punch-block", "zero-edge", "zero-block"):
                         with (mount / "stable-clone").open("rb") as clone:
-                            bad = data_error_table(clone.fileno(), loop, sectors)
+                            bad = data_error_table(clone.fileno(), loop, sectors, bs)
                     elif mode in ("zero-destination", "acl-stream-write"):
                         bad = f"0 {sectors} flakey {loop} 0 0 1 1 error_writes"
                     elif mode == "omap-predecessor":
@@ -286,10 +286,10 @@ def exercise(name, loop, sectors, mount, mode):
                         elif mode in ("punch-edge", "punch-block", "zero-edge", "zero-block"):
                             with (mount / "stable-clone").open("r+b", buffering=0) as clone:
                                 if mode.endswith("-edge"):
-                                    expect_eio(clear, clone.fileno(), 1, 8192)
+                                    expect_eio(clear, clone.fileno(), 1, 2 * bs)
                                 else:
                                     # A full-block replacement or release needs no old payload read.
-                                    clear(clone.fileno(), 0, 4096)
+                                    clear(clone.fileno(), 0, bs)
                                     os.fsync(clone.fileno())
                         elif mode == "acl-stream-write":
                             # The kernel module reads file data directly, so
@@ -301,7 +301,7 @@ def exercise(name, loop, sectors, mount, mode):
                         elif mode == "zero-destination":
                             # Reads succeed but the new COW block cannot be initialized.
                             with (mount / "stable-clone").open("r+b", buffering=0) as clone:
-                                expect_eio(clear, clone.fileno(), 4096, 8192)
+                                expect_eio(clear, clone.fileno(), bs, 2 * bs)
                         elif mode == "timestamp-batch":
                             with stable.open("rb") as target:
                                 expect_eio(os.fsync, target.fileno())
@@ -323,7 +323,7 @@ def exercise(name, loop, sectors, mount, mode):
                             clone_path = mount / "stable-clone"
                             assert clone_path.read_bytes() == data
                             with clone_path.open("r+b", buffering=0) as clone:
-                                clear(clone.fileno(), 1, 8192)
+                                clear(clone.fileno(), 1, 2 * bs)
                                 os.fsync(clone.fileno())
                         os.fsync(dfd)
                     elif mode in ("data", "batch-data"):
@@ -349,7 +349,7 @@ def exercise(name, loop, sectors, mount, mode):
             assert (mount / "stable-clone").read_bytes() == data[:1] + b"X" + data[2:]
             assert (mount / "pending").read_bytes() == b""
         elif mode in ("punch-edge", "punch-block", "zero-edge", "zero-block"):
-            off, length = (1, 8192) if mode.endswith("-edge") else (0, 4096)
+            off, length = (1, 2 * bs) if mode.endswith("-edge") else (0, bs)
             assert (mount / "stable-clone").read_bytes() == data[:off] + bytes(length) + data[off+length:]
             assert (mount / "pending").read_bytes() == b""
         elif mode in ("data", "batch-data"):
