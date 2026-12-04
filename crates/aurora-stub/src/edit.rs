@@ -10,6 +10,7 @@
 //! planned against a state that has since changed refuses rather than
 //! overwriting anything.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -106,10 +107,49 @@ pub enum Done {
     },
 }
 
+/// Redact any personalized Apple apticket ECID segment
+/// (`apticket.<device_class>.<HEX_ECID>.im4m`) when formatting paths for
+/// terminal output or error messages, while leaving the on-disk filename
+/// untouched. Global tickets (`apticket.<device_class>.im4m`) are unchanged.
+pub(crate) fn redact_ecid_in_path(path: &str) -> Cow<'_, str> {
+    fn redact_segment(seg: &str) -> Option<String> {
+        let lower = seg.to_ascii_lowercase();
+        if !lower.starts_with("apticket.") || !lower.ends_with(".im4m") {
+            return None;
+        }
+        let prefix = &seg[.."apticket.".len()];
+        let suffix = &seg[seg.len() - ".im4m".len()..];
+        let middle = &seg["apticket.".len()..seg.len() - ".im4m".len()];
+        let (class, id) = middle.rsplit_once('.')?;
+        if class.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!("{prefix}{class}.<redacted>{suffix}"))
+    }
+
+    if !path.contains('.') {
+        return Cow::Borrowed(path);
+    }
+    let mut changed = false;
+    let mut out = Vec::new();
+    for seg in path.split('/') {
+        if let Some(redacted) = redact_segment(seg) {
+            changed = true;
+            out.push(Cow::Owned(redacted));
+        } else {
+            out.push(Cow::Borrowed(seg));
+        }
+    }
+    if !changed {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(out.join("/"))
+}
+
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Op::Mkdir { path } => write!(f, "mkdir   /{path}"),
+            Op::Mkdir { path } => write!(f, "mkdir   /{}", redact_ecid_in_path(path)),
             Op::Write {
                 path,
                 content,
@@ -117,7 +157,8 @@ impl fmt::Display for Op {
             } => {
                 write!(
                     f,
-                    "write   /{path}  ({} bytes, mode {mode:04o}",
+                    "write   /{}  ({} bytes, mode {mode:04o}",
+                    redact_ecid_in_path(path),
                     content.len()
                 )?;
                 if let Content::Bytes(b) = content {
@@ -125,9 +166,23 @@ impl fmt::Display for Op {
                 }
                 f.write_str(")")
             }
-            Op::Symlink { path, target } => write!(f, "symlink /{path} -> {target}"),
-            Op::Rename { from, to } => write!(f, "rename  /{from} -> /{to}"),
-            Op::Remove { path } => write!(f, "remove  /{path}  (and everything under it)"),
+            Op::Symlink { path, target } => write!(
+                f,
+                "symlink /{} -> {}",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(target)
+            ),
+            Op::Rename { from, to } => write!(
+                f,
+                "rename  /{} -> /{}",
+                redact_ecid_in_path(from),
+                redact_ecid_in_path(to)
+            ),
+            Op::Remove { path } => write!(
+                f,
+                "remove  /{}  (and everything under it)",
+                redact_ecid_in_path(path)
+            ),
         }
     }
 }
@@ -137,7 +192,7 @@ fn split(path: &str) -> Result<(&str, &str)> {
     let path = path.trim_matches('/');
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() || name == "." || name == ".." {
-        refuse!("bad path /{path}");
+        refuse!("bad path /{}", redact_ecid_in_path(path));
     }
     Ok((parent, name))
 }
@@ -148,8 +203,16 @@ fn dir_in(w: &VolumeWriter, txn: &Transaction, path: &str) -> Result<u64> {
     for part in path.split('/').filter(|p| !p.is_empty()) {
         match w.lookup(txn, id, part.as_bytes())? {
             Some((child, kind)) if kind == dt::DIR => id = child,
-            Some(_) => refuse!("/{path}: {part} is not a directory"),
-            None => refuse!("/{path}: {part} does not exist"),
+            Some(_) => refuse!(
+                "/{}: {} is not a directory",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(part)
+            ),
+            None => refuse!(
+                "/{}: {} does not exist",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(part)
+            ),
         }
     }
     Ok(id)
@@ -208,7 +271,7 @@ fn stage(
         let (parent, name) = split(path)?;
         let dir = dir_in(w, txn, parent)?;
         if w.lookup(txn, dir, name.as_bytes())?.is_some() {
-            refuse!("/{path} already exists");
+            refuse!("/{} already exists", redact_ecid_in_path(path));
         }
         Ok((dir, name.as_bytes().to_vec()))
     };
@@ -278,7 +341,7 @@ fn stage(
             let (from_parent, from_name) = split(from)?;
             let from_dir = dir_in(w, txn, from_parent)?;
             if w.lookup(txn, from_dir, from_name.as_bytes())?.is_none() {
-                refuse!("/{from} does not exist");
+                refuse!("/{} does not exist", redact_ecid_in_path(from));
             }
             let (to_dir, to_name) = free(w, txn, to)?;
             w.rename(txn, from_dir, from_name.as_bytes(), to_dir, &to_name)?;
@@ -292,7 +355,7 @@ fn stage(
             // read from it; removing children first leaves each directory
             // empty when its turn comes.
             let Some(top) = stub::find(before, path)? else {
-                refuse!("/{path} does not exist");
+                refuse!("/{} does not exist", redact_ecid_in_path(path));
             };
             let mut doomed = if top.is_dir() {
                 stub::walk(before, &top)?
@@ -432,8 +495,13 @@ pub fn apply_volume(
 
 /// Check that `vol` shows what `done` should have left.
 pub fn verify_volume(vol: &Volume<'_>, role: Role, done: &[Done]) -> Result<()> {
-    let fail =
-        |path: &str, what: String| Err(Error::Verify(format!("{}:/{path}: {what}", role.name())));
+    let fail = |path: &str, what: String| {
+        Err(Error::Verify(format!(
+            "{}:/{}: {what}",
+            role.name(),
+            redact_ecid_in_path(path)
+        )))
+    };
     for (path, expect) in expectations(done).into_values() {
         let found = stub::find(vol, &path)?;
         match (expect, found) {
@@ -523,16 +591,61 @@ pub fn inverse(done: &[Done]) -> Result<Vec<Op>> {
                     from: to.clone(),
                     to: from.clone(),
                 },
-                Done::Remove { path, .. } => refuse!("/{path} was deleted and cannot be restored"),
+                Done::Remove { path, .. } => refuse!(
+                    "/{} was deleted and cannot be restored",
+                    redact_ecid_in_path(path)
+                ),
             })
         })
         .collect()
 }
 
+/// Write a step's plan to `out`.
+pub fn write_plan(out: &mut impl std::io::Write, role: Role, title: &str, ops: &[Op]) {
+    let _ = writeln!(out, "  {} transaction: {title}", role.name());
+    for op in ops {
+        let _ = writeln!(out, "    {op}");
+    }
+}
+
 /// Print a step's plan.
 pub fn print_plan(role: Role, title: &str, ops: &[Op]) {
-    println!("  {} transaction: {title}", role.name());
-    for op in ops {
-        println!("    {op}");
+    write_plan(&mut std::io::stdout(), role, title, ops);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_ecid_in_personalized_apticket_paths_only() {
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/Restore/apticket.j413ap.123456789ABCDE.im4m"),
+            "AAAA-BBBB/Restore/apticket.j413ap.<redacted>.im4m"
+        );
+        assert_eq!(
+            redact_ecid_in_path("apticket.j413ap.deadbeef.im4m"),
+            "apticket.j413ap.<redacted>.im4m"
+        );
+        // Global ticket carries no ECID and stays unchanged.
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/Restore/apticket.j413ap.im4m"),
+            "AAAA-BBBB/Restore/apticket.j413ap.im4m"
+        );
+        // Unrelated files stay unchanged.
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/boot/ABCD/System/Library/Caches/apticket.der"),
+            "AAAA-BBBB/boot/ABCD/System/Library/Caches/apticket.der"
+        );
+
+        let op = Op::Write {
+            path: "VGID/Restore/apticket.j413ap.123456789ABCDE.im4m".into(),
+            content: Content::Bytes(b"ticket".to_vec()),
+            mode: 0o644,
+        };
+        let rendered = op.to_string();
+        assert!(rendered.contains("apticket.j413ap.<redacted>.im4m"));
+        assert!(!rendered.contains("123456789ABCDE"));
+        assert!(!rendered.contains("123456789abcde"));
     }
 }

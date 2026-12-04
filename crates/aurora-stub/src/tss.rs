@@ -9,9 +9,10 @@
 //! the stub can enter One True recoveryOS (1TR) without booting macOS.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
@@ -20,21 +21,26 @@ use apfuse_fs::{Container, Volume};
 use crate::edit::{Content, Op};
 use crate::error::{Result, refuse};
 use crate::firmware;
-use crate::hash::{hex_upper, sha384};
+use crate::hash::{hex, hex_upper, sha384};
 use crate::image4::{self, Im4p, Manifest};
 use crate::plist::{self, Value};
 use crate::stub;
 
-/// Default Apple Ticket Signing Service endpoint.
+/// Default Apple Ticket Signing Service endpoint (authenticated HTTPS).
 ///
-/// Apple's HTTPS TSS host (`gs.apple.com:443`) chains to Apple's private
-/// `Apple Root CA`, which is not in standard Linux system trust stores.
-/// Plain HTTP avoids disabling TLS verification while `--tss-url` and
-/// `--tss-cacert` allow targeting HTTPS with an explicit CA bundle or a local
-/// mirror. Every returned `ApImg4Ticket` is cryptographically signed by
-/// Apple's Image4 CA and verified here against target identity and every
-/// component's SHA-384 digest.
-pub const DEFAULT_TSS_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
+/// Apple's HTTPS TSS host (`gs.apple.com:443`) chains to Apple's public
+/// `Apple Root CA`, which is not included in standard Linux CA bundles. When
+/// targeting `gs.apple.com` without an explicit `--tss-cacert`, `send_request`
+/// supplies the bundled Apple Root CA certificates to `curl` so TLS
+/// authentication and encryption are always enforced (never plain HTTP and
+/// never `--insecure`). Every returned `ApImg4Ticket` is additionally verified
+/// against the target identity and every component's SHA-384 digest.
+pub const DEFAULT_TSS_URL: &str = "https://gs.apple.com/TSS/controller?action=2";
+
+/// Apple's official Root CA certificates (`Apple Root CA`, `Apple Root CA - G2`,
+/// `Apple Root CA - G3`) used to authenticate `https://gs.apple.com` on Linux
+/// hosts whose system CA bundle omits Apple's Root CAs.
+const APPLE_ROOT_CA_PEM: &str = include_str!("apple-root-ca.pem");
 
 const TSS_VERSION_INFO: &str = "libauthinstall-1033.0.2";
 const TSS_USER_AGENT: &str = "InetURL/1.0";
@@ -175,7 +181,13 @@ pub fn parse_u64(text: &str, label: &str) -> Result<u64> {
     } else {
         trimmed.parse::<u64>()
     };
-    parsed.map_err(|_| crate::Error::Refused(format!("invalid {label} {text:?}")))
+    parsed.map_err(|_| {
+        if label == "--ecid" {
+            crate::Error::Refused("invalid --ecid".into())
+        } else {
+            crate::Error::Refused(format!("invalid {label} {text:?}"))
+        }
+    })
 }
 
 /// Parse a hex string into a fixed-length byte array.
@@ -488,11 +500,62 @@ pub fn parse_response(body: &[u8]) -> Result<Vec<u8>> {
     Ok(ticket.to_vec())
 }
 
-/// POST a TSS XML request to `url` using `curl` and extract `ApImg4Ticket`.
-pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result<Vec<u8>> {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        refuse!("--tss-url must start with http:// or https:// (got {url:?})");
+fn https_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
     }
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        Some(&authority[..=end])
+    } else {
+        Some(authority.split(':').next()?)
+    }
+}
+
+fn is_apple_tss_host(url: &str) -> bool {
+    https_host(url).is_some_and(|h| h.eq_ignore_ascii_case("gs.apple.com"))
+}
+
+struct TempCaFile(PathBuf);
+
+impl TempCaFile {
+    fn write_apple_roots() -> Result<Self> {
+        let suffix = hex(&random_bytes::<16>()?);
+        let path = std::env::temp_dir().join(format!("aurora-stub-apple-ca-{suffix}.pem"));
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        f.write_all(APPLE_ROOT_CA_PEM.as_bytes())?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempCaFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// POST a TSS XML request to `url` over authenticated HTTPS using `curl` and
+/// extract `ApImg4Ticket`.
+pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result<Vec<u8>> {
+    if !url.starts_with("https://") || https_host(url).is_none() {
+        refuse!("--tss-url must use https:// (got {url:?})");
+    }
+    let bundled_ca = if cacert.is_none() && is_apple_tss_host(url) {
+        Some(TempCaFile::write_apple_roots()?)
+    } else {
+        None
+    };
+
     let mut cmd = Command::new("curl");
     cmd.args([
         "--silent",
@@ -501,9 +564,9 @@ pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result
         "--max-time",
         "30",
         "--proto",
-        "=http,https",
+        "=https",
         "--proto-redir",
-        "=http,https",
+        "=https",
         "-H",
         "Cache-Control: no-cache",
         "-H",
@@ -517,8 +580,11 @@ pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result
     ]);
     if let Some(ca) = cacert {
         cmd.arg("--cacert").arg(ca);
+    } else if let Some(ca) = &bundled_ca {
+        cmd.arg("--cacert").arg(ca.path());
     }
-    cmd.arg(url)
+    cmd.arg("--")
+        .arg(url)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -597,6 +663,81 @@ fn clean_boot_rel_path(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Normalized non-IMG4 paths declared in `usr/standalone/bootcaches.plist`
+/// (`ManifestRule == 0` BootObjects and `ExtraPaths` destinations) so
+/// `boot::check_dir` agrees with `build_boot_dir`.
+#[derive(Default)]
+pub(crate) struct BootLayout {
+    raw_files: BTreeSet<String>,
+    img4_files: BTreeSet<String>,
+    extra_prefixes: Vec<String>,
+}
+
+impl BootLayout {
+    /// Whether `rel_path` (relative to `boot/<nsih>/`) is declared as a raw
+    /// non-IMG4 file (`ManifestRule == 0` or `ExtraPaths`) rather than a
+    /// stitched IMG4 (`ManifestRule == 1`).
+    pub(crate) fn is_raw(&self, rel_path: &str) -> bool {
+        let lower = rel_path.to_ascii_lowercase();
+        if self.img4_files.contains(&lower) {
+            return false;
+        }
+        self.raw_files.contains(&lower)
+            || self
+                .extra_prefixes
+                .iter()
+                .any(|prefix| lower.starts_with(prefix))
+    }
+}
+
+/// Extract the raw (`ManifestRule == 0`), stitched (`ManifestRule == 1`), and
+/// `ExtraPaths` destination layout from `bootcaches.plist`.
+pub(crate) fn boot_layout(bootcaches_xml: &[u8]) -> Result<BootLayout> {
+    let mut layout = BootLayout::default();
+    let bootcaches = plist::parse(bootcaches_xml)?;
+    let Some(bless2) = bootcaches.get("bless2") else {
+        return Ok(layout);
+    };
+    if let Some(boot_objects) = bless2.get("BootObjects").and_then(Value::as_dict) {
+        for (_, spec) in boot_objects {
+            let Some(dest_raw) = spec.string_at(&["DestinationPath"]) else {
+                continue;
+            };
+            let Ok(dest) = clean_boot_rel_path(dest_raw) else {
+                continue;
+            };
+            let lower = dest.to_ascii_lowercase();
+            match spec
+                .get("ManifestRule")
+                .and_then(Value::as_int)
+                .unwrap_or(1)
+            {
+                0 => {
+                    layout.raw_files.insert(lower);
+                }
+                1 => {
+                    layout.img4_files.insert(lower);
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(extra_paths) = bless2.get("ExtraPaths").and_then(Value::as_array) {
+        for spec in extra_paths {
+            let Some(dst_raw) = spec.string_at(&["DestinationPath"]) else {
+                continue;
+            };
+            let trimmed = dst_raw.trim().trim_start_matches("./").trim_end_matches('/');
+            if let Ok(clean) = clean_boot_rel_path(trimmed) {
+                layout
+                    .extra_prefixes
+                    .push(format!("{}/", clean.to_ascii_lowercase()));
+            }
+        }
+    }
+    Ok(layout)
+}
+
 /// Stitch every `bootcaches.plist` `bless2.BootObjects` entry present in
 /// `identity` and `bundle` against `ticket`, producing the contents of
 /// `boot/<nsih>/`.
@@ -649,6 +790,10 @@ pub fn build_boot_dir(
             refuse!("bootcaches.plist BootObjects.{key} lacks DestinationPath");
         };
         let dest = clean_boot_rel_path(dest_raw)?;
+        let dest_key = dest.to_ascii_lowercase();
+        if !written_paths.insert(dest_key) {
+            refuse!("bootcaches.plist maps multiple BootObjects to {dest}");
+        }
         let rule = spec
             .get("ManifestRule")
             .and_then(Value::as_int)
@@ -680,9 +825,7 @@ pub fn build_boot_dir(
             other => refuse!("unsupported bootcaches.plist ManifestRule {other} for {key}"),
         };
 
-        if written_paths.insert(dest.to_lowercase()) {
-            files.push((dest, payload));
-        }
+        files.push((dest, payload));
     }
 
     if stitched_count == 0 {
@@ -789,6 +932,174 @@ pub fn personalize(
         &manifest,
         ecid,
     )
+}
+
+#[cfg(test)]
+pub(crate) mod test_tls {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+
+    pub(crate) struct TlsProxy {
+        child: Child,
+        cert_dir: PathBuf,
+        cert: PathBuf,
+        pub(crate) url: String,
+    }
+
+    impl TlsProxy {
+        /// Start a one-shot local TLS 1.2/1.3 frontend on `127.0.0.1:0` with a
+        /// fresh self-signed certificate for `127.0.0.1`, forwarding one
+        /// connection to `backend` (or closing after handshake if `None`).
+        pub(crate) fn start(backend: Option<SocketAddr>) -> Self {
+            let suffix = super::hex(&super::random_bytes::<8>().unwrap());
+            let cert_dir = std::env::temp_dir().join(format!(
+                "aurora-stub-test-tls-{}-{suffix}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&cert_dir).unwrap();
+            let cnf = cert_dir.join("openssl.cnf");
+            let cert = cert_dir.join("cert.pem");
+            let key = cert_dir.join("key.pem");
+            fs::write(
+                &cnf,
+                "[req]\n\
+                 distinguished_name = dn\n\
+                 x509_extensions = v3_ext\n\
+                 prompt = no\n\
+                 [dn]\n\
+                 CN = 127.0.0.1\n\
+                 [v3_ext]\n\
+                 basicConstraints = critical,CA:TRUE\n\
+                 keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n\
+                 extendedKeyUsage = serverAuth\n\
+                 subjectAltName = IP:127.0.0.1\n",
+            )
+            .unwrap();
+            let status = Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "ec",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:prime256v1",
+                    "-nodes",
+                    "-days",
+                    "1",
+                    "-config",
+                ])
+                .arg(&cnf)
+                .arg("-keyout")
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .status()
+                .expect("openssl required for HTTPS TSS tests");
+            assert!(status.success(), "openssl cert generation failed");
+
+            let script = r#"
+import socket, ssl, sys, threading
+
+cert, key, backend_port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+print(srv.getsockname()[1], flush=True)
+
+conn, _ = srv.accept()
+srv.close()
+try:
+    tls = ctx.wrap_socket(conn, server_side=True)
+except ssl.SSLError:
+    conn.close()
+    sys.exit(0)
+
+if backend_port == 0:
+    tls.close()
+    sys.exit(0)
+
+up = socket.create_connection(("127.0.0.1", backend_port))
+
+def pump(src, dst, shutdown_write):
+    try:
+        while True:
+            data = src.recv(16384)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        if shutdown_write:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+t1 = threading.Thread(target=pump, args=(tls, up, True))
+t2 = threading.Thread(target=pump, args=(up, tls, True))
+t1.start()
+t2.start()
+t1.join()
+t2.join()
+try:
+    tls.close()
+except OSError:
+    pass
+try:
+    up.close()
+except OSError:
+    pass
+"#;
+            let backend_port = backend.map_or(0, |a| a.port()).to_string();
+            let mut child = Command::new("python3")
+                .args(["-I", "-c", script])
+                .arg(&cert)
+                .arg(&key)
+                .arg(&backend_port)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("python3 required for HTTPS TSS tests");
+            let stdout = child.stdout.take().unwrap();
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).unwrap();
+            let port: u16 = line.trim().parse().expect("TLS proxy port");
+            Self {
+                child,
+                cert_dir,
+                cert,
+                url: format!("https://127.0.0.1:{port}/TSS/controller?action=2"),
+            }
+        }
+
+        pub(crate) fn ca_cert(&self) -> &Path {
+            &self.cert
+        }
+
+        pub(crate) fn join(mut self) {
+            let status = self.child.wait().unwrap();
+            assert!(status.success(), "TLS proxy exited with {status}");
+        }
+    }
+
+    impl Drop for TlsProxy {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_dir_all(&self.cert_dir);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1097,7 +1408,36 @@ mod tests {
     }
 
     #[test]
-    fn send_request_roundtrips_against_local_mock_tss_server() {
+    fn default_tss_url_is_https_and_rejects_plain_http() {
+        assert_eq!(
+            DEFAULT_TSS_URL,
+            "https://gs.apple.com/TSS/controller?action=2"
+        );
+        assert!(is_apple_tss_host(DEFAULT_TSS_URL));
+        assert!(is_apple_tss_host("https://GS.APPLE.COM:443/TSS/controller?action=2"));
+        assert!(!is_apple_tss_host("https://gs.apple.com@evil.example/TSS"));
+        assert!(!is_apple_tss_host("https://gs.apple.com.evil.example/TSS"));
+        assert!(!is_apple_tss_host("https://127.0.0.1:4443/TSS"));
+        assert_eq!(
+            APPLE_ROOT_CA_PEM.matches("-----BEGIN CERTIFICATE-----").count(),
+            3
+        );
+
+        let err = send_request("http://gs.apple.com/TSS/controller?action=2", None, b"<plist/>")
+            .unwrap_err();
+        assert!(err.to_string().contains("https://"), "got: {err}");
+
+        let err = send_request("http://127.0.0.1:9999/TSS/controller?action=2", None, b"<plist/>")
+            .unwrap_err();
+        assert!(err.to_string().contains("https://"), "got: {err}");
+
+        // Invalid --ecid errors must not echo the user-supplied value.
+        let err = parse_u64("0x123456789ABCDEFZ", "--ecid").unwrap_err();
+        assert!(!err.to_string().contains("123456789ABCDEFZ"), "got: {err}");
+    }
+
+    #[test]
+    fn send_request_roundtrips_over_https_and_rejects_untrusted_cert() {
         let ibot = im4p(b"ibot", b"mock-iboot");
         let ibot_d = sha384(&ibot);
         let nonce = [0x77u8; 32];
@@ -1152,13 +1492,20 @@ mod tests {
             stream.write_all(http.as_bytes()).unwrap();
         });
 
+        let proxy = test_tls::TlsProxy::start(Some(addr));
         let req_xml = plist::to_xml(&Value::Dict(vec![
             ("@ApImg4Ticket".into(), Value::Bool(true)),
             ("ApECID".into(), Value::Integer(i128::from(ecid))),
         ]));
-        let url = format!("http://{addr}/TSS/controller?action=2");
-        let got = send_request(&url, None, &req_xml).unwrap();
+        let got = send_request(&proxy.url, Some(proxy.ca_cert()), &req_xml).unwrap();
+        proxy.join();
         handle.join().unwrap();
         assert_eq!(got, ticket);
+
+        // Without --tss-cacert, the self-signed TLS server must be rejected.
+        let untrusted = test_tls::TlsProxy::start(None);
+        let err = send_request(&untrusted.url, None, &req_xml).unwrap_err();
+        untrusted.join();
+        assert!(err.to_string().contains("TSS request"), "got: {err}");
     }
 }

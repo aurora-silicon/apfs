@@ -734,6 +734,14 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         }
     }
     let plan = plan(s, &current, args)?;
+    if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
+        refuse!(
+            "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
+             in-place update-firmware does not migrate Restore bundle layout",
+            current.bundle,
+            plan.restore_path
+        );
+    }
 
     let free = s.stub.free_bytes()?;
     let need = needed(&plan, s.stub.cx.block_size() as u64);
@@ -868,11 +876,18 @@ pub(crate) fn check_bundle(stub: &Stub, bundle: &str, plan: &Plan) -> Result<()>
     }
     for item in &plan.bundle {
         if let Item::File(rel, bytes) = item {
-            let Some(n) = crate::stub::find(&vol, &format!("{bundle}/{rel}"))? else {
-                return Err(crate::Error::Verify(format!("{bundle}/{rel} is missing")));
+            let full = format!("{bundle}/{rel}");
+            let Some(n) = crate::stub::find(&vol, &full)? else {
+                return Err(crate::Error::Verify(format!(
+                    "{} is missing",
+                    crate::edit::redact_ecid_in_path(&full)
+                )));
             };
             if crate::stub::sha256_of(&vol, &n)? != crate::hash::sha256(bytes) {
-                return Err(crate::Error::Verify(format!("{bundle}/{rel} differs")));
+                return Err(crate::Error::Verify(format!(
+                    "{} differs",
+                    crate::edit::redact_ecid_in_path(&full)
+                )));
             }
         }
     }

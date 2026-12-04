@@ -58,8 +58,8 @@ commands:
       --ap-nonce <hex>         32-byte ApNonce for TSS request (default: random)
       --sep-nonce <hex>        20-byte SepNonce for TSS request (default: random)
       --apticket <file>        pre-fetched personalized IM4M (skips live TSS query)
-      --tss-url <url>          TSS server URL (default Apple gs.apple.com)
-      --tss-cacert <pem>       CA bundle for HTTPS --tss-url endpoints
+      --tss-url <url>          HTTPS TSS server URL (default https://gs.apple.com)
+      --tss-cacert <pem>       CA bundle for HTTPS --tss-url (default: bundled Apple Root CAs for gs.apple.com)
       --no-personalize         skip TSS personalization and boot/<nsih> creation
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app

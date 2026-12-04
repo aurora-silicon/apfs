@@ -129,6 +129,10 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
         1 << 20,
     )?;
     let manifest = Manifest::parse(&ticket)?;
+    let layout = match stub.read_optional(Role::System, crate::system::BOOTCACHES, 1 << 20)? {
+        Some(bytes) => crate::tss::boot_layout(&bytes).unwrap_or_default(),
+        None => crate::tss::BootLayout::default(),
+    };
     let mut check = DirCheck {
         objects: 0,
         named_by_ticket: hex_upper(&sha384(&ticket)) == name,
@@ -143,6 +147,7 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
             || file.ends_with(".im4m")
             || file.ends_with(".dmg")
             || file == "ftab.bin"
+            || layout.is_raw(&path)
         {
             continue;
         }

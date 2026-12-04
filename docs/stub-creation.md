@@ -62,14 +62,20 @@ any bytes to `--device`:
     `ApProductionMode` / `ApSecurityMode` and including all `Trusted` /
     rule-bearing components while omitting `BaseSystem`, restore ramdisks, and
     cryptexes).
-  - Queries Apple's TSS (`http://gs.apple.com/TSS/controller?action=2` by
-    default; override with `--tss-url <url>` and optional `--tss-cacert <pem>`
-    for HTTPS endpoints or local mirrors). Apple's `gs.apple.com:443` chains to
-    the private `Apple Root CA` not present in standard Linux CA bundles; plain
-    HTTP avoids disabling TLS verification while every returned `ApImg4Ticket`
-    is cryptographically signed by Apple's Image4 CA and verified against the
+  - Queries Apple's TSS over authenticated HTTPS
+    (`https://gs.apple.com/TSS/controller?action=2` by default; override with
+    `--tss-url <https://...>` and optional `--tss-cacert <pem>` for custom
+    HTTPS endpoints or local mirrors). Because `gs.apple.com:443` chains to
+    Apple's `Apple Root CA` (omitted from standard Linux CA bundles),
+    `aurora-stub` bundles Apple's official Root CA certificates and passes them
+    to `curl --cacert` for `gs.apple.com` so TLS encryption and certificate
+    verification are always enforced (plain HTTP and `--insecure` are never
+    used). Every returned `ApImg4Ticket` is additionally verified against the
     target `ECID`, `BORD`, `CHIP`, `SDOM`, `BNCH`, and every component's
     SHA-384 digest.
+  - Preserves the required on-disk personalized ticket filename
+    (`apticket.<class>.<ECID>.im4m`) inside `Preboot/<vgid>/<RestoreBundlePath>/`
+    while redacting the ECID from printed operation plans and error messages.
   - Supports offline workflows via `--apticket <file.im4m>` (verifies and
     stitches without contacting TSS) and an explicit opt-out `--no-personalize`
     for testing container creation without `boot/<nsih>`.
@@ -168,8 +174,14 @@ any bytes to `--device`:
   `bootcaches.plist`-driven `IMG4` stitching and `Img4PayloadType` tag
   rewriting (including large > 64 KiB DER lengths), `--isc` read-only identity
   extraction from a synthetic `iSCPreboot`, end-to-end personalized `create
-  --commit` against a local mock HTTP TSS server, offline `--apticket` and
-  `--no-personalize` modes, volume group and `VOLGRP_SYSTEM_INO_SPACE`
+  --commit` against a local mock HTTPS TSS server (with `--tss-cacert`, plus
+  refusal of plain HTTP and untrusted TLS certificates), ECID redaction in
+  dry-run/commit output and errors while keeping the exact on-disk
+  `apticket.<class>.<ECID>.im4m`, `ManifestRule 0` raw BootObjects and
+  `ExtraPaths` agreement between planner and final verification,
+  `update-firmware` refusal of `RestoreBundlePath` layout changes before
+  staging, offline `--apticket` and `--no-personalize` modes, volume group and
+  `VOLGRP_SYSTEM_INO_SPACE`
   invariants, System `0:0 0755` root and `0x0fff_ffff_0000_0010+` inode space,
   `/Restore` and Recovery `arm64eBaseSystem.dmg` symlinks, Stage 1 `STACKBOT`
   variables and `step2.sh` placeholder substitution, follow-on `inspect` /

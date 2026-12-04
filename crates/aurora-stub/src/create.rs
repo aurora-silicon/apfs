@@ -628,6 +628,10 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
 }
 
 pub fn run(args: &CreateArgs) -> Result<()> {
+    run_with_output(args, &mut std::io::stdout())
+}
+
+fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<()> {
     validate_name(&args.name)?;
     if !APPS.contains(&args.app_name.as_str()) {
         refuse!(
@@ -933,9 +937,9 @@ pub fn run(args: &CreateArgs) -> Result<()> {
         } else {
             "populate BaseSystem"
         };
-        edit::print_plan(Role::Preboot, preboot_label, &preboot_ops);
-        edit::print_plan(Role::Recovery, recovery_label, &recovery_ops);
-        edit::print_plan(Role::System, "populate System stub (armed)", &system_ops);
+        edit::write_plan(out, Role::Preboot, preboot_label, &preboot_ops);
+        edit::write_plan(out, Role::Recovery, recovery_label, &recovery_ops);
+        edit::write_plan(out, Role::System, "populate System stub (armed)", &system_ops);
         return Ok(());
     }
 
@@ -993,9 +997,9 @@ pub fn run(args: &CreateArgs) -> Result<()> {
     } else {
         "populate Restore bundle"
     };
-    edit::print_plan(Role::Preboot, preboot_label, &preboot_ops);
+    edit::write_plan(out, Role::Preboot, preboot_label, &preboot_ops);
     let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Preboot, pre_oid, &preboot_ops)?;
-    println!("    committed as checkpoint {xid} and read back");
+    let _ = writeln!(out, "    committed as checkpoint {xid} and read back");
 
     // 5. Populate Recovery: BaseSystem and (when personalized) /<vgid>/boot/<nsih>/... + symlink + boot/active.
     let recovery_ops = build_recovery_ops(&vgid_text);
@@ -1004,9 +1008,9 @@ pub fn run(args: &CreateArgs) -> Result<()> {
     } else {
         "populate BaseSystem"
     };
-    edit::print_plan(Role::Recovery, recovery_label, &recovery_ops);
+    edit::write_plan(out, Role::Recovery, recovery_label, &recovery_ops);
     let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Recovery, rec_oid, &recovery_ops)?;
-    println!("    committed as checkpoint {xid} and read back");
+    let _ = writeln!(out, "    committed as checkpoint {xid} and read back");
 
     // 6. Populate System: plists, bootcaches, /Restore symlink, optional Stage 1
     //    / step2.sh / app bundle, and armed .IAPhysicalMedia.
@@ -1019,9 +1023,9 @@ pub fn run(args: &CreateArgs) -> Result<()> {
         stage1_bytes.as_deref(),
         step2_template.as_deref(),
     );
-    edit::print_plan(Role::System, "populate System stub (armed)", &system_ops);
+    edit::write_plan(out, Role::System, "populate System stub (armed)", &system_ops);
     let (xid, _, _) = edit::apply_volume(&dev, &cx, Role::System, sys_oid, &system_ops)?;
-    println!("    committed as checkpoint {xid} and read back");
+    let _ = writeln!(out, "    committed as checkpoint {xid} and read back");
 
     // 7. Reopen through Stub::open and verify all stub invariants end to end.
     let stub = Stub::open(dev)?;
@@ -1220,6 +1224,9 @@ mod tests {
         bad_basesystem: bool,
         ota_marker: bool,
         restore_bundle_path: Option<Value>,
+        /// Optional extra `iBSS` BootObjects entry `(DestinationPath, ManifestRule)`.
+        ibss_boot_object: Option<(&'static str, i128)>,
+        build_version: Option<&'static str>,
     }
 
     struct SyntheticDigests {
@@ -1259,9 +1266,10 @@ mod tests {
             ibss[last] ^= 0xff;
         }
 
+        let build_ver = opts.build_version.unwrap_or("22G74");
         let manifest = Value::Dict(vec![
             ("ProductVersion".into(), Value::String("13.5".into())),
-            ("ProductBuildVersion".into(), Value::String("22G74".into())),
+            ("ProductBuildVersion".into(), Value::String(build_ver.into())),
             (
                 "BuildIdentities".into(),
                 Value::Array(vec![
@@ -1365,44 +1373,51 @@ mod tests {
         let manifest_xml = plist::to_xml(&manifest);
 
         let sys_ver = plist::to_xml(&Value::Dict(vec![
-            ("ProductBuildVersion".into(), Value::String("22G74".into())),
+            ("ProductBuildVersion".into(), Value::String(build_ver.into())),
             ("ProductName".into(), Value::String("macOS".into())),
             ("ProductUserVisibleVersion".into(), Value::String("13.5".into())),
             ("ProductVersion".into(), Value::String("13.5".into())),
         ]));
         let restore_ver = plist::to_xml(&Value::Dict(vec![(
             "ProductBuildVersion".into(),
-            Value::String("22G74".into()),
+            Value::String(build_ver.into()),
         )]));
         let platform = plist::to_xml(&Value::Dict(vec![(
             "SupportedModelProperties".into(),
             Value::Array(vec![Value::String("j413ap".into())]),
         )]));
-        let mut bless2_entries = vec![(
-            "BootObjects".into(),
-            Value::Dict(vec![
-                (
-                    "iBoot".into(),
-                    Value::Dict(vec![
-                        (
-                            "DestinationPath".into(),
-                            Value::String("./usr/standalone/firmware/iBoot.img4".into()),
-                        ),
-                        ("ManifestRule".into(), Value::Integer(1)),
-                    ]),
-                ),
-                (
-                    "Ap,DCP2".into(),
-                    Value::Dict(vec![
-                        (
-                            "DestinationPath".into(),
-                            Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
-                        ),
-                        ("ManifestRule".into(), Value::Integer(1)),
-                    ]),
-                ),
-            ]),
-        )];
+        let mut boot_objects = vec![
+            (
+                "iBoot".into(),
+                Value::Dict(vec![
+                    (
+                        "DestinationPath".into(),
+                        Value::String("./usr/standalone/firmware/iBoot.img4".into()),
+                    ),
+                    ("ManifestRule".into(), Value::Integer(1)),
+                ]),
+            ),
+            (
+                "Ap,DCP2".into(),
+                Value::Dict(vec![
+                    (
+                        "DestinationPath".into(),
+                        Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
+                    ),
+                    ("ManifestRule".into(), Value::Integer(1)),
+                ]),
+            ),
+        ];
+        if let Some((dest_path, rule)) = opts.ibss_boot_object {
+            boot_objects.push((
+                "iBSS".into(),
+                Value::Dict(vec![
+                    ("DestinationPath".into(), Value::String(dest_path.into())),
+                    ("ManifestRule".into(), Value::Integer(rule)),
+                ]),
+            ));
+        }
+        let mut bless2_entries = vec![("BootObjects".into(), Value::Dict(boot_objects))];
         if let Some(rbp) = &opts.restore_bundle_path {
             bless2_entries.push(("RestoreBundlePath".into(), rbp.clone()));
         }
@@ -1547,6 +1562,14 @@ mod tests {
                 .create(&mut txn, cur_id, b"apticket.der", file_attrs)
                 .unwrap();
             w.write_at(&mut txn, file_id, 0, &sfr_ticket).unwrap();
+            let sfr_sv = plist::to_xml(&Value::Dict(vec![(
+                "ProductVersion".into(),
+                Value::String("14.0".into()),
+            )]));
+            let sv_id = w
+                .create(&mut txn, cur_id, b"SystemVersion.plist", file_attrs)
+                .unwrap();
+            w.write_at(&mut txn, sv_id, 0, &sfr_sv).unwrap();
             let (oid, paddr) = w.finish(&mut txn).unwrap();
             txn.container_omap_put(oid, paddr).unwrap();
             txn.commit().unwrap();
@@ -1555,15 +1578,29 @@ mod tests {
         let _ = fs::remove_file(&stage);
     }
 
-    /// Spawn a one-shot local HTTP mock TSS server that reads the client's XML
-    /// plist request, signs the requested `ApNonce`/`ApECID`/`ApBoardID`/`ApChipID`
+    struct MockTssServer {
+        url: String,
+        cacert: PathBuf,
+        proxy: tss::test_tls::TlsProxy,
+        handle: thread::JoinHandle<()>,
+    }
+
+    impl MockTssServer {
+        fn join(self) {
+            self.proxy.join();
+            self.handle.join().unwrap();
+        }
+    }
+
+    /// Spawn a one-shot local HTTPS mock TSS server that reads the client's XML
+    /// plist request over TLS, signs the requested `ApNonce`/`ApECID`/`ApBoardID`/`ApChipID`
     /// into a synthetic `ApImg4Ticket`, and returns a valid TSS response.
     fn spawn_mock_tss_server(
         digests: SyntheticDigests,
         override_ecid: Option<u64>,
         override_nonce: Option<[u8; 32]>,
         status_error: Option<&'static str>,
-    ) -> (String, thread::JoinHandle<()>) {
+    ) -> MockTssServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -1633,7 +1670,15 @@ mod tests {
             );
             stream.write_all(http.as_bytes()).unwrap();
         });
-        (format!("http://{addr}/TSS/controller?action=2"), handle)
+        let proxy = tss::test_tls::TlsProxy::start(Some(addr));
+        let url = proxy.url.clone();
+        let cacert = proxy.ca_cert().to_path_buf();
+        MockTssServer {
+            url,
+            cacert,
+            proxy,
+            handle,
+        }
     }
 
     fn base_args(device: PathBuf, ipsw: &Path) -> CreateArgs {
@@ -1721,12 +1766,13 @@ mod tests {
         let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
         blank_image(&img, 32 << 20);
 
-        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+        let server = spawn_mock_tss_server(digests, None, None, None);
         let mut args = base_args(img.clone(), &ipsw);
         args.ecid = Some(format!("0x{TEST_ECID:x}"));
-        args.tss_url = Some(tss_url);
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
         run(&args).expect("dry-run create succeeds");
-        server.join().unwrap();
+        server.join();
 
         let bytes = fs::read(&img).unwrap();
         assert!(
@@ -1751,7 +1797,7 @@ mod tests {
         );
         blank_image(&img, 32 << 20);
 
-        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+        let server = spawn_mock_tss_server(digests, None, None, None);
 
         // Prepare a raw m1n1 object with STACKBOT marker, step2 template, and a tiny app bundle.
         let m1n1_path = tmp.path().join("m1n1.bin");
@@ -1791,7 +1837,8 @@ mod tests {
         args.container_uuid = Some(container_uuid);
         args.vgid = Some(vgid);
         args.isc = Some(isc_img.clone());
-        args.tss_url = Some(tss_url);
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
         args.object = Some(m1n1_path);
         args.esp_uuid = Some("99999999-8888-7777-6666-555555555555".into());
         args.esp = Some(esp_dir);
@@ -1800,7 +1847,7 @@ mod tests {
         args.commit = true;
 
         run(&args).expect("create --commit succeeds");
-        server.join().unwrap();
+        server.join();
         refresh_inode(&img);
 
         // Verify on-disk container and volume group invariants directly.
@@ -2227,7 +2274,7 @@ mod tests {
         ] {
             let img = tmp.path().join(format!("{tag}.img"));
             blank_image(&img, 32 << 20);
-            let (tss_url, server) = spawn_mock_tss_server(
+            let server = spawn_mock_tss_server(
                 SyntheticDigests {
                     ibss: digests.ibss,
                     ibot: digests.ibot,
@@ -2239,10 +2286,11 @@ mod tests {
             );
             let mut a = base_args(img.clone(), &good_ipsw);
             a.ecid = Some(format!("0x{TEST_ECID:x}"));
-            a.tss_url = Some(tss_url);
+            a.tss_url = Some(server.url.clone());
+            a.tss_cacert = Some(server.cacert.clone());
             a.commit = true;
             assert!(run(&a).is_err(), "{tag} must be refused");
-            server.join().unwrap();
+            server.join();
             assert!(
                 fs::read(&img).unwrap().iter().all(|&b| b == 0),
                 "{tag} refusal must not touch target image"
@@ -2458,17 +2506,18 @@ mod tests {
         let img = tmp.path().join("custom-rbp.img");
         blank_image(&img, 32 << 20);
 
-        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+        let server = spawn_mock_tss_server(digests, None, None, None);
         let container_uuid = stub::parse_uuid("33333333-4444-5555-6666-777777777777").unwrap();
         let vgid = stub::parse_uuid("BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF").unwrap();
         let mut args = base_args(img.clone(), &custom_ipsw);
         args.container_uuid = Some(container_uuid);
         args.vgid = Some(vgid);
         args.ecid = Some(format!("0x{TEST_ECID:x}"));
-        args.tss_url = Some(tss_url);
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
         args.commit = true;
         run(&args).expect("create with RestoreBundlePath=./System/Restore succeeds");
-        server.join().unwrap();
+        server.join();
         refresh_inode(&img);
 
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
@@ -2571,5 +2620,344 @@ mod tests {
                 "invalid RestoreBundlePath {tag} must be rejected before formatting"
             );
         }
+    }
+
+    #[test]
+    fn create_handles_manifest_rule_zero_boot_object_and_rejects_unknown_rule() {
+        let tmp = TempDir::new("manifest-rule-zero");
+
+        // 1. A ManifestRule 0 BootObject with a non-.dmg / non-ftab.bin destination
+        //    must copy raw bytes into boot/<nsih> AND pass final create verification
+        //    and follow-on inspect without being miscounted as an IMG4.
+        let ipsw = tmp.path().join("rule0.ipsw");
+        let digests = write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                ibss_boot_object: Some(("./usr/standalone/firmware/iBSS.im4p", 0)),
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("rule0.img");
+        blank_image(&img, 32 << 20);
+
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        run(&args).expect("create with ManifestRule 0 BootObject must succeed");
+        server.join();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        let active = boot::active(&stub, Role::Preboot)
+            .unwrap()
+            .expect("boot/active present");
+        let expected_ibss = im4p(b"ibss", b"synthetic-ibss-firmware");
+        for role in [Role::Preboot, Role::Recovery] {
+            let raw_path = format!("{vgid_str}/boot/{active}/usr/standalone/firmware/iBSS.im4p");
+            let got = stub.read(role, &raw_path, 1 << 20).unwrap();
+            assert_eq!(got, expected_ibss, "{}:/{raw_path} raw bytes mismatch", role.name());
+            let check = boot::check_dir(&stub, role, &active).unwrap();
+            assert!(check.named_by_ticket);
+            assert!(check.mismatched.is_empty(), "mismatched: {:?}", check.mismatched);
+            assert_eq!(check.objects, 2, "only ManifestRule 1 objects count as IMG4");
+        }
+        drop(stub);
+
+        let inspect_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: None,
+                journal: Some(tmp.path().join("rule0.journal")),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s).expect("inspect succeeds on ManifestRule 0 stub");
+        drop(inspect_s);
+
+        // 2. An unsupported ManifestRule (e.g. 2) must be rejected BEFORE formatting.
+        let bad_ipsw = tmp.path().join("rule2.ipsw");
+        let bad_digests = write_synthetic_ipsw(
+            &bad_ipsw,
+            &FixtureOpts {
+                ibss_boot_object: Some(("./usr/standalone/firmware/iBSS.im4p", 2)),
+                ..Default::default()
+            },
+        );
+        let bad_img = tmp.path().join("rule2.img");
+        blank_image(&bad_img, 32 << 20);
+        let server = spawn_mock_tss_server(bad_digests, None, None, None);
+        let mut bad_args = base_args(bad_img.clone(), &bad_ipsw);
+        bad_args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        bad_args.tss_url = Some(server.url.clone());
+        bad_args.tss_cacert = Some(server.cacert.clone());
+        bad_args.commit = true;
+        let err = run(&bad_args).unwrap_err();
+        server.join();
+        assert!(
+            err.to_string().contains("ManifestRule 2"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::read(&bad_img).unwrap().iter().all(|&b| b == 0),
+            "unsupported ManifestRule must fail before formatting"
+        );
+    }
+
+    #[test]
+    fn create_redacts_ecid_in_emitted_output_and_errors_while_preserving_on_disk_name() {
+        let tmp = TempDir::new("ecid-redact");
+        let ipsw = tmp.path().join("test.ipsw");
+        let img = tmp.path().join("stub.img");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        blank_image(&img, 32 << 20);
+
+        let ecid_upper = format!("{TEST_ECID:X}");
+        let ecid_lower = format!("{TEST_ECID:x}");
+        let ecid_dec = format!("{TEST_ECID}");
+        let assert_no_ecid = |label: &str, text: &str| {
+            assert!(
+                !text.contains(&ecid_upper)
+                    && !text.contains(&ecid_lower)
+                    && !text.contains(&ecid_dec),
+                "{label} leaked ECID in output:\n{text}"
+            );
+        };
+
+        // 1. Dry-run emitted plan must redact ECID while showing the redacted apticket entry.
+        let server = spawn_mock_tss_server(
+            SyntheticDigests {
+                ibss: digests.ibss,
+                ibot: digests.ibot,
+                dcp2: digests.dcp2,
+            },
+            None,
+            None,
+            None,
+        );
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        let mut dry_out = Vec::new();
+        run_with_output(&args, &mut dry_out).expect("dry-run succeeds");
+        server.join();
+        let dry_text = String::from_utf8(dry_out).unwrap();
+        assert!(
+            dry_text.contains("apticket.j413ap.<redacted>.im4m"),
+            "dry-run output should show redacted apticket:\n{dry_text}"
+        );
+        assert_no_ecid("dry-run", &dry_text);
+        refresh_inode(&img);
+
+        // 2. Commit emitted plan must redact ECID while writing the exact on-disk filename.
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        let mut commit_out = Vec::new();
+        run_with_output(&args, &mut commit_out).expect("commit succeeds");
+        server.join();
+        let commit_text = String::from_utf8(commit_out).unwrap();
+        assert!(
+            commit_text.contains("apticket.j413ap.<redacted>.im4m"),
+            "commit output should show redacted apticket:\n{commit_text}"
+        );
+        assert_no_ecid("commit", &commit_text);
+
+        // 3. Exact on-disk filename must preserve the unredacted ECID.
+        refresh_inode(&img);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let mut stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        let on_disk_path = format!("{vgid_str}/Restore/apticket.j413ap.{TEST_ECID:X}.im4m");
+        assert!(
+            stub.find(Role::Preboot, &on_disk_path).unwrap().is_some(),
+            "exact on-disk path {on_disk_path} must exist"
+        );
+
+        // 4. Error messages touching the ECID-bearing path must also redact the ECID.
+        let dup_ops = vec![Op::Write {
+            path: on_disk_path,
+            content: Content::Bytes(b"dup".to_vec()),
+            mode: 0o644,
+        }];
+        let err = edit::apply(&mut stub, Role::Preboot, &dup_ops, |_| Ok(())).unwrap_err();
+        let err_text = err.to_string();
+        assert!(
+            err_text.contains("apticket.j413ap.<redacted>.im4m"),
+            "error should show redacted path: {err_text}"
+        );
+        assert_no_ecid("edit error", &err_text);
+    }
+
+    #[test]
+    fn update_firmware_refuses_restore_bundle_path_change_before_staging() {
+        let tmp = TempDir::new("fw-rbp-mismatch");
+        let isc_img = tmp.path().join("isc.img");
+        write_synthetic_isc(
+            &isc_img,
+            TEST_ECID,
+            TEST_BOARD_ID,
+            TEST_CHIP_ID,
+            TEST_SECURITY_DOMAIN,
+        );
+
+        let ipsw_v1 = tmp.path().join("v1-default-rbp.ipsw");
+        write_synthetic_ipsw(&ipsw_v1, &FixtureOpts::default());
+
+        let ipsw_v2_changed = tmp.path().join("v2-system-restore.ipsw");
+        write_synthetic_ipsw(
+            &ipsw_v2_changed,
+            &FixtureOpts {
+                restore_bundle_path: Some(Value::String("./System/Restore".into())),
+                build_version: Some("22G99"),
+                ..Default::default()
+            },
+        );
+
+        let app_dir = tmp.path().join("Finish Installation.app");
+        fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
+        fs::write(app_dir.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::write(app_dir.join("Contents/MacOS/run"), b"#!/bin/sh\n").unwrap();
+
+        let m1n1_path = tmp.path().join("m1n1.bin");
+        let mut m1n1_bytes = b"m1n1-hdr##m1n1_ver##v1.4.20\0payload-body".to_vec();
+        m1n1_bytes.extend_from_slice(b"STACKBOT");
+        fs::write(&m1n1_path, &m1n1_bytes).unwrap();
+
+        let step2_path = tmp.path().join("step2.sh");
+        fs::write(
+            &step2_path,
+            "#!/bin/sh\nVGID=##VGID##\nPREBOOT=##PREBOOT##\nDISTRO=\"##DISTRO##\"\nkmutil configure-boot -c boot.bin --raw -v /Volumes/System\n",
+        )
+        .unwrap();
+
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let container_uuid = stub::parse_uuid("44444444-5555-6666-7777-888888888888").unwrap();
+        let mut create_args = base_args(img.clone(), &ipsw_v1);
+        create_args.container_uuid = Some(container_uuid);
+        create_args.no_personalize = true;
+        create_args.object = Some(m1n1_path);
+        create_args.esp_uuid = Some("99999999-8888-7777-6666-555555555555".into());
+        create_args.step2 = Some(step2_path);
+        create_args.app_dir = Some(app_dir);
+        create_args.commit = true;
+        run(&create_args).expect("initial stub create succeeds");
+        refresh_inode(&img);
+
+        // Disarm so the stub is in Installed state for update-firmware --stage.
+        let disarm_journal = tmp.path().join("disarm.journal");
+        let mut s = Session::open(
+            Options {
+                device: img.clone(),
+                container: Some(container_uuid),
+                journal: Some(disarm_journal),
+                isc: Some(isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        stage1::disarm(&mut s).expect("disarm succeeds");
+        let xid_before = s.stub.cx.xid();
+        drop(s);
+        refresh_inode(&img);
+
+        // 1. update-firmware --dry-run must refuse the RestoreBundlePath change.
+        let mut dry_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: Some(container_uuid),
+                journal: Some(tmp.path().join("fw-dry.journal")),
+                isc: Some(isc_img.clone()),
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        let err = firmware::run(
+            &mut dry_s,
+            &firmware::Args {
+                ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
+                basesystem: None,
+                mode: firmware::Mode::DryRun,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("RestoreBundlePath"),
+            "dry-run refusal should explain RestoreBundlePath mismatch: {err}"
+        );
+        drop(dry_s);
+        refresh_inode(&img);
+
+        // 2. update-firmware --stage --commit must refuse BEFORE writing anything.
+        let stage_journal = tmp.path().join("fw-stage.journal");
+        let mut stage_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: Some(container_uuid),
+                journal: Some(stage_journal.clone()),
+                isc: Some(isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let err = firmware::run(
+            &mut stage_s,
+            &firmware::Args {
+                ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
+                basesystem: None,
+                mode: firmware::Mode::Stage,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("RestoreBundlePath"),
+            "stage refusal should explain RestoreBundlePath mismatch: {err}"
+        );
+        assert_eq!(
+            stage_s.stub.cx.xid(),
+            xid_before,
+            "refused stage must not commit any transaction"
+        );
+        assert!(
+            stage_s.journal.is_empty() && !stage_journal.exists(),
+            "refused stage must leave journal untouched"
+        );
+        drop(stage_s);
+        refresh_inode(&img);
+
+        // 3. Follow-on dry-run with a matching RestoreBundlePath IPSW still succeeds cleanly.
+        let mut ok_s = Session::open(
+            Options {
+                device: img,
+                container: Some(container_uuid),
+                journal: Some(tmp.path().join("fw-ok.journal")),
+                isc: Some(isc_img),
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        firmware::run(
+            &mut ok_s,
+            &firmware::Args {
+                ipsw: Some(ipsw_v1.to_string_lossy().into_owned()),
+                basesystem: None,
+                mode: firmware::Mode::DryRun,
+            },
+        )
+        .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
     }
 }

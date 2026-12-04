@@ -175,6 +175,18 @@ AFTER_HASH=$(sudo sha256sum "$PART" | awk '{print $1}')
 echo "== Create stub (--commit)"
 sudo "$T" create --device "$PART" "${COMMON_ARGS[@]}" --commit >"$W/create.log"
 cat "$W/create.log"
+if [ "${NO_PERSONALIZE:-0}" != 1 ]; then
+    grep -q 'apticket\.[^.]*\.<redacted>\.im4m' "$W/dry-run.log" \
+        || fail "dry-run log missing redacted personalized apticket entry"
+    grep -q 'apticket\.[^.]*\.<redacted>\.im4m' "$W/create.log" \
+        || fail "create log missing redacted personalized apticket entry"
+    if [ -n "${ECID:-}" ]; then
+        ECID_HEX=$(printf '%X' "$((ECID))")
+        if grep -qi "$ECID_HEX" "$W/dry-run.log" "$W/create.log"; then
+            fail "ECID leaked into dry-run or create output"
+        fi
+    fi
+fi
 
 # Existing disposable stub container refused without --force and with --force alone.
 sudo "$T" create --device "$PART" "${COMMON_ARGS[@]}" --commit >/dev/null 2>&1 \
