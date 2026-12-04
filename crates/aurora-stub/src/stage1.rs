@@ -22,7 +22,7 @@ use crate::system::{
 };
 
 /// Largest Stage 1 object accepted, as the Aurora installer does.
-const OBJECT_LIMIT: usize = 64 << 20;
+pub const OBJECT_LIMIT: usize = 64 << 20;
 
 pub struct Stage1Args {
     pub object: PathBuf,
@@ -110,7 +110,7 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
 }
 
 /// Refuse a Stage 1 whose Stage 2 is not there to chainload.
-fn check_stage2(vars: &[String], esp: Option<&Path>) -> Result<()> {
+pub fn check_stage2(vars: &[String], esp: Option<&Path>) -> Result<()> {
     let Some((uuid, path)) = m1n1::chainload(vars) else {
         refuse!("the variables name no chainload target");
     };

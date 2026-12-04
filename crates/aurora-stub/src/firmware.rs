@@ -16,7 +16,7 @@
 //! for this Mac, reduced to that one identity, its firmware members at their
 //! IPSW paths, the Bootability bundle, and the release's tickets.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::boot::{self, short};
 use crate::edit::{Content, Done, Fill, Op};
@@ -28,7 +28,7 @@ use crate::session::Session;
 use crate::source;
 use crate::stage1;
 use crate::stub::{Role, Stub};
-use crate::system::{BOOTCACHES, Markers, NEXT, PLATFORM, SV, SystemState};
+use crate::system::{APPS, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, SV, SystemState};
 use crate::zip::{Archive, Entry};
 
 /// OS firmware versions whose coprocessor interfaces the Asahi GPU driver
@@ -49,7 +49,7 @@ const NOT_COPIED: [&str; 5] = [
     "RestoreTrustCache",
 ];
 
-const BASESYSTEM: &str = "usr/standalone/firmware/arm64eBaseSystem.dmg";
+pub(crate) const BASESYSTEM: &str = "usr/standalone/firmware/arm64eBaseSystem.dmg";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -65,12 +65,19 @@ pub struct Args {
 }
 
 /// The release a bundle was built from, read from its reduced manifest.
-struct Release {
-    version: String,
-    build: String,
-    board: String,
-    chip: String,
-    device_class: String,
+pub(crate) struct Release {
+    pub version: String,
+    pub build: String,
+    pub board: String,
+    pub chip: String,
+    pub device_class: String,
+}
+
+/// Which BuildManifest identity to select from an IPSW.
+pub(crate) struct Target {
+    pub device_class: String,
+    pub board: Option<String>,
+    pub chip: Option<String>,
 }
 
 fn identity_release(manifest: &Value, identity: &Value) -> Option<Release> {
@@ -83,6 +90,71 @@ fn identity_release(manifest: &Value, identity: &Value) -> Option<Release> {
     })
 }
 
+/// Parse and validate `bless2.RestoreBundlePath` from `usr/standalone/bootcaches.plist`.
+///
+/// Defaults to `"Restore"` when `bless2` or `RestoreBundlePath` is absent.
+/// Strips an optional leading `"./"` and refuses non-string values, empty or
+/// absolute paths, `.` / `..` segments, and paths that collide with fixed stub
+/// directories or markers (`boot`, `usr`, `Library`, `System`, `System/Library`,
+/// `.IAPhysicalMedia`, recovery apps).
+pub(crate) fn parse_restore_bundle_path(bootcaches: &[u8]) -> Result<String> {
+    let doc = plist::parse(bootcaches)?;
+    let Some(bless2) = doc.get("bless2") else {
+        return Ok("Restore".into());
+    };
+    if bless2.as_dict().is_none() {
+        refuse!("bootcaches.plist bless2 must be a dictionary");
+    }
+    let Some(raw_val) = bless2.get("RestoreBundlePath") else {
+        return Ok("Restore".into());
+    };
+    let Some(raw) = raw_val.as_str() else {
+        refuse!("bootcaches.plist bless2.RestoreBundlePath must be a string");
+    };
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_control())
+    {
+        refuse!("unsupported bootcaches.plist bless2.RestoreBundlePath {raw:?}");
+    }
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        refuse!("unsupported bootcaches.plist bless2.RestoreBundlePath {raw:?}");
+    }
+    let first = segments[0];
+    let lower = rel.to_ascii_lowercase();
+    if first.eq_ignore_ascii_case("boot")
+        || first.eq_ignore_ascii_case("usr")
+        || first.eq_ignore_ascii_case("library")
+        || first.eq_ignore_ascii_case(IAPM)
+        || first.eq_ignore_ascii_case(IAPM_OFF)
+        || APPS.iter().any(|app| first.eq_ignore_ascii_case(app))
+        || lower == "system"
+        || lower == "system/library"
+        || lower.starts_with("system/library/")
+    {
+        refuse!(
+            "bootcaches.plist bless2.RestoreBundlePath {raw:?} collides with reserved stub paths"
+        );
+    }
+    Ok(rel.to_string())
+}
+
+/// Read the Restore bundle relative path configured in `System:/usr/standalone/bootcaches.plist`,
+/// defaulting to `"Restore"` when `bootcaches.plist` is absent.
+pub(crate) fn configured_restore_path(stub: &Stub) -> Result<String> {
+    match stub.read_optional(Role::System, BOOTCACHES, 1 << 20)? {
+        Some(bytes) => parse_restore_bundle_path(&bytes),
+        None => Ok("Restore".into()),
+    }
+}
+
 /// The installed Restore bundle: its spelling in Preboot and its release.
 struct Installed {
     bundle: String,
@@ -93,16 +165,24 @@ struct Installed {
 fn installed(stub: &Stub) -> Result<Installed> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();
-    let Some(dir) = crate::stub::find(&vol, &vgid)? else {
-        refuse!("Preboot has no {vgid}");
+    let configured = configured_restore_path(stub)?;
+    let (parent_rel, leaf) = match configured.rsplit_once('/') {
+        Some((p, l)) => (format!("{vgid}/{p}"), l),
+        None => (vgid.clone(), configured.as_str()),
+    };
+    let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
+        refuse!("Preboot has no {parent_rel}");
     };
     let bundles: Vec<String> = crate::stub::list(&vol, &dir)?
         .into_iter()
-        .filter(|(name, n)| n.is_dir() && name.eq_ignore_ascii_case("restore"))
-        .map(|(name, _)| name)
+        .filter(|(name, n)| n.is_dir() && name.eq_ignore_ascii_case(leaf))
+        .map(|(name, _)| match configured.rsplit_once('/') {
+            Some((p, _)) => format!("{p}/{name}"),
+            None => name,
+        })
         .collect();
     let [bundle] = bundles.as_slice() else {
-        refuse!("Preboot/{vgid} has no Restore bundle");
+        refuse!("Preboot/{vgid} has no Restore bundle at {configured}");
     };
     let manifest = plist::parse(&stub.read(
         Role::Preboot,
@@ -135,48 +215,142 @@ fn installed(stub: &Stub) -> Result<Installed> {
 }
 
 /// One file of the new bundle, relative to it.
-enum Item {
+pub(crate) enum Item {
     Dir(String),
     File(String, Vec<u8>),
     Link(String, String),
 }
 
 /// Everything the restore image provides, checked.
-struct Plan {
-    release: Release,
-    ticket: Vec<u8>,
-    nsih: String,
-    bundle: Vec<Item>,
-    system: Vec<(&'static str, Vec<u8>)>,
-    /// A BaseSystem to install when the release changes: where it comes from
-    /// and how long it is.
-    basesystem: Option<(BaseSystem, u64)>,
+pub(crate) struct Plan {
+    pub release: Release,
+    pub identity: Value,
+    pub bootcaches: Vec<u8>,
+    /// Validated relative Restore bundle path from `bootcaches.plist`
+    /// `bless2.RestoreBundlePath` (default `"Restore"`).
+    pub restore_path: String,
+    pub ticket: Vec<u8>,
+    pub nsih: String,
+    pub bundle: Vec<Item>,
+    pub system: Vec<(&'static str, Vec<u8>)>,
+    /// A BaseSystem to install when the release changes or when creating a new
+    /// stub: where it comes from and how long it is.
+    pub basesystem: Option<(BaseSystem, u64)>,
 }
 
-enum BaseSystem {
+pub(crate) enum BaseSystem {
     Member(Entry),
     File(PathBuf),
 }
 
-fn version_key(v: &str) -> Vec<u32> {
-    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+pub(crate) fn validate_version(v: &str) -> Result<String> {
+    if parse_version_parts(v).is_none() {
+        refuse!("invalid --system-firmware version {v:?} (expected dot-separated numbers, e.g. 27.2)");
+    }
+    Ok(v.trim().to_string())
+}
+
+fn version_slices_gt(a: &[u32], b: &[u32]) -> bool {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+fn version_gt(target: &str, current: &str) -> bool {
+    let a = parse_version_parts(target)
+        .unwrap_or_else(|| target.split('.').map(|p| p.parse().unwrap_or(0)).collect());
+    let b = parse_version_parts(current)
+        .unwrap_or_else(|| current.split('.').map(|p| p.parse().unwrap_or(0)).collect());
+    version_slices_gt(&a, &b)
+}
+
+/// Parse an iBoot/mBoot version string such as `"mBoot-20457.41.3"` or
+/// `"iBoot-10151.140.19"` into its numeric components without hard-coding
+/// release names.
+pub(crate) fn parse_iboot_version(s: &str) -> Option<Vec<u32>> {
+    let (prefix, ver) = s.trim().split_once('-')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    parse_version_parts(ver)
+}
+
+fn read_chosen_string(prop: &str) -> Option<String> {
+    std::fs::read(format!("/proc/device-tree/chosen/{prop}"))
+        .ok()
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .trim_end_matches('\0')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// Read the system firmware version strictly from `isc` (`SFR/current/SystemVersion.plist`).
+pub(crate) fn system_firmware_from_isc_only(isc: &Path) -> Result<Option<String>> {
+    let dev = crate::stub::open_device(isc, false)?;
+    let cx = std::sync::Arc::new(apfuse_fs::Container::open(dev)?);
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = apfuse_fs::Volume::open(&cx, oid) else {
+            continue;
+        };
+        if let Some(n) = crate::stub::find(&vol, "SFR/current/SystemVersion.plist")? {
+            let v = plist::parse(&crate::stub::read(&vol, &n, 1 << 20)?)?;
+            return Ok(v.string_at(&["ProductVersion"]).map(str::to_string));
+        }
+    }
+    Ok(None)
+}
+
+/// Read the system firmware version from `/proc/device-tree/chosen/asahi,system-fw-version`.
+pub(crate) fn system_firmware_from_chosen() -> Option<String> {
+    read_chosen_string("asahi,system-fw-version")
+}
+
+/// Read the Stage 1 system iBoot version from `/proc/device-tree/chosen/asahi,iboot1-version`.
+pub(crate) fn system_iboot_from_chosen() -> Option<String> {
+    read_chosen_string("asahi,iboot1-version")
+}
+
+/// Read the system firmware version from `isc` (an iSCPreboot partition or
+/// image, opened read only), or from `/proc/device-tree/chosen` on Apple
+/// Silicon Linux.
+pub(crate) fn system_firmware_from_isc(isc: Option<&Path>) -> Result<Option<String>> {
+    if let Some(isc) = isc
+        && let Some(v) = system_firmware_from_isc_only(isc)?
+    {
+        return Ok(Some(v));
+    }
+    Ok(system_firmware_from_chosen())
 }
 
 /// The system firmware version (what macOS last installed), from iSCPreboot
 /// or from the running system.
 fn system_firmware(s: &Session) -> Result<Option<String>> {
-    if let Some(isc) = &s.isc {
-        let dev = crate::stub::open_device(isc, false)?;
-        let cx = std::sync::Arc::new(apfuse_fs::Container::open(dev)?);
-        for (_, oid) in cx.volume_slots() {
-            let Ok(vol) = apfuse_fs::Volume::open(&cx, oid) else {
-                continue;
-            };
-            if let Some(n) = crate::stub::find(&vol, "SFR/current/SystemVersion.plist")? {
-                let v = plist::parse(&crate::stub::read(&vol, &n, 1 << 20)?)?;
-                return Ok(v.string_at(&["ProductVersion"]).map(str::to_string));
-            }
-        }
+    if let Some(v) = system_firmware_from_isc(s.isc.as_deref())? {
+        return Ok(Some(v));
     }
     Ok(boot::chosen(&s.stub.vgid_text()).and_then(|c| {
         c.into_iter()
@@ -185,10 +359,24 @@ fn system_firmware(s: &Session) -> Result<Option<String>> {
     }))
 }
 
-fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
-    let Some(location) = &args.ipsw else {
-        refuse!("name the restore image with --ipsw <file or https URL>");
-    };
+/// Options governing firmware gates when planning an IPSW Restore bundle.
+pub(crate) struct PlanPolicy<'a> {
+    pub installed: Option<&'a Release>,
+    pub system_firmware: Option<&'a str>,
+    pub system_iboot: Option<&'a str>,
+    pub require_system_firmware: bool,
+    pub check_kernel_os_firmware: bool,
+    pub strict_gates: bool,
+}
+
+/// Read, select and cryptographically verify a Restore bundle (and optional
+/// BaseSystem) from `location` for `target`.
+pub(crate) fn plan_ipsw(
+    location: &str,
+    target: &Target,
+    basesystem_override: Option<&Path>,
+    policy: &PlanPolicy<'_>,
+) -> Result<Plan> {
     println!("Reading {location}");
     let zip = Archive::open(source::open(location)?)?;
     let member = |name: &str| -> Result<Vec<u8>> {
@@ -201,64 +389,108 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
         refuse!("this is an OTA update archive; use a full IPSW");
     }
     let mut manifest = plist::parse(&member("BuildManifest.plist")?)?;
-    let old = &current.release;
     let identities = manifest
         .get("BuildIdentities")
         .and_then(Value::as_array)
         .unwrap_or_default();
-    let Some(identity) = identities
+    let hex_eq = |manifest_val: &str, filter: &str| -> bool {
+        if manifest_val.eq_ignore_ascii_case(filter) {
+            return true;
+        }
+        matches!(
+            (
+                crate::tss::parse_u64(manifest_val, "manifest id"),
+                crate::tss::parse_u64(filter, "filter id")
+            ),
+            (Ok(a), Ok(b)) if a == b
+        )
+    };
+    let matches: Vec<&Value> = identities
         .iter()
-        .find(|i| {
-            i.string_at(&["ApBoardID"]) == Some(&old.board)
-                && i.string_at(&["ApChipID"]) == Some(&old.chip)
-                && i.string_at(&["Info", "DeviceClass"]) == Some(&old.device_class)
+        .filter(|i| {
+            i.string_at(&["Info", "DeviceClass"])
+                .is_some_and(|c| c.eq_ignore_ascii_case(&target.device_class))
+                && target.board.as_deref().is_none_or(|b| {
+                    i.string_at(&["ApBoardID"])
+                        .is_some_and(|v| hex_eq(v, b))
+                })
+                && target.chip.as_deref().is_none_or(|c| {
+                    i.string_at(&["ApChipID"])
+                        .is_some_and(|v| hex_eq(v, c))
+                })
                 && i.string_at(&["Info", "RestoreBehavior"]) == Some("Erase")
                 && i.string_at(&["Info", "Variant"]) == Some("macOS Customer")
         })
-        .cloned()
-    else {
-        refuse!(
+        .collect();
+    let identity = match matches.as_slice() {
+        [one] => (*one).clone(),
+        [] => refuse!(
             "the restore image has no \"macOS Customer\" erase identity for {}",
-            old.device_class
-        );
+            target.device_class
+        ),
+        many => {
+            let choices: Vec<String> = many
+                .iter()
+                .map(|i| {
+                    format!(
+                        "board={} chip={}",
+                        i.string_at(&["ApBoardID"]).unwrap_or("?"),
+                        i.string_at(&["ApChipID"]).unwrap_or("?")
+                    )
+                })
+                .collect();
+            refuse!(
+                "multiple \"macOS Customer\" erase identities match {} ({}); pass --board-id and --chip-id",
+                target.device_class,
+                choices.join(", ")
+            )
+        }
     };
     let Some(release) = identity_release(&manifest, &identity) else {
         refuse!("the restore image's manifest lacks version fields");
     };
-    println!(
-        "  macOS {} ({}) for {} board {} chip {}; installed: {} ({})",
-        release.version,
-        release.build,
-        release.device_class,
-        release.board,
-        release.chip,
-        old.version,
-        old.build
-    );
+    match policy.installed {
+        Some(old) => println!(
+            "  macOS {} ({}) for {} board {} chip {}; installed: {} ({})",
+            release.version,
+            release.build,
+            release.device_class,
+            release.board,
+            release.chip,
+            old.version,
+            old.build
+        ),
+        None => println!(
+            "  macOS {} ({}) for {} board {} chip {}",
+            release.version, release.build, release.device_class, release.board, release.chip
+        ),
+    }
 
-    // Gates. Firmware newer than what macOS installed in the system firmware
+    // Gates. Firmware newer than what is installed in the Mac's system firmware
     // cannot boot; firmware the kernel's drivers do not speak leaves Linux
     // without them.
-    match system_firmware(s)? {
-        Some(sfr) if version_key(&release.version) > version_key(&sfr) => {
+    match policy.system_firmware {
+        Some(sfr) if version_gt(&release.version, sfr) => {
             refuse!(
-                "{} is newer than the system firmware {sfr}; update macOS first",
+                "{} is newer than the system firmware {sfr}; update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)",
                 release.version
             )
         }
         Some(sfr) => println!("  system firmware {sfr}: not older than the target"),
-        None if args.mode == Mode::Stage => {
-            refuse!("cannot read the system firmware version; pass --isc <iSCPreboot partition>")
+        None if policy.require_system_firmware && policy.strict_gates => {
+            refuse!(
+                "cannot determine the target Mac's system firmware version; pass --isc <iSCPreboot partition> on the target Mac, or --system-firmware <version> for an offline build"
+            )
         }
-        None => println!("  system firmware version unknown (pass --isc)"),
+        None => println!("  system firmware version unknown (pass --isc or --system-firmware)"),
     }
-    if !KERNEL_OS_FIRMWARE.contains(&release.version.as_str()) {
+    if policy.check_kernel_os_firmware && !KERNEL_OS_FIRMWARE.contains(&release.version.as_str()) {
         let msg = format!(
             "the kernel's GPU driver supports OS firmware {}, not {}",
             KERNEL_OS_FIRMWARE.join(", "),
             release.version
         );
-        if args.mode == Mode::Stage {
+        if policy.strict_gates {
             refuse!("{msg}");
         }
         println!("  {msg}: --stage would refuse");
@@ -286,12 +518,22 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
     }
     let nsih = hex_upper(&sha384(&ticket));
 
+    let bootcaches = member(BOOTCACHES)?;
+    let restore_path = parse_restore_bundle_path(&bootcaches)?;
+    let bootcaches_doc = plist::parse(&bootcaches)?;
+    let boot_objects = bootcaches_doc
+        .get("bless2")
+        .and_then(|b| b.get("BootObjects"))
+        .and_then(Value::as_dict);
+
     let mut bundle = Vec::new();
     let mut paths = std::collections::BTreeSet::new();
     let Some(members) = identity.get("Manifest").and_then(Value::as_dict) else {
         refuse!("the identity has no Manifest");
     };
-    let mut checked = 0;
+    let mut checked = 0usize;
+    let mut unstitched = 0usize;
+    let mut target_iboot: Option<String> = None;
     for (key, entry) in members {
         if NOT_COPIED.contains(&key.as_str()) || key.starts_with("Cryptex") {
             continue;
@@ -299,9 +541,61 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
         let Some(path) = entry.string_at(&["Info", "Path"]) else {
             refuse!("member {key} has no path");
         };
+        let manifest_rule = boot_objects
+            .and_then(|bo| bo.iter().find(|(k, _)| k == key).map(|(_, v)| v))
+            .map(|spec| {
+                spec.get("ManifestRule")
+                    .and_then(Value::as_int)
+                    .unwrap_or(1)
+            });
+        if let Some(other) = manifest_rule
+            && other != 0
+            && other != 1
+        {
+            refuse!("unsupported bootcaches.plist ManifestRule {other} for {key}");
+        }
         let bytes = member(path)?;
+        if manifest_rule == Some(0) {
+            // Unstitched BootObjects (such as Ap,ExclaveOS `.dmg.aea` or raw
+            // `ftab.bin` payloads) are declared `ManifestRule = 0` in
+            // `bootcaches.plist` and copied without IM4P stitching. If one
+            // happens to be an IM4P signed by the ticket, still verify it.
+            if let Ok(im4p) = Im4p::parse(&bytes) {
+                let tag: [u8; 4] = match entry.string_at(&["Info", "Img4PayloadType"]) {
+                    Some(t) => t
+                        .as_bytes()
+                        .try_into()
+                        .map_err(|_| crate::Error::Refused(format!("{key}: bad payload type {t}")))?,
+                    None => im4p.kind,
+                };
+                let tag_text = String::from_utf8_lossy(&tag);
+                if let Some(expected) = signed.digest(&tag_text) {
+                    let digest = im4p.digest_as(tag);
+                    if expected != &digest[..] {
+                        refuse!("{path}: the ticket does not sign it as {tag_text}");
+                    }
+                    if let Some(listed) = entry.get("Digest").and_then(Value::as_data)
+                        && listed != digest
+                    {
+                        refuse!("{path}: the manifest's digest for {key} differs from the ticket's");
+                    }
+                }
+            }
+            unstitched += 1;
+            if paths.insert(path.to_string()) {
+                bundle.push(Item::File(path.to_string(), bytes));
+            }
+            continue;
+        }
         let im4p = Im4p::parse(&bytes)
             .map_err(|_| crate::Error::Refused(format!("{path} is not an Image4 payload")))?;
+        if (key == "iBoot" || im4p.kind == *b"ibot")
+            && target_iboot.is_none()
+            && let Ok(desc) = core::str::from_utf8(im4p.description)
+            && !desc.is_empty()
+        {
+            target_iboot = Some(desc.to_string());
+        }
         let tag: [u8; 4] = match entry.string_at(&["Info", "Img4PayloadType"]) {
             Some(t) => t
                 .as_bytes()
@@ -324,10 +618,30 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
             bundle.push(Item::File(path.to_string(), bytes));
         }
     }
-    println!(
-        "  {checked} members signed by {ticket_name}; new nsih {}",
-        short(&nsih)
-    );
+    if let (Some(sys_iboot), Some(tgt_iboot)) = (policy.system_iboot, target_iboot.as_deref())
+        && let (Some(sys_key), Some(tgt_key)) = (
+            parse_iboot_version(sys_iboot),
+            parse_iboot_version(tgt_iboot),
+        )
+    {
+        if version_slices_gt(&tgt_key, &sys_key) {
+            refuse!(
+                "target iBoot ({tgt_iboot}) is newer than system iBoot1 ({sys_iboot}); update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)"
+            );
+        }
+        println!("  system iBoot1 {sys_iboot}: not older than target {tgt_iboot}");
+    }
+    if unstitched > 0 {
+        println!(
+            "  {checked} IM4P members signed by {ticket_name} (+ {unstitched} unstitched); new nsih {}",
+            short(&nsih)
+        );
+    } else {
+        println!(
+            "  {checked} members signed by {ticket_name}; new nsih {}",
+            short(&nsih)
+        );
+    }
 
     // The installer keeps only this identity in the bundle's manifest.
     if let Some(Value::Array(ids)) = manifest.get_mut("BuildIdentities") {
@@ -337,9 +651,10 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
         "BuildManifest.plist".into(),
         plist::to_xml(&manifest),
     ));
-    for name in ["SystemVersion.plist", "RestoreVersion.plist", BOOTCACHES] {
+    for name in ["SystemVersion.plist", "RestoreVersion.plist"] {
         bundle.push(Item::File(name.into(), member(name)?));
     }
+    bundle.push(Item::File(BOOTCACHES.into(), bootcaches.clone()));
     let boot_root = "BootabilityBundle/Restore/Bootability/";
     for e in zip.under(boot_root) {
         let rel = format!("Bootability/{}", &e.name[boot_root.len()..]);
@@ -373,18 +688,21 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
     let system = vec![
         (SV, plist::to_xml(&version)),
         (PLATFORM, member("PlatformSupport.plist")?),
-        (BOOTCACHES, member(BOOTCACHES)?),
+        (BOOTCACHES, bootcaches.clone()),
     ];
 
-    let basesystem = if release.build == old.build {
+    let same_build = policy
+        .installed
+        .is_some_and(|old| release.build == old.build);
+    let basesystem = if same_build {
         println!("  same build as installed: the paired BaseSystem stays");
         None
     } else {
-        Some(match &args.basesystem {
+        Some(match basesystem_override {
             Some(file) => {
                 let len = std::fs::metadata(file)?.len();
                 check_udif(&read_tail(file)?)?;
-                (BaseSystem::File(file.clone()), len)
+                (BaseSystem::File(file.to_path_buf()), len)
             }
             None => {
                 let Some(path) = identity.string_at(&["Manifest", "BaseSystem", "Info", "Path"])
@@ -406,12 +724,92 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
     };
     Ok(Plan {
         release,
+        identity,
+        bootcaches,
+        restore_path,
         ticket,
         nsih,
         bundle,
         system,
         basesystem,
     })
+}
+
+fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
+    let Some(location) = &args.ipsw else {
+        refuse!("name the restore image with --ipsw <file or https URL>");
+    };
+    let sfr = system_firmware(s)?;
+    let sys_iboot = if s.isc.is_none() {
+        system_iboot_from_chosen()
+    } else {
+        None
+    };
+    let target = Target {
+        device_class: current.release.device_class.clone(),
+        board: Some(current.release.board.clone()),
+        chip: Some(current.release.chip.clone()),
+    };
+    plan_ipsw(
+        location,
+        &target,
+        args.basesystem.as_deref(),
+        &PlanPolicy {
+            installed: Some(&current.release),
+            system_firmware: sfr.as_deref(),
+            system_iboot: sys_iboot.as_deref(),
+            require_system_firmware: true,
+            check_kernel_os_firmware: true,
+            strict_gates: args.mode == Mode::Stage,
+        },
+    )
+}
+
+/// Build the Preboot operations that materialize `bundle` under `base_dir`.
+pub(crate) fn bundle_ops(base_dir: &str, bundle: &[Item]) -> Vec<Op> {
+    let mut ops = vec![Op::Mkdir {
+        path: base_dir.to_string(),
+    }];
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut parent_dirs = |rel: &str, ops: &mut Vec<Op>| {
+        let mut at = 0;
+        while let Some(i) = rel[at..].find('/') {
+            let dir = &rel[..at + i];
+            if dirs.insert(dir.to_lowercase()) {
+                ops.push(Op::Mkdir {
+                    path: format!("{base_dir}/{dir}"),
+                });
+            }
+            at += i + 1;
+        }
+    };
+    let mut items: Vec<&Item> = bundle.iter().collect();
+    items.sort_by_key(|i| match i {
+        Item::Dir(p) | Item::File(p, _) | Item::Link(p, _) => p.to_lowercase(),
+    });
+    for item in items {
+        match item {
+            Item::Dir(rel) => {
+                parent_dirs(&format!("{rel}/"), &mut ops);
+            }
+            Item::File(rel, bytes) => {
+                parent_dirs(rel, &mut ops);
+                ops.push(Op::Write {
+                    path: format!("{base_dir}/{rel}"),
+                    content: Content::Bytes(bytes.clone()),
+                    mode: 0o644,
+                });
+            }
+            Item::Link(rel, target) => {
+                parent_dirs(rel, &mut ops);
+                ops.push(Op::Symlink {
+                    path: format!("{base_dir}/{rel}"),
+                    target: target.clone(),
+                });
+            }
+        }
+    }
+    ops
 }
 
 fn read_tail(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
@@ -433,7 +831,7 @@ fn check_udif(tail: &[u8]) -> Result<()> {
 }
 
 /// Bytes the plan adds to the container, rounded to blocks.
-fn needed(plan: &Plan, block: u64) -> u64 {
+pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
     let blocks = |n: u64| n.div_ceil(block) * block + block;
     let bundle: u64 = plan
         .bundle
@@ -494,6 +892,14 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         }
     }
     let plan = plan(s, &current, args)?;
+    if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
+        refuse!(
+            "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
+             in-place update-firmware does not migrate Restore bundle layout",
+            current.bundle,
+            plan.restore_path
+        );
+    }
 
     let free = s.stub.free_bytes()?;
     let need = needed(&plan, s.stub.cx.block_size() as u64);
@@ -515,46 +921,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
 
     // Write everything new beside what it replaces, then swap it in.
     let next = format!("{bundle}{NEXT}");
-    let mut c = vec![Op::Mkdir { path: next.clone() }];
-    let mut dirs = std::collections::BTreeSet::new();
-    let mut parent_dirs = |rel: &str, c: &mut Vec<Op>| {
-        let mut at = 0;
-        while let Some(i) = rel[at..].find('/') {
-            let dir = &rel[..at + i];
-            if dirs.insert(dir.to_lowercase()) {
-                c.push(Op::Mkdir {
-                    path: format!("{next}/{dir}"),
-                });
-            }
-            at += i + 1;
-        }
-    };
-    let mut items: Vec<&Item> = plan.bundle.iter().collect();
-    items.sort_by_key(|i| match i {
-        Item::Dir(p) | Item::File(p, _) | Item::Link(p, _) => p.to_lowercase(),
-    });
-    for item in items {
-        match item {
-            Item::Dir(rel) => {
-                parent_dirs(&format!("{rel}/"), &mut c);
-            }
-            Item::File(rel, bytes) => {
-                parent_dirs(rel, &mut c);
-                c.push(Op::Write {
-                    path: format!("{next}/{rel}"),
-                    content: Content::Bytes(bytes.clone()),
-                    mode: 0o644,
-                });
-            }
-            Item::Link(rel, target) => {
-                parent_dirs(rel, &mut c);
-                c.push(Op::Symlink {
-                    path: format!("{next}/{rel}"),
-                    target: target.clone(),
-                });
-            }
-        }
-    }
+    let c = bundle_ops(&next, &plan.bundle);
     let e: Vec<Op> = plan
         .system
         .iter()
@@ -645,7 +1012,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
 }
 
 /// The swapped-in bundle holds exactly what was planned.
-fn check_bundle(stub: &Stub, bundle: &str, plan: &Plan) -> Result<()> {
+pub(crate) fn check_bundle(stub: &Stub, bundle: &str, plan: &Plan) -> Result<()> {
     let vol = stub.volume(Role::Preboot)?;
     let Some(root) = crate::stub::find(&vol, bundle)? else {
         refuse!("{bundle} is missing after the swap");
@@ -667,11 +1034,18 @@ fn check_bundle(stub: &Stub, bundle: &str, plan: &Plan) -> Result<()> {
     }
     for item in &plan.bundle {
         if let Item::File(rel, bytes) = item {
-            let Some(n) = crate::stub::find(&vol, &format!("{bundle}/{rel}"))? else {
-                return Err(crate::Error::Verify(format!("{bundle}/{rel} is missing")));
+            let full = format!("{bundle}/{rel}");
+            let Some(n) = crate::stub::find(&vol, &full)? else {
+                return Err(crate::Error::Verify(format!(
+                    "{} is missing",
+                    crate::edit::redact_ecid_in_path(&full)
+                )));
             };
             if crate::stub::sha256_of(&vol, &n)? != crate::hash::sha256(bytes) {
-                return Err(crate::Error::Verify(format!("{bundle}/{rel} differs")));
+                return Err(crate::Error::Verify(format!(
+                    "{} differs",
+                    crate::edit::redact_ecid_in_path(&full)
+                )));
             }
         }
     }
@@ -688,7 +1062,7 @@ fn check_bundle(stub: &Stub, bundle: &str, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
+pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
     match source {
         BaseSystem::File(path) => {
             let path = path.clone();

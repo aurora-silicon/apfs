@@ -299,7 +299,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io;
 
@@ -321,7 +321,7 @@ mod tests {
     }
 
     /// A stored-only archive, with a symlink and a ZIP64 end record.
-    fn archive(members: &[(&str, &[u8], u32)]) -> Vec<u8> {
+    pub fn archive(members: &[(&str, &[u8], u32)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
         for (name, data, mode) in members {

@@ -1,0 +1,232 @@
+# Creating an Aurora boot stub from Linux
+
+`aurora-stub create` builds a fresh Apple Silicon Aurora/Asahi boot stub APFS
+container from nothing on Linux — **without booting macOS or running `bless`**:
+
+1. Formats a blank partition or image and creates the four stub volumes with a
+   real APFS System + Data volume group (`VOLGRP_SYSTEM_INO_SPACE`).
+2. Extracts and verifies the IPSW Restore bundle and paired `BaseSystem`.
+3. **Personalizes the stub's firmware from Linux** against Apple's Ticket
+   Signing Service (TSS) — matching `idevicerestore` / `libtatsu` AP IMG4
+   requests using the target Mac's `ECID`, `ApBoardID`, `ApChipID`,
+   `ApSecurityDomain`, and fresh `ApNonce`/`SepNonce` (read from `--isc` or
+   passed explicitly) — verifies the returned `ApImg4Ticket`, stitches every
+   `bootcaches.plist` `bless2.BootObjects` payload into an `IMG4`, and writes
+   `Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>` (with the
+   relative `arm64eBaseSystem.dmg` symlink), `boot/active`, and
+   `Preboot/<vgid>/Restore/apticket.<class>.<ECID>.im4m`.
+4. Writes the armed System stub skeleton (including optional Stage 1
+   `m1n1`/`aura`, `step2.sh`, and recovery app bundle) and verifies the
+   entire container end to end before returning.
+
+For updating Stage 1 or OS firmware on an existing stub, see
+[docs/stub-updates.md](stub-updates.md).
+
+## Scope: what this tool creates vs. follow-up & 1TR
+
+This tool is scoped to **APFS container creation, firmware staging, and
+Linux-side TSS personalization** (never requiring macOS or `bless`). Creating
+and signing the stub's paired-recovery LocalPolicy (`iSCPreboot/<vgid>/LocalPolicy`)
+is a separate Linux-side follow-up. Once that LocalPolicy is in place,
+Permissive Security and Stage 1 (`fuOS`) enrollment run in **One True
+recoveryOS (1TR)** after owner authentication:
+
+| Step | Performed by | What it writes |
+| --- | --- | --- |
+| GPT partition (`7C3457EF-0000-11AA-AA11-00306543ECAC`) | Linux (`sgdisk` / installer) | Partition entry sized for the stub (typically >= 2.5 GiB) |
+| APFS container (`max_file_systems = clamp(ceil(size / 512 MiB), 4, 100)`, 4096 B blocks) | Linux (`aurora-stub create`) | `NXSB`, space manager, omap, checkpoint ring |
+| 4 volumes: `<Name> - Data` (slot 0, `DATA`), `<Name>` (slot 1, `SYSTEM`, grouped with slot 0 with `VOLGRP_SYSTEM_INO_SPACE` and `0:0 0755` root), `Preboot` (slot 2, `PREBOOT`), `Recovery` (slot 3, `RECOVERY`) | Linux (`aurora-stub create`) | Volume superblocks, volume-group UUID (`vgid` = Data volume UUID), System inode space (`0x0fff_ffff_0000_0010+`) |
+| Preboot Restore bundle (`/<vgid>/<RestoreBundlePath>/...`, default `/<vgid>/Restore/...`) | Linux (`aurora-stub create`) | Single-identity `BuildManifest.plist`, ticket-verified IM4P firmware members, unstitched `ManifestRule 0` objects (such as `Ap,ExclaveOS` `.dmg.aea` alongside its IM4P `.integrity_catalog`/`.trustcache`/`.root_hash` sidecars), `SystemVersion.plist`, `RestoreVersion.plist`, `usr/standalone/bootcaches.plist`, `Bootability/` tree + symlinks + `Bootability.trustcache`, global `apticket.<class>.im4m`, and personalized `apticket.<class>.<ECID>.im4m` (honoring `bless2.RestoreBundlePath` from `usr/standalone/bootcaches.plist`) |
+| Personalized boot directories (`Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, `boot/active`) | Linux (`aurora-stub create` via Apple TSS or `--apticket`) | Verified `System/Library/Caches/apticket.der`, all `bootcaches.plist` `bless2.BootObjects` stitched with the personalized `IM4M` (rewriting `Img4PayloadType` tags such as `dcpf` -> `dcp2`) or copied raw for `ManifestRule 0` objects, `ExtraPaths` payloads, Recovery `arm64eBaseSystem.dmg` relative symlink, and `boot/active` (`nsih` = uppercase SHA-384 of `apticket.der`) |
+| Recovery BaseSystem (`/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`) | Linux (`aurora-stub create`) | Paired UDIF `BaseSystem` from the IPSW (or decrypted `--basesystem`) |
+| System stub skeleton (armed) | Linux (`aurora-stub create`) | `/System/Library/CoreServices/SystemVersion-disabled.plist` (with `" (stub)"`), `/System/Library/CoreServices/PlatformSupport.plist`, `/usr/standalone/bootcaches.plist`, `/<RestoreBundlePath>` symlink -> `/Volumes/Preboot/<vgid>/<RestoreBundlePath>`, `/.IAPhysicalMedia`, plus optional `Finish Installation.app`, Stage 1 `boot.bin`, and `step2.sh` |
+| Paired-recovery LocalPolicy creation | **Follow-up PR (Linux-side SEP boot-policy client)** | `iSCPreboot/<vgid>/LocalPolicy` paired-recovery policy via SEP |
+| Permissive Security + Stage 1 (`fuOS`) enrollment | **One True recoveryOS (1TR) only** (long-press power boot into `<Name>`, no macOS boot) | Owner authenticates in 1TR; `bputil -nc`/`-nca` sets Permissive Security; `kmutil configure-boot` signs and enrolls Stage 1 (`kernelcache.custom.<coih>`); Finish Installation flips `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and `SystemVersion-disabled.plist` -> `SystemVersion.plist` |
+
+> **Startup safety rule:** never set a Linux-built stub as the default startup
+> volume until it has booted once via the boot picker / one-shot.
+
+`aurora-stub create` never writes `iSCPreboot` (which is opened strictly
+read-only when `--isc` is supplied to read the target Mac's hardware identity
+and system firmware version).
+
+## Personalization from Linux
+
+By default `aurora-stub create` personalizes the stub from Linux before writing
+any bytes to `--device`:
+
+- **Target hardware identity:**
+  - On the target Mac running Linux, pass `--isc /dev/nvme0n1p1` (read-only) to
+    automatically read `ECID`, `ApBoardID`, `ApChipID`, `ApSecurityDomain`,
+    `CPRO`, and `CSEC` from `iSCPreboot/SFR/current/apticket.der` (as well as
+    the system firmware floor).
+  - From another Linux host (e.g., cross-provisioning over USB-C), pass
+    `--device-class <class> --system-firmware <version> --ecid <hex|dec>`
+    (plus `--board-id`, `--chip-id`, `--security-domain`, `--ap-nonce`,
+    `--sep-nonce` as needed).
+- **Strict system-firmware pre-flight:**
+  - `create` always verifies that the target IPSW is no newer than the target
+    Mac's installed system firmware, supplied directly by target evidence via
+    `--isc` (`SFR/current/SystemVersion.plist`) or `--system-firmware <version>`.
+    Host `/proc/device-tree/chosen/asahi,system-fw-version` is never used as a
+    substitute for target firmware evidence. When `--isc` is a partition on the
+    running Mac's live boot disk (with matching DT device class and no explicit
+    target identity overrides), `create` additionally compares
+    `/proc/device-tree/chosen/asahi,iboot1-version` against the IPSW's `iBoot`
+    IM4P version string to catch point-release mismatches.
+  - Missing system-firmware information is refused rather than silently
+    bypassed. When the IPSW is newer than the system firmware, the refusal
+    names both remediation paths: updating macOS, or performing a non-erase
+    DFU revive (`idevicerestore` update mode) from another machine when macOS
+    is not installed.
+- **TSS request & verification:**
+  - Builds an Apple TSS XML plist request matching `libtatsu` / `idevicerestore`
+    (evaluating each manifest entry's `RestoreRequestRules` against
+    `ApProductionMode` / `ApSecurityMode` and including all `Trusted` /
+    rule-bearing components while omitting `BaseSystem`, restore ramdisks, and
+    cryptexes).
+  - Queries Apple's TSS over authenticated HTTPS
+    (`https://gs.apple.com/TSS/controller?action=2` by default; override with
+    `--tss-url <https://...>` and optional `--tss-cacert <pem>` for custom
+    HTTPS endpoints or local mirrors). Because `gs.apple.com:443` chains to
+    Apple's `Apple Root CA` (omitted from standard Linux CA bundles),
+    `aurora-stub` bundles Apple's official Root CA certificates and passes them
+    to `curl -q --cacert` for `gs.apple.com` (`-q` disables ambient `.curlrc`
+    overrides) so TLS encryption and certificate verification are always
+    enforced (plain HTTP and `--insecure` are never used). Every returned
+    `ApImg4Ticket` is additionally verified against the target `ECID`, `BORD`,
+    `CHIP`, `SDOM`, `BNCH`, and every component's SHA-384 digest.
+  - Preserves the required on-disk personalized ticket filename
+    (`apticket.<class>.<ECID>.im4m`) inside `Preboot/<vgid>/<RestoreBundlePath>/`
+    while redacting the ECID from printed operation plans and error messages.
+  - Supports offline workflows via `--apticket <file.im4m>` (verifies and
+    stitches without contacting TSS) and an explicit opt-out `--no-personalize`
+    for testing container creation without `boot/<nsih>`.
+
+## Safety rails
+
+- **Dry-run by default:** without `--commit`, `aurora-stub create` validates
+  every input, verifies the IPSW manifest, global ticket, member SHA-384
+  digests, BaseSystem UDIF trailer, runs TSS personalization (if enabled), and
+  verifies Stage 1 / `step2.sh` consistency, then prints the full operation
+  plan without writing a byte.
+- **Personalize before touching disk:** any TSS error (`STATUS=94`), network
+  failure, or ticket mismatch aborts before `format_container` writes to
+  `--device`.
+- **Exclusive device & live boot disk checks:** `--device` must be a partition
+  (never a whole block device) or a regular image file not backing a loop
+  device, must not be mounted or held by another device, and must not share a
+  whole disk with the live system's active `/`, `/boot`, `/boot/efi`, or `/efi`
+  mounts (resolving dm-crypt/LUKS/LVM/md slaves and btrfs mount sources). With
+  `--commit`, the device is opened exclusively (`O_EXCL` / file lock).
+- **Protected container and filesystem gates (before `--force`):** any existing
+  APFS container is inspected before `--force` is consulted. Sealed, encrypted,
+  snapshotted, non-stub-role, `iSCPreboot`/SFR, currently booted, or ordinary
+  APFS System/Data containers lacking positive Aurora stub markers — as well as
+  recognized non-APFS filesystems/partition tables (GPT, LUKS, ext2/3/4, btrfs,
+  XFS, HFS+, FAT/ESP, or unreadable `NXSB`) — are always refused, even with
+  `--force`. Replacing an existing unsealed, unencrypted disposable Aurora stub
+  requires both `--force` and `--replace-container <exact-existing-uuid>`.
+  Arbitrary non-zero scratch bytes in the first 128 KiB require `--force`.
+- **No hardcoded model tables:** when `--device-class` is omitted on Apple
+  Silicon Linux, the BuildManifest `DeviceClass` is derived directly from
+  `/proc/device-tree/compatible` (for example `apple,j413` -> `j413ap`), and
+  hardware identity + `bootcaches.plist` object mappings are read dynamically
+  from `--isc` / the IPSW rather than static model tables.
+- **End-to-end read-back verification:** after committing Preboot, Recovery,
+  and System in separate atomic transactions, `create` reopens the container
+  through `Stub::open`, checks the System root mode/owner (`0:0 0755`),
+  verifies every Restore bundle file at the configured `bless2.RestoreBundlePath`
+  (including the personalized ticket copy) and its matching System symlink,
+  runs `boot::check_dir` on both `Preboot/<vgid>/boot/<nsih>` and
+  `Recovery/<vgid>/boot/<nsih>`, checks the Recovery `arm64eBaseSystem.dmg`
+  symlink target, confirms the stub markers are `Armed`, and runs
+  `Allocator::check_allocation`.
+
+## Usage
+
+1. Preview the plan without writing anything (personalizing directly from Linux):
+
+   ```sh
+   sudo aurora-stub create \
+       --device /dev/nvme0n1pX \
+       --isc /dev/nvme0n1p1 \
+       --ipsw UniversalMac_..._Restore.ipsw \
+       --name "Aurora Linux" \
+       --object m1n1.bin \
+       --esp-uuid <esp-partition-uuid> \
+       --esp /boot/efi \
+       --step2 step2.sh.template \
+       --app /path/to/Finish\ Installation.app
+   ```
+
+   If the IPSW's BaseSystem is AEA-encrypted, supply a decrypted UDIF image with
+   `--basesystem <decrypted.dmg>`. When running from another Linux host without
+   local access to the target Mac's `iSCPreboot`, pass `--device-class <class>`,
+   `--system-firmware <version>`, and `--ecid <hex>` (plus `--board-id` /
+   `--chip-id` if needed), or supply a pre-fetched personalized manifest with
+   `--apticket <file.im4m>`.
+
+2. Format, personalize, and populate the stub partition:
+
+   Re-run the same command with `--commit` (adding `--force` only for non-blank
+   scratch bytes, or `--force --replace-container <existing-uuid>` to replace an
+   existing disposable stub container).
+
+3. Inspect and verify the created stub from Linux:
+
+   ```sh
+   sudo aurora-stub inspect --device /dev/nvme0n1pX --isc /dev/nvme0n1p1
+   apfuse info /dev/nvme0n1pX
+   apfuse verify /dev/nvme0n1pX
+   apfuse space --check-allocation /dev/nvme0n1pX
+   ```
+
+4. Complete the remaining handoff steps printed at the end of `aurora-stub create`:
+   - **Paired-recovery LocalPolicy creation** (`iSCPreboot/<vgid>/LocalPolicy`)
+     is a separate Linux-side follow-up (`aurora-stub create` never writes
+     `iSCPreboot`).
+   - **1TR enrollment** (once the stub has a paired-recovery LocalPolicy): shut
+     down for 25 seconds, press and hold the power button until "Loading startup
+     options..." appears, enter 1TR for `<Name>`, and authenticate as a Mac
+     owner in Finish Installation so 1TR runs `bputil` (Permissive Security) and
+     `kmutil configure-boot` (Stage 1) and flips the markers. Never set a newly
+     created stub as the default startup volume until it has booted once via the
+     boot picker / one-shot. No macOS boot is required.
+
+## Verification
+
+- **Unit and integration tests (`cargo test -p aurora-stub --locked`):**
+  covers dry-run zero-mutation, Apple TSS request construction (including
+  `RestoreRequestRules`), response parsing (`STATUS=0` and `STATUS=94`),
+  ticket verification (`ECID`/`BORD`/`CHIP`/`SDOM`/`BNCH`/digests),
+  `bootcaches.plist`-driven `IMG4` stitching and `Img4PayloadType` tag
+  rewriting (including large > 64 KiB DER lengths), `--isc` read-only identity
+  extraction from a synthetic `iSCPreboot`, end-to-end personalized `create
+  --commit` against a local mock HTTPS TSS server (with `--tss-cacert`, plus
+  refusal of plain HTTP and untrusted TLS certificates), ECID redaction in
+  dry-run/commit output and errors while keeping the exact on-disk
+  `apticket.<class>.<ECID>.im4m`, `ManifestRule 0` raw BootObjects and
+  `ExtraPaths` agreement between planner and final verification,
+  `update-firmware` refusal of `RestoreBundlePath` layout changes before
+  staging, offline `--apticket` and `--no-personalize` modes, volume group and
+  `VOLGRP_SYSTEM_INO_SPACE`
+  invariants, System `0:0 0755` root and `0x0fff_ffff_0000_0010+` inode space,
+  `/Restore` and Recovery `arm64eBaseSystem.dmg` symlinks, Stage 1 `STACKBOT`
+  variables and `step2.sh` placeholder substitution, follow-on `inspect` /
+  `disarm` / `arm-finish`, and all refusal paths leaving the target untouched.
+- **Bare-metal loopback hardware verification (`harness/linux/aurora-stub-create.sh`):**
+  verified on a MacBook Air M2 (J413) against a disposable GPT-partitioned
+  loopback device (`7C3457EF-0000-11AA-AA11-00306543ECAC`) using a Restore
+  bundle extracted read-only from the machine's macOS 27.2 (`26B123`) stub with
+  `--device-class` auto-detected from `/proc/device-tree/compatible` (`j413ap`)
+  and live Apple TSS personalization via read-only `--isc`. Verified
+  whole-disk/holder/non-blank/existing-container refusals, dry-run zero
+  mutation, live TSS signing and `boot/<nsih>` + `boot/active` materialization
+  in both Preboot and Recovery, `aurora-stub inspect` (including `--isc`),
+  `apfuse info` / `verify` / `space --check-allocation`, unmodified `apfsck
+  -cuw`, and bare-metal `apfs.ko` + `apfuse-mount` read/write round-trips across
+  all four volumes.
+- **Not yet verified on hardware:** pairing a live NVMe partition created by
+  `aurora-stub create` with a Linux-created paired-recovery LocalPolicy, then
+  booting it into 1TR and running `bputil` and `kmutil configure-boot` on it.

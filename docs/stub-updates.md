@@ -4,8 +4,8 @@ An Asahi or Aurora install keeps a small macOS "stub" in its own APFS
 container: a System, Data, Preboot and Recovery volume that exist so the Mac's
 boot chain has something to start. The stub holds Stage 1 (m1n1 or aura, in
 `Finish Installation.app`) and the macOS firmware the stub boots with (the
-"OS firmware" Linux reports as `asahi,os-fw-version`). `aurora-stub` changes
-both from Linux, as far as Linux can.
+"OS firmware" Linux reports as `asahi,os-fw-version`). `aurora-stub` changes both from Linux, as far as Linux can, and can also create
+a new stub container from nothing ([docs/stub-creation.md](stub-creation.md)).
 
 Updating Stage 2 (`m1n1/boot.bin` on the ESP) needs none of this. It is a FAT
 file, and it stays the normal way to update the boot loader. Stage 1 only has

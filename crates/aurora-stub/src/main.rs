@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
-//! aurora-stub: stage macOS-stub updates for an Aurora Linux install.
+//! aurora-stub: create and update macOS boot stubs for Aurora Linux from Linux.
 //!
-//! Linux can write the stub's System, Preboot and Recovery volumes but not
-//! the LocalPolicy that decides what the stub boots, which the Secure Enclave
-//! signs in recoveryOS. So every change here is staged beside what it
-//! replaces and then handed to Finish Installation, the step the owner runs
-//! with one long-press boot. Nothing here writes iSCPreboot, the boot
-//! directories or `boot/active` that Apple's tools own, or the Data volume.
+//! `create` builds a stub's Data, System, Preboot, and Recovery volumes and
+//! personalizes its boot firmware via Apple's TSS (writing `boot/<nsih>` and
+//! `boot/active` on new stubs). Signing a paired-recovery LocalPolicy from
+//! Linux is planned as a follow-up; until that lands, policy enrollment and
+//! Stage 1 (`fuOS`) enrollment remain in One True recoveryOS (1TR) via
+//! `bputil` and `kmutil configure-boot`. Update commands stage changes beside
+//! what they replace for the owner's single 1TR step. Nothing here writes
+//! `iSCPreboot`.
 //!
 //! Without `--commit` every command prints the operations it would carry out
 //! and writes nothing.
@@ -15,6 +17,7 @@ mod boot;
 // The SEP transport that calls these lands with the kernel interface.
 #[cfg_attr(not(test), allow(dead_code))]
 mod bootpolicy;
+mod create;
 mod edit;
 mod error;
 mod firmware;
@@ -31,6 +34,7 @@ mod source;
 mod stage1;
 mod stub;
 mod system;
+mod tss;
 mod zip;
 
 use std::path::PathBuf;
@@ -43,6 +47,38 @@ const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
 
 commands:
+  create            create a new stub container from nothing (format + personalize + populate)
+      --ipsw <file|https URL>  the full IPSW for this Mac (required)
+      --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
+      --name <name>            OS / System volume name (default \"Aurora Linux\")
+      --device-class <class>   BuildManifest DeviceClass (default: Linux DT)
+      --board-id <hex>         BuildManifest ApBoardID filter (default: --isc or unique)
+      --chip-id <hex>          BuildManifest ApChipID filter (default: --isc or unique)
+      --ecid <hex|dec>         target Mac ECID for Apple TSS personalization
+                               (default: read from --isc SFR/current/apticket.der)
+      --security-domain <hex>  target ApSecurityDomain (default: --isc or manifest)
+      --ap-nonce <hex>         32-byte ApNonce for TSS request (default: random)
+      --sep-nonce <hex>        20-byte SepNonce for TSS request (default: random)
+      --apticket <file>        pre-fetched personalized IM4M (skips live TSS query)
+      --tss-url <url>          HTTPS TSS server URL (default https://gs.apple.com)
+      --tss-cacert <pem>       CA bundle for HTTPS --tss-url (default: bundled Apple Root CAs for gs.apple.com)
+      --no-personalize         skip TSS personalization and boot/<nsih> creation
+      --system-firmware <ver>  target Mac system firmware version for offline builds
+                               (required when --isc does not provide SFR/current/SystemVersion.plist)
+      --vgid <uuid>            explicit Data / volume-group UUID (default random)
+      --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
+      --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
+      --esp-uuid <uuid>        ESP partition UUID for Stage 1 STACKBOT variables
+      --chainload <path>       relative path on ESP for Stage 2 (default m1n1/boot.bin)
+      --esp <directory>        the mounted ESP, to check the Stage 2 it chainloads
+      --step2 <template>       step2.sh template (##VGID##, ##PREBOOT##, ##DISTRO##)
+      --app-name <name>        recovery app name in .IAPhysicalMedia
+                               (default \"Finish Installation.app\")
+      --app <directory>        recovery app bundle directory to copy onto System
+      --force                  overwrite non-blank scratch bytes (never protected disks/containers)
+      --replace-container <uuid>
+                               with --force, replace an existing disposable stub container
+                               whose container UUID matches <uuid>
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -59,7 +95,8 @@ commands:
 
 options:
   --device <path>              the stub container's partition, or an image of it
-  --container-uuid <uuid>      required by every command that writes; must match
+  --container-uuid <uuid>      required by mutating commands on existing stubs;
+                               optional explicit UUID for `create`
   --isc <path>                 the iSCPreboot partition or image (read only)
   --journal <path>             default /var/lib/aurora-stub/<container>.journal
   --commit                     write; without it nothing is written
@@ -70,13 +107,33 @@ struct Args {
     command: String,
     device: Option<PathBuf>,
     container: Option<String>,
+    vgid: Option<String>,
+    name: Option<String>,
+    device_class: Option<String>,
+    board_id: Option<String>,
+    chip_id: Option<String>,
+    ecid: Option<String>,
+    security_domain: Option<String>,
+    ap_nonce: Option<String>,
+    sep_nonce: Option<String>,
+    apticket: Option<PathBuf>,
+    tss_url: Option<String>,
+    tss_cacert: Option<PathBuf>,
+    no_personalize: bool,
+    system_firmware: Option<String>,
     isc: Option<PathBuf>,
     journal: Option<PathBuf>,
     commit: bool,
+    force: bool,
+    replace_container: Option<String>,
     object: Option<PathBuf>,
     format: Option<String>,
+    esp_uuid: Option<String>,
+    chainload: Option<String>,
     step2: Option<PathBuf>,
     esp: Option<PathBuf>,
+    app_name: Option<String>,
+    app: Option<PathBuf>,
     ipsw: Option<String>,
     basesystem: Option<PathBuf>,
     mode: Option<firmware::Mode>,
@@ -90,6 +147,34 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     };
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
+        "create" => &[
+            "--ipsw",
+            "--basesystem",
+            "--name",
+            "--device-class",
+            "--board-id",
+            "--chip-id",
+            "--ecid",
+            "--security-domain",
+            "--ap-nonce",
+            "--sep-nonce",
+            "--apticket",
+            "--tss-url",
+            "--tss-cacert",
+            "--no-personalize",
+            "--system-firmware",
+            "--vgid",
+            "--object",
+            "--format",
+            "--esp-uuid",
+            "--chainload",
+            "--esp",
+            "--step2",
+            "--app-name",
+            "--app",
+            "--force",
+            "--replace-container",
+        ],
         "inspect" => &[],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
@@ -120,7 +205,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         }
         if matches!(
             flag.as_str(),
-            "--commit" | "--dry-run" | "--stage" | "--finalize"
+            "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -129,6 +214,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--commit" => {
                     if std::mem::replace(&mut a.commit, true) {
                         return Err(usage("--commit given twice".into()));
+                    }
+                    continue;
+                }
+                "--force" => {
+                    if std::mem::replace(&mut a.force, true) {
+                        return Err(usage("--force given twice".into()));
+                    }
+                    continue;
+                }
+                "--no-personalize" => {
+                    if std::mem::replace(&mut a.no_personalize, true) {
+                        return Err(usage("--no-personalize given twice".into()));
                     }
                     continue;
                 }
@@ -152,12 +249,30 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         let slot = match flag.as_str() {
             "--device" => a.device.replace(value.into()).map(drop),
             "--container-uuid" => a.container.replace(value).map(drop),
+            "--replace-container" => a.replace_container.replace(value).map(drop),
+            "--vgid" => a.vgid.replace(value).map(drop),
+            "--name" => a.name.replace(value).map(drop),
+            "--device-class" => a.device_class.replace(value).map(drop),
+            "--board-id" => a.board_id.replace(value).map(drop),
+            "--chip-id" => a.chip_id.replace(value).map(drop),
+            "--ecid" => a.ecid.replace(value).map(drop),
+            "--security-domain" => a.security_domain.replace(value).map(drop),
+            "--ap-nonce" => a.ap_nonce.replace(value).map(drop),
+            "--sep-nonce" => a.sep_nonce.replace(value).map(drop),
+            "--apticket" => a.apticket.replace(value.into()).map(drop),
+            "--tss-url" => a.tss_url.replace(value).map(drop),
+            "--tss-cacert" => a.tss_cacert.replace(value.into()).map(drop),
+            "--system-firmware" => a.system_firmware.replace(value).map(drop),
             "--isc" => a.isc.replace(value.into()).map(drop),
             "--journal" => a.journal.replace(value.into()).map(drop),
             "--object" => a.object.replace(value.into()).map(drop),
             "--format" => a.format.replace(value).map(drop),
+            "--esp-uuid" => a.esp_uuid.replace(value).map(drop),
+            "--chainload" => a.chainload.replace(value).map(drop),
             "--step2" => a.step2.replace(value.into()).map(drop),
             "--esp" => a.esp.replace(value.into()).map(drop),
+            "--app-name" => a.app_name.replace(value).map(drop),
+            "--app" => a.app.replace(value.into()).map(drop),
             "--ipsw" => a.ipsw.replace(value).map(drop),
             "--basesystem" => a.basesystem.replace(value.into()).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
@@ -180,6 +295,61 @@ fn run(a: Args) -> Result<(), Error> {
         }
         None => None,
     };
+    if a.command == "create" {
+        if a.journal.is_some() {
+            return Err(usage("create takes no --journal"));
+        }
+        let Some(ipsw) = a.ipsw else {
+            return Err(usage("create needs --ipsw"));
+        };
+        let vgid = match &a.vgid {
+            Some(text) => Some(stub::parse_uuid(text).ok_or_else(|| usage("--vgid is not a UUID"))?),
+            None => None,
+        };
+        let replace_container = match &a.replace_container {
+            Some(text) => Some(
+                stub::parse_uuid(text)
+                    .ok_or_else(|| usage("--replace-container is not a UUID"))?,
+            ),
+            None => None,
+        };
+        let format = match a.format.as_deref() {
+            None => m1n1::Format::Raw,
+            Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
+        };
+        return create::run(&create::CreateArgs {
+            device,
+            container_uuid: container,
+            replace_container,
+            vgid,
+            name: a.name.unwrap_or_else(|| "Aurora Linux".into()),
+            ipsw,
+            basesystem: a.basesystem,
+            device_class: a.device_class,
+            board_id: a.board_id,
+            chip_id: a.chip_id,
+            ecid: a.ecid,
+            security_domain: a.security_domain,
+            ap_nonce: a.ap_nonce,
+            sep_nonce: a.sep_nonce,
+            apticket: a.apticket,
+            tss_url: a.tss_url,
+            tss_cacert: a.tss_cacert,
+            no_personalize: a.no_personalize,
+            system_firmware: a.system_firmware,
+            isc: a.isc,
+            object: a.object,
+            format,
+            esp_uuid: a.esp_uuid,
+            chainload: a.chainload,
+            esp: a.esp,
+            step2: a.step2,
+            app_name: a.app_name.unwrap_or_else(|| "Finish Installation.app".into()),
+            app_dir: a.app,
+            force: a.force,
+            commit: a.commit,
+        });
+    }
     let writes = match a.command.as_str() {
         "inspect" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
@@ -262,5 +432,96 @@ fn main() -> ExitCode {
             eprintln!("aurora-stub: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_args(args: &[&str]) -> Result<Args, Error> {
+        parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn parses_create_flags() {
+        let a = parse_args(&[
+            "create",
+            "--device=/tmp/stub.img",
+            "--ipsw",
+            "/tmp/macOS.ipsw",
+            "--name",
+            "Aurora Linux",
+            "--device-class=j413ap",
+            "--vgid",
+            "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+            "--ecid=0x123456789abcdef0",
+            "--security-domain",
+            "0x1",
+            "--ap-nonce",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+            "--sep-nonce=00112233445566778899aabbccddeeff00112233",
+            "--tss-url=http://127.0.0.1:8080/TSS/controller?action=2",
+            "--tss-cacert",
+            "/tmp/apple-root.pem",
+            "--force",
+            "--replace-container=11111111-2222-4333-8444-555555555555",
+            "--commit",
+        ])
+        .unwrap();
+        assert_eq!(a.command, "create");
+        assert_eq!(a.device.as_deref(), Some(std::path::Path::new("/tmp/stub.img")));
+        assert_eq!(a.ipsw.as_deref(), Some("/tmp/macOS.ipsw"));
+        assert_eq!(a.name.as_deref(), Some("Aurora Linux"));
+        assert_eq!(a.device_class.as_deref(), Some("j413ap"));
+        assert_eq!(a.ecid.as_deref(), Some("0x123456789abcdef0"));
+        assert_eq!(a.security_domain.as_deref(), Some("0x1"));
+        assert!(a.ap_nonce.is_some());
+        assert!(a.sep_nonce.is_some());
+        assert_eq!(
+            a.tss_url.as_deref(),
+            Some("http://127.0.0.1:8080/TSS/controller?action=2")
+        );
+        assert_eq!(
+            a.tss_cacert.as_deref(),
+            Some(std::path::Path::new("/tmp/apple-root.pem"))
+        );
+        assert!(a.force);
+        assert_eq!(
+            a.replace_container.as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
+        assert!(a.commit);
+
+        let no_pers = parse_args(&[
+            "create",
+            "--device=/tmp/stub.img",
+            "--ipsw=/tmp/macOS.ipsw",
+            "--no-personalize",
+        ])
+        .unwrap();
+        assert!(no_pers.no_personalize);
+
+        let offline = parse_args(&[
+            "create",
+            "--device=/tmp/stub.img",
+            "--ipsw=/tmp/macOS.ipsw",
+            "--apticket=/tmp/ticket.im4m",
+        ])
+        .unwrap();
+        assert_eq!(
+            offline.apticket.as_deref(),
+            Some(std::path::Path::new("/tmp/ticket.im4m"))
+        );
+    }
+
+    #[test]
+    fn rejects_create_only_flags_on_inspect() {
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--force"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--replace-container", "11111111-2222-4333-8444-555555555555"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--name", "Foo"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--ecid", "0x1"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--no-personalize"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--apticket", "/tmp/t"]).is_err());
     }
 }

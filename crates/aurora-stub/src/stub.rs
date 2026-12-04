@@ -2,6 +2,7 @@
 //! The stub container: opening it safely, finding its volumes by role, and
 //! reading files out of them.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -90,6 +91,194 @@ pub fn open_device(path: &Path, writable: bool) -> Result<Arc<dyn Device>> {
         );
     }
     Ok(Arc::new(FileDevice::open(path, !writable)?))
+}
+
+/// Mount points whose backing disks belong to the live booted system.
+const LIVE_BOOT_MOUNTS: [&str; 4] = ["/", "/boot", "/boot/efi", "/efi"];
+
+/// Resolve the whole-disk `major:minor` identifier (and sysfs disk name) for a
+/// block device `dev_id` (`"major:minor"`). For a partition, walks up to its
+/// parent whole disk; for a whole disk, returns itself.
+fn whole_disk_for_dev_id(dev_id: &str) -> Option<(String, String)> {
+    let sys = PathBuf::from(format!("/sys/dev/block/{dev_id}"));
+    let canonical = fs::canonicalize(&sys).ok()?;
+    let disk_dir = if canonical.join("partition").exists() {
+        canonical.parent()?.to_path_buf()
+    } else {
+        canonical
+    };
+    let disk_id = fs::read_to_string(disk_dir.join("dev")).ok()?;
+    let disk_id = disk_id.trim().to_string();
+    if disk_id.is_empty() {
+        return None;
+    }
+    let disk_name = disk_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&disk_id)
+        .to_string();
+    Some((disk_id, disk_name))
+}
+
+/// Collect all backing whole-disk `major:minor` identifiers under `dev_id`,
+/// recursively following `/sys/dev/block/<id>/slaves/*` (covering dm-crypt,
+/// LUKS, LVM, mdraid, and partition parents).
+fn backing_whole_disks_for_dev_id(dev_id: &str) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![dev_id.to_string()];
+    let mut disks = BTreeSet::new();
+
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        let sys = PathBuf::from(format!("/sys/dev/block/{cur}"));
+        let mut had_slaves = false;
+        if let Ok(entries) = fs::read_dir(sys.join("slaves")) {
+            for entry in entries.flatten() {
+                if let Ok(raw) = fs::read_to_string(entry.path().join("dev")) {
+                    let id = raw.trim();
+                    if !id.is_empty() {
+                        had_slaves = true;
+                        stack.push(id.to_string());
+                    }
+                }
+            }
+        }
+        if !had_slaves && let Some((disk_id, _)) = whole_disk_for_dev_id(&cur) {
+            disks.insert(disk_id);
+        }
+    }
+
+    disks.into_iter().collect()
+}
+
+/// Pure helper checking whether `target_disk` (a whole-disk `"major:minor"`
+/// identifier) backs any active live boot/root mount listed in `mountinfo`.
+///
+/// Returns `Some(mount_point)` on conflict.
+pub(crate) fn find_live_boot_disk_conflict(
+    target_disk: &str,
+    mountinfo: &str,
+    resolve_source: &dyn Fn(&str) -> Option<String>,
+    resolve_backing_disks: &dyn Fn(&str) -> Vec<String>,
+) -> Option<String> {
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut left_fields = left.split_whitespace();
+        let _mount_id = left_fields.next();
+        let _parent_id = left_fields.next();
+        let Some(dev_id) = left_fields.next() else {
+            continue;
+        };
+        let _root = left_fields.next();
+        let Some(mount_point) = left_fields.next() else {
+            continue;
+        };
+        if !LIVE_BOOT_MOUNTS.contains(&mount_point) {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if !dev_id.starts_with("0:") {
+            candidates.push(dev_id.to_string());
+        }
+        let source = right.split_whitespace().nth(1);
+        if let Some(src) = source
+            && src.starts_with('/')
+            && let Some(src_id) = resolve_source(src)
+            && !candidates.contains(&src_id)
+        {
+            candidates.push(src_id);
+        }
+        for id in candidates {
+            if resolve_backing_disks(&id).iter().any(|d| d == target_disk) {
+                return Some(mount_point.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Refuse any block device that shares a whole disk with the live system's
+/// active `/`, `/boot`, `/boot/efi`, or `/efi` mounts.
+///
+/// Regular image files are unaffected. This runs unconditionally before any
+/// `--force` decision so an unmounted macOS partition or sibling of the active
+/// Linux boot/root partition can never be formatted by `create`.
+pub fn check_not_live_boot_disk(path: &Path) -> Result<()> {
+    let meta = fs::metadata(path)?;
+    if !meta.file_type().is_block_device() {
+        return Ok(());
+    }
+    let dev_id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    let Some((target_disk, disk_name)) = whole_disk_for_dev_id(&dev_id) else {
+        refuse!(
+            "cannot resolve parent disk for block device {} ({dev_id})",
+            path.display()
+        );
+    };
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    let resolve_source = |src: &str| -> Option<String> {
+        let m = fs::metadata(src).ok()?;
+        if !m.file_type().is_block_device() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}",
+            libc::major(m.rdev()),
+            libc::minor(m.rdev())
+        ))
+    };
+    if let Some(mount_point) = find_live_boot_disk_conflict(
+        &target_disk,
+        &mountinfo,
+        &resolve_source,
+        &backing_whole_disks_for_dev_id,
+    ) {
+        refuse!(
+            "{} is on live boot disk {disk_name} (backs active {mount_point} mount); refusing to format a partition on the live boot disk",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Return `true` only when `path` is a block device sharing a whole disk with
+/// the running system's active `/`, `/boot`, `/boot/efi`, or `/efi` mounts.
+pub fn is_on_live_boot_disk(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_block_device() {
+        return false;
+    }
+    let dev_id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    let Some((target_disk, _)) = whole_disk_for_dev_id(&dev_id) else {
+        return false;
+    };
+    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let resolve_source = |src: &str| -> Option<String> {
+        let m = fs::metadata(src).ok()?;
+        if !m.file_type().is_block_device() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}",
+            libc::major(m.rdev()),
+            libc::minor(m.rdev())
+        ))
+    };
+    find_live_boot_disk_conflict(
+        &target_disk,
+        &mountinfo,
+        &resolve_source,
+        &backing_whole_disks_for_dev_id,
+    )
+    .is_some()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,4 +620,72 @@ pub fn walk(vol: &Volume<'_>, root: &Node) -> Result<Vec<(String, Node)>> {
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_boot_disk_conflict_detects_direct_dm_and_btrfs_siblings() {
+        let mountinfo = "\
+22 1 0:25 /@ / rw,relatime shared:1 - btrfs /dev/mapper/cryptroot rw,ssd
+41 22 259:6 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p6 rw
+42 41 259:5 / /boot/efi rw,relatime shared:3 - vfat /dev/nvme0n1p5 rw
+50 22 8:17 / /mnt/usb rw,relatime shared:4 - ext4 /dev/sdb1 rw
+";
+        let resolve_source = |src: &str| match src {
+            "/dev/mapper/cryptroot" => Some("253:0".into()),
+            "/dev/nvme0n1p6" => Some("259:6".into()),
+            "/dev/nvme0n1p5" => Some("259:5".into()),
+            "/dev/sdb1" => Some("8:17".into()),
+            _ => None,
+        };
+        let resolve_backing = |id: &str| match id {
+            // dm-crypt on nvme0n1p7 -> whole disk nvme0n1 (259:0)
+            "253:0" => vec!["259:0".into()],
+            "259:6" | "259:5" => vec!["259:0".into()],
+            "8:17" => vec!["8:16".into()],
+            _ => Vec::new(),
+        };
+
+        // Sibling partition on nvme0n1 (whole disk 259:0) is refused.
+        assert_eq!(
+            find_live_boot_disk_conflict("259:0", mountinfo, &resolve_source, &resolve_backing),
+            Some("/".into())
+        );
+
+        // Separate disk (e.g. loop0 7:0 or secondary disk 8:16 mounted only at /mnt/usb) is allowed.
+        assert_eq!(
+            find_live_boot_disk_conflict("7:0", mountinfo, &resolve_source, &resolve_backing),
+            None
+        );
+        assert_eq!(
+            find_live_boot_disk_conflict("8:16", mountinfo, &resolve_source, &resolve_backing),
+            None
+        );
+    }
+
+    #[test]
+    fn live_boot_disk_conflict_detects_efi_only_boot_disk() {
+        let mountinfo = "\
+22 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw
+42 22 259:1 / /efi rw,relatime - vfat /dev/nvme0n1p1 rw
+";
+        let resolve_source = |_: &str| None;
+        let resolve_backing = |id: &str| match id {
+            "8:2" => vec!["8:0".into()],
+            "259:1" => vec!["259:0".into()],
+            _ => Vec::new(),
+        };
+
+        assert_eq!(
+            find_live_boot_disk_conflict("259:0", mountinfo, &resolve_source, &resolve_backing),
+            Some("/efi".into())
+        );
+        assert_eq!(
+            find_live_boot_disk_conflict("8:0", mountinfo, &resolve_source, &resolve_backing),
+            Some("/".into())
+        );
+    }
 }
