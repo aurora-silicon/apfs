@@ -12,15 +12,14 @@
 //! `/Restore` symlink, `.IAPhysicalMedia`, and optional Stage 1 / `step2.sh` /
 //! recovery app bundle).
 //!
-//! Because Secure Enclave policy signing and custom Stage 1 (`fuOS`) enrollment
-//! are only allowed in One True recoveryOS (1TR), this never writes
-//! `iSCPreboot`. After creation, the only Mac-side step is booting into 1TR
-//! (never macOS) to sign the LocalPolicy, set Permissive Security (`bputil`),
-//! and enroll Stage 1 (`kmutil configure-boot`).
+//! Because main LocalPolicy creation, Permissive Security (`bputil`), and
+//! custom Stage 1 (`fuOS`) enrollment (`kmutil configure-boot`) require One
+//! True recoveryOS (1TR), this command never writes `iSCPreboot`. Linux-side
+//! paired-recovery LocalPolicy creation is planned as a follow-up PR.
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,6 +81,7 @@ pub struct CreateArgs {
     pub tss_url: Option<String>,
     pub tss_cacert: Option<PathBuf>,
     pub no_personalize: bool,
+    pub system_firmware: Option<String>,
     pub isc: Option<PathBuf>,
     pub object: Option<PathBuf>,
     pub format: Format,
@@ -674,7 +674,50 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         Some(isc) => Some(tss::identity_from_isc(isc)?),
         None => None,
     };
-    let sfr = firmware::system_firmware_from_isc(args.isc.as_deref())?;
+    let isc_sfr = match &args.isc {
+        Some(isc) => firmware::system_firmware_from_isc_only(isc)?,
+        None => None,
+    };
+    let explicit_sfr = match &args.system_firmware {
+        Some(v) => Some(firmware::validate_version(v)?),
+        None => None,
+    };
+    if let (Some(from_isc), Some(from_arg)) = (&isc_sfr, &explicit_sfr)
+        && from_isc != from_arg
+    {
+        refuse!(
+            "--system-firmware {from_arg} disagrees with iSCPreboot system firmware {from_isc}"
+        );
+    }
+    let chosen_sfr_raw = firmware::system_firmware_from_chosen();
+    let chosen_sfr = if explicit_sfr.is_none() && isc_sfr.is_none() {
+        chosen_sfr_raw.clone()
+    } else {
+        None
+    };
+    let sfr = explicit_sfr.or(isc_sfr).or(chosen_sfr);
+    let local_matches_target = detect_device_class()
+        .is_some_and(|local_dc| local_dc.eq_ignore_ascii_case(&device_class));
+    let isc_is_block = args
+        .isc
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .is_some_and(|m| m.file_type().is_block_device());
+    let same_fw_family = match (chosen_sfr_raw.as_deref(), sfr.as_deref()) {
+        (Some(c), Some(s)) => {
+            c == s || s.strip_prefix(c).is_some_and(|rest| rest.starts_with('.'))
+        }
+        _ => false,
+    };
+    let sys_iboot = if args.system_firmware.is_none()
+        && local_matches_target
+        && same_fw_family
+        && (args.isc.is_none() || isc_is_block)
+    {
+        firmware::system_iboot_from_chosen()
+    } else {
+        None
+    };
     let target = Target {
         device_class,
         board: args
@@ -693,9 +736,10 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         &PlanPolicy {
             installed: None,
             system_firmware: sfr.as_deref(),
-            require_system_firmware: false,
+            system_iboot: sys_iboot.as_deref(),
+            require_system_firmware: true,
             check_kernel_os_firmware: false,
-            strict_gates: args.commit,
+            strict_gates: true,
         },
     )?;
 
@@ -779,11 +823,20 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             pb.restore_ticket_name(&plan.release.device_class),
             pb.ticket.clone(),
         ));
-        println!(
-            "  personalized boot/{}…: {} stitched IMG4 objects (Preboot + Recovery)",
-            short(&pb.nsih),
-            pb.stitched_count
-        );
+        if pb.raw_count > 0 {
+            println!(
+                "  personalized boot/{}…: {} stitched IMG4 objects + {} unstitched objects (Preboot + Recovery)",
+                short(&pb.nsih),
+                pb.stitched_count,
+                pb.raw_count
+            );
+        } else {
+            println!(
+                "  personalized boot/{}…: {} stitched IMG4 objects (Preboot + Recovery)",
+                short(&pb.nsih),
+                pb.stitched_count
+            );
+        }
         Some(pb)
     };
 
@@ -1069,14 +1122,21 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                     pb.nsih
                 )));
             }
-            let check = boot::check_dir(&stub, role, &pb.nsih)?;
-            if !check.named_by_ticket || !check.mismatched.is_empty() || check.objects != pb.stitched_count {
+            let check = boot::check_dir_with_layout(&stub, role, &pb.nsih, &pb.layout)?;
+            if !check.named_by_ticket
+                || !check.mismatched.is_empty()
+                || check.objects != pb.stitched_count
+                || check.raw_objects != pb.raw_count
+            {
                 return Err(crate::Error::Verify(format!(
-                    "{}:/{vgid_text}/boot/{} failed check (named_by_ticket={}, objects={}, mismatched={:?})",
+                    "{}:/{vgid_text}/boot/{} failed check (named_by_ticket={}, objects={}/{}, raw_objects={}/{}, mismatched={:?})",
                     role.name(),
                     short(&pb.nsih),
                     check.named_by_ticket,
                     check.objects,
+                    pb.stitched_count,
+                    check.raw_objects,
+                    pb.raw_count,
                     check.mismatched
                 )));
             }
@@ -1138,17 +1198,19 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
 fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
     if personalized {
         println!(
-            "\nRemaining Mac-side step — One True recoveryOS (1TR) only (no macOS boot needed):\n  \
+            "\nNext steps (container creation and Linux TSS personalization complete):\n  \
              1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
-             2. Shut down, wait 25 seconds, and press and hold the power button until\n     \
-                \"Loading startup options...\" appears, then enter 1TR for \"{name}\".\n  \
+             2. Linux-side paired-recovery LocalPolicy creation is planned as a follow-up.\n     \
+                Until that lands, shut down, wait 25 seconds, press and hold the power button until\n     \
+                \"Loading startup options...\" appears, and enter One True recoveryOS (1TR) for \"{name}\".\n  \
              3. Inside 1TR (via Finish Installation / step2.sh), authenticate as a Mac owner to:\n     \
-                - create and sign the stub's LocalPolicy in iSCPreboot/{vgid}/LocalPolicy via SEP\n       \
-                  and set Permissive Security (`bputil -nc -v {vgid}` or `bputil -nca -v {vgid}`),\n     \
+                - set Permissive Security (`bputil -nc -v {vgid}` or `bputil -nca -v {vgid}`),\n     \
                 - enroll Stage 1 (`kmutil configure-boot -c <stage1> -v \"/Volumes/{name}\"`,\n       \
                   adding `--compress` on chips with an execute window), and\n     \
                 - flip `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and\n       \
-                  `SystemVersion-disabled.plist` -> `SystemVersion.plist`."
+                  `SystemVersion-disabled.plist` -> `SystemVersion.plist`.\n  \
+             Note: never set a newly created stub as the default startup volume until it has booted\n  \
+             once via the boot picker / one-shot."
         );
     } else {
         println!(
@@ -1177,7 +1239,7 @@ mod tests {
     const TEST_SECURITY_DOMAIN: u64 = 1;
 
     use crate::hash::{hex_upper, sha384};
-    use crate::image4::tests::{boolean, im4m, im4p, int, int_u64, octets};
+    use crate::image4::tests::{boolean, im4m, im4p, im4p_with_desc, int, int_u64, octets};
     use crate::inspect;
     use crate::session::{Options, Session};
     use crate::zip::tests::archive;
@@ -1226,24 +1288,49 @@ mod tests {
         restore_bundle_path: Option<Value>,
         /// Optional extra `iBSS` BootObjects entry `(DestinationPath, ManifestRule)`.
         ibss_boot_object: Option<(&'static str, i128)>,
+        /// Optional extra absent-component BootObjects entries `(key, DestinationPath, ManifestRule)`.
+        absent_boot_objects: Vec<(&'static str, &'static str, i128)>,
+        /// Include a non-IM4P `Ap,ExclaveOS` (`.dmg.aea`, `ManifestRule = 0`) plus
+        /// its three IM4P sidecars (`.integrity_catalog`, `.trustcache`, `.root_hash`).
+        include_exclave_os: bool,
+        product_version: Option<&'static str>,
         build_version: Option<&'static str>,
+        iboot_desc: Option<&'static [u8]>,
     }
 
     struct SyntheticDigests {
         ibss: [u8; 48],
         ibot: [u8; 48],
         dcp2: [u8; 48],
+        extra: Vec<([u8; 4], [u8; 48])>,
     }
 
     fn write_synthetic_ipsw(path: &Path, opts: &FixtureOpts) -> SyntheticDigests {
         let mut ibss = im4p(b"ibss", b"synthetic-ibss-firmware");
         let ibss_digest = sha384(&ibss);
-        let ibot = im4p(b"ibot", b"synthetic-iboot-firmware");
+        let ibot = match opts.iboot_desc {
+            Some(desc) => im4p_with_desc(b"ibot", desc, b"synthetic-iboot-firmware"),
+            None => im4p(b"ibot", b"synthetic-iboot-firmware"),
+        };
         let ibot_digest = sha384(&ibot);
         let dcpf = im4p(b"dcpf", b"synthetic-dcp-firmware");
         let dcp2_digest = crate::image4::Im4p::parse(&dcpf)
             .unwrap()
             .digest_as(*b"dcp2");
+
+        let mut extra_digests: Vec<([u8; 4], [u8; 48])> = Vec::new();
+        let exclave_aea = b"AEA1\x00\x00\x00\x00synthetic-exclaveos-dmg-aea-payload".to_vec();
+        let exclave_ic = im4p(b"exic", b"synthetic-exclave-integrity-catalog");
+        let exclave_tc = im4p(b"extc", b"synthetic-exclave-trustcache");
+        let exclave_rv = im4p(b"exrv", b"synthetic-exclave-root-hash");
+        let exclave_ic_d = sha384(&exclave_ic);
+        let exclave_tc_d = sha384(&exclave_tc);
+        let exclave_rv_d = sha384(&exclave_rv);
+        if opts.include_exclave_os {
+            extra_digests.push((*b"exic", exclave_ic_d));
+            extra_digests.push((*b"extc", exclave_tc_d));
+            extra_digests.push((*b"exrv", exclave_rv_d));
+        }
 
         let mut manp: Vec<(&[u8; 4], Vec<u8>)> = vec![
             (b"BORD", int_u64(TEST_BOARD_ID)),
@@ -1253,22 +1340,140 @@ mod tests {
         if opts.personalize_ecid {
             manp.push((b"ECID", int(0x42)));
         }
-        let ticket = im4m(
-            &manp,
-            &[
-                (b"ibss", ibss_digest),
-                (b"ibot", ibot_digest),
-                (b"dcp2", dcp2_digest),
-            ],
-        );
+        let mut ticket_objs: Vec<(&[u8; 4], [u8; 48])> = vec![
+            (b"ibss", ibss_digest),
+            (b"ibot", ibot_digest),
+            (b"dcp2", dcp2_digest),
+        ];
+        for (tag, d) in &extra_digests {
+            ticket_objs.push((tag, *d));
+        }
+        let ticket = im4m(&manp, &ticket_objs);
         if opts.tamper_ibss {
             let last = ibss.len() - 1;
             ibss[last] ^= 0xff;
         }
 
+        let prod_ver = opts.product_version.unwrap_or("13.5");
         let build_ver = opts.build_version.unwrap_or("22G74");
+        let mut manifest_entries = vec![
+            (
+                "iBSS".into(),
+                Value::Dict(vec![
+                    ("Digest".into(), Value::Data(ibss_digest.to_vec())),
+                    ("Trusted".into(), Value::Bool(true)),
+                    (
+                        "Info".into(),
+                        Value::Dict(vec![(
+                            "Path".into(),
+                            Value::String("Firmware/dfu/iBSS.im4p".into()),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                "iBoot".into(),
+                Value::Dict(vec![
+                    ("Digest".into(), Value::Data(ibot_digest.to_vec())),
+                    ("Trusted".into(), Value::Bool(true)),
+                    (
+                        "Info".into(),
+                        Value::Dict(vec![(
+                            "Path".into(),
+                            Value::String("Firmware/all_flash/iBoot.j413.RELEASE.im4p".into()),
+                        )]),
+                    ),
+                ]),
+            ),
+            (
+                "Ap,DCP2".into(),
+                Value::Dict(vec![
+                    ("Digest".into(), Value::Data(dcp2_digest.to_vec())),
+                    ("Trusted".into(), Value::Bool(true)),
+                    (
+                        "Info".into(),
+                        Value::Dict(vec![
+                            ("Path".into(), Value::String("Firmware/dcp/dcp.im4p".into())),
+                            ("Img4PayloadType".into(), Value::String("dcp2".into())),
+                        ]),
+                    ),
+                ]),
+            ),
+            (
+                "BaseSystem".into(),
+                Value::Dict(vec![(
+                    "Info".into(),
+                    Value::Dict(vec![(
+                        "Path".into(),
+                        Value::String("012-34567-001.dmg".into()),
+                    )]),
+                )]),
+            ),
+        ];
+        if opts.include_exclave_os {
+            manifest_entries.extend([
+                (
+                    "Ap,ExclaveOS".into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(vec![0xaa; 48])),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![(
+                                "Path".into(),
+                                Value::String("141-12144-174.dmg.aea".into()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSIntegrityCatalog".into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(exclave_ic_d.to_vec())),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![(
+                                "Path".into(),
+                                Value::String(
+                                    "Firmware/141-12144-174.dmg.aea.integrity_catalog".into(),
+                                ),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSTrustCache".into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(exclave_tc_d.to_vec())),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![(
+                                "Path".into(),
+                                Value::String("Firmware/141-12144-174.dmg.aea.trustcache".into()),
+                            )]),
+                        ),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSVolume".into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(exclave_rv_d.to_vec())),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![(
+                                "Path".into(),
+                                Value::String("Firmware/141-12144-174.dmg.aea.root_hash".into()),
+                            )]),
+                        ),
+                    ]),
+                ),
+            ]);
+        }
         let manifest = Value::Dict(vec![
-            ("ProductVersion".into(), Value::String("13.5".into())),
+            ("ProductVersion".into(), Value::String(prod_ver.into())),
             ("ProductBuildVersion".into(), Value::String(build_ver.into())),
             (
                 "BuildIdentities".into(),
@@ -1285,72 +1490,7 @@ mod tests {
                                 ("Variant".into(), Value::String("macOS Customer".into())),
                             ]),
                         ),
-                        (
-                            "Manifest".into(),
-                            Value::Dict(vec![
-                                (
-                                    "iBSS".into(),
-                                    Value::Dict(vec![
-                                        ("Digest".into(), Value::Data(ibss_digest.to_vec())),
-                                        ("Trusted".into(), Value::Bool(true)),
-                                        (
-                                            "Info".into(),
-                                            Value::Dict(vec![(
-                                                "Path".into(),
-                                                Value::String("Firmware/dfu/iBSS.im4p".into()),
-                                            )]),
-                                        ),
-                                    ]),
-                                ),
-                                (
-                                    "iBoot".into(),
-                                    Value::Dict(vec![
-                                        ("Digest".into(), Value::Data(ibot_digest.to_vec())),
-                                        ("Trusted".into(), Value::Bool(true)),
-                                        (
-                                            "Info".into(),
-                                            Value::Dict(vec![(
-                                                "Path".into(),
-                                                Value::String(
-                                                    "Firmware/all_flash/iBoot.j413.RELEASE.im4p"
-                                                        .into(),
-                                                ),
-                                            )]),
-                                        ),
-                                    ]),
-                                ),
-                                (
-                                    "Ap,DCP2".into(),
-                                    Value::Dict(vec![
-                                        ("Digest".into(), Value::Data(dcp2_digest.to_vec())),
-                                        ("Trusted".into(), Value::Bool(true)),
-                                        (
-                                            "Info".into(),
-                                            Value::Dict(vec![
-                                                (
-                                                    "Path".into(),
-                                                    Value::String("Firmware/dcp/dcp.im4p".into()),
-                                                ),
-                                                (
-                                                    "Img4PayloadType".into(),
-                                                    Value::String("dcp2".into()),
-                                                ),
-                                            ]),
-                                        ),
-                                    ]),
-                                ),
-                                (
-                                    "BaseSystem".into(),
-                                    Value::Dict(vec![(
-                                        "Info".into(),
-                                        Value::Dict(vec![(
-                                            "Path".into(),
-                                            Value::String("012-34567-001.dmg".into()),
-                                        )]),
-                                    )]),
-                                ),
-                            ]),
-                        ),
+                        ("Manifest".into(), Value::Dict(manifest_entries)),
                     ]),
                     // Second identity for another board to ensure reduction to 1 identity.
                     Value::Dict(vec![
@@ -1375,8 +1515,8 @@ mod tests {
         let sys_ver = plist::to_xml(&Value::Dict(vec![
             ("ProductBuildVersion".into(), Value::String(build_ver.into())),
             ("ProductName".into(), Value::String("macOS".into())),
-            ("ProductUserVisibleVersion".into(), Value::String("13.5".into())),
-            ("ProductVersion".into(), Value::String("13.5".into())),
+            ("ProductUserVisibleVersion".into(), Value::String(prod_ver.into())),
+            ("ProductVersion".into(), Value::String(prod_ver.into())),
         ]));
         let restore_ver = plist::to_xml(&Value::Dict(vec![(
             "ProductBuildVersion".into(),
@@ -1416,6 +1556,66 @@ mod tests {
                     ("ManifestRule".into(), Value::Integer(rule)),
                 ]),
             ));
+        }
+        for &(key, dest_path, rule) in &opts.absent_boot_objects {
+            boot_objects.push((
+                key.into(),
+                Value::Dict(vec![
+                    ("DestinationPath".into(), Value::String(dest_path.into())),
+                    ("ManifestRule".into(), Value::Integer(rule)),
+                ]),
+            ));
+        }
+        if opts.include_exclave_os {
+            boot_objects.extend([
+                (
+                    "Ap,ExclaveOS".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String("./usr/standalone/firmware/FUD/Ap,ExclaveOS.dmg".into()),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(0)),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSIntegrityCatalog".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String(
+                                "./usr/standalone/firmware/FUD/Ap,ExclaveOSIntegrityCatalog.img4"
+                                    .into(),
+                            ),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(1)),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSTrustCache".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String(
+                                "./usr/standalone/firmware/FUD/Ap,ExclaveOSTrustCache.img4".into(),
+                            ),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(1)),
+                    ]),
+                ),
+                (
+                    "Ap,ExclaveOSVolume".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String(
+                                "./usr/standalone/firmware/FUD/Ap,ExclaveOSVolume.img4".into(),
+                            ),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(1)),
+                    ]),
+                ),
+            ]);
         }
         let mut bless2_entries = vec![("BootObjects".into(), Value::Dict(boot_objects))];
         if let Some(rbp) = &opts.restore_bundle_path {
@@ -1478,6 +1678,26 @@ mod tests {
             ),
             ("012-34567-001.dmg", &basesystem, 0o100644),
         ];
+        if opts.include_exclave_os {
+            members.extend([
+                ("141-12144-174.dmg.aea", exclave_aea.as_slice(), 0o100644),
+                (
+                    "Firmware/141-12144-174.dmg.aea.integrity_catalog",
+                    exclave_ic.as_slice(),
+                    0o100644,
+                ),
+                (
+                    "Firmware/141-12144-174.dmg.aea.trustcache",
+                    exclave_tc.as_slice(),
+                    0o100644,
+                ),
+                (
+                    "Firmware/141-12144-174.dmg.aea.root_hash",
+                    exclave_rv.as_slice(),
+                    0o100644,
+                ),
+            ]);
+        }
         if opts.ota_marker {
             members.push(("AssetData/boot/BuildManifest.plist", &manifest_xml, 0o100644));
         }
@@ -1487,6 +1707,7 @@ mod tests {
             ibss: ibss_digest,
             ibot: ibot_digest,
             dcp2: dcp2_digest,
+            extra: extra_digests,
         }
     }
 
@@ -1641,6 +1862,14 @@ mod tests {
                     .map(|n| n.to_vec())
                     .unwrap_or_else(|| req.get("ApNonce").and_then(Value::as_data).unwrap().to_vec());
 
+                let mut objs: Vec<(&[u8; 4], [u8; 48])> = vec![
+                    (b"ibss", digests.ibss),
+                    (b"ibot", digests.ibot),
+                    (b"dcp2", digests.dcp2),
+                ];
+                for (tag, d) in &digests.extra {
+                    objs.push((tag, *d));
+                }
                 let ticket = im4m(
                     &[
                         (b"ECID", int_u64(ecid)),
@@ -1651,11 +1880,7 @@ mod tests {
                         (b"CPRO", boolean(true)),
                         (b"CSEC", boolean(true)),
                     ],
-                    &[
-                        (b"ibss", digests.ibss),
-                        (b"ibot", digests.ibot),
-                        (b"dcp2", digests.dcp2),
-                    ],
+                    &objs,
                 );
                 let resp_xml = String::from_utf8(plist::to_xml(&Value::Dict(vec![(
                     "ApImg4Ticket".into(),
@@ -1701,6 +1926,7 @@ mod tests {
             tss_url: None,
             tss_cacert: None,
             no_personalize: false,
+            system_firmware: Some("13.5".into()),
             isc: None,
             object: None,
             format: Format::Raw,
@@ -1836,6 +2062,7 @@ mod tests {
         let mut args = base_args(img.clone(), &ipsw);
         args.container_uuid = Some(container_uuid);
         args.vgid = Some(vgid);
+        args.system_firmware = None;
         args.isc = Some(isc_img.clone());
         args.tss_url = Some(server.url.clone());
         args.tss_cacert = Some(server.cacert.clone());
@@ -2279,6 +2506,7 @@ mod tests {
                     ibss: digests.ibss,
                     ibot: digests.ibot,
                     dcp2: digests.dcp2,
+                    extra: Vec::new(),
                 },
                 override_ecid,
                 override_nonce,
@@ -2665,6 +2893,7 @@ mod tests {
             assert!(check.named_by_ticket);
             assert!(check.mismatched.is_empty(), "mismatched: {:?}", check.mismatched);
             assert_eq!(check.objects, 2, "only ManifestRule 1 objects count as IMG4");
+            assert_eq!(check.raw_objects, 1, "ManifestRule 0 BootObject counted as raw");
         }
         drop(stub);
 
@@ -2682,9 +2911,9 @@ mod tests {
         inspect::run(&inspect_s).expect("inspect succeeds on ManifestRule 0 stub");
         drop(inspect_s);
 
-        // 2. An unsupported ManifestRule (e.g. 2) must be rejected BEFORE formatting.
+        // 2. An unsupported ManifestRule (e.g. 2) must be rejected BEFORE TSS or formatting.
         let bad_ipsw = tmp.path().join("rule2.ipsw");
-        let bad_digests = write_synthetic_ipsw(
+        write_synthetic_ipsw(
             &bad_ipsw,
             &FixtureOpts {
                 ibss_boot_object: Some(("./usr/standalone/firmware/iBSS.im4p", 2)),
@@ -2693,14 +2922,10 @@ mod tests {
         );
         let bad_img = tmp.path().join("rule2.img");
         blank_image(&bad_img, 32 << 20);
-        let server = spawn_mock_tss_server(bad_digests, None, None, None);
         let mut bad_args = base_args(bad_img.clone(), &bad_ipsw);
-        bad_args.ecid = Some(format!("0x{TEST_ECID:x}"));
-        bad_args.tss_url = Some(server.url.clone());
-        bad_args.tss_cacert = Some(server.cacert.clone());
+        bad_args.no_personalize = true;
         bad_args.commit = true;
         let err = run(&bad_args).unwrap_err();
-        server.join();
         assert!(
             err.to_string().contains("ManifestRule 2"),
             "unexpected error: {err}"
@@ -2737,6 +2962,7 @@ mod tests {
                 ibss: digests.ibss,
                 ibot: digests.ibot,
                 dcp2: digests.dcp2,
+                extra: Vec::new(),
             },
             None,
             None,
@@ -2959,5 +3185,275 @@ mod tests {
             },
         )
         .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
+    }
+
+    #[test]
+    fn create_resolves_alternate_identity_boot_object_collision() {
+        let tmp = TempDir::new("alt-identity-collision");
+        // Selected identity has `iBSS` (ManifestRule 0, raw), while an absent
+        // alternate component (`AltImg4Obj`, ManifestRule 1) names the exact
+        // same DestinationPath. Planner, final check_dir_with_layout, and
+        // follow-on `inspect` must all agree on the selected identity's rule.
+        let ipsw = tmp.path().join("alt-rule.ipsw");
+        let digests = write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                ibss_boot_object: Some(("./usr/standalone/firmware/shared-object.bin", 0)),
+                absent_boot_objects: vec![(
+                    "AltImg4Obj",
+                    "./usr/standalone/firmware/shared-object.bin",
+                    1,
+                )],
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("alt-rule.img");
+        blank_image(&img, 32 << 20);
+
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        run(&args).expect("alternate absent BootObject rule must not break create verification");
+        server.join();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let active = boot::active(&stub, Role::Preboot).unwrap().unwrap();
+        for role in [Role::Preboot, Role::Recovery] {
+            let check = boot::check_dir(&stub, role, &active).unwrap();
+            assert!(check.named_by_ticket);
+            assert!(check.mismatched.is_empty(), "mismatched: {:?}", check.mismatched);
+            assert_eq!(check.objects, 2);
+            assert_eq!(check.raw_objects, 1);
+        }
+        drop(stub);
+
+        let inspect_s = Session::open(
+            Options {
+                device: img,
+                container: None,
+                journal: Some(tmp.path().join("alt-inspect.journal")),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s).expect("inspect agrees with selected identity layout");
+    }
+
+    #[test]
+    fn create_handles_non_im4p_exclaveos_and_sidecars() {
+        let tmp = TempDir::new("exclaveos");
+        let ipsw = tmp.path().join("exclaveos.ipsw");
+        let digests = write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                include_exclave_os: true,
+                ..Default::default()
+            },
+        );
+
+        // 1. --no-personalize mode (matches offline loop-image rehearsals).
+        let img_nopers = tmp.path().join("exclave-nopers.img");
+        blank_image(&img_nopers, 32 << 20);
+        let mut args_np = base_args(img_nopers.clone(), &ipsw);
+        args_np.no_personalize = true;
+        args_np.commit = true;
+        run(&args_np).expect("create --no-personalize must accept non-IM4P Ap,ExclaveOS");
+        refresh_inode(&img_nopers);
+
+        // 2. Personalized mode: Ap,ExclaveOS.dmg copied raw (ManifestRule 0),
+        //    its 3 IM4P sidecars stitched (ManifestRule 1), and both stitched
+        //    and raw counts verified in Preboot + Recovery + inspect.
+        let img = tmp.path().join("exclave-pers.img");
+        blank_image(&img, 32 << 20);
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        run(&args).expect("personalized create must handle Ap,ExclaveOS + 3 sidecars");
+        server.join();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        let active = boot::active(&stub, Role::Preboot).unwrap().unwrap();
+        let expected_aea = b"AEA1\x00\x00\x00\x00synthetic-exclaveos-dmg-aea-payload";
+        assert_eq!(
+            stub.read(
+                Role::Preboot,
+                &format!("{vgid_str}/Restore/141-12144-174.dmg.aea"),
+                1 << 20
+            )
+            .unwrap(),
+            expected_aea
+        );
+        for role in [Role::Preboot, Role::Recovery] {
+            let boot_aea = stub
+                .read(
+                    role,
+                    &format!("{vgid_str}/boot/{active}/usr/standalone/firmware/FUD/Ap,ExclaveOS.dmg"),
+                    1 << 20,
+                )
+                .unwrap();
+            assert_eq!(boot_aea, expected_aea);
+            let check = boot::check_dir(&stub, role, &active).unwrap();
+            assert!(check.named_by_ticket);
+            assert!(check.mismatched.is_empty(), "mismatched: {:?}", check.mismatched);
+            // 2 base objects (iBoot, Ap,DCP2) + 3 ExclaveOS IM4P sidecars = 5 stitched IMG4s
+            assert_eq!(check.objects, 5);
+            // 1 raw ManifestRule 0 BootObject (Ap,ExclaveOS.dmg)
+            assert_eq!(check.raw_objects, 1);
+        }
+        drop(stub);
+
+        let inspect_s = Session::open(
+            Options {
+                device: img,
+                container: None,
+                journal: Some(tmp.path().join("exclave-inspect.journal")),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s).expect("inspect succeeds on ExclaveOS stub");
+    }
+
+    #[test]
+    fn create_enforces_strict_system_firmware_and_dual_remediation() {
+        let tmp = TempDir::new("strict-sfr");
+        let ipsw = tmp.path().join("ipsw-27.2.ipsw");
+        write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                product_version: Some("27.2"),
+                build_version: Some("26B123"),
+                iboot_desc: Some(b"mBoot-20457.80.1"),
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("sfr.img");
+        blank_image(&img, 32 << 20);
+
+        // 1. Offline build with neither --isc nor --system-firmware (when /chosen
+        //    is absent) must refuse in BOTH dry-run and --commit.
+        if firmware::system_firmware_from_chosen().is_none() {
+            for commit in [false, true] {
+                let case_img = tmp.path().join(format!("sfr-missing-{commit}.img"));
+                blank_image(&case_img, 32 << 20);
+                let mut args = base_args(case_img.clone(), &ipsw);
+                args.system_firmware = None;
+                args.no_personalize = true;
+                args.commit = commit;
+                let err = run(&args).unwrap_err();
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("--isc") && msg.contains("--system-firmware"),
+                    "missing system firmware refusal should mention both flags (commit={commit}): {msg}"
+                );
+                assert!(fs::read(&case_img).unwrap().iter().all(|&b| b == 0));
+            }
+        }
+
+        // 2. Older --system-firmware must refuse with BOTH fixes named:
+        //    updating macOS OR non-erase DFU revive (`idevicerestore` update mode).
+        let old_img = tmp.path().join("sfr-old.img");
+        blank_image(&old_img, 32 << 20);
+        let mut old_args = base_args(old_img.clone(), &ipsw);
+        old_args.system_firmware = Some("26.2".into());
+        old_args.no_personalize = true;
+        old_args.commit = true;
+        let err = run(&old_args).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("27.2") && msg.contains("26.2"), "got: {msg}");
+        assert!(msg.contains("update macOS"), "must mention updating macOS: {msg}");
+        assert!(
+            msg.contains("DFU revive") && msg.contains("idevicerestore"),
+            "must mention non-erase DFU revive with idevicerestore: {msg}"
+        );
+        assert!(fs::read(&old_img).unwrap().iter().all(|&b| b == 0));
+
+        // 3. Invalid --system-firmware string is refused before formatting.
+        let bad_img = tmp.path().join("sfr-bad.img");
+        blank_image(&bad_img, 32 << 20);
+        let mut bad_args = base_args(bad_img, &ipsw);
+        bad_args.system_firmware = Some("not-a-version".into());
+        bad_args.no_personalize = true;
+        let err = run(&bad_args).unwrap_err();
+        assert!(err.to_string().contains("--system-firmware"), "got: {err}");
+
+        // 4. --system-firmware disagreeing with --isc is refused.
+        let isc_img = tmp.path().join("isc.img");
+        write_synthetic_isc(&isc_img, TEST_ECID, 0x0a, 0x8112, 1); // SFR ProductVersion = "14.0"
+        let conflict_img = tmp.path().join("sfr-conflict.img");
+        blank_image(&conflict_img, 32 << 20);
+        let mut conflict = base_args(conflict_img, &ipsw);
+        conflict.isc = Some(isc_img);
+        conflict.system_firmware = Some("27.2".into());
+        conflict.no_personalize = true;
+        let err = run(&conflict).unwrap_err();
+        assert!(err.to_string().contains("disagrees"), "got: {err}");
+
+        // 5. Point-release iBoot1 mismatch on matching macOS version (27.2) is caught.
+        let target = Target {
+            device_class: "j413ap".into(),
+            board: Some("0x0a".into()),
+            chip: Some("0x8112".into()),
+        };
+        let err = firmware::plan_ipsw(
+            &ipsw.to_string_lossy(),
+            &target,
+            None,
+            &PlanPolicy {
+                installed: None,
+                system_firmware: Some("27.2"),
+                system_iboot: Some("mBoot-20457.41.3"),
+                require_system_firmware: true,
+                check_kernel_os_firmware: false,
+                strict_gates: true,
+            },
+        )
+        .err()
+        .expect("newer target iBoot must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("mBoot-20457.80.1")
+                && msg.contains("mBoot-20457.41.3")
+                && msg.contains("idevicerestore"),
+            "unexpected iBoot refusal: {msg}"
+        );
+
+        // Matching iBoot version passes cleanly.
+        firmware::plan_ipsw(
+            &ipsw.to_string_lossy(),
+            &target,
+            None,
+            &PlanPolicy {
+                installed: None,
+                system_firmware: Some("27.2"),
+                system_iboot: Some("mBoot-20457.80.1"),
+                require_system_firmware: true,
+                check_kernel_os_firmware: false,
+                strict_gates: true,
+            },
+        )
+        .expect("matching iBoot version must pass");
+
+        // 6. Matching --system-firmware 27.2 allows offline create --commit.
+        let mut ok_args = base_args(img, &ipsw);
+        ok_args.system_firmware = Some("27.2".into());
+        ok_args.no_personalize = true;
+        ok_args.commit = true;
+        run(&ok_args).expect("offline create with matching --system-firmware succeeds");
     }
 }

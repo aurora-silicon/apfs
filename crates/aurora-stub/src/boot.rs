@@ -107,6 +107,9 @@ impl Enrolled {
 /// What a boot directory holds, checked against its own ticket.
 pub struct DirCheck {
     pub objects: usize,
+    /// Number of verified unstitched (`ManifestRule == 0`) BootObjects present
+    /// in the boot directory (for example `Ap,ExclaveOS.dmg` or `ftab.bin`).
+    pub raw_objects: usize,
     /// Directory name equals SHA-384 of its `apticket.der`.
     pub named_by_ticket: bool,
     pub ticket: Vec<u8>,
@@ -115,9 +118,43 @@ pub struct DirCheck {
     pub mismatched: Vec<String>,
 }
 
-/// Check every Image4 object in a boot directory against its ticket. The
-/// enrolled Stage 1 carries its own manifest and is checked by [`enrolled`].
+fn selected_identity(stub: &Stub) -> Option<crate::plist::Value> {
+    let restore_path = crate::firmware::configured_restore_path(stub).ok()?;
+    let manifest_path = format!("{}/{restore_path}/BuildManifest.plist", stub.vgid_text());
+    let bytes = stub
+        .read_optional(Role::Preboot, &manifest_path, 16 << 20)
+        .ok()??;
+    let doc = crate::plist::parse(&bytes).ok()?;
+    let ids = doc.get("BuildIdentities")?.as_array()?;
+    match ids {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Check every Image4 object in a boot directory against its ticket, resolving
+/// `bootcaches.plist` against the stub's installed single-identity
+/// `BuildManifest.plist` when present. The enrolled Stage 1 carries its own
+/// manifest and is checked by [`enrolled`].
 pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
+    let identity = selected_identity(stub);
+    let layout = match stub.read_optional(Role::System, crate::system::BOOTCACHES, 1 << 20)? {
+        Some(bytes) => {
+            crate::tss::boot_layout_for_identity(&bytes, identity.as_ref()).unwrap_or_default()
+        }
+        None => crate::tss::BootLayout::default(),
+    };
+    check_dir_with_layout(stub, role, name, &layout)
+}
+
+/// Check every Image4 object (and count every unstitched `ManifestRule == 0`
+/// BootObject) in a boot directory using an explicit resolved `BootLayout`.
+pub(crate) fn check_dir_with_layout(
+    stub: &Stub,
+    role: Role,
+    name: &str,
+    layout: &crate::tss::BootLayout,
+) -> Result<DirCheck> {
     let vol = stub.volume(role)?;
     let root = format!("{}/boot/{name}", stub.vgid_text());
     let Some(dir) = stub::find(&vol, &root)? else {
@@ -129,12 +166,9 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
         1 << 20,
     )?;
     let manifest = Manifest::parse(&ticket)?;
-    let layout = match stub.read_optional(Role::System, crate::system::BOOTCACHES, 1 << 20)? {
-        Some(bytes) => crate::tss::boot_layout(&bytes).unwrap_or_default(),
-        None => crate::tss::BootLayout::default(),
-    };
     let mut check = DirCheck {
         objects: 0,
+        raw_objects: 0,
         named_by_ticket: hex_upper(&sha384(&ticket)) == name,
         ticket,
         mismatched: Vec::new(),
@@ -145,10 +179,18 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
             || file == "apticket.der"
             || file.starts_with(CUSTOM)
             || file.ends_with(".im4m")
-            || file.ends_with(".dmg")
-            || file == "ftab.bin"
-            || layout.is_raw(&path)
         {
+            continue;
+        }
+        if layout.is_raw_boot_object(&path) {
+            if node.size == 0 {
+                check.mismatched.push(path);
+            } else {
+                check.raw_objects += 1;
+            }
+            continue;
+        }
+        if layout.is_extra_path(&path) || file.ends_with(".dmg") || file == "ftab.bin" {
             continue;
         }
         check.objects += 1;

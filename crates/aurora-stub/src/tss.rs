@@ -83,6 +83,8 @@ pub struct PersonalizedBoot {
     pub ecid: u64,
     pub files: Vec<(String, Vec<u8>)>,
     pub stitched_count: usize,
+    pub raw_count: usize,
+    pub(crate) layout: BootLayout,
 }
 
 impl PersonalizedBoot {
@@ -547,6 +549,15 @@ impl Drop for TempCaFile {
 /// POST a TSS XML request to `url` over authenticated HTTPS using `curl` and
 /// extract `ApImg4Ticket`.
 pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result<Vec<u8>> {
+    send_request_inner(url, cacert, xml_body, &[])
+}
+
+fn send_request_inner(
+    url: &str,
+    cacert: Option<&Path>,
+    xml_body: &[u8],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> Result<Vec<u8>> {
     if !url.starts_with("https://") || https_host(url).is_none() {
         refuse!("--tss-url must use https:// (got {url:?})");
     }
@@ -556,8 +567,10 @@ pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result
         None
     };
 
+    // `-q` must be the very first argument so `curl` ignores any ambient
+    // `.curlrc` (such as a user config setting `insecure`).
     let mut cmd = Command::new("curl");
-    cmd.args([
+    cmd.arg("-q").args([
         "--silent",
         "--show-error",
         "--fail",
@@ -583,6 +596,9 @@ pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result
     } else if let Some(ca) = &bundled_ca {
         cmd.arg("--cacert").arg(ca.path());
     }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     cmd.arg("--")
         .arg(url)
         .stdin(Stdio::piped())
@@ -595,8 +611,13 @@ pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result
     }
     let out = child.wait_with_output()?;
     if !out.status.success() {
+        let code = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
         refuse!(
-            "TSS request to {url} failed: {}",
+            "TSS request to {url} failed (curl exit {code}): {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -664,26 +685,30 @@ fn clean_boot_rel_path(raw: &str) -> Result<String> {
 }
 
 /// Normalized non-IMG4 paths declared in `usr/standalone/bootcaches.plist`
-/// (`ManifestRule == 0` BootObjects and `ExtraPaths` destinations) so
-/// `boot::check_dir` agrees with `build_boot_dir`.
+/// (`ManifestRule == 0` BootObjects and `ExtraPaths` destinations) resolved
+/// for the selected BuildManifest identity so `boot::check_dir` agrees with
+/// `build_boot_dir`.
 #[derive(Default)]
 pub(crate) struct BootLayout {
-    raw_files: BTreeSet<String>,
+    raw_boot_objects: BTreeSet<String>,
     img4_files: BTreeSet<String>,
     extra_prefixes: Vec<String>,
 }
 
 impl BootLayout {
-    /// Whether `rel_path` (relative to `boot/<nsih>/`) is declared as a raw
-    /// non-IMG4 file (`ManifestRule == 0` or `ExtraPaths`) rather than a
+    /// Whether `rel_path` (relative to `boot/<nsih>/`) is a raw (`ManifestRule == 0`)
+    /// BootObject (such as `Ap,ExclaveOS.dmg` or `ftab.bin`) rather than a
     /// stitched IMG4 (`ManifestRule == 1`).
-    pub(crate) fn is_raw(&self, rel_path: &str) -> bool {
+    pub(crate) fn is_raw_boot_object(&self, rel_path: &str) -> bool {
         let lower = rel_path.to_ascii_lowercase();
-        if self.img4_files.contains(&lower) {
-            return false;
-        }
-        self.raw_files.contains(&lower)
-            || self
+        !self.img4_files.contains(&lower) && self.raw_boot_objects.contains(&lower)
+    }
+
+    /// Whether `rel_path` falls under a `bless2.ExtraPaths` raw copy tree.
+    pub(crate) fn is_extra_path(&self, rel_path: &str) -> bool {
+        let lower = rel_path.to_ascii_lowercase();
+        !self.img4_files.contains(&lower)
+            && self
                 .extra_prefixes
                 .iter()
                 .any(|prefix| lower.starts_with(prefix))
@@ -691,15 +716,30 @@ impl BootLayout {
 }
 
 /// Extract the raw (`ManifestRule == 0`), stitched (`ManifestRule == 1`), and
-/// `ExtraPaths` destination layout from `bootcaches.plist`.
-pub(crate) fn boot_layout(bootcaches_xml: &[u8]) -> Result<BootLayout> {
+/// `ExtraPaths` destination layout from `bootcaches.plist`, filtered to the
+/// components present in `identity` when a selected `BuildIdentity` is known.
+pub(crate) fn boot_layout_for_identity(
+    bootcaches_xml: &[u8],
+    identity: Option<&Value>,
+) -> Result<BootLayout> {
     let mut layout = BootLayout::default();
     let bootcaches = plist::parse(bootcaches_xml)?;
     let Some(bless2) = bootcaches.get("bless2") else {
         return Ok(layout);
     };
+    let id_manifest = identity.and_then(|id| id.get("Manifest").and_then(Value::as_dict));
     if let Some(boot_objects) = bless2.get("BootObjects").and_then(Value::as_dict) {
-        for (_, spec) in boot_objects {
+        for (key, spec) in boot_objects {
+            if let Some(manifest) = id_manifest {
+                let present = manifest
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, v)| v.string_at(&["Info", "Path"]))
+                    .is_some();
+                if !present {
+                    continue;
+                }
+            }
             let Some(dest_raw) = spec.string_at(&["DestinationPath"]) else {
                 continue;
             };
@@ -713,7 +753,7 @@ pub(crate) fn boot_layout(bootcaches_xml: &[u8]) -> Result<BootLayout> {
                 .unwrap_or(1)
             {
                 0 => {
-                    layout.raw_files.insert(lower);
+                    layout.raw_boot_objects.insert(lower);
                 }
                 1 => {
                     layout.img4_files.insert(lower);
@@ -774,7 +814,9 @@ pub fn build_boot_dir(
 
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut written_paths: BTreeSet<String> = BTreeSet::new();
+    let mut layout = BootLayout::default();
     let mut stitched_count = 0usize;
+    let mut raw_count = 0usize;
 
     for (key, spec) in boot_objects {
         let Some(entry) = id_map.get(key.as_str()) else {
@@ -791,7 +833,7 @@ pub fn build_boot_dir(
         };
         let dest = clean_boot_rel_path(dest_raw)?;
         let dest_key = dest.to_ascii_lowercase();
-        if !written_paths.insert(dest_key) {
+        if !written_paths.insert(dest_key.clone()) {
             refuse!("bootcaches.plist maps multiple BootObjects to {dest}");
         }
         let rule = spec
@@ -818,10 +860,15 @@ pub fn build_boot_dir(
                         "personalized ticket does not sign {key} ({src_path}) as {tag_text}"
                     );
                 }
+                layout.img4_files.insert(dest_key);
                 stitched_count += 1;
                 image4::stitch_img4(&normalized, ticket)?
             }
-            0 => raw.to_vec(),
+            0 => {
+                layout.raw_boot_objects.insert(dest_key);
+                raw_count += 1;
+                raw.to_vec()
+            }
             other => refuse!("unsupported bootcaches.plist ManifestRule {other} for {key}"),
         };
 
@@ -847,6 +894,11 @@ pub fn build_boot_dir(
             if src_prefix.is_empty() || dst_prefix.is_empty() {
                 continue;
             }
+            if let Ok(clean) = clean_boot_rel_path(dst_prefix) {
+                layout
+                    .extra_prefixes
+                    .push(format!("{}/", clean.to_ascii_lowercase()));
+            }
             for (bpath, bytes) in &bundle_files {
                 if let Some(tail) = bpath.strip_prefix(src_prefix) {
                     let dest = clean_boot_rel_path(&format!("{dst_prefix}/{tail}"))?;
@@ -870,6 +922,8 @@ pub fn build_boot_dir(
         ecid,
         files,
         stitched_count,
+        raw_count,
+        layout,
     })
 }
 
@@ -1019,15 +1073,20 @@ conn, _ = srv.accept()
 srv.close()
 try:
     tls = ctx.wrap_socket(conn, server_side=True)
-except ssl.SSLError:
+    # In TLS 1.3, server-side wrap_socket returns before the client validates
+    # the server certificate and sends its alert; wait for the first byte of
+    # application data so a rejected handshake never connects to the backend.
+    first = tls.recv(16384)
+except (ssl.SSLError, OSError):
     conn.close()
     sys.exit(0)
 
-if backend_port == 0:
+if not first or backend_port == 0:
     tls.close()
     sys.exit(0)
 
 up = socket.create_connection(("127.0.0.1", backend_port))
+up.sendall(first)
 
 def pump(src, dst, shutdown_write):
     try:
@@ -1502,10 +1561,37 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(got, ticket);
 
-        // Without --tss-cacert, the self-signed TLS server must be rejected.
-        let untrusted = test_tls::TlsProxy::start(None);
-        let err = send_request(&untrusted.url, None, &req_xml).unwrap_err();
+        // Without --tss-cacert, the self-signed TLS server must be rejected
+        // with a certificate verification error (curl exit 60), even when an
+        // ambient `.curlrc` sets `insecure`, and must never reach the backend.
+        let curl_home = std::env::temp_dir().join(format!(
+            "aurora-stub-curlrc-test-{}-{}",
+            std::process::id(),
+            hex(&random_bytes::<8>().unwrap())
+        ));
+        fs::create_dir_all(&curl_home).unwrap();
+        fs::write(curl_home.join(".curlrc"), b"insecure\n").unwrap();
+
+        let untrusted_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        untrusted_listener.set_nonblocking(true).unwrap();
+        let untrusted_addr = untrusted_listener.local_addr().unwrap();
+        let untrusted = test_tls::TlsProxy::start(Some(untrusted_addr));
+        let err = send_request_inner(
+            &untrusted.url,
+            None,
+            &req_xml,
+            &[("CURL_HOME", curl_home.as_os_str())],
+        )
+        .unwrap_err();
         untrusted.join();
-        assert!(err.to_string().contains("TSS request"), "got: {err}");
+        let _ = fs::remove_dir_all(&curl_home);
+        assert!(
+            err.to_string().contains("curl exit 60"),
+            "expected TLS certificate verification failure (curl exit 60), got: {err}"
+        );
+        assert!(
+            untrusted_listener.accept().is_err(),
+            "untrusted TLS handshake must never forward a request to the backend"
+        );
     }
 }

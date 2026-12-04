@@ -424,13 +424,17 @@ pub(crate) mod tests {
         private(name, seq(&[ia5s(name), value]))
     }
 
-    pub fn im4p(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    pub fn im4p_with_desc(kind: &[u8; 4], desc: &[u8], payload: &[u8]) -> Vec<u8> {
         seq(&[
             ia5s(b"IM4P"),
             ia5s(kind),
-            ia5s(b"test"),
+            ia5s(desc),
             tlv(&[0x04], payload),
         ])
+    }
+
+    pub fn im4p(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        im4p_with_desc(kind, b"test", payload)
     }
 
     /// A manifest with `MANP` properties and one `DGST` per object.

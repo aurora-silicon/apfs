@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //! aurora-stub: create and update macOS boot stubs for Aurora Linux from Linux.
 //!
-//! Linux can create and update the stub's Data, System, Preboot, and Recovery
-//! volumes and personalize its boot firmware via Apple's TSS (writing
-//! `boot/<nsih>` and `boot/active` on new stubs), but cannot sign the
-//! LocalPolicy in `iSCPreboot` that decides what the stub boots — the Secure
-//! Enclave only allows that inside One True recoveryOS (1TR). So `create`
-//! prepares a personalized stub ready for 1TR Finish Installation (never
-//! requiring macOS), and update commands stage changes beside what they replace
-//! for the owner's single 1TR step. Nothing here writes `iSCPreboot`.
+//! `create` builds a stub's Data, System, Preboot, and Recovery volumes and
+//! personalizes its boot firmware via Apple's TSS (writing `boot/<nsih>` and
+//! `boot/active` on new stubs). Signing a paired-recovery LocalPolicy from
+//! Linux is planned as a follow-up; until that lands, policy enrollment and
+//! Stage 1 (`fuOS`) enrollment remain in One True recoveryOS (1TR) via
+//! `bputil` and `kmutil configure-boot`. Update commands stage changes beside
+//! what they replace for the owner's single 1TR step. Nothing here writes
+//! `iSCPreboot`.
 //!
 //! Without `--commit` every command prints the operations it would carry out
 //! and writes nothing.
@@ -61,6 +61,8 @@ commands:
       --tss-url <url>          HTTPS TSS server URL (default https://gs.apple.com)
       --tss-cacert <pem>       CA bundle for HTTPS --tss-url (default: bundled Apple Root CAs for gs.apple.com)
       --no-personalize         skip TSS personalization and boot/<nsih> creation
+      --system-firmware <ver>  target Mac system firmware version for offline builds
+                               (required when neither --isc nor /chosen provides it)
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
@@ -116,6 +118,7 @@ struct Args {
     tss_url: Option<String>,
     tss_cacert: Option<PathBuf>,
     no_personalize: bool,
+    system_firmware: Option<String>,
     isc: Option<PathBuf>,
     journal: Option<PathBuf>,
     commit: bool,
@@ -157,6 +160,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-url",
             "--tss-cacert",
             "--no-personalize",
+            "--system-firmware",
             "--vgid",
             "--object",
             "--format",
@@ -256,6 +260,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--apticket" => a.apticket.replace(value.into()).map(drop),
             "--tss-url" => a.tss_url.replace(value).map(drop),
             "--tss-cacert" => a.tss_cacert.replace(value.into()).map(drop),
+            "--system-firmware" => a.system_firmware.replace(value).map(drop),
             "--isc" => a.isc.replace(value.into()).map(drop),
             "--journal" => a.journal.replace(value.into()).map(drop),
             "--object" => a.object.replace(value.into()).map(drop),
@@ -329,6 +334,7 @@ fn run(a: Args) -> Result<(), Error> {
             tss_url: a.tss_url,
             tss_cacert: a.tss_cacert,
             no_personalize: a.no_personalize,
+            system_firmware: a.system_firmware,
             isc: a.isc,
             object: a.object,
             format,

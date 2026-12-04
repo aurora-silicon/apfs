@@ -17,6 +17,7 @@
 #   ECID          explicit target ECID for TSS personalization (alternative to ISC)
 #   APTICKET      pre-fetched personalized IM4M (offline personalization)
 #   TSS_URL       override TSS server URL (optional)
+#   SYSTEM_FIRMWARE explicit --system-firmware <version> for offline hosts (optional)
 #   NO_PERSONALIZE set to 1 to test --no-personalize mode (skips boot/<nsih>)
 #   SIZE_MB       partition size in MiB (default: 2048; >= 2048 matches apfsck's
 #                 ceil(size / 512 MiB) max_file_systems rule for 4 volumes)
@@ -116,6 +117,9 @@ if [ -n "${APTICKET:-}" ]; then
 fi
 if [ -n "${TSS_URL:-}" ]; then
     DC_ARGS+=(--tss-url "$TSS_URL")
+fi
+if [ -n "${SYSTEM_FIRMWARE:-}" ]; then
+    DC_ARGS+=(--system-firmware "$SYSTEM_FIRMWARE")
 fi
 if [ "${NO_PERSONALIZE:-0}" = 1 ]; then
     DC_ARGS+=(--no-personalize)

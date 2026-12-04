@@ -243,38 +243,107 @@ pub(crate) enum BaseSystem {
     File(PathBuf),
 }
 
-fn version_key(v: &str) -> Vec<u32> {
-    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        parts.push(seg.parse::<u32>().ok()?);
+    }
+    Some(parts)
+}
+
+pub(crate) fn validate_version(v: &str) -> Result<String> {
+    if parse_version_parts(v).is_none() {
+        refuse!("invalid --system-firmware version {v:?} (expected dot-separated numbers, e.g. 27.2)");
+    }
+    Ok(v.trim().to_string())
+}
+
+fn version_slices_gt(a: &[u32], b: &[u32]) -> bool {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    false
+}
+
+fn version_gt(target: &str, current: &str) -> bool {
+    let a = parse_version_parts(target)
+        .unwrap_or_else(|| target.split('.').map(|p| p.parse().unwrap_or(0)).collect());
+    let b = parse_version_parts(current)
+        .unwrap_or_else(|| current.split('.').map(|p| p.parse().unwrap_or(0)).collect());
+    version_slices_gt(&a, &b)
+}
+
+/// Parse an iBoot/mBoot version string such as `"mBoot-20457.41.3"` or
+/// `"iBoot-10151.140.19"` into its numeric components without hard-coding
+/// release names.
+pub(crate) fn parse_iboot_version(s: &str) -> Option<Vec<u32>> {
+    let (prefix, ver) = s.trim().split_once('-')?;
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    parse_version_parts(ver)
+}
+
+fn read_chosen_string(prop: &str) -> Option<String> {
+    std::fs::read(format!("/proc/device-tree/chosen/{prop}"))
+        .ok()
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .trim_end_matches('\0')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// Read the system firmware version strictly from `isc` (`SFR/current/SystemVersion.plist`).
+pub(crate) fn system_firmware_from_isc_only(isc: &Path) -> Result<Option<String>> {
+    let dev = crate::stub::open_device(isc, false)?;
+    let cx = std::sync::Arc::new(apfuse_fs::Container::open(dev)?);
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = apfuse_fs::Volume::open(&cx, oid) else {
+            continue;
+        };
+        if let Some(n) = crate::stub::find(&vol, "SFR/current/SystemVersion.plist")? {
+            let v = plist::parse(&crate::stub::read(&vol, &n, 1 << 20)?)?;
+            return Ok(v.string_at(&["ProductVersion"]).map(str::to_string));
+        }
+    }
+    Ok(None)
+}
+
+/// Read the system firmware version from `/proc/device-tree/chosen/asahi,system-fw-version`.
+pub(crate) fn system_firmware_from_chosen() -> Option<String> {
+    read_chosen_string("asahi,system-fw-version")
+}
+
+/// Read the Stage 1 system iBoot version from `/proc/device-tree/chosen/asahi,iboot1-version`.
+pub(crate) fn system_iboot_from_chosen() -> Option<String> {
+    read_chosen_string("asahi,iboot1-version")
 }
 
 /// Read the system firmware version from `isc` (an iSCPreboot partition or
 /// image, opened read only), or from `/proc/device-tree/chosen` on Apple
 /// Silicon Linux.
 pub(crate) fn system_firmware_from_isc(isc: Option<&Path>) -> Result<Option<String>> {
-    if let Some(isc) = isc {
-        let dev = crate::stub::open_device(isc, false)?;
-        let cx = std::sync::Arc::new(apfuse_fs::Container::open(dev)?);
-        for (_, oid) in cx.volume_slots() {
-            let Ok(vol) = apfuse_fs::Volume::open(&cx, oid) else {
-                continue;
-            };
-            if let Some(n) = crate::stub::find(&vol, "SFR/current/SystemVersion.plist")? {
-                let v = plist::parse(&crate::stub::read(&vol, &n, 1 << 20)?)?;
-                return Ok(v.string_at(&["ProductVersion"]).map(str::to_string));
-            }
-        }
+    if let Some(isc) = isc
+        && let Some(v) = system_firmware_from_isc_only(isc)?
+    {
+        return Ok(Some(v));
     }
-    Ok(
-        std::fs::read("/proc/device-tree/chosen/asahi,system-fw-version")
-            .ok()
-            .map(|b| {
-                String::from_utf8_lossy(&b)
-                    .trim_end_matches('\0')
-                    .trim()
-                    .to_string()
-            })
-            .filter(|s| !s.is_empty()),
-    )
+    Ok(system_firmware_from_chosen())
 }
 
 /// The system firmware version (what macOS last installed), from iSCPreboot
@@ -294,6 +363,7 @@ fn system_firmware(s: &Session) -> Result<Option<String>> {
 pub(crate) struct PlanPolicy<'a> {
     pub installed: Option<&'a Release>,
     pub system_firmware: Option<&'a str>,
+    pub system_iboot: Option<&'a str>,
     pub require_system_firmware: bool,
     pub check_kernel_os_firmware: bool,
     pub strict_gates: bool,
@@ -396,21 +466,23 @@ pub(crate) fn plan_ipsw(
         ),
     }
 
-    // Gates. Firmware newer than what macOS installed in the system firmware
+    // Gates. Firmware newer than what is installed in the Mac's system firmware
     // cannot boot; firmware the kernel's drivers do not speak leaves Linux
     // without them.
     match policy.system_firmware {
-        Some(sfr) if version_key(&release.version) > version_key(sfr) => {
+        Some(sfr) if version_gt(&release.version, sfr) => {
             refuse!(
-                "{} is newer than the system firmware {sfr}; update macOS first",
+                "{} is newer than the system firmware {sfr}; update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)",
                 release.version
             )
         }
         Some(sfr) => println!("  system firmware {sfr}: not older than the target"),
         None if policy.require_system_firmware && policy.strict_gates => {
-            refuse!("cannot read the system firmware version; pass --isc <iSCPreboot partition>")
+            refuse!(
+                "cannot determine the target Mac's system firmware version; pass --isc <iSCPreboot partition> on the target Mac, or --system-firmware <version> for an offline build"
+            )
         }
-        None => println!("  system firmware version unknown (pass --isc)"),
+        None => println!("  system firmware version unknown (pass --isc or --system-firmware)"),
     }
     if policy.check_kernel_os_firmware && !KERNEL_OS_FIRMWARE.contains(&release.version.as_str()) {
         let msg = format!(
@@ -446,12 +518,22 @@ pub(crate) fn plan_ipsw(
     }
     let nsih = hex_upper(&sha384(&ticket));
 
+    let bootcaches = member(BOOTCACHES)?;
+    let restore_path = parse_restore_bundle_path(&bootcaches)?;
+    let bootcaches_doc = plist::parse(&bootcaches)?;
+    let boot_objects = bootcaches_doc
+        .get("bless2")
+        .and_then(|b| b.get("BootObjects"))
+        .and_then(Value::as_dict);
+
     let mut bundle = Vec::new();
     let mut paths = std::collections::BTreeSet::new();
     let Some(members) = identity.get("Manifest").and_then(Value::as_dict) else {
         refuse!("the identity has no Manifest");
     };
-    let mut checked = 0;
+    let mut checked = 0usize;
+    let mut unstitched = 0usize;
+    let mut target_iboot: Option<String> = None;
     for (key, entry) in members {
         if NOT_COPIED.contains(&key.as_str()) || key.starts_with("Cryptex") {
             continue;
@@ -459,9 +541,61 @@ pub(crate) fn plan_ipsw(
         let Some(path) = entry.string_at(&["Info", "Path"]) else {
             refuse!("member {key} has no path");
         };
+        let manifest_rule = boot_objects
+            .and_then(|bo| bo.iter().find(|(k, _)| k == key).map(|(_, v)| v))
+            .map(|spec| {
+                spec.get("ManifestRule")
+                    .and_then(Value::as_int)
+                    .unwrap_or(1)
+            });
+        if let Some(other) = manifest_rule
+            && other != 0
+            && other != 1
+        {
+            refuse!("unsupported bootcaches.plist ManifestRule {other} for {key}");
+        }
         let bytes = member(path)?;
+        if manifest_rule == Some(0) {
+            // Unstitched BootObjects (such as Ap,ExclaveOS `.dmg.aea` or raw
+            // `ftab.bin` payloads) are declared `ManifestRule = 0` in
+            // `bootcaches.plist` and copied without IM4P stitching. If one
+            // happens to be an IM4P signed by the ticket, still verify it.
+            if let Ok(im4p) = Im4p::parse(&bytes) {
+                let tag: [u8; 4] = match entry.string_at(&["Info", "Img4PayloadType"]) {
+                    Some(t) => t
+                        .as_bytes()
+                        .try_into()
+                        .map_err(|_| crate::Error::Refused(format!("{key}: bad payload type {t}")))?,
+                    None => im4p.kind,
+                };
+                let tag_text = String::from_utf8_lossy(&tag);
+                if let Some(expected) = signed.digest(&tag_text) {
+                    let digest = im4p.digest_as(tag);
+                    if expected != &digest[..] {
+                        refuse!("{path}: the ticket does not sign it as {tag_text}");
+                    }
+                    if let Some(listed) = entry.get("Digest").and_then(Value::as_data)
+                        && listed != digest
+                    {
+                        refuse!("{path}: the manifest's digest for {key} differs from the ticket's");
+                    }
+                }
+            }
+            unstitched += 1;
+            if paths.insert(path.to_string()) {
+                bundle.push(Item::File(path.to_string(), bytes));
+            }
+            continue;
+        }
         let im4p = Im4p::parse(&bytes)
             .map_err(|_| crate::Error::Refused(format!("{path} is not an Image4 payload")))?;
+        if (key == "iBoot" || im4p.kind == *b"ibot")
+            && target_iboot.is_none()
+            && let Ok(desc) = core::str::from_utf8(im4p.description)
+            && !desc.is_empty()
+        {
+            target_iboot = Some(desc.to_string());
+        }
         let tag: [u8; 4] = match entry.string_at(&["Info", "Img4PayloadType"]) {
             Some(t) => t
                 .as_bytes()
@@ -484,10 +618,30 @@ pub(crate) fn plan_ipsw(
             bundle.push(Item::File(path.to_string(), bytes));
         }
     }
-    println!(
-        "  {checked} members signed by {ticket_name}; new nsih {}",
-        short(&nsih)
-    );
+    if let (Some(sys_iboot), Some(tgt_iboot)) = (policy.system_iboot, target_iboot.as_deref())
+        && let (Some(sys_key), Some(tgt_key)) = (
+            parse_iboot_version(sys_iboot),
+            parse_iboot_version(tgt_iboot),
+        )
+    {
+        if version_slices_gt(&tgt_key, &sys_key) {
+            refuse!(
+                "target iBoot ({tgt_iboot}) is newer than system iBoot1 ({sys_iboot}); update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)"
+            );
+        }
+        println!("  system iBoot1 {sys_iboot}: not older than target {tgt_iboot}");
+    }
+    if unstitched > 0 {
+        println!(
+            "  {checked} IM4P members signed by {ticket_name} (+ {unstitched} unstitched); new nsih {}",
+            short(&nsih)
+        );
+    } else {
+        println!(
+            "  {checked} members signed by {ticket_name}; new nsih {}",
+            short(&nsih)
+        );
+    }
 
     // The installer keeps only this identity in the bundle's manifest.
     if let Some(Value::Array(ids)) = manifest.get_mut("BuildIdentities") {
@@ -497,8 +651,6 @@ pub(crate) fn plan_ipsw(
         "BuildManifest.plist".into(),
         plist::to_xml(&manifest),
     ));
-    let bootcaches = member(BOOTCACHES)?;
-    let restore_path = parse_restore_bundle_path(&bootcaches)?;
     for name in ["SystemVersion.plist", "RestoreVersion.plist"] {
         bundle.push(Item::File(name.into(), member(name)?));
     }
@@ -588,6 +740,11 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
         refuse!("name the restore image with --ipsw <file or https URL>");
     };
     let sfr = system_firmware(s)?;
+    let sys_iboot = if s.isc.is_none() {
+        system_iboot_from_chosen()
+    } else {
+        None
+    };
     let target = Target {
         device_class: current.release.device_class.clone(),
         board: Some(current.release.board.clone()),
@@ -600,6 +757,7 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
         &PlanPolicy {
             installed: Some(&current.release),
             system_firmware: sfr.as_deref(),
+            system_iboot: sys_iboot.as_deref(),
             require_system_firmware: true,
             check_kernel_os_firmware: true,
             strict_gates: args.mode == Mode::Stage,
