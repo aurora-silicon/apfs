@@ -12,6 +12,9 @@
 //! and writes nothing.
 
 mod boot;
+// The SEP transport that calls these lands with the kernel interface.
+#[cfg_attr(not(test), allow(dead_code))]
+mod bootpolicy;
 mod edit;
 mod error;
 mod firmware;
