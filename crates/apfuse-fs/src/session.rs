@@ -214,11 +214,53 @@ struct Open {
     mapped_at: Option<Paddr>,
 }
 
+/// Tree geometry used to size the metadata allowance for promised and held
+/// page-cache writeback on quota-limited volumes.
+#[derive(Clone, Copy, Debug)]
+struct QuotaTreeState {
+    block_size: u64,
+    encrypted: bool,
+    /// Free bytes in the fs-tree root while it is still a single leaf, or
+    /// `None` once the tree has multiple levels.
+    fs_leaf_free: Option<u64>,
+    /// Upper bound on existing leaf count in a multi-level fs-tree.
+    fs_leaves: u64,
+    /// Free bytes in the extentref-tree root while it is still a single leaf,
+    /// or `None` once multi-level.
+    extref_leaf_free: Option<u64>,
+    /// True if the volume currently has no extentref tree (`extentref_root == 0`)
+    /// and the first extent writeback will allocate its root block.
+    extref_missing: bool,
+}
+
+impl QuotaTreeState {
+    fn from_view(view: &impl View) -> Result<Self> {
+        let block_size = view.container().block_size() as u64;
+        let encrypted = view.superblock().is_encrypted();
+        let fs_tree = view.fs_tree()?;
+        let fs_leaf_free = fs_tree.root_leaf_free_bytes().map(|n| n as u64);
+        let fs_leaves = fs_tree.info().node_count.get().saturating_sub(1).max(1);
+        let (extref_leaf_free, extref_missing) = match view.extentref_tree()? {
+            Some(tree) => (tree.root_leaf_free_bytes().map(|n| n as u64), false),
+            None => (Some(block_size.saturating_sub(128)), true),
+        };
+        Ok(Self {
+            block_size,
+            encrypted,
+            fs_leaf_free,
+            fs_leaves,
+            extref_leaf_free,
+            extref_missing,
+        })
+    }
+}
+
 /// The blocks of each file whose dirty data has been promised room.
 #[derive(Default)]
 struct Reservations {
     files: BTreeMap<u64, RunSet>,
     blocks: u64,
+    runs: usize,
 }
 
 impl Reservations {
@@ -237,6 +279,93 @@ impl Reservations {
         Self::cost(self.blocks, self.files.len(), held)
     }
 
+    /// Volume-quota blocks spoken for by `blocks` promised data blocks across
+    /// `files` files and `runs` contiguous runs, plus `held` blocks in flight.
+    ///
+    /// Data blocks are accounted 1:1 (`blocks + held`), plus a metadata
+    /// allowance sized to the extent, dstream, and extentref B-tree growth
+    /// that writing those promises back can add to `fs_alloc_count`.
+    fn quota_cost(
+        blocks: u64,
+        files: usize,
+        runs: usize,
+        held: u64,
+        tree: QuotaTreeState,
+    ) -> u64 {
+        let data = blocks.saturating_add(held);
+        if data == 0 {
+            return 0;
+        }
+        // Each promised run becomes at least one extent, and long runs may
+        // split under allocator fragmentation or `WRITEBACK_REACH`. Held
+        // physical runs can coalesce across distinct files, so count held
+        // blocks conservatively as individual extents while in flight.
+        let promised_extents = (runs as u64)
+            .max(files as u64)
+            .saturating_add(blocks / 64);
+        let extents = promised_extents.saturating_add(held);
+        let file_streams = (files as u64).saturating_add(held);
+
+        // First write to an empty file adds a `DSTREAM` xfield (~40 B) and a
+        // `J_DSTREAM_ID` record (20 B) — plus a `J_CRYPTO` record (~80 B) on
+        // encrypted volumes — alongside the 48 B `J_FILE_EXTENT` record.
+        let per_file_fs: u64 = if tree.encrypted { 144 } else { 64 };
+        let fs_bytes = file_streams
+            .saturating_mul(per_file_fs)
+            .saturating_add(extents.saturating_mul(48));
+        // Extentref entries are fixed-size (8 B key + 16 B val + 4 B kvoff).
+        let extref_bytes = extents.saturating_mul(28);
+
+        // Effective half-leaf capacity after a split, minus alignment/TOC pad.
+        let eff_half = (tree.block_size / 2).saturating_sub(256).max(1024);
+        // Cushion for `BTREE_TOC_ENTRY_INCREMENT` (8 TOC slots) growth.
+        let toc_margin: u64 = 128;
+
+        let fs_blocks = match tree.fs_leaf_free {
+            Some(free) => {
+                if fs_bytes.saturating_add(toc_margin) <= free {
+                    0
+                } else {
+                    2u64.saturating_add(fs_bytes.saturating_sub(free).div_ceil(eff_half))
+                }
+            }
+            None => {
+                // Distinct files may each hit a different pre-existing leaf
+                // that is already nearly full (at most `min(file_streams,
+                // fs_leaves)` initial splits), plus amortized splits from the
+                // total bytes inserted.
+                let cold_leaf_splits = file_streams.min(tree.fs_leaves);
+                let leaves = cold_leaf_splits.saturating_add(fs_bytes / eff_half);
+                // Cover parent index splits and volume omap entries for new nodes.
+                leaves.saturating_add(leaves.div_ceil(16))
+            }
+        };
+
+        let extref_blocks = {
+            let base = u64::from(tree.extref_missing);
+            let growth = match tree.extref_leaf_free {
+                Some(free) => {
+                    if extref_bytes.saturating_add(toc_margin) <= free {
+                        0
+                    } else {
+                        2u64.saturating_add(extref_bytes.saturating_sub(free).div_ceil(eff_half))
+                    }
+                }
+                None => {
+                    let leaves = extref_bytes.div_ceil(eff_half);
+                    leaves.saturating_add(leaves.div_ceil(32))
+                }
+            };
+            base.saturating_add(growth)
+        };
+
+        data.saturating_add(fs_blocks).saturating_add(extref_blocks)
+    }
+
+    fn quota_total(&self, held: u64, tree: QuotaTreeState) -> u64 {
+        Self::quota_cost(self.blocks, self.files.len(), self.runs, held, tree)
+    }
+
     /// Blocks of `[first, end)` not promised to `ino` already.
     fn missing(&self, ino: u64, first: u64, end: u64) -> u64 {
         let promised = self.files.get(&ino).map_or(0, |r| r.count(first, end));
@@ -252,15 +381,31 @@ impl Reservations {
         }
     }
 
+    fn runs_after(&self, ino: u64, unbacked: &[(u64, u64)]) -> usize {
+        let existing = self.files.get(&ino);
+        let added = unbacked
+            .iter()
+            .filter(|&&(a, b)| !existing.is_some_and(|r| r.touches(a, b)))
+            .count();
+        self.runs + added
+    }
+
     fn add(&mut self, ino: u64, first: u64, end: u64) {
-        self.blocks += self.files.entry(ino).or_default().insert(first, end);
+        let entry = self.files.entry(ino).or_default();
+        let before = entry.run_count();
+        self.blocks += entry.insert(first, end);
+        let after = entry.run_count();
+        self.runs = self.runs - before + after;
     }
 
     fn remove(&mut self, ino: u64, first: u64, end: u64) {
         let Some(runs) = self.files.get_mut(&ino) else {
             return;
         };
+        let before = runs.run_count();
         self.blocks -= runs.remove(first, end);
+        let after = runs.run_count();
+        self.runs = self.runs - before + after;
         if runs.is_empty() {
             self.files.remove(&ino);
         }
@@ -535,12 +680,20 @@ impl Session {
             if limited {
                 stage_volume(writer, txn, &mut mapped_at)?;
                 if enforce_promised {
-                    let promised_blocks = self.promised().blocks;
                     let held = txn.held().blocks();
-                    if writer
-                        .quota_room()?
-                        .is_some_and(|room| room < promised_blocks.saturating_add(held))
-                    {
+                    let need = {
+                        let (blocks, files, runs) = {
+                            let r = self.promised();
+                            (r.blocks, r.files.len(), r.runs)
+                        };
+                        if blocks == 0 && held == 0 {
+                            0
+                        } else {
+                            let tree = QuotaTreeState::from_view(&writer.source(txn))?;
+                            Reservations::quota_cost(blocks, files, runs, held, tree)
+                        }
+                    };
+                    if writer.quota_room()?.is_some_and(|room| room < need) {
                         return Err(Error::QuotaExceeded);
                     }
                 }
@@ -781,6 +934,14 @@ impl Session {
             return Ok(());
         }
         let held = st.held().blocks();
+        let quota_tree = {
+            let open = st.open.as_ref().expect("open for editing");
+            if open.writer.sb.space_policy().quota != 0 {
+                Some(QuotaTreeState::from_view(&open.writer.source(&open.txn))?)
+            } else {
+                None
+            }
+        };
         let (needed, quota_needed) = {
             let r = self.promised();
             let want: u64 = unbacked.iter().map(|&(a, b)| r.missing(ino, a, b)).sum();
@@ -788,9 +949,15 @@ impl Session {
                 return Ok(());
             }
             let files = r.files.len() + usize::from(!r.files.contains_key(&ino));
+            let runs = r.runs_after(ino, &unbacked);
+            let qn = match quota_tree {
+                Some(tree) => Reservations::quota_cost(r.blocks + want, files, runs, held, tree)
+                    .saturating_sub(r.quota_total(held, tree)),
+                None => want,
+            };
             (
                 Reservations::cost(r.blocks + want, files, held) - r.total(held),
-                want,
+                qn,
             )
         };
         st.admit_growth(self.oid, needed, quota_needed, &self.promised)?;
@@ -973,12 +1140,8 @@ impl ReadGuard<'_> {
             }
         };
         let held = st.held().blocks();
-        let (promised_total, promised_blocks) = {
-            let r = self.session.promised();
-            (r.total(held), r.blocks)
-        };
+        let promised_total = self.session.promised().total(held);
         let taken = held + promised_total;
-        let quota_taken = held + promised_blocks;
         let container_policy = apfuse_core::space_budget::VolumeSpace {
             quota: 0,
             ..policy
@@ -994,6 +1157,18 @@ impl ReadGuard<'_> {
             let quota_room = match &st.open {
                 Some(open) => open.writer.quota_room()?.unwrap_or(u64::MAX),
                 None => policy.quota.saturating_sub(policy.used),
+            };
+            let quota_taken = {
+                let (blocks, files, runs) = {
+                    let r = self.session.promised();
+                    (r.blocks, r.files.len(), r.runs)
+                };
+                if blocks == 0 && held == 0 {
+                    0
+                } else {
+                    let tree = QuotaTreeState::from_view(&self.volume().0)?;
+                    Reservations::quota_cost(blocks, files, runs, held, tree)
+                }
             };
             available = available.min(quota_room.saturating_sub(quota_taken));
         }
@@ -1128,20 +1303,29 @@ impl State {
             let open = self.open.as_ref().expect("open for editing");
             let txn = &open.txn;
             let held = txn.held().blocks();
-            let (spoken_for, promised_blocks) = {
-                let r = promised.lock().unwrap_or_else(|e| e.into_inner());
-                (r.total(held), r.blocks)
-            };
+            let spoken_for = promised.lock().unwrap_or_else(|e| e.into_inner()).total(held);
             let want = needed.saturating_add(spoken_for);
-            let quota_want = quota_needed.saturating_add(promised_blocks);
             let space = txn.available_data() >= want;
             // Blocks held for writes in flight are already out of the free
             // count, but become the volume's, and count against its quota,
-            // only when their data lands.
-            let quota = open
-                .writer
-                .quota_room()?
-                .is_none_or(|room| room >= quota_want.saturating_add(held));
+            // only when their data lands, alongside the tree growth needed to
+            // record them.
+            let quota = match open.writer.quota_room()? {
+                None => true,
+                Some(room) => {
+                    let (blocks, files, runs) = {
+                        let r = promised.lock().unwrap_or_else(|e| e.into_inner());
+                        (r.blocks, r.files.len(), r.runs)
+                    };
+                    let promised_quota = if blocks == 0 && held == 0 {
+                        0
+                    } else {
+                        let tree = QuotaTreeState::from_view(&open.writer.source(txn))?;
+                        Reservations::quota_cost(blocks, files, runs, held, tree)
+                    };
+                    room >= quota_needed.saturating_add(promised_quota)
+                }
+            };
             if space && quota {
                 return Ok(());
             }
