@@ -6,8 +6,13 @@ pub const CHUNK: usize = 65536;
 pub const HEADER_LEN: usize = 16;
 const MAGIC: u32 = 0x636d7066;
 const MAX_STORED: usize = CHUNK + 1;
-/// An uncompressed `bvx-` + `bvx$` LZFSE chunk adds 12 bytes of framing around a full chunk.
-const MAX_LZFSE_STORED: usize = CHUNK + 16;
+/// Multi-block LZFSE (`bvx1`/`bvx2`) encodings of an incompressible 64 KiB
+/// chunk split across 40,000-literal blocks and carry per-block headers plus
+/// FSE framing, so Apple's compressor emits kind-12 chunks larger than `CHUNK`
+/// (observed past `CHUNK + 850` on macOS 27.2 Recovery images) without falling
+/// back to `0xff` raw storage. Cap at `2 * CHUNK` to accept valid multi-block
+/// streams while still bounding per-chunk allocation on hostile forks.
+const MAX_LZFSE_STORED: usize = 2 * CHUNK;
 
 /// Reusable scratch tables for [`Compressed::expand`].
 #[derive(Clone, Debug, Default)]
@@ -470,5 +475,38 @@ mod tests {
             ForkTable::default().piece(&c12, held, 0, read).unwrap(),
             (8, CHUNK + 12)
         );
+
+        // Kind 12 multi-block LZFSE chunk larger than CHUNK + 16 (as emitted by
+        // macOS when a 64 KiB incompressible chunk splits across 40,000-literal
+        // bvx2 blocks) must be accepted, while anything past MAX_LZFSE_STORED is refused.
+        let expanded_len = (CHUNK + 1024) as u32;
+        let expanded_held = 8 + u64::from(expanded_len);
+        let mut expanded_tbl = [0u8; 8];
+        expanded_tbl[0..4].copy_from_slice(&8u32.to_le_bytes());
+        expanded_tbl[4..8].copy_from_slice(&(8 + expanded_len).to_le_bytes());
+        let read_expanded = |at: u64, dst: &mut [u8]| {
+            dst.copy_from_slice(&expanded_tbl[at as usize..at as usize + dst.len()]);
+            Ok::<_, ()>(())
+        };
+        assert_eq!(
+            ForkTable::default()
+                .piece(&c12, expanded_held, 0, read_expanded)
+                .unwrap(),
+            (8, CHUNK + 1024)
+        );
+
+        let too_big_len = (MAX_LZFSE_STORED + 1) as u32;
+        let too_big_held = 8 + u64::from(too_big_len);
+        let mut too_big_tbl = [0u8; 8];
+        too_big_tbl[0..4].copy_from_slice(&8u32.to_le_bytes());
+        too_big_tbl[4..8].copy_from_slice(&(8 + too_big_len).to_le_bytes());
+        let read_too_big = |at: u64, dst: &mut [u8]| {
+            dst.copy_from_slice(&too_big_tbl[at as usize..at as usize + dst.len()]);
+            Ok::<_, ()>(())
+        };
+        assert!(matches!(
+            ForkTable::default().piece(&c12, too_big_held, 0, read_too_big),
+            Err(Invalid("chunk outside compressed data"))
+        ));
     }
 }
