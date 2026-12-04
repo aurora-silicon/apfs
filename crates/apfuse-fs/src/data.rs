@@ -1795,6 +1795,59 @@ impl VolumeWriter {
             )?;
         }
 
+        // The middle of the write is whole blocks of the caller's own bytes,
+        // which go to the device as they stand. Only the two edges have to be
+        // assembled, since only they mix with what was there before.
+        //
+        // Assemble any partial edge blocks BEFORE allocating blocks, updating
+        // block accounting, or creating per-file crypto state: a transient
+        // device read error on an edge block then leaves the transaction
+        // untouched so the mount stays healthy for retry instead of poisoning
+        // the session.
+        let head_partial = offset > ns;
+        let tail_partial = end < ne;
+        // A write that starts and ends inside the same block has one edge, and
+        // assembling it twice would read, patch and stage that block twice.
+        let tail_edge = tail_partial && !(head_partial && hi - lo == 1);
+
+        let assemble_edge = |block_no: u64| -> Result<Block> {
+            let at = block_no * bs;
+            let mut block = Block::zeroed(bs as usize);
+            if at < st.size
+                && (offset > at || end < st.size.min(at + bs))
+                && let Some(e) = overlapping
+                    .iter()
+                    .find(|e| e.logical <= at && e.end() > at && !e.is_hole())
+            {
+                let blk_off = (at - e.logical) / bs;
+                let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                    e.crypto
+                        .checked_add(blk_off)
+                        .ok_or(Error::Malformed("volume crypto offset"))?
+                } else {
+                    e.phys + blk_off
+                };
+                let src = self.extent_cipher(txn, e)?.read(
+                    txn,
+                    e.phys + blk_off,
+                    tweak,
+                    at / bs,
+                )?;
+                block.copy_from_slice(&src);
+                // Whatever the block held past the end of the file was never
+                // part of it and must not become part of it now.
+                let live = st.size.saturating_sub(at).min(bs) as usize;
+                block[live..].fill(0);
+            }
+            let from = at.max(offset);
+            let to = (at + bs).min(end);
+            block[(from - at) as usize..(to - at) as usize]
+                .copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+            Ok(block)
+        };
+        let head_block = head_partial.then(|| assemble_edge(lo)).transpose()?;
+        let tail_block = tail_edge.then(|| assemble_edge(hi - 1)).transpose()?;
+
         // Take the range in as few runs as the volume can give. A fragmented
         // volume may have the blocks without having them together, and a write
         // that insisted on one run would fail where macOS would not.
@@ -1829,57 +1882,15 @@ impl VolumeWriter {
             inode.internal_flags |= inode_flag::PROT_CLASS_EXPLICIT;
         }
 
-        // The middle of the write is whole blocks of the caller's own bytes,
-        // which go to the device as they stand. Only the two edges have to be
-        // assembled, since only they mix with what was there before.
-        let head_partial = offset > ns;
-        let tail_partial = end < ne;
-        // A write that starts and ends inside the same block has one edge, and
-        // assembling it twice would read, patch and stage that block twice.
-        let tail_edge = tail_partial && !(head_partial && hi - lo == 1);
-
-        let edge = |txn: &mut Transaction, block_no: u64, at_paddr: u64| -> Result<()> {
-            let at = block_no * bs;
-            let mut block = Block::zeroed(bs as usize);
-            if at < st.size && (offset > at || end < st.size.min(at + bs))
-                && let Some(e) = overlapping
-                .iter()
-                .find(|e| e.logical <= at && e.end() > at && !e.is_hole())
-            {
-                let blk_off = (at - e.logical) / bs;
-                let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
-                    e.crypto
-                        .checked_add(blk_off)
-                        .ok_or(Error::Malformed("volume crypto offset"))?
-                } else {
-                    e.phys + blk_off
-                };
-                let src = self.extent_cipher(txn, e)?.read(
-                    txn,
-                    e.phys + blk_off,
-                    tweak,
-                    at / bs,
-                )?;
-                block.copy_from_slice(&src);
-                // Whatever the block held past the end of the file was never
-                // part of it and must not become part of it now.
-                let live = st.size.saturating_sub(at).min(bs) as usize;
-                block[live..].fill(0);
-            }
-            let from = at.max(offset);
-            let to = (at + bs).min(end);
-            block[(from - at) as usize..(to - at) as usize]
-                .copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
-            cipher.write(txn, at_paddr, block_no, &block)
-        };
-
         for &(first, paddr, blocks) in &runs {
             // Within a run, the blocks that are wholly the caller's bytes go
-            // out in one write; an edge block is assembled on its own.
+            // out in one write; an edge block was assembled before allocation.
             let mut from = first;
             let mut to = first + blocks;
-            if head_partial && from == lo {
-                edge(txn, lo, paddr)?;
+            if let Some(ref block) = head_block
+                && from == lo
+            {
+                cipher.write(txn, paddr, lo, block)?;
                 from += 1;
             }
             if tail_partial && to == hi {
@@ -1890,8 +1901,10 @@ impl VolumeWriter {
                 let upto = (to * bs - offset) as usize;
                 cipher.write(txn, paddr + from - first, from, &data[at..upto])?;
             }
-            if tail_edge && first + blocks == hi {
-                edge(txn, hi - 1, paddr + blocks - 1)?;
+            if let Some(ref block) = tail_block
+                && first + blocks == hi
+            {
+                cipher.write(txn, paddr + blocks - 1, hi - 1, block)?;
             }
         }
         self.place_runs(txn, stream, ns, ne, &overlapping, previous, &runs, &mut st, &cipher)?;
@@ -4061,5 +4074,192 @@ mod crypto_rmw_tests {
         let mut after = vec![0u8; BS];
         assert_eq!(vol.read(&inode, 0, &mut after).unwrap(), BS);
         assert_eq!(after, expected);
+    }
+
+    struct FaultOnReadDevice {
+        inner: MemDevice,
+        fail_paddr: Mutex<Option<u64>>,
+    }
+
+    impl FaultOnReadDevice {
+        fn new(size: usize) -> Self {
+            Self {
+                inner: MemDevice(Mutex::new(vec![0u8; size])),
+                fail_paddr: Mutex::new(None),
+            }
+        }
+        fn fail_read_block(&self, paddr: Option<u64>) {
+            *self.fail_paddr.lock().unwrap() = paddr;
+        }
+    }
+
+    impl Device for FaultOnReadDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if let Some(bad) = *self.fail_paddr.lock().unwrap() {
+                let bad_off = bad * BS as u64;
+                if offset <= bad_off && bad_off < offset + buf.len() as u64 {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn partial_edge_read_eio_leaves_session_healthy_for_write_punch_and_zero() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+
+        let dev = Arc::new(FaultOnReadDevice::new(8 * 1024 * 1024));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("EdgeEio")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format container");
+        let (_, oid) = *cx.volume_slots().first().expect("vol");
+        let session = Session::open(cx, oid, None, false).expect("session");
+
+        let file = NewFile { mode: 0o100644, uid: 0, gid: 0, rdev: 0 };
+        let ino = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"edge-eio", file)
+            })
+            .expect("create");
+
+        // Populate 3 blocks (12 KiB) and sync so every data extent sits on disk.
+        let mut expected: Vec<u8> = (0..3 * BS).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        session
+            .change(SessionEdit::Write { offset: 0, len: expected.len() }, |w, txn| {
+                w.write_at(txn, ino, 0, &expected)
+            })
+            .expect("seed write");
+        session.sync().expect("sync seed");
+
+        let phys_of = |logical_block: u64| -> u64 {
+            let held = session.read();
+            let vol = held.volume();
+            let inode = vol.inode(ino).unwrap().unwrap();
+            let extents = vol.extent_map(inode.val().private_id).unwrap();
+            let off = logical_block * BS as u64;
+            let e = extents
+                .iter()
+                .find(|e| e.logical <= off && e.end() > off && !e.is_hole())
+                .expect("backed block");
+            e.phys + (off - e.logical) / BS as u64
+        };
+
+        let read_all = || -> Vec<u8> {
+            let held = session.read();
+            let vol = held.volume();
+            let inode = vol.inode(ino).unwrap().unwrap();
+            let mut got = vec![0u8; 3 * BS];
+            assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), 3 * BS);
+            got
+        };
+
+        // 1. Sub-block partial write hitting head-edge read EIO must fail cleanly
+        //    without breaking the session, then succeed on retry.
+        dev.fail_read_block(Some(phys_of(0)));
+        let patch_head = [0xAAu8; 1024];
+        let err = session
+            .change(SessionEdit::Write { offset: 512, len: patch_head.len() }, |w, txn| {
+                w.write_at(txn, ino, 512, &patch_head)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: 512, len: patch_head.len() }, |w, txn| {
+                w.write_at(txn, ino, 512, &patch_head)
+            })
+            .expect("retry head partial write after EIO");
+        expected[512..512 + patch_head.len()].copy_from_slice(&patch_head);
+        session.sync().expect("sync after head retry");
+        assert_eq!(read_all(), expected);
+
+        // 2. Multi-block write spanning head + middle + tail where the tail edge
+        //    read hits EIO must leave the session healthy (no leaked allocation)
+        //    and succeed on retry.
+        dev.fail_read_block(Some(phys_of(2)));
+        let span_off = 2048usize;
+        let span_data = vec![0x55u8; 2 * BS]; // [2048, 2*BS + 2048) -> touches blocks 0, 1, 2
+        let err = session
+            .change(SessionEdit::Write { offset: span_off as u64, len: span_data.len() }, |w, txn| {
+                w.write_at(txn, ino, span_off as u64, &span_data)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: span_off as u64, len: span_data.len() }, |w, txn| {
+                w.write_at(txn, ino, span_off as u64, &span_data)
+            })
+            .expect("retry multi-block tail-edge write");
+        expected[span_off..span_off + span_data.len()].copy_from_slice(&span_data);
+        session.sync().expect("sync after tail retry");
+        assert_eq!(read_all(), expected);
+
+        // 3. Sub-block punch_hole edge read EIO must leave session healthy and
+        //    succeed cleanly on retry.
+        dev.fail_read_block(Some(phys_of(0)));
+        let err = session
+            .change(SessionEdit::Write { offset: 1024, len: 1024 }, |w, txn| {
+                w.punch_hole(txn, ino, 1024, 1024)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: 1024, len: 1024 }, |w, txn| {
+                w.punch_hole(txn, ino, 1024, 1024)
+            })
+            .expect("retry punch_hole after edge EIO");
+        expected[1024..2048].fill(0);
+        session.sync().expect("sync after punch retry");
+        assert_eq!(read_all(), expected);
+
+        // 4. Sub-block zero_range edge read EIO must leave session healthy and
+        //    succeed cleanly on retry.
+        dev.fail_read_block(Some(phys_of(2)));
+        let zero_off = (2 * BS + 512) as u64;
+        let err = session
+            .change(SessionEdit::Write { offset: zero_off, len: 1024 }, |w, txn| {
+                w.zero_range(txn, ino, zero_off, 1024, false)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: zero_off, len: 1024 }, |w, txn| {
+                w.zero_range(txn, ino, zero_off, 1024, false)
+            })
+            .expect("retry zero_range after edge EIO");
+        expected[2 * BS + 512..2 * BS + 1536].fill(0);
+        session.sync().expect("sync after zero_range retry");
+        assert_eq!(read_all(), expected);
+
+        // Verify allocation bitmap and derived metadata remain completely consistent.
+        let cx_check = crate::Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+            .expect("reopen container");
+        crate::allocator::Allocator::check_allocation(&cx_check).expect("check allocation");
     }
 }
