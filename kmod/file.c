@@ -175,6 +175,46 @@ static int apfs_reserve(struct inode *inode, loff_t pos, u64 len)
 						    inode->i_ino, pos, len));
 }
 
+static void apfs_unreserve_clean(struct inode *inode, loff_t from, loff_t end)
+{
+	loff_t bs = i_blocksize(inode);
+	loff_t eof_end = round_up(i_size_read(inode), bs);
+	loff_t in_end;
+
+	if (end <= from)
+		return;
+	if (end > eof_end) {
+		loff_t past = max(from, eof_end);
+
+		scoped_guard(apfs_nofs)
+			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
+					      past, end - past);
+	}
+	in_end = min(end, eof_end);
+	if (in_end > from) {
+		if (!filemap_range_needs_writeback(inode->i_mapping, from,
+						   in_end - 1)) {
+			scoped_guard(apfs_nofs)
+				apfs_engine_unreserve(APFS_ENGINE(inode),
+						      inode->i_ino, from,
+						      in_end - from);
+		} else {
+			loff_t page_from = round_up(from, PAGE_SIZE);
+
+			if (in_end > page_from &&
+			    !filemap_range_needs_writeback(inode->i_mapping,
+							   page_from,
+							   in_end - 1)) {
+				scoped_guard(apfs_nofs)
+					apfs_engine_unreserve(APFS_ENGINE(inode),
+							      inode->i_ino,
+							      page_from,
+							      in_end - page_from);
+			}
+		}
+	}
+}
+
 /*
  * Clear [from, to) through the page cache, as far as the block holding
  * `from` reaches: what lies there past the end of the file may be what a
@@ -185,6 +225,7 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to)
 {
 	loff_t bs = i_blocksize(inode);
 	loff_t end = min(to, round_up(from, bs));
+	bool did_zero = false;
 	int err;
 
 	if (end <= from)
@@ -192,10 +233,12 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to)
 	err = apfs_reserve(inode, from, end - from);
 	if (err)
 		return err;
-	err = iomap_zero_range(inode, from, end - from, NULL, &apfs_iomap_ops,
+	err = iomap_zero_range(inode, from, end - from, &did_zero, &apfs_iomap_ops,
 			       &apfs_write_ops, &(struct apfs_crypt_map){});
-	if (err)
+	if (err || !did_zero) {
+		apfs_unreserve_clean(inode, round_down(from, bs), end);
 		return err;
+	}
 	return filemap_write_and_wait_range(inode->i_mapping,
 					    round_down(from, bs), end - 1);
 }
@@ -758,13 +801,15 @@ int apfs_make_writable(struct inode *inode)
 static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t start = iocb->ki_pos;
+	loff_t bs = i_blocksize(inode);
 	size_t count = iov_iter_count(from), len = count;
 	ssize_t ret;
 	int err;
 
-	while (((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC ||
+	while (((err = apfs_reserve(inode, start, len)) == -ENOSPC ||
 		err == -EDQUOT) &&
-	       len > i_blocksize(inode))
+	       len > bs)
 		len /= 2;
 	if (err)
 		return err;
@@ -772,6 +817,14 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = iomap_file_buffered_write(iocb, from, &apfs_iomap_ops, &apfs_write_ops,
 					&(struct apfs_crypt_map){});
 	iov_iter_reexpand(from, iov_iter_count(from) + count - len);
+	if (ret < 0 || (size_t)ret < len) {
+		loff_t done = ret > 0 ? ret : 0;
+		loff_t unres_from = done ? round_up(start + done, bs) :
+					   round_down(start, bs);
+
+		apfs_unreserve_clean(inode, unres_from,
+				     round_up(start + len, bs));
+	}
 	return ret;
 }
 
@@ -1145,9 +1198,10 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct folio *folio = page_folio(vmf->page);
+	loff_t pos, size, rlen = 0;
 	bool excl = false;
 	vm_fault_t ret;
-	int err;
+	int err = 0;
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
@@ -1157,9 +1211,17 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 		filemap_invalidate_lock(inode->i_mapping);
 		excl = true;
 	}
-	err = apfs_reserve(inode, folio_pos(folio), folio_size(folio));
+	pos = folio_pos(folio);
+	size = i_size_read(inode);
+	if (pos < size) {
+		rlen = min_t(loff_t, folio_size(folio),
+			     round_up(size, i_blocksize(inode)) - pos);
+		err = apfs_reserve(inode, pos, rlen);
+	}
 	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
 							    &(struct apfs_crypt_map){});
+	if (!err && rlen && ret != VM_FAULT_LOCKED)
+		apfs_unreserve_clean(inode, pos, pos + rlen);
 	if (excl)
 		filemap_invalidate_unlock(inode->i_mapping);
 	else
