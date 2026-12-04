@@ -29,6 +29,8 @@ pub struct Engine {
     /// The volume is a snapshot, every block of which the live volume may
     /// still hold.
     pub(crate) snapshot: bool,
+    /// The volume's UUID is non-null and unique across every occupied slot.
+    unique_uuid: bool,
     /// The container's block size, in bytes.
     pub(crate) block_size: u64,
     /// The keys of an encrypted volume, which the container reads with too.
@@ -67,6 +69,8 @@ const VOL_CASE_FOLD: u32 = 1 << 1;
 const VOL_SEALED: u32 = 1 << 2;
 /// An encrypted volume, whose extents say which key reads them.
 const VOL_ENCRYPTED: u32 = 1 << 3;
+/// The volume's UUID is non-null and unique among all occupied slots.
+const VOL_UNIQUE_UUID: u32 = 1 << 4;
 
 /// What the C side needs to know about the volume it mounted.
 #[repr(C)]
@@ -99,7 +103,7 @@ impl Engine {
     ) -> KResult<Box<Self>> {
         let ctx = dev.ctx();
         let mut cx = open_container(dev)?;
-        let (slot, oid) = select(&cx, args)?;
+        let (slot, oid, unique_uuid) = select(&cx, args)?;
         let cipher = crypto::unlock(&mut cx, ctx, slot, passphrase)?;
         if args.writable && cipher.as_ref().is_some_and(|c| !c.writes()) {
             return Err(Errno::ROFS);
@@ -115,6 +119,7 @@ impl Engine {
             session,
             slot,
             snapshot: snapshot.is_some(),
+            unique_uuid,
             block_size,
             cipher,
         });
@@ -144,6 +149,9 @@ impl Engine {
         }
         if sb.is_encrypted() {
             flags |= VOL_ENCRYPTED;
+        }
+        if self.unique_uuid {
+            flags |= VOL_UNIQUE_UUID;
         }
         let mut name = [0; 256];
         let n = sb.name().len().min(name.len() - 1);
@@ -189,7 +197,7 @@ fn open_container(dev: KernelDevice) -> KResult<Box<Container>> {
 
 /// The volume the options name, refusing one this module cannot read.
 #[inline(never)]
-fn select(cx: &Container, args: &MountArgs) -> KResult<(usize, Oid)> {
+fn select(cx: &Container, args: &MountArgs) -> KResult<(usize, Oid, bool)> {
     let selector = VolumeSelector {
         slot: args.has_slot.then_some(args.slot as usize),
         uuid: args.has_uuid.then_some(args.uuid),
@@ -209,11 +217,28 @@ fn select(cx: &Container, args: &MountArgs) -> KResult<(usize, Oid)> {
             }
             LookupError::Read(e) => e.into(),
         })?;
-    if !args.snapshot.is_null() && Volume::superblock_in_slot(cx, slot)?.is_encrypted() {
+    let sb = Volume::superblock_in_slot(cx, slot)?;
+    if !args.snapshot.is_null() && sb.is_encrypted() {
         crate::kwarn!("apfs: volume {slot} is encrypted, and its snapshots cannot be mounted yet");
         return Err(Errno::OPNOTSUPP);
     }
-    Ok((slot, oid))
+    let unique_uuid = if args.has_uuid {
+        true
+    } else if sb.vol_uuid != [0; 16] {
+        // Check whether later mounts may match this superblock by UUID without
+        // letting a damaged or duplicate sibling prevent a slot mount.
+        VolumeSelector {
+            slot: Some(slot),
+            uuid: Some(sb.vol_uuid),
+        }
+        .resolve(cx.superblock(), |s, _| {
+            Volume::superblock_in_slot(cx, s).map(|vsb| vsb.vol_uuid)
+        })
+        .is_ok()
+    } else {
+        false
+    };
+    Ok((slot, oid, unique_uuid))
 }
 
 /// The session on the live volume or one of its snapshots, refusing to write

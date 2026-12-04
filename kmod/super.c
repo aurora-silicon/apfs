@@ -242,10 +242,10 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 	struct super_block *sb = root->d_sb;
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 
-	if (sbi->by_uuid)
-		seq_printf(seq, ",volume_uuid=%pUb", &sb->s_uuid);
-	else if (sbi->slot)
+	if (sbi->slot)
 		seq_printf(seq, ",volume=%u", sbi->slot);
+	if (sbi->flags & APFS_VOL_UNIQUE_UUID)
+		seq_printf(seq, ",volume_uuid=%pUb", &sb->s_uuid);
 	if (sbi->snapshot) {
 		seq_puts(seq, ",snapshot=");
 		seq_escape(seq, sbi->snapshot, ", \t\n\\");
@@ -449,7 +449,6 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&sbi->inflight_wb, 0);
 	init_waitqueue_head(&sbi->inflight_wq);
 	sbi->dev.bdev = sb->s_bdev;
-	sbi->by_uuid = ctx->uuid_set;
 	if (ctx->snapshot) {
 		sbi->snapshot = kstrdup(ctx->snapshot, GFP_KERNEL);
 		if (!sbi->snapshot)
@@ -548,7 +547,9 @@ static bool apfs_same_volume(struct super_block *sb,
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 
-	if (ctx->uuid_set && !uuid_equal(&ctx->uuid, &sb->s_uuid))
+	if (ctx->uuid_set &&
+	    (!(sbi->flags & APFS_VOL_UNIQUE_UUID) ||
+	     !uuid_equal(&ctx->uuid, &sb->s_uuid)))
 		return false;
 	if (ctx->slot_set ? sbi->slot != ctx->slot :
 			    !ctx->uuid_set && !remount && sbi->slot)
