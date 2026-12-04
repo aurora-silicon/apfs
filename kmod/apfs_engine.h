@@ -278,6 +278,12 @@ int apfs_engine_snapshot_list(const struct apfs_engine *engine,
 			      struct apfs_snap_info *out, u32 cap,
 			      u32 *written_out, u32 *total_out);
 
+int apfs_engine_owner_records(const struct apfs_engine *engine,
+			      struct apfs_dev *dev, const u8 *volume,
+			      const u8 *group, const u8 *user,
+			      u8 *unlock, size_t *unlock_len,
+			      u8 *key, size_t *key_len);
+
 /* What the engine calls back into: dev.c. */
 int apfs_dev_read(struct apfs_dev *dev, u64 offset, void *buf, size_t len);
 int apfs_dev_write(struct apfs_dev *dev, u64 offset, const void *buf,
