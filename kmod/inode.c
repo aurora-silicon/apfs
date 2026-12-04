@@ -472,8 +472,7 @@ int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (valid & ATTR_SIZE) {
 		bool compressed;
 
-		if (iattr->ia_size &&
-		    (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED)) {
+		if (iattr->ia_size) {
 			err = apfs_make_writable(inode);
 			if (err)
 				return err;
