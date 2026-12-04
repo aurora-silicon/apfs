@@ -30,6 +30,7 @@ fn usage() -> ExitCode {
         "usage: apfuse-mount <device> <mountpoint> [-o options]\n\n\
          options:\n  \
          ro                 mount read-only\n  \
+         experiment         allow writing an encrypted volume\n  \
          allow_other        let other users reach the mount\n  \
          partition=N        select GPT entry N in a regular disk image (1-based)\n  \
          volume_uuid=UUID   identify the APFS volume (may also pin a slot)\n  \
@@ -128,7 +129,7 @@ fn main() -> ExitCode {
                     return usage();
                 }
             }
-            "" | "foreground" | "ro" | "rw" | "allow_other" | "stats" | "uring" | "sqpoll"
+            "" | "foreground" | "ro" | "rw" | "experiment" | "allow_other" | "stats" | "uring" | "sqpoll"
                 if !option.contains('=') => {}
             "threads" | "password" | "password_file" | "seal_sha256" if option.contains('=') => {}
             _ => return usage(),
@@ -185,9 +186,16 @@ fn main() -> ExitCode {
         dev,
         selector,
         read_only,
+        has("experiment"),
         snapshot.as_deref().map(str::as_bytes),
     ) {
         Ok(m) => m,
+        Err(apfuse_core::Error::ReadOnly) if !read_only && !has("experiment") => {
+            eprintln!(
+                "apfuse-mount: {device}: writing an encrypted volume is experimental; mount with -o experiment, or -o ro"
+            );
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!("apfuse-mount: {device}: {e}");
             return ExitCode::FAILURE;

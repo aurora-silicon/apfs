@@ -20,16 +20,14 @@ the only copy of anything you care about.** Each point says what it rests on;
 "untested" means no run has covered it.
 
 Mounting and writing
-- **Kernel module:** a mount must say `-o ro` (read-only) or `-o experiment`
-  (read-write). A plain mount, which asks for read-write, is refused with
-  `EROFS` (`kmod/super.c`, `apfs_get_tree`). Writes are covered by the KVM
-  suites (write, crash, fsx, ENOSPC, namespace:
+- **Writing:** a volume without encryption mounts for writing unless
+  `-o ro` is given, in the kernel module and in the FUSE mount
+  (`apfuse-mount`). Writing an encrypted volume needs `-o experiment` in
+  both, and is refused with `EROFS` without it (`crates/apfs-kmod/src/mount.rs`,
+  `crates/apfuse-fuse/src/mount.rs`). Writes are covered by the KVM suites
+  (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
-- **FUSE mount (`apfuse-mount`):** writes unless `-o ro` is given; it has
-  no `experiment` gate (`crates/apfuse-fuse/src/main.rs`). Its write paths
-  are the ones the kernel module uses and run in the same suites
-  (`harness/kvm/fuse-suite.sh`).
 - **Inspection CLI (`apfuse`)** has commands that write (format, volume
   create/delete, snapshot management). Point them at images or disposable
   disks. `aurora-stub` (boot stub management, [docs/stub-updates.md](docs/stub-updates.md))
@@ -74,7 +72,7 @@ Other limits
   ones macOS makes.
 
 Build the module against a prepared, Rust-enabled kernel with the matching
-Rust compiler. Mount with `-o ro`, or `-o experiment` to write. Use an APFS container
+Rust compiler. Mount with `-o ro` to keep a volume read-only. Use an APFS container
 partition or a disposable image on a loop device. Linux handles partition
 selection on physical GPT disks. The Rust tools can inventory a whole-disk image and
 open a bounded container with an explicit GPT partition number. The kernel mount,

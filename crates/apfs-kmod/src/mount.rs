@@ -56,6 +56,8 @@ pub struct MountArgs {
     /// What unlocks an encrypted volume, when not null.
     passphrase: *const u8,
     passphrase_len: usize,
+    /// Writing an encrypted volume is allowed.
+    experiment: bool,
 }
 
 /// Directory entries carry a hash of a normalised name, so names that differ
@@ -101,6 +103,12 @@ impl Engine {
         let mut cx = open_container(dev)?;
         let (slot, oid) = select(&cx, args)?;
         let cipher = crypto::unlock(&mut cx, ctx, slot, passphrase)?;
+        if args.writable && cipher.is_some() && !args.experiment {
+            crate::kwarn!(
+                "apfs: writing encrypted volume {slot} is experimental; mount it with -o experiment, or -o ro"
+            );
+            return Err(Errno::ROFS);
+        }
         if args.writable && cipher.as_ref().is_some_and(|c| !c.writes()) {
             return Err(Errno::ROFS);
         }

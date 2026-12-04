@@ -43,6 +43,7 @@ struct apfs_mount_args {
 	bool writable;
 	const u8 *passphrase;	/* what unlocks an encrypted volume, or NULL */
 	size_t passphrase_len;
+	bool experiment;	/* writing an encrypted volume is allowed */
 };
 
 /* Names are compared in a normal form, so the dcache must compare them too. */

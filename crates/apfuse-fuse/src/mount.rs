@@ -59,9 +59,14 @@ impl Mount {
         dev: Arc<dyn Device>,
         selector: apfuse_core::volume_select::VolumeSelector,
         read_only: bool,
+        experiment: bool,
         snapshot: Option<&[u8]>,
     ) -> Result<Self> {
         let (cx, slot) = apfuse_fs::keybag::open_selected(dev, selector)?;
+        // Writing an encrypted volume is experimental in both frontends.
+        if !read_only && !experiment && snapshot.is_none() && cx.volume_key().is_some() {
+            return Err(apfuse_core::Error::ReadOnly);
+        }
         let cx = Arc::new(cx);
         let oid = cx.volume_oid(slot)?;
         let snapshot = match snapshot {

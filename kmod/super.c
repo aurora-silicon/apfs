@@ -3,8 +3,9 @@
  * The apfs filesystem type: mount options, the superblock and the module.
  *
  * A container holds several volumes; the options choose one, or one of its
- * snapshots. Writing is not finished: a writable mount takes the
- * `experiment` option, and is refused without it. An encrypted volume takes
+ * snapshots. A volume without encryption mounts for writing unless `ro` is
+ * given; writing an encrypted volume takes the `experiment` option, and is
+ * refused without it. An encrypted volume takes
  * its passphrase from a file descriptor, which mount.apfs passes as
  * passphrase_fd, and is mounted read-only for now.
  *
@@ -365,6 +366,7 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 		.snapshot = ctx->snapshot,
 		.snapshot_len = ctx->snapshot ? strlen(ctx->snapshot) : 0,
 		.writable = !(fc->sb_flags & SB_RDONLY),
+		.experiment = ctx->experiment,
 	};
 	struct apfs_volume_info info;
 	struct apfs_sb_info *sbi;
@@ -490,10 +492,6 @@ static int apfs_get_tree(struct fs_context *fc)
 	struct apfs_fs_context *ctx = fc->fs_private;
 	int err;
 
-	if (!(fc->sb_flags & SB_RDONLY) && !ctx->experiment) {
-		errorfc(fc, "writing is experimental; mount with -o experiment, or -o ro");
-		return -EROFS;
-	}
 	err = get_tree_bdev(fc, apfs_fill_super);
 	if (err)
 		return err;
