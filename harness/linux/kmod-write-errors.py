@@ -13,7 +13,22 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
+
+
+CLOCK_REALTIME_COARSE = getattr(time, "CLOCK_REALTIME_COARSE", 5)
+
+
+def wait_coarse_clock_past(timestamp_ns):
+    # APFS inode timestamps come from coarse realtime (current_time(inode));
+    # wait for the kernel's coarse clock to advance past timestamp_ns so an
+    # immediately following metadata mutation observes a distinct ctime.
+    deadline = time.monotonic() + 0.1
+    while time.clock_gettime_ns(CLOCK_REALTIME_COARSE) <= timestamp_ns:
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.001)
 
 
 def run(*args):
@@ -201,6 +216,7 @@ def exercise(name, loop, sectors, mount, mode):
                     # Streamed xattr replacement isolates itself from prior open
                     # edits; start the batch with it so all three edits share
                     # one unpublished transaction.
+                    wait_coarse_clock_past(max(before_dir, before_file.st_ctime_ns))
                     os.setxattr(stable, fork, b"A" * 14000, os.XATTR_REPLACE)
                     assert stable.stat().st_ctime_ns > before_file.st_ctime_ns
                     (parent / "child").touch()
