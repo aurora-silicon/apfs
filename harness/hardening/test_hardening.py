@@ -579,6 +579,60 @@ class CgroupWritebackHardeningTest(unittest.TestCase):
                 self.assertTrue(lines[1].startswith('space --check-allocation --password_file='))
                 self.assertNotIn('--volume=', lines[1])
 
+    def test_reload_dm_propagates_resume_failure_and_reload_failure(self):
+        cgwb = _load_cgwb()
+        calls = []
+
+        def make_fake(fail_subcmd):
+            def fake_run(cmd, check=True, **_kwargs):
+                calls.append((list(cmd), check))
+                rc = 1 if len(cmd) > 1 and cmd[1] == fail_subcmd else 0
+                if check and rc != 0:
+                    raise RuntimeError(f'failed {cmd}')
+                return subprocess.CompletedProcess(cmd, rc, stdout='', stderr='')
+            return fake_run
+
+        # suspend + reload succeed, resume fails -> must raise RuntimeError
+        with self.assertRaises(RuntimeError):
+            cgwb.reload_dm_device('apfs-test', '0 16 error', make_fake('resume'))
+        self.assertEqual([c[0][1] for c in calls], ['suspend', 'reload', 'resume'])
+        self.assertTrue(calls[2][1])
+
+        # reload fails -> best-effort resume attempted, original reload error propagates
+        calls.clear()
+        with self.assertRaises(RuntimeError) as ctx:
+            cgwb.reload_dm_device('apfs-test', '0 16 error', make_fake('reload'))
+        self.assertIn('reload', str(ctx.exception))
+        self.assertEqual([c[0][1] for c in calls], ['suspend', 'reload', 'resume'])
+        self.assertFalse(calls[2][1])
+
+    def test_module_option_refuses_preloaded_apfs_module(self):
+        cgwb = _load_cgwb()
+        calls = []
+
+        def fake_run(cmd, check=True, **_kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_ko = tmp_path / 'apfs.ko'
+            fake_ko.write_bytes(b'ELF-fake-kmod')
+            loaded_dir = tmp_path / 'sys-apfs'
+            loaded_dir.mkdir()
+
+            with self.assertRaises(RuntimeError) as ctx:
+                cgwb.load_apfs_module(str(fake_ko), fake_run, sys_module_dir=loaded_dir)
+            self.assertIn('unload the existing apfs module', str(ctx.exception))
+            self.assertEqual(calls, [])
+
+            # When no module is loaded, --module inserts it and marks ownership.
+            loaded_dir.rmdir()
+            owned, digest = cgwb.load_apfs_module(str(fake_ko), fake_run, sys_module_dir=loaded_dir)
+            self.assertTrue(owned)
+            self.assertEqual(len(digest), 64)
+            self.assertEqual(calls, [['insmod', fake_ko.resolve()]])
+
 
 if __name__ == '__main__':
     unittest.main()

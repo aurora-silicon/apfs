@@ -199,6 +199,41 @@ def device_major_minor(path):
     return f'{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}'
 
 
+def reload_dm_device(mapper, table, runner):
+    suspended = False
+    reload_failed = False
+    try:
+        runner(['dmsetup', 'suspend', '--noflush', mapper])
+        suspended = True
+        runner(['dmsetup', 'reload', mapper, '--table', table])
+    except BaseException:
+        reload_failed = True
+        raise
+    finally:
+        if suspended:
+            if reload_failed:
+                runner(['dmsetup', 'resume', mapper], check=False)
+            else:
+                runner(['dmsetup', 'resume', mapper])
+
+
+def load_apfs_module(module_arg, runner, sys_module_dir=Path('/sys/module/apfs')):
+    """Load the test module or ensure apfs is available; never replace a loaded module."""
+    if module_arg:
+        mod_path = Path(module_arg).resolve()
+        mod_sha = sha256_file(mod_path)
+        if sys_module_dir.is_dir():
+            raise RuntimeError(
+                '--module requires no apfs module to be loaded; '
+                'unload the existing apfs module first or omit --module')
+        runner(['insmod', mod_path])
+        return True, mod_sha
+    if not sys_module_dir.is_dir():
+        runner(['modprobe', 'apfs'])
+        return True, None
+    return False, None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--work-dir', required=True,
@@ -401,14 +436,7 @@ def main():
         return run(cmd).stdout
 
     def reload_dm(table):
-        suspended = False
-        try:
-            run(['dmsetup', 'suspend', '--noflush', mapper])
-            suspended = True
-            run(['dmsetup', 'reload', mapper, '--table', table])
-        finally:
-            if suspended:
-                run(['dmsetup', 'resume', mapper], check=False)
+        reload_dm_device(mapper, table, run)
 
     def rmdir_safe(path):
         try:
@@ -433,19 +461,10 @@ def main():
         # Prepare disposable sparse copy of the image.
         run(['cp', '--sparse=always', src_image, work_img])
 
-        # Load requested module if given.
-        if args.module:
-            mod_path = Path(args.module).resolve()
-            result['module_sha256'] = sha256_file(mod_path)
-            lsmod = run(['lsmod'], check=False).stdout
-            if any(line.startswith('apfs ') for line in lsmod.splitlines()):
-                run(['rmmod', 'apfs'])
-            run(['insmod', mod_path])
-            loaded_module = True
-        else:
-            if not Path('/sys/module/apfs').is_dir():
-                run(['modprobe', 'apfs'])
-                loaded_module = True
+        # Load requested module if given (never replace a pre-loaded module).
+        loaded_module, mod_sha = load_apfs_module(args.module, run)
+        if mod_sha is not None:
+            result['module_sha256'] = mod_sha
 
         verify_offline('baseline', work_img)
         sibling_before = sibling_walk(work_img)
@@ -1367,6 +1386,7 @@ def main():
             if p.returncode != 0:
                 result['cleanup_leftovers'].append(f'mount:{mp}')
         if mapped:
+            run(['dmsetup', 'resume', mapper], check=False)
             p = run(['dmsetup', 'remove', mapper], check=False)
             if p.returncode != 0:
                 result['cleanup_leftovers'].append(f'dm:{mapper}')

@@ -96,7 +96,8 @@ sudo python3 harness/hardening/cgroup-writeback-hardening.py \
 Pass `--mount-apfs` and `--passphrase-file` (plus `--vol` / `--sibling-vol` and
 optional `--apfsck`) to run the same cgroup v2 writeback, `io.max`, memory/OOM,
 offline-CSS churn, and offline-cgroup `dm-flakey` block-`EIO` matrix against a
-passphrase-only (`ONEKEY`) encrypted APFS volume.
+passphrase-only (`ONEKEY`) encrypted APFS volume. `--module` expects no `apfs`
+module to be loaded beforehand and unloads the module it inserts on exit.
 
 ### `xfstests` on disposable loop devices (Linux, root)
 
