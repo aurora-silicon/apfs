@@ -301,6 +301,12 @@ pub struct VolumeWriter {
     /// When the operation in progress happens, if its caller chose that: a
     /// kernel stamps a change with the time it already gave the inode.
     pub(crate) time: Option<u64>,
+    /// Post-EOF logical block ranges per stream that this session explicitly
+    /// zero-initialized (via `FALLOC_FL_KEEP_SIZE` allocate or zero_range).
+    /// Known-zero ranges can be rewritten in place past EOF and kept intact
+    /// when the file grows, without reading disk blocks or risking stale
+    /// exposure of foreign `F_PREALLOCATE` extents.
+    pub(crate) prealloc: crate::collections::BTreeMap<u64, crate::runs::RunSet>,
 }
 
 impl VolumeWriter {
@@ -390,6 +396,7 @@ impl VolumeWriter {
             snap_xid,
             superblock_at: None,
             time: None,
+            prealloc: crate::collections::BTreeMap::new(),
         })
     }
 

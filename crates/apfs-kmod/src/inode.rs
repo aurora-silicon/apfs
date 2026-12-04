@@ -341,7 +341,7 @@ impl Engine {
                 size: attr.size,
             }
         } else {
-            Edit::Data
+            Edit::Metadata
         };
         let done = self.session.change_at(edit, attr.time()?, |w, txn| {
             if resize && !w.set_length_batch(txn, ino, attr.size)? {

@@ -1146,7 +1146,7 @@ fn dispatch_write(
             let stat = loop {
                 if let Some(stat) = mount
                     .change(
-                        size.map_or(Edit::Data, |size| Edit::SetSize {
+                        size.map_or(Edit::Metadata, |size| Edit::SetSize {
                             inode: nodeid,
                             size,
                         }),

@@ -1137,3 +1137,467 @@ fn snapshot_create_initializes_missing_snap_meta_tree() {
     assert_eq!(held.volume().read(&ino, 0, &mut got).unwrap(), 5);
     assert_eq!(&got, b"hello");
 }
+
+#[test]
+fn keep_size_prealloc_preserved_across_set_length_and_writeback() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image)));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let bs = cx.block_size() as u64;
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    // 1. Growing via set_length keeps FALLOC_FL_KEEP_SIZE preallocated extents.
+    let f_grow = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"keep-grow", FILE)
+        })
+        .expect("create keep-grow");
+    session
+        .change(
+            Edit::Fallocate {
+                inode: f_grow,
+                offset: 0,
+                len: 8 * bs,
+                keep_size: true,
+                zero: false,
+            },
+            |w, txn| w.allocate(txn, f_grow, 0, 8 * bs, true),
+        )
+        .expect("allocate keep_size");
+    session
+        .change(
+            Edit::SetSize {
+                inode: f_grow,
+                size: 8 * bs,
+            },
+            |w, txn| w.set_length(txn, f_grow, 8 * bs),
+        )
+        .expect("set_length grow");
+    {
+        let held = session.read();
+        let ino = held.volume().inode(f_grow).unwrap().expect("inode");
+        assert_eq!(ino.size(), 8 * bs);
+        assert_eq!(ino.allocated(), 8 * bs);
+    }
+
+    // 2. Writing and metadata-syncing into KEEP_SIZE prealloc succeeds on a full volume.
+    let f_full = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"keep-full", FILE)
+        })
+        .expect("create keep-full");
+    session
+        .change(
+            Edit::Fallocate {
+                inode: f_full,
+                offset: 0,
+                len: 8 * bs,
+                keep_size: true,
+                zero: false,
+            },
+            |w, txn| w.allocate(txn, f_full, 0, 8 * bs, true),
+        )
+        .expect("allocate keep_size full");
+    session.sync().expect("sync before fill");
+
+    // Fill remaining data blocks until ENOSPC.
+    let filler = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create filler");
+    let mut off = 0u64;
+    let chunk = vec![0xABu8; (bs * 8) as usize];
+    loop {
+        let res = session.change(
+            Edit::Write {
+                offset: off,
+                len: chunk.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &chunk),
+        );
+        match res {
+            Ok(_) => off += chunk.len() as u64,
+            Err(apfuse_core::Error::NoSpace) => break,
+            Err(e) => panic!("unexpected error while filling volume: {e:?}"),
+        }
+    }
+    let one = vec![0xCDu8; bs as usize];
+    loop {
+        let res = session.change(
+            Edit::Write {
+                offset: off,
+                len: one.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &one),
+        );
+        match res {
+            Ok(_) => off += one.len() as u64,
+            Err(apfuse_core::Error::NoSpace) => break,
+            Err(e) => panic!("unexpected error while topping up volume: {e:?}"),
+        }
+    }
+    session.sync().expect("sync full volume");
+
+    // Reserve, write back in place, and update metadata (fsync path) on the full volume.
+    session
+        .reserve(f_full, 0, 8 * bs)
+        .expect("reserve into keep_size prealloc on full volume");
+    let mut at = 0u64;
+    while at < 8 * bs {
+        let t = session
+            .writeback_target(f_full, at, 8 * bs - at, 8 * bs)
+            .expect("writeback_target on full volume");
+        assert!(!t.held, "keep_size prealloc must rewrite in place");
+        {
+            let mut img = dev.0.lock().unwrap();
+            let start = (t.paddr * bs) as usize;
+            let len = (t.count * bs) as usize;
+            img[start..start + len].fill(0x42);
+        }
+        session
+            .written(f_full, t.first, t.count, t.paddr, 8 * bs)
+            .expect("record_written on full volume");
+        at = (t.first + t.count) * bs;
+    }
+    // Repeated Edit::Metadata (e.g. fsync / touch) on full volume stays healthy.
+    for i in 0..64u64 {
+        session
+            .change(Edit::Metadata, |w, txn| {
+                w.setattr(
+                    txn,
+                    f_full,
+                    &apfuse_fs::ops::SetAttr {
+                        mtime: Some(1_700_000_000_000_000_000 + i),
+                        ..Default::default()
+                    },
+                )
+            })
+            .expect("Edit::Metadata on full volume");
+    }
+    session.sync().expect("sync after full-volume writeback and metadata");
+    assert!(!session.is_broken());
+
+    let mut got = vec![0u8; (8 * bs) as usize];
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(f_full).unwrap().expect("inode");
+    let n = vol.read(&ino, 0, &mut got).expect("read");
+    assert_eq!(n, (8 * bs) as usize);
+    assert!(got.iter().all(|&b| b == 0x42));
+}
+
+#[test]
+fn out_of_order_writeback_into_keep_size_prealloc_preserves_data() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image)));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let bs = cx.block_size() as u64;
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"ooo-keep", FILE)
+        })
+        .expect("create");
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 0,
+                len: 8 * bs,
+                keep_size: true,
+                zero: false,
+            },
+            |w, txn| w.allocate(txn, id, 0, 8 * bs, true),
+        )
+        .expect("allocate keep_size");
+    session.sync().expect("sync prealloc");
+
+    // Two separate in-place writeback targets for block 3 and block 5.
+    let t3 = session
+        .writeback_target(id, 3 * bs, bs, 4 * bs)
+        .expect("target block 3");
+    let t5 = session
+        .writeback_target(id, 5 * bs, bs, 6 * bs)
+        .expect("target block 5");
+    assert!(!t3.held && t3.count == 1);
+    assert!(!t5.held && t5.count == 1);
+
+    {
+        let mut img = dev.0.lock().unwrap();
+        let s3 = (t3.paddr * bs) as usize;
+        let s5 = (t5.paddr * bs) as usize;
+        img[s3..s3 + bs as usize].fill(0x33);
+        img[s5..s5 + bs as usize].fill(0x55);
+    }
+
+    // Complete block 5 FIRST while block 3 is already written on disk; block 3
+    // must NOT be mistaken for stale data and overwritten with zeros.
+    session
+        .written(id, 5, 1, t5.paddr, 8 * bs)
+        .expect("record block 5 first");
+    session
+        .written(id, 3, 1, t3.paddr, 8 * bs)
+        .expect("record block 3 second");
+    session.sync().expect("sync");
+
+    let mut got = vec![0u8; (6 * bs) as usize];
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().expect("inode");
+    let n = vol.read(&ino, 0, &mut got).expect("read");
+    assert_eq!(n, (6 * bs) as usize);
+    assert!(got[..(3 * bs) as usize].iter().all(|&b| b == 0));
+    assert!(got[(3 * bs) as usize..(4 * bs) as usize].iter().all(|&b| b == 0x33));
+    assert!(got[(4 * bs) as usize..(5 * bs) as usize].iter().all(|&b| b == 0));
+    assert!(got[(5 * bs) as usize..(6 * bs) as usize].iter().all(|&b| b == 0x55));
+}
+
+#[test]
+fn unknown_post_eof_extent_on_full_volume_does_not_break_session() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image)));
+    let bs;
+    let id;
+    let phys0;
+    let oid;
+    {
+        let cx =
+            Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"));
+        (_, oid) = *cx.volume_slots().first().expect("volume");
+        bs = cx.block_size() as u64;
+        let session = Session::open(cx, oid, None, false).expect("open session");
+        id = session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"foreign-prealloc", FILE)
+            })
+            .expect("create");
+        session
+            .change(
+                Edit::Fallocate {
+                    inode: id,
+                    offset: 0,
+                    len: 8 * bs,
+                    keep_size: true,
+                    zero: false,
+                },
+                |w, txn| w.allocate(txn, id, 0, 8 * bs, true),
+            )
+            .expect("allocate");
+        session.sync().expect("sync");
+        let held = session.read();
+        let vol = held.volume();
+        let stream = vol.inode(id).unwrap().unwrap().val().private_id;
+        let mut first_phys = None;
+        vol.extents(stream, 0, |e| {
+            if !e.is_hole() {
+                first_phys = Some(e.phys);
+                return false;
+            }
+            true
+        })
+        .unwrap();
+        phys0 = first_phys.expect("preallocated extent");
+    }
+
+    // Scribble non-zero bytes into the post-EOF extent (simulating foreign
+    // macOS F_PREALLOCATE leftovers) and remount in a fresh session.
+    {
+        let mut img = dev.0.lock().unwrap();
+        let s0 = (phys0 * bs) as usize;
+        img[s0..s0 + bs as usize].fill(0xEE);
+    }
+
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen"));
+    let session = Session::open(cx, oid, None, false).expect("reopen session");
+
+    // Fill the volume nearly full, leaving just enough room for 1 held block
+    // (far less than needed to CoW-zero 5 stale gap blocks).
+    let filler = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler2", FILE)
+        })
+        .expect("create filler2");
+    let mut off = 0u64;
+    let one = vec![0x99u8; bs as usize];
+    loop {
+        let res = session.change(
+            Edit::Write {
+                offset: off,
+                len: one.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &one),
+        );
+        match res {
+            Ok(_) => off += bs,
+            Err(apfuse_core::Error::NoSpace) => break,
+            Err(e) => panic!("unexpected fill error: {e:?}"),
+        }
+    }
+    // Reclaim 2 blocks so one extending writeback block fits, but zeroing 5
+    // gap blocks would fail ENOSPC if record_written() tried to allocate.
+    session
+        .change(
+            Edit::SetSize {
+                inode: filler,
+                size: off - 2 * bs,
+            },
+            |w, txn| w.set_length(txn, filler, off - 2 * bs),
+        )
+        .expect("shrink filler by 2 blocks");
+    session.sync().expect("sync 1");
+    session.sync().expect("sync 2");
+
+    // Unknown post-EOF extent must go to a held block, not in-place rewrite.
+    let t = session
+        .writeback_target(id, 5 * bs, bs, 6 * bs)
+        .expect("writeback_target");
+    assert!(t.held, "unknown post-EOF extent must not rewrite in place");
+    {
+        let mut img = dev.0.lock().unwrap();
+        let sp = (t.paddr * bs) as usize;
+        img[sp..sp + bs as usize].fill(0x77);
+    }
+    session
+        .written(id, 5, 1, t.paddr, 6 * bs)
+        .expect("record_written must cut unknown gap without breaking session");
+    assert!(!session.is_broken(), "session must remain healthy");
+    session.sync().expect("sync after record_written");
+
+    let mut got = vec![0u8; (6 * bs) as usize];
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().expect("inode");
+    let n = vol.read(&ino, 0, &mut got).expect("read");
+    assert_eq!(n, (6 * bs) as usize);
+    assert!(
+        got[..(5 * bs) as usize].iter().all(|&b| b == 0),
+        "unknown post-EOF non-zero bytes must never be exposed"
+    );
+    assert!(got[(5 * bs) as usize..].iter().all(|&b| b == 0x77));
+}
+
+#[test]
+fn keep_size_allocate_over_foreign_post_eof_extent_does_not_leak_stale_bytes() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    for use_set_length in [true, false] {
+        let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+        let bs;
+        let id;
+        let oid;
+        let mut extents = Vec::new();
+        {
+            let cx = Arc::new(
+                Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open container"),
+            );
+            (_, oid) = *cx.volume_slots().first().expect("volume");
+            bs = cx.block_size() as u64;
+            let session = Session::open(cx, oid, None, false).expect("open session");
+            id = session
+                .change(Edit::Namespace, |w, txn| {
+                    w.create(txn, ROOT_DIR, b"probe", FILE)
+                })
+                .expect("create probe");
+            session
+                .change(
+                    Edit::Fallocate {
+                        inode: id,
+                        offset: 0,
+                        len: 8 * bs,
+                        keep_size: true,
+                        zero: false,
+                    },
+                    |w, txn| w.allocate(txn, id, 0, 8 * bs, true),
+                )
+                .expect("initial keep_size allocate");
+            session.sync().expect("sync initial");
+            let held = session.read();
+            let vol = held.volume();
+            let stream = vol.inode(id).unwrap().unwrap().val().private_id;
+            vol.extents(stream, 0, |e| {
+                if !e.is_hole() {
+                    extents.push((e.phys, e.len));
+                }
+                true
+            })
+            .unwrap();
+        }
+        assert!(!extents.is_empty());
+
+        // Fill pre-existing post-EOF blocks with non-zero bytes and remount.
+        {
+            let mut img = dev.0.lock().unwrap();
+            for (phys, len) in &extents {
+                let start = (*phys * bs) as usize;
+                img[start..start + *len as usize].fill(0xEE);
+            }
+        }
+
+        let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen"));
+        let session = Session::open(cx, oid, None, false).expect("reopen session");
+
+        // Re-running KEEP_SIZE allocate over already-backed blocks must NOT
+        // mark those unzeroed blocks as known-zero.
+        session
+            .change(
+                Edit::Fallocate {
+                    inode: id,
+                    offset: 0,
+                    len: 8 * bs,
+                    keep_size: true,
+                    zero: false,
+                },
+                |w, txn| w.allocate(txn, id, 0, 8 * bs, true),
+            )
+            .expect("second keep_size allocate");
+
+        if use_set_length {
+            session
+                .change(
+                    Edit::SetSize {
+                        inode: id,
+                        size: 8 * bs,
+                    },
+                    |w, txn| w.set_length(txn, id, 8 * bs),
+                )
+                .expect("set_length grow");
+        } else {
+            let tail = vec![0x77u8; bs as usize];
+            session
+                .change(
+                    Edit::Write {
+                        offset: 7 * bs,
+                        len: tail.len(),
+                    },
+                    |w, txn| w.write_at(txn, id, 7 * bs, &tail),
+                )
+                .expect("extending write_at");
+        }
+        session.sync().expect("sync after grow");
+
+        let mut got = vec![0u8; (7 * bs) as usize];
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().expect("probe inode");
+        assert_eq!(vol.read(&ino, 0, &mut got).expect("read"), (7 * bs) as usize);
+        assert!(
+            got.iter().all(|&b| b == 0),
+            "use_set_length={use_set_length}: stale 0xEE bytes leaked past KEEP_SIZE allocate"
+        );
+    }
+}

@@ -82,6 +82,11 @@ const MAX_BRANCH_BLOCKS: usize = 256;
 pub enum Edit {
     /// Changes contents or attributes, taking a block or so of room.
     Data,
+    /// Updates an inode's fixed metadata fields (mode, owner, timestamps,
+    /// BSD flags) without allocating file data blocks. Updating the inode
+    /// still copies B-tree and omap nodes, so a full volume flushes staged
+    /// metadata before checkpoint headroom is exhausted.
+    Metadata,
     /// Writes `len` bytes at `offset`, and needs room for all of them.
     Write { offset: u64, len: usize },
     /// Names file data the page cache wrote. Its room was promised when the
@@ -181,6 +186,9 @@ struct State {
     /// Blocks held for writes in flight while no transaction is open. An open
     /// transaction's allocator holds them instead.
     held: RunSet,
+    /// Post-EOF logical block ranges per stream explicitly zero-initialized by
+    /// this session (`FALLOC_FL_KEEP_SIZE`), preserved across checkpoints.
+    prealloc: BTreeMap<u64, RunSet>,
     /// Why an operation failed part-way, once one has. What it half-wrote
     /// cannot be unwound, so nothing more is published from this session.
     broken: Option<Error>,
@@ -286,6 +294,7 @@ impl Session {
                     vol,
                     open: None,
                     held: RunSet::new(),
+                    prealloc: BTreeMap::new(),
                     broken: None,
                     generation: 0,
                     reclaim_until: None,
@@ -436,13 +445,24 @@ impl Session {
         let branch = limited
             && !matches!(edit, Edit::SnapshotCreate | Edit::SnapshotDelete)
             && open.txn.staged().len() <= MAX_BRANCH_BLOCKS;
-        if isolated && !branch && (open.txn.edits() != 0 || open.mapped_at.is_some()) {
+        // On a full volume (`available_data() == 0`), repeated metadata-only
+        // edits draw from the metadata reserve; flushing after a small handful
+        // of staged blocks lets the checkpoint ring recycle before exhaustion.
+        const FULL_VOLUME_METADATA_STAGED: usize = 8;
+        let flush_for_isolation =
+            isolated && !branch && (open.txn.edits() != 0 || open.mapped_at.is_some());
+        let flush_for_full_metadata = matches!(edit, Edit::Metadata)
+            && open.txn.available_data() == 0
+            && open.txn.staged().len() >= FULL_VOLUME_METADATA_STAGED;
+        if flush_for_isolation || flush_for_full_metadata {
             st.publish_or_revert(self.oid)?;
             st.begin(self.oid)?;
         }
         let open = st.open.as_ref().expect("open for editing");
         let (needed, quota_needed) = match edit {
-            Edit::Unlink | Edit::Release | Edit::Written | Edit::SnapshotDelete => (0, 0),
+            Edit::Unlink | Edit::Release | Edit::Written | Edit::Metadata | Edit::SnapshotDelete => {
+                (0, 0)
+            }
             Edit::SetSize { inode, size } => {
                 let reader = open.writer.reader(&open.txn);
                 let n = if size <= reader.stat_size(&reader.inode_required(inode)?)? {
@@ -708,24 +728,43 @@ impl Session {
     /// or refuse with [`Error::NoSpace`].
     ///
     /// Only blocks not already promised to the file cost anything, so data
-    /// dirtied again before it is written back is free. The promise lasts
-    /// until [`writeback_target`](Self::writeback_target) turns it into held
-    /// blocks or [`unreserve`](Self::unreserve) gives it back.
+    /// dirtied again before it is written back is free. Blocks already backed
+    /// by exclusive, unshared extents eligible for in-place writeback (within
+    /// EOF, or within this session's `FALLOC_FL_KEEP_SIZE` preallocation) are
+    /// also skipped while the volume has no snapshots, so writing into a
+    /// preallocated file succeeds on a full volume; callers creating a
+    /// snapshot must flush dirty data first so in-place targets do not become
+    /// unreserved copy-on-write blocks. The promise lasts until
+    /// [`writeback_target`](Self::writeback_target) turns it into held blocks
+    /// or [`unreserve`](Self::unreserve) gives it back.
     pub fn reserve(&self, ino: u64, offset: u64, len: u64) -> Result<()> {
         let (first, end) = self.blocks_of(offset, len);
         if self.promised().missing(ino, first, end) == 0 {
             return Ok(());
         }
         let mut st = self.editing()?;
+        let unbacked = {
+            let open = st.open.as_ref().expect("open for editing");
+            open.writer.unbacked_blocks(&open.txn, ino, first, end)?
+        };
+        if unbacked.is_empty() {
+            return Ok(());
+        }
         let held = st.held().blocks();
         let needed = {
             let r = self.promised();
-            let want = r.missing(ino, first, end);
+            let want: u64 = unbacked.iter().map(|&(a, b)| r.missing(ino, a, b)).sum();
+            if want == 0 {
+                return Ok(());
+            }
             let files = r.files.len() + usize::from(!r.files.contains_key(&ino));
             Reservations::cost(r.blocks + want, files, held) - r.total(held)
         };
         st.admit_growth(self.oid, needed, needed, &self.promised)?;
-        self.promised().add(ino, first, end);
+        let mut r = self.promised();
+        for (a, b) in unbacked {
+            r.add(ino, a, b);
+        }
         Ok(())
     }
 
@@ -1002,7 +1041,8 @@ impl State {
         if self.open.is_some() {
             return Ok(());
         }
-        let (writer, mut txn) = VolumeWriter::begin(&self.cx, oid)?;
+        let (mut writer, mut txn) = VolumeWriter::begin(&self.cx, oid)?;
+        writer.prealloc = self.prealloc.clone();
         txn.adopt_held(core::mem::take(&mut self.held));
         self.reclaim_until
             .get_or_insert_with(|| txn.reclaim_until());
@@ -1108,6 +1148,7 @@ impl State {
         let mut open = self.open.take().expect("checked just above");
         self.held = open.txn.take_held();
         let (xid, next) = open.txn.commit()?;
+        self.prealloc = open.writer.prealloc;
         self.adopt(next, oid, xid)
     }
 

@@ -1423,7 +1423,37 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
-    /// The parts of `[from, to)` that blocks already lie under, in order.
+    pub(crate) fn note_prealloc(&mut self, stream: u64, first: u64, end: u64) {
+        if first < end {
+            self.prealloc.entry(stream).or_default().insert(first, end);
+        }
+    }
+
+    #[cfg(feature = "rw")]
+    pub(crate) fn forget_prealloc(&mut self, stream: u64, first: u64, end: u64) {
+        if first >= end {
+            return;
+        }
+        if let Some(runs) = self.prealloc.get_mut(&stream) {
+            runs.remove(first, end);
+            if runs.is_empty() {
+                self.prealloc.remove(&stream);
+            }
+        }
+    }
+
+    #[cfg(feature = "rw")]
+    fn prealloc_span(&self, stream: u64, at: u64, end: u64) -> (bool, u64) {
+        match self.prealloc.get(&stream) {
+            Some(runs) => runs.span(at, end),
+            None => (false, end.saturating_sub(at)),
+        }
+    }
+
+    #[cfg(feature = "rw")]
+    /// The parts of `[from, to)` that blocks already lie under and were not
+    /// explicitly zero-initialized by this session's `KEEP_SIZE` preallocation,
+    /// in order.
     ///
     /// Reading only: the caller has to know what the work would cost before it
     /// commits to any of it.
@@ -1437,12 +1467,24 @@ impl VolumeWriter {
         if to <= from {
             return Ok(Vec::new());
         }
-        Ok(self
-            .extents_in(txn, stream, from, to)?
-            .into_iter()
-            .filter(|e| !e.is_hole())
-            .map(|e| (e.logical.max(from), e.end().min(to)))
-            .collect())
+        let bs = txn.block_size() as u64;
+        let mut stale = Vec::new();
+        for e in self.extents_in(txn, stream, from, to)? {
+            if e.is_hole() {
+                continue;
+            }
+            let lo = e.logical.max(from) / bs;
+            let hi = e.end().min(to) / bs;
+            let mut at = lo;
+            while at < hi {
+                let (known_zero, run) = self.prealloc_span(stream, at, hi);
+                if !known_zero {
+                    stale.push((at * bs, (at + run) * bs));
+                }
+                at += run;
+            }
+        }
+        Ok(stale)
     }
 
     #[cfg(feature = "rw")]
@@ -1862,6 +1904,7 @@ impl VolumeWriter {
 
         if mode != WriteMode::KeepSize {
             st.size = st.size.max(end);
+            self.forget_prealloc(stream, 0, st.size.div_ceil(bs));
         }
         if mode == WriteMode::User {
             st.written = st.written.saturating_add(data.len() as u64);
@@ -2244,6 +2287,9 @@ impl VolumeWriter {
         }
         let mine = self.take_catalog_ids(1, false)?;
         self.clone_stream(txn, stream, mine)?;
+        if let Some(runs) = self.prealloc.get(&stream).cloned() {
+            self.prealloc.insert(mine, runs);
+        }
         self.put_dstream_id(txn, mine, 1)?;
         self.put_dstream_id(txn, stream, refcnt - 1)?;
 
@@ -2375,6 +2421,7 @@ impl VolumeWriter {
                 self.punch_gap(txn, stream, from, to, &mut st)?;
             }
             st.size = size;
+            self.forget_prealloc(stream, 0, size.div_ceil(bs));
         }
 
         fields.set_stream(&st);
@@ -2564,6 +2611,46 @@ impl VolumeWriter {
                 self.pext_release(txn, e.phys + (lo - e.logical) / bs, (hi - lo) / bs)?;
             }
         }
+        let end_blk = if to == u64::MAX {
+            u64::MAX
+        } else {
+            to.div_ceil(bs)
+        };
+        self.forget_prealloc(stream, from / bs, end_blk);
+        Ok(())
+    }
+
+    #[cfg(feature = "rw")]
+    /// Clear only the subranges of `[from, to)` that were NOT explicitly
+    /// zero-initialized by this session's `KEEP_SIZE` preallocation.
+    ///
+    /// Known-zero `KEEP_SIZE` extents stay intact without disk reads or
+    /// allocations (so concurrent in-place writeback into them cannot race
+    /// with gap clearing, and full-volume writeback completion cannot fail
+    /// with `NoSpace`). Unknown post-EOF extents (such as macOS
+    /// `F_PREALLOCATE` leftovers from before this mount) are cut and replaced
+    /// with holes, releasing their blocks rather than allocating new ones.
+    fn clear_unknown_gap(
+        &mut self,
+        txn: &mut Transaction,
+        stream: u64,
+        from: u64,
+        to: u64,
+        st: &mut Stream,
+    ) -> Result<()> {
+        if to <= from {
+            return Ok(());
+        }
+        let bs = txn.block_size() as u64;
+        let hi = to / bs;
+        let mut at = from / bs;
+        while at < hi {
+            let (known_zero, run) = self.prealloc_span(stream, at, hi);
+            if !known_zero {
+                self.clear_gap(txn, stream, at * bs, (at + run) * bs, st)?;
+            }
+            at += run;
+        }
         Ok(())
     }
 
@@ -2656,14 +2743,18 @@ impl VolumeWriter {
         if size <= st.size {
             if batch {
                 let (more, _) = self.shrink_stream_batch(txn, stream, new_end, &mut st, 128)?;
+                if !more {
+                    self.forget_prealloc(stream, new_end / bs, u64::MAX);
+                }
                 done = !more;
             } else {
                 self.cut_extents(txn, stream, new_end, u64::MAX, &mut st)?;
             }
             st.size = size;
         } else {
-            self.clear_gap(txn, stream, old_end, new_end, &mut st)?;
+            self.clear_unknown_gap(txn, stream, old_end, new_end, &mut st)?;
             st.size = size;
+            self.forget_prealloc(stream, 0, size.div_ceil(bs));
         }
         self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
         if !had_stream {
@@ -2726,7 +2817,8 @@ impl VolumeWriter {
         let stream = inode.private_id;
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
-        // Nothing past the recorded end of the file is its own yet.
+        // Only blocks within the recorded size or explicitly zero-initialized
+        // by this session's `KEEP_SIZE` preallocation may be rewritten in place.
         let end = st.size.div_ceil(bs);
         let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
         // Copy up to the first block that may be rewritten in place.
@@ -2738,12 +2830,30 @@ impl VolumeWriter {
         };
         'search: for e in extents.iter().filter(|e| !e.is_hole()) {
             let base = e.logical / bs;
-            let hi = (e.end() / bs).min(first + count).min(end);
+            let hi = (e.end() / bs).min(first + count);
             let mut at = base.max(first);
             while at < hi {
+                let sub_hi = if at < end {
+                    hi.min(end)
+                } else {
+                    let (known_zero, prun) = self.prealloc_span(stream, at, hi);
+                    if !known_zero {
+                        at += prun;
+                        continue;
+                    }
+                    at + prun
+                };
                 let phys = e.phys + (at - base);
-                let (_, run) = txn.claimed_span(phys as Paddr, hi - at);
-                let mine = self.unshared_run(txn, phys, run)?;
+                let (_, run) = txn.claimed_span(phys as Paddr, sub_hi - at);
+                if txn.staged().get(phys as Paddr).is_some() {
+                    at += 1;
+                    continue;
+                }
+                let unstaged = (1..run)
+                    .take_while(|&k| txn.staged().get((phys + k) as Paddr).is_none())
+                    .count() as u64
+                    + 1;
+                let mine = self.unshared_run(txn, phys, unstaged)?;
                 if mine != 0 && at == first {
                     // Rewritten where they lie, the blocks keep the key and
                     // numbering their extent gave them: per-file keys tweak by
@@ -2803,6 +2913,94 @@ impl VolumeWriter {
             crypto,
             tweak,
         })
+    }
+
+    #[cfg(feature = "rw")]
+    /// Subranges of `[first, end)` that cannot be rewritten in place by
+    /// [`writeback_target`](Self::writeback_target) and therefore need new
+    /// blocks reserved before dirtying pages.
+    pub(crate) fn unbacked_blocks(
+        &self,
+        txn: &Transaction,
+        id: u64,
+        first: u64,
+        end: u64,
+    ) -> Result<Vec<(u64, u64)>> {
+        if first >= end {
+            return Ok(Vec::new());
+        }
+        let bs = txn.block_size() as u64;
+        let (inode, blob) = self.read_inode(txn, id)?;
+        if !inode.is_reg() {
+            return Ok(vec![(first, end)]);
+        }
+        let stream = inode.private_id;
+        let fields = Fields::parse(&blob)?;
+        let st = checked_stream(&fields)?;
+        let eof_end = st.size.div_ceil(bs);
+        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        if !exclusive {
+            return Ok(vec![(first, end)]);
+        }
+        let extents = self.extents_in(txn, stream, first * bs, end * bs)?;
+        let mut need: Vec<(u64, u64)> = Vec::new();
+        let push_range = |out: &mut Vec<(u64, u64)>, a: u64, b: u64| {
+            if a >= b {
+                return;
+            }
+            if let Some(last) = out.last_mut()
+                && last.1 == a
+            {
+                last.1 = b;
+            } else {
+                out.push((a, b));
+            }
+        };
+        let mut cursor = first;
+        for e in extents.iter().filter(|e| !e.is_hole()) {
+            let base = e.logical / bs;
+            let lo = base.max(cursor);
+            let hi = (e.end() / bs).min(end);
+            if lo >= hi {
+                continue;
+            }
+            push_range(&mut need, cursor, lo);
+            let mut at = lo;
+            while at < hi {
+                let sub_hi = if at < eof_end {
+                    hi.min(eof_end)
+                } else {
+                    let (known_zero, prun) = self.prealloc_span(stream, at, hi);
+                    if !known_zero {
+                        push_range(&mut need, at, at + prun);
+                        at += prun;
+                        continue;
+                    }
+                    at + prun
+                };
+                let phys = e.phys + (at - base);
+                let (_, run) = txn.claimed_span(phys as Paddr, sub_hi - at);
+                if txn.staged().get(phys as Paddr).is_some() {
+                    push_range(&mut need, at, at + 1);
+                    at += 1;
+                    continue;
+                }
+                let unstaged = (1..run)
+                    .take_while(|&k| txn.staged().get((phys + k) as Paddr).is_none())
+                    .count() as u64
+                    + 1;
+                let mine = self.unshared_run(txn, phys, unstaged)?;
+                if mine == 0 {
+                    push_range(&mut need, at, at + unstaged);
+                    at += unstaged;
+                } else {
+                    at += mine;
+                }
+            }
+            cursor = hi;
+        }
+        push_range(&mut need, cursor, end);
+        Ok(need)
     }
 
     #[cfg(feature = "rw")]
@@ -2890,7 +3088,10 @@ impl VolumeWriter {
             return Ok(());
         }
         if grown > st.size && ns > old_end {
-            self.clear_gap(txn, stream, old_end, ns, &mut st)?;
+            self.clear_unknown_gap(txn, stream, old_end, ns, &mut st)?;
+        }
+        if grown > st.size {
+            self.forget_prealloc(stream, 0, grown.div_ceil(bs));
         }
         st.size = grown;
         st.written = st.written.saturating_add(keep * bs);
@@ -3174,7 +3375,7 @@ impl VolumeWriter {
         if !keep_size && end > before {
             self.pad_tail(txn, id, end)?;
         }
-        for (from, to) in runs {
+        for &(from, to) in &runs {
             self.zero_bytes(txn, id, from, to.min(MAX_FILE_SIZE) - from, WriteMode::KeepSize)?;
         }
 
@@ -3197,6 +3398,15 @@ impl VolumeWriter {
         self.put_inode(txn, id, &inode, &fields.encode()?)?;
         if !had_stream {
             self.put_dstream_id(txn, stream, 1)?;
+        }
+        let bs = txn.block_size() as u64;
+        if keep_size {
+            let eof_blk = st.size.div_ceil(bs);
+            for (from, to) in runs {
+                self.note_prealloc(stream, (from / bs).max(eof_blk), to.div_ceil(bs));
+            }
+        } else {
+            self.forget_prealloc(stream, 0, st.size.div_ceil(bs));
         }
         Ok(())
     }
@@ -3244,7 +3454,15 @@ impl VolumeWriter {
         self.check_zero_range_space(txn, id, offset, len, keep_size)?;
         self.inflate_compressed(txn, id)?;
         let mode = if keep_size { WriteMode::KeepSize } else { WriteMode::Internal };
-        self.zero_bytes(txn, id, offset, len, mode)
+        self.zero_bytes(txn, id, offset, len, mode)?;
+        if keep_size {
+            let bs = txn.block_size() as u64;
+            let (inode, blob) = self.read_inode(txn, id)?;
+            let st = checked_stream(&Fields::parse(&blob)?)?;
+            let start_blk = (offset / bs).max(st.size.div_ceil(bs));
+            self.note_prealloc(inode.private_id, start_blk, (offset + len).div_ceil(bs));
+        }
+        Ok(())
     }
 
     /// Take the blocks under `[offset, offset + len)` back, leaving zeros.
@@ -3401,6 +3619,7 @@ impl VolumeWriter {
             let cmp = self.record_cmp(key.clone());
             self.edit_fs_tree(txn, &key, Edit::Remove, cmp)?;
         }
+        self.prealloc.remove(&stream);
         Ok(false)
     }
 
@@ -3607,6 +3826,8 @@ impl VolumeWriter {
         st.size = st
             .size
             .max((src_off + shared).min(src_size) - src_off + dst_off);
+        self.forget_prealloc(stream, ns / bs, (ns + shared) / bs);
+        self.forget_prealloc(stream, 0, st.size.div_ceil(bs));
         st.written = st.written.saturating_add(shared);
         fields.set_stream(&st);
         if st.sparse > 0 {
