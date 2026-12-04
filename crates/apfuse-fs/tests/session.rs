@@ -2469,3 +2469,102 @@ fn quota_promised_writeback_fragmented_single_file() {
     }
     session.sync().expect("sync");
 }
+
+#[test]
+fn release_unused_restores_promised_without_allowing_overcommit() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbRestore")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create");
+
+    // Fill the container with promised dirty blocks up to ENOSPC.
+    let mut promised_blocks = 0u64;
+    for i in 0..4096u64 {
+        match session.reserve(id, i * bs, bs) {
+            Ok(()) => promised_blocks += 1,
+            Err(apfuse_core::Error::NoSpace) => break,
+            Err(e) => panic!("unexpected reserve error: {e:?}"),
+        }
+    }
+    assert!(promised_blocks > 64, "got {promised_blocks}");
+    assert_eq!(session.promised_blocks(id), promised_blocks);
+    let avail_at_full = session.read().statfs().expect("statfs").available;
+
+    // Speculatively map a large contiguous run, write only the first 8 blocks,
+    // and return the remaining still-dirty tail via `release_unused(..., true)`.
+    let t = session
+        .writeback_target(id, 0, bs, promised_blocks * bs)
+        .expect("writeback_target");
+    assert!(t.count > 16, "expected multi-block target, got {}", t.count);
+    let used = 8u64;
+    let unused = t.count - used;
+    session.release_unused(id, t.first + used, t.paddr + used, unused, true);
+
+    // Every still-dirty block outside the 8 in-flight blocks must stay promised,
+    // and the container must still refuse overcommit beyond its free space.
+    assert_eq!(session.promised_blocks(id), promised_blocks - used);
+    assert_eq!(
+        session.read().statfs().expect("statfs").available,
+        avail_at_full
+    );
+    assert!(matches!(
+        session.reserve(id, promised_blocks * bs, 16 * bs),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+
+    // Complete the 8 written blocks, then write back the restored tail cleanly.
+    dev.write_at(t.paddr * bs, &vec![0x5au8; (used * bs) as usize])
+        .expect("dev write");
+    session
+        .written(id, t.first, used, t.paddr, promised_blocks * bs)
+        .expect("written first chunk");
+
+    let mut next_block = used;
+    while next_block < promised_blocks {
+        let t2 = session
+            .writeback_target(id, next_block * bs, bs, promised_blocks * bs)
+            .expect("restored tail must map without ENOSPC");
+        dev.write_at(t2.paddr * bs, &vec![0x5au8; (t2.count * bs) as usize])
+            .expect("dev write");
+        session
+            .written(id, t2.first, t2.count, t2.paddr, promised_blocks * bs)
+            .expect("restored tail must record cleanly");
+        next_block += t2.count;
+    }
+    session.sync().expect("sync");
+    assert_eq!(session.promised_blocks(id), 0);
+}
+
+#[test]
+fn release_unused_without_restore_drops_clean_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbClean")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"sparse", FILE)
+        })
+        .expect("create");
+
+    session.reserve(id, 0, 16 * bs).expect("reserve");
+    let t = session
+        .writeback_target(id, 0, bs, 16 * bs)
+        .expect("writeback_target");
+    assert_eq!(t.count, 16);
+    session.release_unused(id, t.first, t.paddr, t.count, false);
+    assert_eq!(session.promised_blocks(id), 0);
+}

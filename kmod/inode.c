@@ -24,6 +24,7 @@ static void apfs_inode_init_once(void *p)
 
 	inode_init_once(&ai->vfs_inode);
 	mutex_init(&ai->reader_lock);
+	mutex_init(&ai->wb_lock);
 	spin_lock_init(&ai->ioend_lock);
 	INIT_LIST_HEAD(&ai->ioends);
 	INIT_WORK(&ai->ioend_work, apfs_end_io);
@@ -340,10 +341,12 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		cond_resched();
 	} while (true);
 	if (progressed && newsize < oldsize) {
+		mutex_lock(&APFS_I(inode)->wb_lock);
 		truncate_pagecache(inode, newsize);
 		scoped_guard(apfs_nofs)
 			apfs_engine_unreserve(engine, inode->i_ino,
 					      round_up(newsize, bs), U64_MAX);
+		mutex_unlock(&APFS_I(inode)->wb_lock);
 	}
 	if (err) {
 		if (!progressed && newsize < oldsize)

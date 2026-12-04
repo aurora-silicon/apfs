@@ -253,6 +253,9 @@ int apfs_engine_written(const struct apfs_engine *engine, u64 ino, u64 pos,
 			u64 len, u64 addr, u64 size,
 			struct apfs_inode_attr *out);
 void apfs_engine_release(const struct apfs_engine *engine, u64 addr, u64 len);
+void apfs_engine_release_unused(const struct apfs_engine *engine, u64 ino,
+				u64 pos, u64 addr, u64 len,
+				bool restore_promised);
 int apfs_engine_fallocate(const struct apfs_engine *engine, u64 ino, u32 mode,
 			  u64 pos, u64 len, struct apfs_time time,
 			  struct apfs_inode_attr *out);

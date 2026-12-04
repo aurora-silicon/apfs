@@ -497,6 +497,29 @@ pub unsafe extern "C" fn apfs_engine_release(engine: *const Engine, addr: u64, l
     engine.session.release(addr / bs, len.div_ceil(bs));
 }
 
+/// Let go of unused blocks from a speculative writeback mapping, optionally
+/// restoring their logical range to the session's promised reservations under
+/// the same write lock.
+///
+/// # Safety
+/// `engine` is open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_engine_release_unused(
+    engine: *const Engine,
+    ino: u64,
+    pos: u64,
+    addr: u64,
+    len: u64,
+    restore_promised: bool,
+) {
+    // SAFETY: per the contract above.
+    let engine = unsafe { &*engine };
+    let bs = engine.block_size;
+    engine
+        .session
+        .release_unused(ino, pos / bs, addr / bs, len.div_ceil(bs), restore_promised);
+}
+
 /// `fallocate(2)` on file `ino` at `time`, whose page cache holds nothing
 /// dirty in the range. Its attributes afterwards go to `out`.
 ///
