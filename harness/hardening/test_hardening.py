@@ -31,6 +31,15 @@ def _load_pack_seeds():
     return mod
 
 
+def _load_cgwb():
+    spec = importlib.util.spec_from_file_location(
+        'cgroup_writeback_hardening', HARDENING_DIR / 'cgroup-writeback-hardening.py'
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _build_dm_log(path, entries, sector_size=512):
     """Write a synthetic dm-log-writes v1 log file.
 
@@ -448,6 +457,127 @@ class CrashRunnerInputSafetyTest(unittest.TestCase):
             self.assertEqual(len(report['cleanup_leftovers']), 1)
             self.assertTrue(report['cleanup_leftovers'][0].startswith('/dev/mapper/apfs-crash-'))
             self.assertEqual([p for p in work_dir.iterdir() if p.name.startswith('run-')], [])
+
+
+class CgroupWritebackHardeningTest(unittest.TestCase):
+    def test_io_stat_parsing_deltas_and_accounting_checks(self):
+        cgwb = _load_cgwb()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                ('root', '253:0 rbytes=4096 wbytes=9437184 rios=1 wios=128 dbytes=0 dios=0\n'),
+                ('tenant', '253:0 rbytes=4096 wbytes=9437184 rios=1 wios=128 dbytes=0 dios=0\n'),
+                ('slow', '253:0 rbytes=4096 wbytes=8388608 rios=1 wios=100 dbytes=0 dios=0\n'),
+                ('fast', '253:0 rbytes=0 wbytes=0 rios=0 wios=0 dbytes=0 dios=0\n'),
+                ('commit', '253:0 rbytes=0 wbytes=1048576 rios=0 wios=28 dbytes=0 dios=0\n'),
+            ):
+                d = root / name
+                d.mkdir()
+                (d / 'io.stat').write_text(text)
+
+            groups = {n: root / n for n in ('root', 'tenant', 'slow', 'fast', 'commit')}
+            zero = {n: {k: 0 for k in cgwb.STAT_KEYS} for n in groups}
+            snap = cgwb.snapshot_io(groups, '253:0')
+            delta = cgwb.io_deltas(zero, snap)
+
+            self.assertEqual(delta['slow']['wbytes'], 8388608)
+            self.assertEqual(delta['commit']['wios'], 28)
+            self.assertEqual(
+                cgwb.check_data_charge(delta, 'slow', 8388608, ('fast', 'commit')),
+                [],
+            )
+            self.assertEqual(cgwb.check_hierarchy(delta), [])
+
+            # Misattributed bytes into sibling 'fast' must fail.
+            bad = {k: dict(v) for k, v in delta.items()}
+            bad['fast']['wbytes'] = 4096
+            errs = cgwb.check_data_charge(bad, 'slow', 8388608, ('fast', 'commit'))
+            self.assertTrue(any('fast received 4096' in e for e in errs))
+            hier_errs = cgwb.check_hierarchy(bad)
+            self.assertTrue(any('tenant wbytes' in e for e in hier_errs))
+
+            # Kernel finding scanner catches KASAN/lockdep/Oops/non-OOM traces
+            # and ignores expected OOM-killer dump_header Call trace lines.
+            self.assertEqual(cgwb.kernel_findings(['apfs: mounted rw', 'ext4: clean']), [])
+            oom_block = [
+                'python3 invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL)',
+                'Call trace:',
+                ' dump_header+0x48/0x120',
+                ' oom_kill_process+0x164/0x2b8',
+                'Memory cgroup stats for /apfs-cgwb/tenant/slow:',
+                'Killed process 1234 (python3)',
+            ]
+            self.assertEqual(cgwb.kernel_findings(oom_block), [])
+            findings = cgwb.kernel_findings([
+                'apfs: mounted',
+                'BUG: KASAN: slab-out-of-bounds in apfs_writepages',
+                'WARNING: possible circular locking dependency detected',
+                'Call trace:',
+            ])
+            self.assertEqual(len(findings), 3)
+
+    def test_apfuse_cli_flag_order_and_passphrase_fd_handling(self):
+        # Verify offline invokes `apfuse verify [--password_file=...] <img>`
+        # and `apfuse space --check-allocation [--password_file=...] <img>`
+        # (subcommand first, no invalid --volume on container-level commands).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work_dir = tmp_path / 'work'
+            src_img = tmp_path / 'enc.raw'
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            src_img.write_bytes(container)
+            pass_file = tmp_path / 'pass.txt'
+            pass_file.write_text('cgwb-secret-passphrase\n')
+
+            apfuse_log = tmp_path / 'apfuse.log'
+            stub_bin = tmp_path / 'stub-bin'
+            stub_bin.mkdir()
+            for name, body in (
+                ('apfuse', (
+                    f'#!/usr/bin/env python3\n'
+                    f'import sys\n'
+                    f'with open({str(apfuse_log)!r}, "a") as fh:\n'
+                    f'    fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    f'sys.exit(0)\n'
+                )),
+                ('mount.apfs', '#!/bin/sh\nexit 0\n'),
+                ('modprobe', '#!/bin/sh\nexit 0\n'),
+                ('losetup', '#!/bin/sh\nif [ "$1" = "-d" ]; then exit 0; fi\necho /dev/loop98\n'),
+                ('blockdev', '#!/bin/sh\necho 16\n'),
+                ('dmsetup', '#!/bin/sh\nif [ "$1" = "create" ]; then exit 1; fi\nexit 0\n'),
+            ):
+                p = stub_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env['PATH'] = f'{stub_bin}:{env.get("PATH", "")}'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'cgroup-writeback-hardening.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--apfuse', str(stub_bin / 'apfuse'),
+                    '--mount-apfs', str(stub_bin / 'mount.apfs'),
+                    '--passphrase-file', str(pass_file),
+                    '--vol', '1',
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn('cgwb-secret-passphrase', proc.stdout)
+            if apfuse_log.is_file():
+                lines = apfuse_log.read_text().splitlines()
+                self.assertGreaterEqual(len(lines), 2)
+                self.assertTrue(lines[0].startswith('verify --password_file='))
+                self.assertNotIn('--volume=', lines[0])
+                self.assertTrue(lines[1].startswith('space --check-allocation --password_file='))
+                self.assertNotIn('--volume=', lines[1])
 
 
 if __name__ == '__main__':
