@@ -24,6 +24,8 @@ mod inspect;
 mod journal;
 mod m1n1;
 mod plist;
+#[cfg_attr(not(test), allow(dead_code))]
+mod sepdev;
 mod session;
 mod source;
 mod stage1;
