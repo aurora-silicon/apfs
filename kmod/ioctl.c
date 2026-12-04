@@ -5,6 +5,7 @@
  */
 #include <linux/capability.h>
 #include <linux/compat.h>
+#include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/mount.h>
@@ -175,8 +176,11 @@ static int apfs_ioctl_owner_records(struct file *file, void __user *argp)
 	u8 *unlock = NULL, *key = NULL;
 	int err;
 
-	/* The initial user namespace's admin only, not a namespace root's. */
-	if (!capable(CAP_SYS_ADMIN))
+	/*
+	 * Root only: effective uid 0 and CAP_SYS_ADMIN in the initial user
+	 * namespace, not a namespace root's.
+	 */
+	if (!uid_eq(current_euid(), GLOBAL_ROOT_UID) || !capable(CAP_SYS_ADMIN))
 		return -EPERM;
 	if (copy_from_user(&req, ureq, sizeof(req)))
 		return -EFAULT;

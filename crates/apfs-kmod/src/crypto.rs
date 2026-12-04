@@ -713,7 +713,8 @@ impl Engine {
 }
 
 /// The owner records of the volume `volume` (in the volume group `group`,
-/// when not null) for the user `user`, for the Linux owner proof that
+/// which must be the volume's own; null for a volume in none) for the user
+/// `user`, for the Linux owner proof that
 /// creates a new stub's boot policy: that user's unlock record and the
 /// volume's key, both still wrapped (see [`keybag::owner_records`]). No
 /// password is sent; nothing is unwrapped but the container's media key,
@@ -749,13 +750,20 @@ pub unsafe extern "C" fn apfs_engine_owner_records(
         unsafe { core::ptr::read_unaligned(p.cast::<[u8; 16]>()) }
     };
     let (volume, user) = (uuid(volume), uuid(user));
-    let group = (!group.is_null()).then(|| uuid(group));
+    let asked = (!group.is_null()).then(|| uuid(group));
     // Held for the call, so the container's view stays put.
     let held = engine.session.read();
     let cx = held.published().container();
     if cx.superblock().mkb_locker.is_empty() || cx.block_size() != ENCLAVE_UNIT {
         return status(Err(Errno::OPNOTSUPP));
     }
+    // The group is the volume's own, from the container's metadata: one
+    // the caller names must be it, so both records are of one volume group.
+    let group = match volume_group(cx, &volume) {
+        Ok(Some(group)) if group == asked => group,
+        Ok(_) => return status(Err(Errno::NOKEY)),
+        Err(e) => return status(Err(e)),
+    };
     let enclave = Enclave {
         cx,
         device: Device {
@@ -790,4 +798,18 @@ pub unsafe extern "C" fn apfs_engine_owner_records(
         status(result)
     }
     // `records` wipes itself when it goes.
+}
+
+/// `Some(group)` of the volume `uuid` of the container (`Some(None)` for a
+/// volume in no group), or `None` when no volume of the container has that
+/// UUID. Each superblock is large, and stays in this frame.
+#[inline(never)]
+fn volume_group(cx: &Container, uuid: &[u8; 16]) -> KResult<Option<Option<[u8; 16]>>> {
+    for (slot, _) in cx.superblock().volumes() {
+        let sb = Volume::superblock_in_slot(cx, slot)?;
+        if &sb.vol_uuid == uuid {
+            return Ok(Some(sb.group_id().copied()));
+        }
+    }
+    Ok(None)
 }

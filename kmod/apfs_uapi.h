@@ -50,10 +50,10 @@ struct apfs_ioctl_snap_list {
  * boot policy (apple-sep's /dev/sep-pnon). On a file of any mounted volume of a
  * container with the Secure Enclave's keybag, read one user's unlock record and
  * the wrapped key of a volume of that container, both still wrapped. No password
- * is sent and nothing a password protects is unwrapped. Root only
- * (CAP_SYS_ADMIN); works on a read-only mount and writes nothing.
+ * is sent and nothing a password protects is unwrapped. Root only (effective
+ * uid 0 and CAP_SYS_ADMIN); works on a read-only mount and writes nothing.
  *
- * group is all zero when the volume is in no volume group. unlock_len and
+ * group must be the volume's own volume group, all zero for a volume in none. unlock_len and
  * key_len give the room at unlock and key; on return they hold the lengths.
  * When either room is too small nothing is copied and the call fails with
  * EOVERFLOW, the needed lengths written back. A volume, group or user this
