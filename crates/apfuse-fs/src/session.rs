@@ -488,11 +488,11 @@ impl Session {
                 } else {
                     1
                 };
-                (n, n)
+                (n, 0)
             }
             Edit::Write { offset, len } => {
                 let n = crate::data::write_block_budget(offset, len, self.block_size as u64);
-                (n, n)
+                (n, 0)
             }
             Edit::Fallocate {
                 inode,
@@ -503,19 +503,19 @@ impl Session {
             } => open
                 .writer
                 .fallocate_space_budget(&open.txn, inode, offset, len, keep_size, zero)?,
-            Edit::Data | Edit::Namespace | Edit::Expand { .. } => (1, 1),
-            Edit::SnapshotCreate => (8, 8),
+            Edit::Data | Edit::Namespace | Edit::Expand { .. } => (1, 0),
+            Edit::SnapshotCreate => (8, 0),
             Edit::Create { attributes } => {
                 let n = 1 + attribute_room(attributes, self.block_size as u64, false);
-                (n, n)
+                (n, 0)
             }
             Edit::Attribute { len } => {
                 let n = attribute_room(len, self.block_size as u64, false).max(1);
-                (n, n)
+                (n, 0)
             }
             Edit::SetXattr { len, streamed, .. } => {
                 let n = attribute_room(len, self.block_size as u64, streamed).max(1);
-                (n, n)
+                (n, 0)
             }
         };
         let namespace = matches!(edit, Edit::Namespace | Edit::Create { .. } | Edit::Unlink);
@@ -526,6 +526,7 @@ impl Session {
         let open = st.open.as_mut().expect("just opened");
         let before = open.txn.edits();
         let mut mapped_at = open.mapped_at;
+        let enforce_promised = limited && !matches!(edit, Edit::Written);
         let apply = |writer: &mut VolumeWriter, txn: &mut Transaction| {
             writer.time = time;
             let out = f(writer, txn);
@@ -533,6 +534,16 @@ impl Session {
             let out = out?;
             if limited {
                 stage_volume(writer, txn, &mut mapped_at)?;
+                if enforce_promised {
+                    let promised_blocks = self.promised().blocks;
+                    let held = txn.held().blocks();
+                    if writer
+                        .quota_room()?
+                        .is_some_and(|room| room < promised_blocks.saturating_add(held))
+                    {
+                        return Err(Error::QuotaExceeded);
+                    }
+                }
             }
             Ok(out)
         };
@@ -770,16 +781,19 @@ impl Session {
             return Ok(());
         }
         let held = st.held().blocks();
-        let needed = {
+        let (needed, quota_needed) = {
             let r = self.promised();
             let want: u64 = unbacked.iter().map(|&(a, b)| r.missing(ino, a, b)).sum();
             if want == 0 {
                 return Ok(());
             }
             let files = r.files.len() + usize::from(!r.files.contains_key(&ino));
-            Reservations::cost(r.blocks + want, files, held) - r.total(held)
+            (
+                Reservations::cost(r.blocks + want, files, held) - r.total(held),
+                want,
+            )
         };
-        st.admit_growth(self.oid, needed, needed, &self.promised)?;
+        st.admit_growth(self.oid, needed, quota_needed, &self.promised)?;
         let mut r = self.promised();
         for (a, b) in unbacked {
             r.add(ino, a, b);
@@ -959,20 +973,37 @@ impl ReadGuard<'_> {
             }
         };
         let held = st.held().blocks();
-        let taken = held + self.session.promised().total(held);
-        let available = if self.session.writable() {
-            policy.available(reserves, st.cx.block_count(), free)
+        let (promised_total, promised_blocks) = {
+            let r = self.session.promised();
+            (r.total(held), r.blocks)
+        };
+        let taken = held + promised_total;
+        let quota_taken = held + promised_blocks;
+        let container_policy = apfuse_core::space_budget::VolumeSpace {
+            quota: 0,
+            ..policy
+        };
+        let container_avail = if self.session.writable() {
+            container_policy.available(reserves, st.cx.block_count(), free)
         } else {
-            policy.available_with_margin(reserves, free, 0)
+            container_policy.available_with_margin(reserves, free, 0)
         }
         .ok_or(Error::Malformed("invalid volume reserves"))?;
+        let mut available = container_avail.saturating_sub(taken);
+        if policy.quota != 0 {
+            let quota_room = match &st.open {
+                Some(open) => open.writer.quota_room()?.unwrap_or(u64::MAX),
+                None => policy.quota.saturating_sub(policy.used),
+            };
+            available = available.min(quota_room.saturating_sub(quota_taken));
+        }
         let vol = self.volume();
         let sb = vol.superblock();
         Ok(Statfs {
             block_size: st.cx.block_size() as u32,
             blocks: st.cx.block_count(),
             free: free.saturating_sub(taken),
-            available: available.saturating_sub(taken),
+            available,
             files: sb.num_files.get().saturating_add(sb.num_directories.get()),
         })
     }
@@ -1097,9 +1128,12 @@ impl State {
             let open = self.open.as_ref().expect("open for editing");
             let txn = &open.txn;
             let held = txn.held().blocks();
-            let spoken_for = promised.lock().unwrap_or_else(|e| e.into_inner()).total(held);
+            let (spoken_for, promised_blocks) = {
+                let r = promised.lock().unwrap_or_else(|e| e.into_inner());
+                (r.total(held), r.blocks)
+            };
             let want = needed.saturating_add(spoken_for);
-            let quota_want = quota_needed.saturating_add(spoken_for);
+            let quota_want = quota_needed.saturating_add(promised_blocks);
             let space = txn.available_data() >= want;
             // Blocks held for writes in flight are already out of the free
             // count, but become the volume's, and count against its quota,

@@ -646,7 +646,8 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 	ssize_t ret;
 	int err;
 
-	while ((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC &&
+	while (((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC ||
+		err == -EDQUOT) &&
 	       len > i_blocksize(inode))
 		len /= 2;
 	if (err)
@@ -888,7 +889,8 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 	int err;
 
 	INIT_LIST_HEAD(&ctx.extents);
-	while ((err = apfs_reserve(inode, start_pos, len)) == -ENOSPC &&
+	while (((err = apfs_reserve(inode, start_pos, len)) == -ENOSPC ||
+		err == -EDQUOT) &&
 	       len > i_blocksize(inode))
 		len = round_down(len / 2, i_blocksize(inode));
 	if (err)
