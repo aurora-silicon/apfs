@@ -478,7 +478,15 @@ fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Resu
         },
         false,
     )?;
-    let manifest = firmware::installed_ticket(&s.stub)?;
+    // The stub must not be newer than the Mac's system firmware: checked
+    // before the enclave or iSCPreboot is touched.
+    let manifest = firmware::policy_preflight(&s.stub, &isc_path)?;
+    // From here a run may owe cleanup (a reset, files to remove), so losing
+    // stdout must not end it: SIGPIPE is ignored and progress is best effort.
+    // SAFETY: setting a signal disposition; the call takes integers only.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
     let mut isc = iscp::Isc::open(&isc_path, phase >= policy::Phase::Write)?;
     let mut sep = sepdev::SepPnon::open()?;
     let (mut password, unlock, volume_key) = if phase > policy::Phase::Plan {
@@ -523,10 +531,20 @@ fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Resu
             uid,
         },
         phase,
-        &mut |line| println!("{line}"),
+        &mut |line| {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        },
     );
     owner::wipe(&mut password);
-    result
+    // Messages leave the machine in reports: no UUIDs or nonce digests.
+    result.map_err(|e| match e {
+        Error::Refused(m) => Error::Refused(policy::redact(&m)),
+        Error::Verify(m) => Error::Verify(policy::redact(&m)),
+        other => other,
+    })
 }
 
 fn main() -> ExitCode {

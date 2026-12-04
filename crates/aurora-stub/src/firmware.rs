@@ -162,10 +162,24 @@ struct Installed {
     ticket: Vec<u8>,
 }
 
-/// The stub's personalized manifest (its global ticket), which the enclave
-/// creates the stub's first LocalPolicy against.
-pub fn installed_ticket(stub: &Stub) -> Result<Vec<u8>> {
-    Ok(installed(stub)?.ticket)
+/// Before `policy` creates the stub's first LocalPolicy: the stub's macOS
+/// must not be newer than the Mac's system firmware, read from the
+/// iSCPreboot container at `isc` (the gate `create` applies). Returns the
+/// stub's global ticket, which the enclave creates the policy against.
+pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
+    let inst = installed(stub)?;
+    let Some(sfr) = system_firmware_from_isc_only(isc)? else {
+        refuse!(
+            "iSCPreboot has no SFR/current/SystemVersion.plist: cannot check the stub against the Mac's system firmware"
+        );
+    };
+    if version_gt(&inst.release.version, &sfr) {
+        refuse!(
+            "the stub's macOS {} is newer than the Mac's system firmware {sfr}; update the system firmware first",
+            inst.release.version
+        );
+    }
+    Ok(inst.ticket)
 }
 
 fn installed(stub: &Stub) -> Result<Installed> {

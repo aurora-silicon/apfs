@@ -34,7 +34,6 @@ use crate::bootpolicy::{
 use crate::error::{Error, Result, refuse};
 use crate::hash::hex_upper;
 use crate::iscp::{self, APTICKET, Isc, Part};
-use crate::stub::uuid_text;
 
 /// How far a run goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +117,60 @@ fn digest(rep: &[u8]) -> Result<[u8; 48]> {
         .ok_or_else(|| Error::Verify("a nonce reply without its digest".into()))
 }
 
+/// Groups are named in messages by their place on iSCPreboot, never by UUID.
+fn nth(old: &BTreeMap<[u8; 16], Pair>, vg: &[u8; 16]) -> String {
+    let n = old.keys().position(|k| k == vg).map_or(0, |n| n + 1);
+    format!("group #{n}")
+}
+
+/// Check a policy in force, then re-sign it under the proposed nonce.
+fn check_and_resign<E: Enclave>(
+    txn: &mut NonceTransaction<'_, E>,
+    policy: &[u8],
+    tick: &[u8],
+) -> Result<Vec<u8>> {
+    txn.call(&check(policy, tick, OWNER_MARKER, 0, 1))?;
+    let r = txn.call(&resign(policy, OWNER_MARKER, 0)?)?;
+    Ok(resigned_policy(&r)?.to_vec())
+}
+
+/// Ends the transaction after `e`, reporting a reset that failed with it.
+fn abort<E: Enclave>(txn: NonceTransaction<'_, E>, e: Error) -> Error {
+    match txn.reset() {
+        Ok(()) => e,
+        Err(r) => Error::Verify(format!(
+            "{e}; and the nonce transaction could not be reset ({r}): reset it before anything else"
+        )),
+    }
+}
+
+/// Removes what a write put on iSCPreboot and resets the transaction; any
+/// part that fails is an error naming what is left to undo.
+fn clean_up<E: Enclave>(
+    isc: &mut Isc,
+    undo: &[String],
+    txn: NonceTransaction<'_, E>,
+) -> Result<()> {
+    let files = isc.remove(undo);
+    let reset = txn.reset();
+    match (files, reset) {
+        (Ok(()), Ok(())) => Ok(()),
+        (f, r) => Err(Error::Verify(format!(
+            "cleanup incomplete: new generation on iSCPreboot {}; nonce transaction {}",
+            if f.is_ok() {
+                "removed"
+            } else {
+                "NOT removed, remove it by hand"
+            },
+            if r.is_ok() {
+                "reset"
+            } else {
+                "NOT reset, reset it before anything else"
+            },
+        ))),
+    }
+}
+
 /// Run the steps up to `phase`. `log` gets one line per step, with no nonce,
 /// key or identifier values.
 pub fn run<E: Enclave>(
@@ -133,10 +186,7 @@ pub fn run<E: Enclave>(
     let bl = hex_upper(&blessed);
     let listing = isc.listing()?;
     if listing.contains_key(&inp.vgid) {
-        refuse!(
-            "volume group {} already has LocalPolicy files on iSCPreboot",
-            uuid_text(&inp.vgid)
-        );
+        refuse!("the stub's volume group already has LocalPolicy files on iSCPreboot");
     }
     let mut old: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, gens) in &listing {
@@ -144,23 +194,24 @@ pub fn run<E: Enclave>(
             continue;
         };
         if !(parts.contains(&Part::Main) && parts.contains(&Part::Recovery)) {
+            refuse!("a group has an incomplete generation in force; look at it by hand");
+        }
+        old.insert(
+            *vg,
+            Pair {
+                main: isc.read(&iscp::path(vg, &bl, Part::Main))?,
+                recovery: isc.read(&iscp::path(vg, &bl, Part::Recovery))?,
+                fuos: isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))?,
+            },
+        );
+    }
+    for (vg, p) in &old {
+        if !paired(&sep.exchange(&verify_pairing(&p.main, &p.recovery)?)?)? {
             refuse!(
-                "group {} has an incomplete generation in force; look at it by hand",
-                uuid_text(vg)
+                "{}'s policies in force do not pair; look at it by hand",
+                nth(&old, vg)
             );
         }
-        let pair = Pair {
-            main: isc.read(&iscp::path(vg, &bl, Part::Main))?,
-            recovery: isc.read(&iscp::path(vg, &bl, Part::Recovery))?,
-            fuos: isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))?,
-        };
-        if !paired(&sep.exchange(&verify_pairing(&pair.main, &pair.recovery)?)?)? {
-            refuse!(
-                "group {}'s policies in force do not pair; look at it by hand",
-                uuid_text(vg)
-            );
-        }
-        old.insert(*vg, pair);
     }
     if old.is_empty() {
         refuse!("no group on iSCPreboot has policies for the nonce in force");
@@ -186,35 +237,52 @@ pub fn run<E: Enclave>(
     }
     log("owner proof accepted");
     let mut txn = NonceTransaction::begin(sep, b"")?;
-    let proposed = digest(&txn.call(&bootpolicy::read(Read::ProposedLocal))?)?;
+    // Every failure from here on ends the transaction and says if that failed.
+    macro_rules! t {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Err(abort(txn, e)),
+            }
+        };
+    }
+    let proposed = t!(txn
+        .call(&bootpolicy::read(Read::ProposedLocal))
+        .and_then(|r| digest(&r)));
     if proposed == blessed {
-        refuse!("the proposed nonce equals the one in force");
+        return Err(abort(
+            txn,
+            Error::Refused("the proposed nonce equals the one in force".into()),
+        ));
     }
     let ph = hex_upper(&proposed);
-    let rep = txn.call(&create_paired(
+    let rep = t!(txn.call(&create_paired(
         inp.manifest,
         &inp.vgid,
         OWNER_MARKER,
-        RECOVERY_MODE,
-    ))?;
-    let (r0, _) = created_policy(&rep)?;
-    let r0 = r0.to_vec();
-    let fresh = resigned_policy(&txn.call(&resign(&r0, OWNER_MARKER, 0)?)?)?.to_vec();
-    txn.call(&check(&fresh, &tick, OWNER_MARKER, 0, 1))?;
+        RECOVERY_MODE
+    )));
+    let r0 = t!(created_policy(&rep).map(|(p, _)| p.to_vec()));
+    let fresh = t!(resign(&r0, OWNER_MARKER, 0)
+        .and_then(|r| txn.call(&r))
+        .and_then(|r| resigned_policy(&r).map(<[u8]>::to_vec)));
+    t!(txn.call(&check(&fresh, &tick, OWNER_MARKER, 0, 1)));
     log(&format!(
         "txn: new group's recovery policy {} B, re-signed and checked",
         fresh.len()
     ));
     let mut new: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, p) in &old {
-        txn.call(&check(&p.main, &tick, OWNER_MARKER, 0, 1))?;
-        txn.call(&check(&p.recovery, &tick, OWNER_MARKER, 0, 1))?;
-        let m1 = resigned_policy(&txn.call(&resign(&p.main, OWNER_MARKER, 0)?)?)?.to_vec();
-        let r1 = resigned_policy(&txn.call(&resign(&p.recovery, OWNER_MARKER, 0)?)?)?.to_vec();
-        txn.call(&check(&r1, &tick, OWNER_MARKER, 0, 1))?;
-        txn.call(&check(&m1, &tick, OWNER_MARKER, 0, 1))?;
+        let m1 = t!(check_and_resign(&mut txn, &p.main, &tick));
+        let r1 = t!(check_and_resign(&mut txn, &p.recovery, &tick));
+        t!(txn.call(&check(&r1, &tick, OWNER_MARKER, 0, 1)));
+        t!(txn.call(&check(&m1, &tick, OWNER_MARKER, 0, 1)));
         if m1 == p.main || r1 == p.recovery {
-            refuse!("re-signing group {} returned the old policy", uuid_text(vg));
+            let e = Error::Refused(format!(
+                "re-signing {} returned the old policy",
+                nth(&old, vg)
+            ));
+            return Err(abort(txn, e));
         }
         new.insert(
             *vg,
@@ -227,17 +295,32 @@ pub fn run<E: Enclave>(
     }
     log(&format!("txn: {} groups re-signed and checked", new.len()));
     if phase == Phase::Txn {
-        // Dropping the transaction resets it: the nonces stay as they are.
+        txn.reset().map_err(|e| {
+            Error::Verify(format!(
+                "the nonce transaction could not be reset ({e}): reset it before anything else"
+            ))
+        })?;
+        log("txn: the transaction is reset");
         return Ok(());
     }
 
     // ---- write ----
     for (vg, p) in &old {
-        if isc.read(&iscp::path(vg, &bl, Part::Main))? != p.main
-            || isc.read(&iscp::path(vg, &bl, Part::Recovery))? != p.recovery
-            || isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))? != p.fuos
-        {
-            refuse!("group {}'s policies changed since the plan", uuid_text(vg));
+        let same = (|| -> Result<bool> {
+            Ok(isc.read(&iscp::path(vg, &bl, Part::Main))? == p.main
+                && isc.read(&iscp::path(vg, &bl, Part::Recovery))? == p.recovery
+                && isc.read_optional(&iscp::path(vg, &bl, Part::Fuos))? == p.fuos)
+        })();
+        match same {
+            Ok(true) => {}
+            Ok(false) => {
+                let e = Error::Refused(format!(
+                    "{}'s policies changed since the plan",
+                    nth(&old, vg)
+                ));
+                return Err(abort(txn, e));
+            }
+            Err(e) => return Err(abort(txn, e)),
         }
     }
     let mut files = Vec::new();
@@ -249,13 +332,14 @@ pub fn run<E: Enclave>(
         }
     }
     files.push((iscp::path(&inp.vgid, &ph, Part::Recovery), fresh.clone()));
-    let undo = isc.write_new(&files)?;
+    // One transaction: if it fails, nothing of it landed.
+    let undo = t!(isc.write_new(&files));
     let checked = (|| -> Result<()> {
         for (path, bytes) in &files {
             if &isc.read(path)? != bytes {
-                return Err(Error::Verify(format!(
-                    "iSCPreboot:/{path} read back different"
-                )));
+                return Err(Error::Verify(
+                    "a new policy file read back different".into(),
+                ));
             }
         }
         for vg in new.keys() {
@@ -264,63 +348,71 @@ pub fn run<E: Enclave>(
                 isc.read(&iscp::path(vg, &ph, Part::Recovery))?,
             );
             if !paired(&txn.call(&verify_pairing(&m, &r)?)?)? {
-                refuse!("group {}'s new pair does not pair", uuid_text(vg));
+                return Err(Error::Refused(format!(
+                    "{}'s new pair does not pair",
+                    nth(&old, vg)
+                )));
             }
         }
         Ok(())
     })();
-    let rollback = |isc: &mut Isc, log: &mut dyn FnMut(&str)| {
-        if let Err(e) = isc.remove(&undo) {
-            log(&format!(
-                "ROLLBACK FAILED: remove the new generation by hand: {e}"
-            ));
-        }
-    };
     if let Err(e) = checked {
-        rollback(isc, log);
-        return Err(e);
+        return Err(match clean_up(isc, &undo, txn) {
+            Ok(()) => e,
+            Err(c) => Error::Verify(format!("{e}; {c}")),
+        });
     }
     log(&format!(
         "write: {} files read back; every new pair pairs",
         files.len()
     ));
     if phase == Phase::Write {
-        rollback(isc, log);
-        log("write: new generation removed again; the transaction is reset");
+        clean_up(isc, &undo, txn)?;
+        log("write: the new generation is removed and the transaction reset");
         return Ok(());
     }
 
     // ---- commit ----
-    match txn
+    let same = txn
         .call(&bootpolicy::read(Read::ProposedLocal))
-        .and_then(|r| digest(&r))
-    {
-        Ok(p) if p == proposed => {}
-        other => {
-            rollback(isc, log);
-            return match other {
-                Ok(_) => Err(Error::Refused(
-                    "the proposed nonce changed under the run".into(),
-                )),
-                Err(e) => Err(e),
-            };
-        }
+        .and_then(|r| digest(&r));
+    if !matches!(&same, Ok(p) if *p == proposed) {
+        let e = same
+            .err()
+            .unwrap_or_else(|| Error::Refused("the proposed nonce changed under the run".into()));
+        return Err(match clean_up(isc, &undo, txn) {
+            Ok(()) => e,
+            Err(c) => Error::Verify(format!("{e}; {c}")),
+        });
     }
     log("commit: sending");
     match txn.commit() {
         Ok(()) => {}
         Err(Error::Refused(why)) => {
             // A definite no: nothing moved. Undo the files and the
-            // transaction.
-            rollback(isc, log);
-            let reset = bootpolicy::reset_local(b"").and_then(|r| sep.exchange(&r));
-            log(&format!(
-                "commit declined ({why}); reset {}",
-                if reset.is_ok() { "sent" } else { "failed" }
-            ));
-            return Err(Error::Refused(format!(
-                "the enclave declined the commit: {why}"
-            )));
+            // transaction (a reset sent outside the spent transaction).
+            let files = isc.remove(&undo);
+            let reset = bootpolicy::reset_local(b"")
+                .and_then(|r| sep.exchange(&r))
+                .and_then(|r| body(&r));
+            return Err(match (files, reset) {
+                (Ok(()), Ok(_)) => Error::Refused(format!(
+                    "the enclave declined the commit ({why}); nothing changed"
+                )),
+                (f, r) => Error::Verify(format!(
+                    "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
+                    if f.is_ok() {
+                        "removed"
+                    } else {
+                        "NOT removed, remove it by hand"
+                    },
+                    if r.is_ok() {
+                        "reset"
+                    } else {
+                        "NOT reset, reset it before anything else"
+                    },
+                )),
+            });
         }
         Err(e) => {
             return Err(Error::Verify(format!(
@@ -329,29 +421,67 @@ pub fn run<E: Enclave>(
             )));
         }
     }
-    let now = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
-    let mut all = now == proposed;
-    for vg in new.keys() {
-        let (m, r) = (
-            isc.read(&iscp::path(vg, &ph, Part::Main))?,
-            isc.read(&iscp::path(vg, &ph, Part::Recovery))?,
-        );
-        all &= paired(&sep.exchange(&verify_pairing(&m, &r)?)?)?;
-    }
-    if !all {
-        return Err(Error::Verify(
-            "after the commit the nonce in force or a pair does not check out: do not reboot"
+    let verified = (|| -> Result<bool> {
+        let now = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
+        let mut all = now == proposed;
+        for vg in new.keys() {
+            let (m, r) = (
+                isc.read(&iscp::path(vg, &ph, Part::Main))?,
+                isc.read(&iscp::path(vg, &ph, Part::Recovery))?,
+            );
+            all &= paired(&sep.exchange(&verify_pairing(&m, &r)?)?)?;
+        }
+        Ok(all)
+    })();
+    match verified {
+        Ok(true) => {
+            log("commit: the new nonce is in force and every group's new pair pairs");
+            Ok(())
+        }
+        Ok(false) => Err(Error::Verify(
+            "the commit was sent, but the nonce in force or a new pair does not check out: do not reboot; \
+             leave iSCPreboot as it is"
                 .into(),
-        ));
+        )),
+        Err(e) => Err(Error::Verify(format!(
+            "the commit was sent, but checking it failed ({e}): do not reboot; leave iSCPreboot as it is"
+        ))),
     }
-    log("commit: the new nonce is in force and every group's new pair pairs");
-    Ok(())
+}
+
+/// `text` with every UUID and every 96-digit nonce digest replaced, for
+/// messages that leave the machine.
+pub fn redact(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        let uuid = b.len() >= i + 36
+            && b[i..i + 36].iter().enumerate().all(|(k, &c)| match k {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            });
+        let hex_run = b[i..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        if uuid {
+            out.push_str("<uuid>");
+            i += 36;
+        } else if hex_run >= 96 {
+            out.push_str("<nonce>");
+            i += hex_run;
+        } else {
+            let c = text[i..].chars().next().expect("i is on a char boundary");
+            out.push(c);
+            i += c.len_utf8();
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bootpolicy::{HEADER_LEN, REPLY_MAGIC, REQUEST_MAGIC};
+    use crate::stub::uuid_text;
     use apfuse_core::nx::NX_DEFAULT_BLOCK_SIZE;
     use apfuse_core::volume::VolumeRole;
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
@@ -372,6 +502,9 @@ mod tests {
         owner: bool,
         ops: Vec<u32>,
         decline_commit: bool,
+        refuse_reset: bool,
+        committed: bool,
+        fail_after_commit: bool,
     }
 
     fn reply(result: u32, body: &[u8]) -> Vec<u8> {
@@ -399,6 +532,9 @@ mod tests {
             };
             Ok(match op {
                 0x3E => reply(0, &[0]),
+                0x0E if self.committed && self.fail_after_commit => {
+                    return Err(Error::Verify("no answer".into()));
+                }
                 0x0E => reply(0, &[self.blessed; 48]),
                 0x0B => reply(0, &[self.proposed.unwrap_or(self.blessed); 48]),
                 0x02 => {
@@ -406,6 +542,7 @@ mod tests {
                     self.proposed = Some(self.blessed + 1);
                     reply(0, &[])
                 }
+                0x04 if self.refuse_reset => reply(11, &[]),
                 0x04 => {
                     self.proposed = None;
                     reply(0, &[])
@@ -413,6 +550,7 @@ mod tests {
                 0x03 if self.decline_commit => reply(11, &[]),
                 0x03 => {
                     self.blessed = self.proposed.take().unwrap();
+                    self.committed = true;
                     reply(0, &[])
                 }
                 0x52 => {
@@ -461,6 +599,9 @@ mod tests {
             owner: false,
             ops: vec![],
             decline_commit: false,
+            refuse_reset: false,
+            committed: false,
+            fail_after_commit: false,
         }
     }
 
@@ -686,6 +827,59 @@ mod tests {
         assert_eq!(sep.ops.last(), Some(&0x04));
         assert_eq!(generations(&path), [(uuid_text(&GROUP), 1)]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_refused_reset_is_a_failure() {
+        let path = isc_image("reset");
+        for phase in [Phase::Txn, Phase::Write] {
+            let mut sep = fake();
+            sep.refuse_reset = true;
+            let e = run(&mut sep, &mut open(&path), &inputs(), phase, &mut |_| {}).unwrap_err();
+            assert!(e.to_string().contains("reset"), "{phase:?}: {e}");
+            if phase == Phase::Write {
+                assert!(e.to_string().contains("NOT reset"), "{e}");
+                // The files were still removed.
+                assert_eq!(generations(&path), [(uuid_text(&GROUP), 1)]);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_check_after_the_commit_says_do_not_reboot() {
+        let path = isc_image("after");
+        let mut sep = fake();
+        sep.fail_after_commit = true;
+        let e = run(
+            &mut sep,
+            &mut open(&path),
+            &inputs(),
+            Phase::Commit,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&e, Error::Verify(m) if m.contains("do not reboot")),
+            "{e}"
+        );
+        // The new generation stays: it is what the committed nonce names.
+        assert_eq!(open(&path).listing().unwrap()[&GROUP].len(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn messages_are_redacted() {
+        let msg = format!(
+            "iSCPreboot:/{}/LocalPolicy/{}.img4 é",
+            uuid_text(&GROUP),
+            hex_upper(&[0xab; 48])
+        );
+        assert_eq!(
+            redact(&msg),
+            "iSCPreboot:/<uuid>/LocalPolicy/<nonce>.img4 é"
+        );
+        assert_eq!(redact("group #2 is fine"), "group #2 is fine");
     }
 
     #[test]
