@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Inodes: their attributes, symbolic link targets and extended attributes,
 //! and the changes the VFS makes to them.
 

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 #
 # Build the apfs module: cargo builds the Rust engine as libapfs_kmod.a, and
 # Kbuild (see ./Kbuild) compiles the C glue and links the two. The kernel must

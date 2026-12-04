@@ -29,7 +29,7 @@ Both endpoint seconds contain representable fractions. Native `utimensat`
 preserved those fractions and saturated requests outside the range to the
 nearest endpoint. The shared Rust conversion applies to the kernel, FUSE
 and CLI listings. [Apple File System Reference](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf) ·
-[Native images and timestamp checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44944804282)
+Native images and timestamp checks (private archive)
 
 ## Keys and values inside B-tree nodes are not 8-byte aligned
 
@@ -76,8 +76,8 @@ original spelling. The directory key stores UTF-8 bytes. A name containing
 255 copies of 界 occupies 765 bytes and round-trips unchanged. A component
 with 127 supplementary-plane emoji fits, while 128 returns `ENAMETOOLONG`.
 The same length rule held on the legacy normalization-sensitive image.
-[Native hashed volume probes](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44952017578)
-· [Native legacy volume probe](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44951426000)
+Native hashed volume probes (private archive)
+· Native legacy volume probe (private archive)
 
 Hashed volumes rejected unassigned characters, noncharacters, and a starter
 followed by 32 acute accents. They accepted 31 accents, private-use characters,
@@ -90,7 +90,7 @@ Apple's checker accepted all three Linux FUSE images, and native read-only
 mounts verified long names, hard links, symlinks and file contents. The Linux
 `apfsck` used in the harness reports “name is too long” on the Linux outputs
 and on both untouched Apple-created inputs.
-[Native verification of returned images](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44951446570)
+Native verification of returned images (private archive)
 
 ## Catalog object identifiers
 
@@ -115,7 +115,7 @@ A separate FUSE fixture used the last ID for an inode, wrote its contents
 after exhaustion, and renamed a neighboring file. Independent Linux
 `apfsck` accepted both results. A sole refused create followed by unmount
 left the exhausted FUSE image byte-identical.
-[Apple hard-link verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44954804402) ·
+Apple hard-link verification (private archive) ·
 [Linux boundary workload](../harness/linux/catalog-ids.py)
 
 ## Symbolic link targets
@@ -133,12 +133,12 @@ returned bytes from the stream descriptor. Linux therefore creates targets
 of at most 3,803 bytes, leaving space for the NUL within APFS's 3,804-byte
 embedded attribute limit. A refusal happens before creating the inode.
 Linux can still read targets that earlier writers stored in streams.
-[Native creation and readlink probe](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44954232019)
+Native creation and readlink probe (private archive)
 
 Apple's checker and the independent Linux checker accepted the Linux-written
 4 KiB images in all three name modes. Native read-only mounts verified the
 full 3,803-byte target, its size, and the inode identity of a hard link to
-the symlink. [Final native boundary checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44954327090)
+the symlink. Final native boundary checks (private archive)
 
 ## Extended attributes macOS never shows
 

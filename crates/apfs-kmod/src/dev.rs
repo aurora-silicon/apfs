@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! The container's block device, as the C glue opens it.
 //!
 //! Every call is synchronous: it returns once the bios it issued have

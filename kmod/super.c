@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * The apfs filesystem type: mount options, the superblock and the module.
  *
@@ -605,5 +605,5 @@ static void __exit apfs_exit(void)
 
 module_init(apfs_init);
 module_exit(apfs_exit);
-MODULE_LICENSE("Dual MIT/GPL");
+MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Apple File System");

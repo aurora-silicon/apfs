@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * The Rust engine's runtime: memory, the clocks, the log and BUG(). Its locks
  * are in rt-locks.c.

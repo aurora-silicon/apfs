@@ -175,7 +175,7 @@ a 4 KiB block 200 times after warmup, and wrote a sparse marker beyond 1 TiB.
 The kernel's 2 TiB image placed the 4 KiB file beyond the 1 TiB physical
 offset. Independent Linux `apfsck` and Apple's `fsck_apfs -n` accepted all
 four returned images. macOS mounted each image read-only and verified the
-names, final block, hole and marker. [Apple verification and workload](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44921080391)
+names, final block, hole and marker. Apple verification and workload (private archive)
 
 Median time per 4 KiB overwrite and sync is in milliseconds. Linux ran on the
 M2 Pro and macOS on a hosted runner. Both used image-backed storage.
@@ -227,7 +227,7 @@ second recovery checkpoint on a 64 MiB Apple-formatted image. The next mount
 resumed from the first remaining extent. Apple's checker accepted the
 intermediate and recovered containers. Its driver also verified the contents
 of the overwrite checkpoints and the case-sensitive and case-insensitive
-round trips from both Linux frontends. [Apple verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44917893560)
+round trips from both Linux frontends. Apple verification (private archive)
 
 File extents now use the same Rust decoder for kernel reads, truncate,
 unlink and orphan recovery, and for Rust userspace reads and edits. It checks
@@ -282,14 +282,14 @@ macOS ran 15 per sync method. The host hardware, backing storage and flush
 semantics differ. On Linux with tmpfs backing, sequential throughput rose
 from 1,070.6 to 2,342.3 MiB/s and random throughput from 390.1 to 504.3 MiB/s.
 The file-backed random result was lower than the baseline in this run.
-[Benchmark](../harness/bench/overwrite.py) and [macOS run with Linux measurements](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44925605143).
+[Benchmark](../harness/bench/overwrite.py) and macOS run with Linux measurements (private archive).
 
 A second 20-sample file-backed comparison included ordered checkpoint writes.
 The baseline measured 564.6 MiB/s sequential and 131.3 MiB/s random. The
 updated driver measured 782.0 and 139.0 MiB/s. Sequential throughput improved
 in both comparisons. Random throughput on file-backed storage varied in
 direction. The loop device emulated FUA in both runs.
-[Second Linux measurement set](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44928178184)
+Second Linux measurement set (private archive)
 
 Tests covered concurrent mmap and buffered writes to one file, its unchanged
 clone after remount, failed data I/O inside a multi-folio batch, and failed
@@ -310,8 +310,8 @@ changed an xattr, mode and modification time, and inserted and removed
 directory entries across multiple B-tree nodes. Linux checked the result again
 after remount. Apple's `fsck_apfs -n` accepted both returned containers and
 volumes. macOS mounted both read-only and verified the expected bytes and
-metadata. [Formatting run](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44890919273)
-and [verification run](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44891000084).
+metadata. Formatting run (private archive)
+and verification run (private archive).
 
 The same Python workload created 2,000 empty files and called `fsync` on
 their directory, five times on each operating system. The median was 119,974
@@ -533,7 +533,7 @@ edit. Both frontends use the shared Rust split planner, which accounts for
 each node's table of contents and the root trailer. The regression checks
 the complete directory and the inode number behind every name after remount.
 Apple verified all 2,000 inode identities and checked the returned images from
-both frontends in both case modes. [Round-trip results](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44907876572).
+both frontends in both case modes. Round-trip results (private archive).
 
 The shared Rust extended-field codec checks field identities, lengths,
 alignment and output capacity before rewriting an inode. An edit preserves
@@ -549,7 +549,7 @@ Earlier Linux builds stored Linux-encoded device numbers. Existing special
 nodes from those builds need their intended major and minor checked against
 their original manifest. Regular files use a separate inode type.
 [XNU device encoding](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/types.h)
-and [Apple's zero-device diagnostic](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44905291825).
+and Apple's zero-device diagnostic (private archive).
 
 ### Timestamp persistence and fsync
 
@@ -572,7 +572,7 @@ FUSE could deliver an outstanding store after a timestamp change. The
 verified archive ordering flushes mapped stores before setting final times.
 [Native timestamp workload](../harness/oracle/inode-times.c) ·
 [Concurrent writeback workload](../harness/linux/time-writeback.py) ·
-[Apple verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44944804282)
+Apple verification (private archive)
 
 An fsync of a timestamped inode can now include cached, metadata-dirty peers
 in its checkpoint. A fixed-size per-mount table holds recent inode numbers.
@@ -596,8 +596,8 @@ and script for three runs per sync mode. Figures are medians of run medians.
 
 The M2 Pro and hosted macOS runner have different hardware and backing
 storage. [Benchmark](../harness/bench/inode-times.py) ·
-[Linux samples and checkpoint counts](https://github.com/aurora-silicon/apfs-linux-rs/blob/8ce2c03537d7936d0ff969a3fdb6eb81b0c545a9/linux-time-results.json) ·
-[macOS timings](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44944804282)
+Linux samples and checkpoint counts (private archive) ·
+macOS timings (private archive)
 
 ### Sparse extent boundaries
 
@@ -614,7 +614,7 @@ images (4 KiB and 16 KiB blocks), mounted them read-only, and verified file
 sizes, holes, seek positions and marker bytes. Linux `apfsck` also passed
 both 4 KiB results and detected the original FUSE gap.
 [Sparse workload](../harness/linux/sparse-boundaries.py) ·
-[Apple checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44933893275)
+Apple checks (private archive)
 
 ### Directory records and read errors
 
@@ -666,8 +666,8 @@ After checking them, macOS moved a Linux-created name across directories,
 added a hard link under a 763-byte component, appended through that link,
 and removed the original alias. Both macOS and Linux read the resulting
 contents and verified inode identity and link count after remount.
-[Native check](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44953592057) ·
-[macOS edits and returned images](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44953858485)
+Native check (private archive) ·
+macOS edits and returned images (private archive)
 
 To exercise a read failure, populate a disposable image with
 `python3 harness/linux/name-layout.py write MODE MOUNT` and unmount it.
@@ -702,9 +702,9 @@ differ, and the timing includes the filesystem's implementation of fsync.
 | Linux FUSE | 49.406, 49.497, 50.798, 57.490, 55.318, 95.454 | 53.058 |
 | Hosted macOS | 57.500, 52.043, 51.104 | 52.043 |
 
-[Timed workload](https://github.com/aurora-silicon/apfs-linux-rs/blob/67e9b29cb9b85a50cf291f44f1393da0b33b36cc/bench-names.py) ·
-[Input image](https://github.com/aurora-silicon/apfs-linux-rs/blob/67e9b29cb9b85a50cf291f44f1393da0b33b36cc/name-4k/seed-raw.img.gz) ·
-[Native macOS run](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44951426000)
+Timed workload (private archive) ·
+Input image (private archive) ·
+Native macOS run (private archive)
 
 ### Hole punching
 
@@ -733,8 +733,8 @@ it reported the same B-tree node diagnostic on the input and outputs.
 GitHub declined the hosted macOS reservation check before the job started
 because of the account billing or spending limit. The six inputs are
 available for independent native checks.
-[Linux-written images](https://github.com/aurora-silicon/apfs-linux-rs/tree/0d6edab71eb0b89d7bd3d52d84e1aaa7de0bd4cf/reservation-input) ·
-[Native macOS reservation check](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/45097489258)
+Linux-written images (private archive) ·
+Native macOS reservation check (private archive)
 
 A whole-file punch can replace a supported compressed payload with a sparse
 stream without decoding it into new data blocks. Both backends cleared a
@@ -756,7 +756,7 @@ that an unreadable partial edge returns `EIO` and can be retried, a whole
 block can be discarded without reading its old contents, and a failed
 checkpoint preserves the previously synced clone and source.
 [Range workload](../harness/linux/punch-ranges.py) ·
-[Native macOS verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44949247008)
+Native macOS verification (private archive)
 
 The benchmark punches 128 disjoint 16 KiB ranges in a committed 8 MiB file,
 including the final sync. It checks every byte and the allocated size.
@@ -773,14 +773,14 @@ The figures are medians of run medians. Hardware and backing storage differ.
 | macOS, F_FULLFSYNC | 10.820 |
 
 [Benchmark](../harness/bench/punch.py) ·
-[Linux samples](https://github.com/aurora-silicon/apfs-linux-rs/blob/d4ed78fe488da26567a1be7c1684adc7d1a112bb/linux-punch-results.json) ·
-[macOS timings](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44949247008)
+Linux samples (private archive) ·
+macOS timings (private archive)
 
 The reservation fix ran the same 128-range workload on five fresh copies
 of the archived benchmark seed, pinned to CPU 6 on the M2 Pro. The median
 of the five run medians was 3.424 ms with `fsync`. The earlier hosted macOS
 `fsync` result on this seed was 2.934 ms. The hosts and backing storage
-differ. [Linux samples and seed digest](https://github.com/aurora-silicon/apfs-linux-rs/blob/0d6edab71eb0b89d7bd3d52d84e1aaa7de0bd4cf/reservation-input/linux-punch.json)
+differ. Linux samples and seed digest (private archive)
 
 ### Zero range
 
@@ -858,7 +858,7 @@ After unmount, Apple's checker and a read-only macOS mount checked the
 returned images. Linux `apfsck` passed the 4 KiB images. It rejected the
 16 KiB object-map table on Apple's untouched input as well as on the outputs.
 [Pressure workload](../harness/linux/space-pressure.py) ·
-[macOS verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44932493440)
+macOS verification (private archive)
 
 On the M2 Pro, four interleaved scratch-image runs per revision measured a
 cost for this change. Median sequential overwrite throughput through fsync
@@ -896,8 +896,8 @@ fsync outside the timer. Both returned Linux images passed Apple's filesystem
 check and read-only verification of the clone, short-copy, mapped-write and
 out-of-space results. Linux `apfsck` also accepted the 4 KiB image and gave
 the same object-map objection on the 16 KiB output and untouched Apple input.
-[Linux measurements and input digest](https://github.com/aurora-silicon/apfs-linux-rs/blob/33e6c5adccd581249ca7ae318d94655b1fc91543/linux-results.json) ·
-[Apple checks and timings](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44935935020) ·
+Linux measurements and input digest (private archive) ·
+Apple checks and timings (private archive) ·
 [Clone workload](../harness/bench/clone-overwrite.py) ·
 [Repeated-write workload](../harness/bench/redirty.py)
 
@@ -914,14 +914,14 @@ running `kernel-roundtrip.py split` on the mounted volume, then
 compressed resource forks, go in `oracle-input/<backend>/` for Apple's
 checker. Upstream `apfsck` reports a resource-fork metadata error on the
 untouched compressed Apple input as well as on the edited images.
-[Linux and Apple checker results](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44907876572).
+Linux and Apple checker results (private archive).
 
 The case-sensitive rename workload uses five timed passes of 2,000 renames
 after one warmup. Each pass includes a parent-directory fsync. The M2 Pro
 Linux host measured a median of 61,205 renames/s, and the hosted macOS
 15.8.2 runner measured 9,674 renames/s. Machine, storage and cache conditions
 differed. [Workload](../harness/oracle/kernel-roundtrip.py) and
-[macOS run](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44905995659).
+macOS run (private archive).
 
 ### Read-only NVMe coverage
 
@@ -956,7 +956,7 @@ device also rejected a different root pin.
 
 On a hosted Mac, the Rust reader's verified catalog root matched the running
 System snapshot name and six OS files matched the native macOS reads
-byte-for-byte by SHA-256. [Native macOS comparison](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44910933549).
+byte-for-byte by SHA-256. Native macOS comparison (private archive).
 
     sudo harness/linux/kmod-sealed-read.sh /dev/nvme0n1p2 0 bin sbin usr/bin usr/sbin
     sudo python3 harness/linux/sealed-read-errors.py sealed-image.raw 0 System/Library/CoreServices/SystemVersion.plist target/release/apfuse
@@ -987,7 +987,7 @@ name and required the matching root digest. The reads matched native macOS.
 Apple also mounted two Linux-created snapshots after the live file had been
 renamed and overwritten. Both snapshot contents and the live contents
 matched in both case modes, and both filesystem checkers accepted the images
-while the snapshots were present. [Apple and Linux checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44913239831).
+while the snapshots were present. Apple and Linux checks (private archive).
 
     mount -t apfs -o ro,volume=0,snapshot=first /dev/loop0 /mnt/apfs
     apfuse cat --volume=0 --snapshot=first /snapshot-views/original image.raw
@@ -1014,8 +1014,8 @@ modes. In the reverse direction, Linux kept writing through the open handles,
 preserved a clone and hard links, and reclaimed a stream-backed xattr at
 close or recovery. Apple checked and mounted all returned images, including
 writable recovery of the still-open checkpoints. The independent Linux
-checker also accepted the images. [Apple fixtures](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44901193867)
-and [Apple and Linux checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44904058292).
+checker also accepted the images. Apple fixtures (private archive)
+and Apple and Linux checks (private archive).
 
 To repeat on Linux, download the `apple-orphan-checkpoints` artifact from the
 orphan recovery workflow, unpack it into `seeds`, build the workspace and
@@ -1033,14 +1033,14 @@ remaining blocks held the original named files. Apple independently recovered
 the interrupted images and its checker accepted the volumes both before and
 after recovery. File data and stream-backed attributes contribute to these
 counters when their physical storage is allocated and when the last owner
-releases it. [Recovery and checker run](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44904058292)
+releases it. Recovery and checker run (private archive)
 and [Apple File System Reference, volume superblock](https://developer.apple.com/support/downloads/Apple-File-System-Reference.pdf).
 
 The Rust userspace writer also created a snapshot holding four data blocks,
 unlinked the file, then deleted the snapshot. The lifetime allocation and
 release totals each rose by four and the live data-block count returned to
 28. Apple and Linux checked both case modes.
-[Snapshot checks](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44904233164).
+Snapshot checks (private archive).
 
 The open/unlink/close benchmark starts with 512 empty files, includes a parent
 directory fsync in each timed sample, and reports the median of five samples
@@ -1049,7 +1049,7 @@ case-sensitive image and 66,869 files/s on a case-folding image. The hosted
 macOS 15.8.2 runner measured 33,296 and 33,190 files/s respectively using
 copies of the same images and the same script. The host filesystems, caches
 and hardware differ. [Workload](../harness/bench/open-unlink.py) and
-[macOS benchmark](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44904058292).
+macOS benchmark (private archive).
 
 ### Compressed files and resource forks
 
@@ -1140,8 +1140,8 @@ of a 72 MiB file and truncation under low free space. The unchanged large
 fork measured 17,393,354 bytes. Both case modes also passed creation,
 replacement and removal of application resource forks and 64 KiB regular
 xattrs. The workflow treats warnings from `fsck_apfs` as failures even when
-the checker exits successfully. [Kernel verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44900576100)
-and [FUSE verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44899676802).
+the checker exits successfully. Kernel verification (private archive)
+and FUSE verification (private archive).
 
 The following measurements compare kernel modules on the M2 Pro. Both were
 built locally with the same compilers. Six trials alternated with the ordering
@@ -1349,7 +1349,7 @@ and verified the expected generation. In a disposable guest with the kernel
 module loaded and an idle `/dev/nbd0`, the following exercises a lost native
 FUA acknowledgment on a small regular APFS seed image.
 [Cache harness](../harness/linux/kmod-checkpoint-cache.py) and
-[Apple recovery verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44928178184).
+Apple recovery verification (private archive).
 
     python3 harness/linux/kmod-checkpoint-cache.py seed.img --fua --fault commit-fua-ack
 
@@ -1394,8 +1394,8 @@ mappings before and after an overwrite, a non-overlapping clone within one
 file, a partial truncate, preservation of destination xattrs, and sparse clones
 larger than 4 GiB on a 128 MiB image. Apple checked the returned containers
 and mounted both case modes read-only to verify their bytes and metadata.
-[Kernel result](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44894005627)
-and [Rust userspace result](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44894008109).
+Kernel result (private archive)
+and Rust userspace result (private archive).
 
 The full-file clone benchmark creates 1,000 clones of an 8 MiB source and
 calls `fsync` on the destination directory before stopping the timer. The
@@ -1404,8 +1404,8 @@ clones/s. The five hosted macOS passes measured 16,800, 17,280, 18,052,
 16,811 and 17,366 clones/s. Linux used open plus `FICLONE`; macOS used
 `clonefile(2)`. Both timed destination creation and the directory sync.
 The M2 Pro Linux host and the hosted macOS VM have different hardware and
-storage. [macOS benchmark](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44894348832)
-and [Apple check after the Linux benchmark](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44894444567).
+storage. macOS benchmark (private archive)
+and Apple check after the Linux benchmark (private archive).
 
 **A compressed file.** macOS keeps its contents in an attribute and marks the
 inode — and usually made it by cloning the original first, so its record

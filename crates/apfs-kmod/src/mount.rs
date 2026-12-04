@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! A mounted volume: the handle the C side keeps for each superblock.
 //!
 //! The handle owns the volume's [`Session`]. Every read goes through the

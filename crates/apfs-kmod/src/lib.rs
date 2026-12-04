@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! The APFS engine, built for the Linux kernel.
 //!
 //! This crate is the whole of the filesystem's logic as the kernel module

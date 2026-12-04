@@ -1,12 +1,18 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: BSD-3-Clause AND (MIT OR GPL-2.0-only)
+//
+// The opcode table, including which opcodes are undefined, matches the LZVN
+// decoder of the lzfse reference implementation (lzvn_decode_base.c,
+// https://github.com/lzfse/lzfse): Copyright (c) 2015-2016, Apple Inc. All
+// rights reserved. Used under the BSD 3-Clause license; its full text and
+// notice are in LICENSES/BSD-3-Clause-lzfse.txt.
 //! LZVN decompression.
 //!
 //! This is the codec macOS keeps its own binaries in: on the machine this was
 //! written against, every compressed file under `/bin`, `/usr/bin` and
 //! `/usr/lib` is LZVN, so a driver that cannot read it cannot read a system
-//! volume. Apple has published no format document for it. The opcode table
-//! below was worked out from compressed files whose contents were already known, and
-//! then checked by decoding every compressed file on the machine.
+//! volume. Its only public description is the LZVN decoder in Apple's
+//! open-source lzfse reference (`lzvn_decode_base.c`); the opcode table below
+//! matches it, and was checked by decoding every compressed file on the machine.
 //!
 //! The format is LZ77 with a byte-oriented opcode table. Each opcode carries a
 //! literal count, a match length and, for most of them, a distance; the

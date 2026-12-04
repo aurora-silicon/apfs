@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Encrypted volumes: which key reads what.
 //!
 //! Every APFS rule about keys is here or in the engine: which keybag records

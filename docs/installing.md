@@ -91,8 +91,8 @@ intact and the complete case-sensitive and case-insensitive recovery images
 byte-identical. A static SFR version plist on the M2 Pro's live iSCPreboot
 volume matched byte for byte when read by slot and by UUID.
 [Regression workload](../harness/linux/volume-uuid.py) ·
-[Apple slot reuse](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44940185395) ·
-[Native snapshot and encrypted-volume verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44940775281)
+Apple slot reuse (private archive) ·
+Native snapshot and encrypted-volume verification (private archive)
 
 ### Whole-disk images
 
@@ -125,7 +125,7 @@ detects a stale kernel map. Apple checked both APFS containers from each
 sector-size fixture. macOS also selected the partitions directly from the
 whole 512-byte-sector disk and verified the Linux-written markers and
 case-distinct names. [Regression workload](../harness/linux/gpt-images.py) ·
-[Native macOS verification](https://github.com/aurora-silicon/apfs-linux-rs/actions/runs/44938741613)
+Native macOS verification (private archive)
 
 The Rust CLI and FUSE server take an exclusive Linux block-device handle for
 writable access. A kernel mount holding the device makes a second writer's

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 # Code generation matching the kernel's own Rust flags (KBUILD_RUSTFLAGS for
 # arm64): static relocations the module loader understands, frame pointers
 # for the unwinder, no unwind tables, pointer authentication on returns, and

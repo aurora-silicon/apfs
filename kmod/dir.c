@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Directories: lookup, listing, the dentry cache's idea of a name, and the
  * operations that make, move and remove names.

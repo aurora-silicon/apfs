@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT OR GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * The runtime the Rust engine is built against: what a freestanding library
  * cannot provide for itself. crates/apfs-kmod/src/rt.rs declares the same

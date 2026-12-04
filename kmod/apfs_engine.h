@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT OR GPL-2.0-only */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * The interface between the module's C glue and the APFS engine, the Rust
  * library in crates/apfs-kmod that holds all of the filesystem's logic.

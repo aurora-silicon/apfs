@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Keys for encrypted volumes, and reading and writing an encrypted file
  * through iomap.

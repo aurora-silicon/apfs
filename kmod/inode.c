@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Inodes: filling one in from the engine, what every kind answers, and the
  * changes the VFS makes to their attributes.

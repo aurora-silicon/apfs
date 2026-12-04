@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 """Let apfsck check an Apple silicon internal-disk stub container.
 
 Pristine-image refusals are relaxed, nothing else:

@@ -16,19 +16,21 @@ volumes with a key for each file, not yet tried on hardware.**
   passphrase, as a FileVault volume should, and was left alone.
 - A volume with a key for each file, which is how FileVault keeps a Data
   volume on Apple silicon, can be mounted for writing (`-o experiment`, as
-  every write is). Each new regular file is class D, as the C module made
-  them; its first block gets it a key from the Secure Enclave
-  (`apple_sep_fv_new_file_key_v2`, through `apfs_sep_new_file_key`), kept in
-  a crypto state record (version 6, counted once) that the stream names as
-  its default key and every extent names as its crypto id, each block under
-  the tweak of its place in the file. The record goes when the last stream
-  naming the key does. Cloning on such a volume, and attributes too large
-  to keep inline, are refused rather than guessed at.
+  every write is). New regular files do not get a key of their own: they
+  are created as protection class C and written under the volume key
+  (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`), and the module logs that it does so
+  (`crates/apfuse-fs/src/ops.rs`, `crates/apfs-kmod/src/mount.rs`).
+  Extended attributes too large to keep inline are written under the volume
+  key as well. Cloning
+  a whole file is refused on such a volume, and so is cloning a range of a
+  file's own-key extents to a different offset, since their tweak depends
+  on where they sit in the file; volume-key extents clone normally.
   `crates/apfuse-fs/tests/file_keys.rs` holds all of this against a
   software stand-in for the enclave that ciphers by key and DUN, so a block
-  under the wrong key or tweak reads back as noise. The enclave calls
-  themselves have not run on hardware: the only volumes with a key for each
-  file on the fleet's Macs are ones they boot from.
+  under the wrong key or tweak reads back as noise. None of it has run on
+  hardware: the only volumes with a key for each file on our Macs are ones
+  they boot from. The Secure Enclave call that makes a new file key
+  (`apfs_sep_new_file_key`) is wired up, but no write path reaches it.
 
 ### Who decides what
 

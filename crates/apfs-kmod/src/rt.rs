@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! What a freestanding library needs from the kernel: memory, locks, a way to
 //! stop on a broken invariant, and a way to say something in the kernel log.
 //!

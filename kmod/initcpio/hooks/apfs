@@ -1,5 +1,5 @@
 #!/usr/bin/ash
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 
 run_hook() {
     if [ "${rootfstype:-}" = "apfs" ]; then

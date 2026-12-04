@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 # Load the module and read a volume macOS wrote.
 set -u
 cd /mnt/share/kmod

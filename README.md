@@ -4,8 +4,8 @@ APFS Linux RS develops a Linux kernel filesystem for Apple File System
 containers. The `apfs` module uses the same Rust on-disk code as the
 userspace driver for metadata checksums, checkpoint geometry, B-tree traversal,
 node serialization and split planning, inode extended fields, and Unicode directory names. Whole-file and range reflinks use the shared
-Rust extent and reference-count code. Both frontends also use the Rust zlib
-and LZVN decoders for inline and resource-fork data. Open-unlink recovery,
+Rust extent and reference-count code. Both frontends also use the Rust zlib,
+LZVN and LZFSE decoders for inline and resource-fork data. Open-unlink recovery,
 hard-link field encoding, extent relocation, allocation bitmap searches and updates,
 space-manager ownership checks, bitmap-ring rotation, free-queue node encoding,
 and lifetime data-block accounting also run in the
@@ -16,28 +16,65 @@ filesystem logic to the shared Rust implementation is ongoing.
 ## Status and risks
 
 This is experimental filesystem code. **Back up first, and never write to
-the only copy of anything you care about.**
+the only copy of anything you care about.** Each point says what it rests on;
+"untested" means no run has covered it.
 
-- **Read-only by default.** A mount without options never writes to the
-  device.
-- **Writing is experimental.** It needs `-o experiment` and is refused
-  without it. It is tested on disposable images and test volumes, not on
-  data anyone depends on.
-- **FileVault on Apple silicon is untested on hardware.** Unlocking a macOS
-  FileVault Data volume with the user's password, and writing to volumes
-  with a key for each file (the Secure Enclave path), have not been tested on
-  real Macs.
-- **Passphrase-only encrypted volumes** are tested in virtual machines only.
-- **Compression:** files compressed with LZFSE are read but never written
-  compressed; LZBITMAP and other codecs return an error.
-- **Volumes with a key for each file:** cloning and extended attributes too
-  large to keep inline are refused.
-- **Sealed System volumes** are read-only.
+Mounting and writing
+- **Kernel module:** a mount must say `-o ro` (read-only) or `-o experiment`
+  (read-write). A plain mount, which asks for read-write, is refused with
+  `EROFS` (`kmod/super.c`, `apfs_get_tree`). Writes are covered by the KVM
+  suites (write, crash, fsx, ENOSPC, namespace:
+  [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
+  runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
+- **FUSE mount (`apfuse-mount`):** writes unless `-o ro` is given; it has
+  no `experiment` gate (`crates/apfuse-fuse/src/main.rs`). Its write paths
+  are the ones the kernel module uses and run in the same suites
+  (`harness/kvm/fuse-suite.sh`).
+- **Inspection CLI (`apfuse`)** has commands that write (format, volume
+  create/delete, snapshot management). Point them at images or disposable
+  disks. `aurora-stub` (boot stub management, [docs/stub-updates.md](docs/stub-updates.md))
+  has only been run against images.
+- **After a failed commit** (for example an I/O error mid-transaction) the
+  mount stops writing and returns `EIO` until it is unmounted and mounted
+  again (`crates/apfuse-fs/src/session.rs`, `broken`).
+
+Encrypted volumes
+- **Passphrase-only volumes:** read and written in KVM only
+  (`harness/kvm/encrypted-suite.sh`, `encrypted-write-suite.sh`); untested
+  on hardware.
+- **Apple silicon, Secure Enclave:** a Data volume with no password (the
+  Fedora stub's) unlocked through the Secure Enclave and read in full on a
+  MacBook Neo (J700, 2026-11-25,
+  [docs/encrypted-volume-read-path.md](docs/encrypted-volume-read-path.md)).
+  **Unlocking a macOS FileVault Data volume with the user's login password
+  is untested on hardware.**
+- **Writing to volumes with a key for each file** (how FileVault keeps a
+  Data volume on Apple silicon) is **untested on hardware**. New regular
+  files are created as protection class C under the volume key, not with a
+  key of their own from the Secure Enclave as macOS makes them
+  (`crates/apfuse-fs/src/ops.rs`; the kernel logs "new files use the volume
+  key"). Extended attributes too large to keep inline are written under the
+  volume key too (`crates/apfuse-fs/tests/file_keys.rs`). Cloning a whole
+  file is refused on these volumes, and so is cloning a range of a file's
+  own-key extents to a different offset; volume-key extents clone normally
+  (`ops.rs` `clone_file`, `data.rs`). These rules are tested against a
+  software stand-in for the enclave (`tests/file_keys.rs`), not on a Mac.
+- A writable kernel mount of an encrypted volume whose keys the platform
+  cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
+
+Other limits
+- **Compression:** zlib, LZVN and LZFSE files are read; LZBITMAP and other
+  codecs return an error. Nothing is written compressed: writing to a
+  compressed file expands it and stores it uncompressed
+  (`crates/apfs-kmod/src/data.rs`, `make_writable`).
+- **Sealed System volumes** are read-only; writing one is refused.
 - **Snapshots made by Linux are new.** Creating and deleting snapshots from
-  Linux has had far less testing than reading the ones macOS makes.
+  Linux is covered by the KVM suites and checked with macOS's `fsck_apfs`
+  ([docs/kmod.md](docs/kmod.md)), but has had far less use than reading the
+  ones macOS makes.
 
 Build the module against a prepared, Rust-enabled kernel with the matching
-Rust compiler. The default mount is read-only. Use an APFS container
+Rust compiler. Mount with `-o ro`, or `-o experiment` to write. Use an APFS container
 partition or a disposable image on a loop device. Linux handles partition
 selection on physical GPT disks. The Rust tools can inventory a whole-disk image and
 open a bounded container with an explicit GPT partition number. The kernel mount,
@@ -55,11 +92,14 @@ original names for compatibility.
 | `apfuse-crypto` | AES, AES-XTS, SHA-256, HMAC, PBKDF2, key unwrapping |
 | `apfuse-fuse` | `apfuse-mount`, the read-write mount for Linux |
 | `apfuse-cli` | `apfuse` inspection and checking tool |
+| `aurora-stub` | checks and updates an Aurora boot stub ([docs/stub-updates.md](docs/stub-updates.md)); creating a stub from Linux is tracked in [#1](https://github.com/aurora-silicon/apfs/issues/1) |
 
 The Rust-backed module has per-workload Linux measurements, macOS round-trip
 checks and checkpoint recovery tests. The validation report identifies the
 kernel, image and sync method used for each comparison.
 [Rust-backed module validation](docs/kmod.md#rust-backed-module-validation)
+Runs marked "(private archive)" in the docs were made in this project's
+earlier private development tree and their logs are not public.
 
 ## Correctness
 
@@ -143,7 +183,8 @@ checks the structure, `diskutil apfs listSnapshots` confirms macOS sees it, and
 writes thousands more operations over it, and checks that what was frozen has
 not moved.
 
-LZVN has no published specification, so it has its own check:
+LZVN's only public description is the decoder in Apple's open-source lzfse
+reference (`lzvn_decode_base.c`, BSD-3-Clause), so it has its own check:
 
     cargo run --release -p apfuse-cli --example lzvn_sweep
 
@@ -196,9 +237,10 @@ Snapshots: taking one, mounting it, writing the volume underneath it, and
 letting any of them go again — including one from the middle of a chain, where
 its records merge into the next snapshot's rather than into the volume's.
 
-Not yet: writing compressed files, the LZFSE and LZBITMAP codecs, Fusion
-containers, and writing a volume whose files each have a key of their own.
-Writing a sealed volume is refused rather than done badly.
+Not yet: writing compressed files, the LZBITMAP codec and Fusion containers.
+Writing to a volume whose files each have a key of their own works only as
+described under Status and risks. Writing a sealed volume is refused rather
+than done badly.
 
 Every listing carries what macOS records and a caller can ask for: type, mode,
 owner, group, link count, length, modification and change times, content
@@ -260,10 +302,15 @@ over would not be worth quoting numbers for:
 
 ## License
 
-Licensed under either of the MIT license or the GNU General Public License,
-version 2 only, at your option (`SPDX-License-Identifier: MIT OR GPL-2.0-only`).
-The texts are in [LICENSES/](LICENSES). The kernel module declares
-`MODULE_LICENSE("Dual MIT/GPL")`.
+Each file's `SPDX-License-Identifier` line gives its licence; the texts are
+in [LICENSES/](LICENSES).
+
+- The shared Rust crates, the FUSE frontend, the CLI, `aurora-stub`, the
+  test harness and the docs: MIT or GPL-2.0-only, at your option
+  (`MIT OR GPL-2.0-only`).
+- The kernel module (`kmod/` and `crates/apfs-kmod`): GPL-2.0-only
+  (`kmod/apfs_uapi.h`: `GPL-2.0-only WITH Linux-syscall-note`). It links the
+  dual-licensed crates.
 
 The Unicode tables in `crates/apfuse-core/src/unicode/tables.rs` are generated
 from the Unicode Character Database, which is under the Unicode License v3
@@ -272,11 +319,13 @@ from the Unicode Character Database, which is under the Unicode License v3
 The LZFSE decoder (`crates/apfuse-compress/src/lzfse.rs`) is derived from the
 [lzfse reference implementation](https://github.com/lzfse/lzfse), Copyright (c)
 2015-2016 Apple Inc., under the BSD 3-Clause license
-([LICENSES/BSD-3-Clause-lzfse.txt](LICENSES/BSD-3-Clause-lzfse.txt)).
+([LICENSES/BSD-3-Clause-lzfse.txt](LICENSES/BSD-3-Clause-lzfse.txt)). The LZVN decoder
+(`crates/apfuse-compress/src/lzvn.rs`) follows the opcode table of the same
+reference's `lzvn_decode_base.c` and carries the same notice.
 
 The test harness patches for [apfsprogs](https://github.com/linux-apfs/apfsprogs)
-(`harness/kvm/apfsprogs.patch`, `harness/oracle/apfsck-fixed-toc.patch`) modify
-GPL-2.0-only code and are GPL-2.0-only.
+(`harness/kvm/apfsprogs.patch`, `harness/oracle/apfsck-fixed-toc.patch`,
+`harness/linux/apfsck-stub.py`) modify GPL-2.0-only code and are GPL-2.0-only.
 
 Apple, APFS, FileVault and macOS are trademarks of Apple Inc. This project is
 not affiliated with or endorsed by Apple. It is written from the public

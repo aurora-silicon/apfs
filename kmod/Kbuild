@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# SPDX-License-Identifier: GPL-2.0-only
 obj-m += apfs.o
 apfs-y := super.o inode.o dir.o file.o ioctl.o xattr.o dev.o crypto.o rt.o \
 	  rt-locks.o apfs_engine.o

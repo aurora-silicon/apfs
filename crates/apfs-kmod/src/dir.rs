@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 //! Directories: finding a name, listing entries, the name comparison the
 //! dentry cache has to share with the volume, and the changes that add,
 //! move and remove names.
