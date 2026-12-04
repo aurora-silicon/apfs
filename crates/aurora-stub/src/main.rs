@@ -452,6 +452,17 @@ fn run(a: Args) -> Result<(), Error> {
 /// `policy`: the stub is only read; iSCPreboot is written from the write
 /// phase on, and the enclave's nonce state changes from the txn phase on.
 fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
+    // Its messages leave the machine in reports: every diagnostic, from
+    // setup to cleanup, without UUIDs or nonce digests.
+    policy_steps(a, device, container).map_err(|e| match e {
+        Error::Refused(m) => Error::Refused(policy::redact(&m)),
+        Error::Verify(m) => Error::Verify(policy::redact(&m)),
+        Error::Usage(m) => Error::Usage(policy::redact(&m)),
+        other => other,
+    })
+}
+
+fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     let phase = match a.phase.as_deref() {
         None => policy::Phase::Plan,
@@ -539,12 +550,7 @@ fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Resu
         },
     );
     owner::wipe(&mut password);
-    // Messages leave the machine in reports: no UUIDs or nonce digests.
-    result.map_err(|e| match e {
-        Error::Refused(m) => Error::Refused(policy::redact(&m)),
-        Error::Verify(m) => Error::Verify(policy::redact(&m)),
-        other => other,
-    })
+    result
 }
 
 fn main() -> ExitCode {
