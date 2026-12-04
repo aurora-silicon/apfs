@@ -458,6 +458,29 @@ void apfs_end_io(struct work_struct *work)
 }
 
 /*
+ * Swap activation passes IOMAP_REPORT and accumulates raw iomap->length values
+ * directly in iomap_swapfile_iter(), so bound each reported extent to the
+ * requested range (the page-aligned EOF) rather than including any allocated
+ * blocks past i_size.
+ */
+static int apfs_swap_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+				 unsigned int flags, struct iomap *iomap,
+				 struct iomap *srcmap)
+{
+	u64 end = pos + length;
+	int ret;
+
+	ret = apfs_iomap_begin(inode, pos, length, flags, iomap, srcmap);
+	if (!ret && iomap->offset <= end && iomap->length > end - iomap->offset)
+		iomap->length = end - iomap->offset;
+	return ret;
+}
+
+static const struct iomap_ops apfs_swap_iomap_ops = {
+	.iomap_begin	= apfs_swap_iomap_begin,
+};
+
+/*
  * Swap writes directly to the block device, bypassing APFS encryption and
  * CoW. Refuse encrypted, sealed, or compressed files, flush pending orphan
  * reaps so recently unlinked clones release their block refs, and validate
@@ -476,7 +499,7 @@ static int apfs_swap_activate(struct swap_info_struct *sis, struct file *file,
 		return -EINVAL;
 	apfs_flush_reaps(inode->i_sb);
 	guard(rwsem_read)(&sbi->swap_lock);
-	ret = iomap_swapfile_activate(sis, file, span, &apfs_iomap_ops);
+	ret = iomap_swapfile_activate(sis, file, span, &apfs_swap_iomap_ops);
 	if (ret >= 0)
 		atomic_inc(&sbi->swapfiles);
 	return ret;
