@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
 """Offline unit tests for harness/hardening scripts."""
 import base64
+import errno
 import importlib.util
 import json
 import os
@@ -632,6 +633,67 @@ class CgroupWritebackHardeningTest(unittest.TestCase):
             self.assertTrue(owned)
             self.assertEqual(len(digest), 64)
             self.assertEqual(calls, [['insmod', fake_ko.resolve()]])
+
+    def test_fault_fd_closes_and_cleanup_resumes_before_unmount_on_resume_error(self):
+        cgwb = _load_cgwb()
+        events = []
+        resume_attempts = 0
+        leftovers = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_file = Path(tmp) / 'victim.bin'
+            probe_file.write_bytes(b'x' * 4096)
+            fd = os.open(probe_file, os.O_RDWR)
+
+            def fake_run(cmd, check=True, **_kwargs):
+                nonlocal resume_attempts
+                label = cmd[0] if cmd[0] != 'dmsetup' else f'dmsetup-{cmd[1]}'
+                events.append(label)
+                if label == 'dmsetup-resume':
+                    resume_attempts += 1
+                    if resume_attempts == 1:
+                        if check:
+                            raise RuntimeError('transient resume failure')
+                        return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')
+                if label == 'umount':
+                    # Descriptor must already be closed before unmount runs.
+                    with self.assertRaises(OSError) as fd_ctx:
+                        os.fstat(fd)
+                    self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+            reload_fn = lambda table: cgwb.reload_dm_device('apfs-test', table, fake_run)
+            with self.assertRaises(RuntimeError):
+                cgwb.run_dm_fault_on_fd(fd, os.fsync, reload_fn, '0 16 error', '0 16 linear /dev/loop0 0')
+
+            # Outer cleanup must retry resume BEFORE umount, then remove.
+            cgwb.cleanup_mount_and_mapper(True, True, Path(tmp) / 'mp', 'apfs-test', fake_run, leftovers)
+            self.assertEqual(leftovers, [])
+            self.assertEqual(
+                events,
+                ['dmsetup-suspend', 'dmsetup-reload', 'dmsetup-resume',
+                 'dmsetup-resume', 'umount', 'dmsetup-remove'],
+            )
+
+            # A failure while restoring the linear table must also close the fd.
+            fd2 = os.open(probe_file, os.O_RDONLY)
+            calls2 = []
+            def fail_restore(cmd, check=True, **_kwargs):
+                calls2.append(cmd)
+                if cmd[:2] == ['dmsetup', 'reload'] and 'linear' in str(cmd[-1]):
+                    if check:
+                        raise RuntimeError('restore linear failed')
+                    return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+            reload_fn2 = lambda table: cgwb.reload_dm_device('apfs-test', table, fail_restore)
+            with self.assertRaises(RuntimeError):
+                cgwb.run_dm_fault_on_fd(
+                    fd2, lambda f: os.pread(f, 4096, 0),
+                    reload_fn2, '0 16 error', '0 16 linear /dev/loop0 0')
+            with self.assertRaises(OSError) as fd2_ctx:
+                os.fstat(fd2)
+            self.assertEqual(fd2_ctx.exception.errno, errno.EBADF)
 
 
 if __name__ == '__main__':

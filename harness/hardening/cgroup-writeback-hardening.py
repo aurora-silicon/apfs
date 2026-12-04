@@ -217,6 +217,37 @@ def reload_dm_device(mapper, table, runner):
                 runner(['dmsetup', 'resume', mapper])
 
 
+def run_dm_fault_on_fd(fd, probe_fn, reload_fn, error_table, linear_table):
+    """Switch mapper to error_table, run probe_fn(fd), restore linear_table, and always close fd."""
+    observed_errno = None
+    try:
+        reload_fn(error_table)
+        try:
+            try:
+                probe_fn(fd)
+            except OSError as exc:
+                observed_errno = exc.errno
+        finally:
+            reload_fn(linear_table)
+    finally:
+        os.close(fd)
+    return observed_errno
+
+
+def cleanup_mount_and_mapper(mounted, mapped, mp, mapper, runner, leftovers):
+    """Resume any suspended mapper before unmounting, then remove the mapper."""
+    if mapped:
+        runner(['dmsetup', 'resume', mapper], check=False)
+    if mounted:
+        p = runner(['umount', mp], check=False)
+        if p.returncode != 0:
+            leftovers.append(f'mount:{mp}')
+    if mapped:
+        p = runner(['dmsetup', 'remove', mapper], check=False)
+        if p.returncode != 0:
+            leftovers.append(f'dm:{mapper}')
+
+
 def load_apfs_module(module_arg, runner, sys_module_dir=Path('/sys/module/apfs')):
     """Load the test module or ensure apfs is available; never replace a loaded module."""
     if module_arg:
@@ -1277,27 +1308,25 @@ def main():
             # offline, switch device to dm-error, and assert fsync returns EIO.
             eio_victim = eio_root / 'offline-cgroup-eio-victim.bin'
             vfd = os.open(eio_victim, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            os.fsync(vfd)
-            eph = tenant / 'eio-owner'
-            make_cg(eph)
-            move_self(eph)
+            vfd_owned = True
             try:
-                write_bytes(vfd, 256 * 1024, marker=0xE1)
-            finally:
-                move_self(original_cg)
-            eph.rmdir()
-            created_cgroups.remove(eph)
-
-            fault_errno = None
-            reload_dm(error_table)
-            try:
+                os.fsync(vfd)
+                eph = tenant / 'eio-owner'
+                make_cg(eph)
+                move_self(eph)
                 try:
-                    os.fsync(vfd)
-                except OSError as exc:
-                    fault_errno = exc.errno
+                    write_bytes(vfd, 256 * 1024, marker=0xE1)
+                finally:
+                    move_self(original_cg)
+                eph.rmdir()
+                created_cgroups.remove(eph)
+
+                vfd_owned = False
+                fault_errno = run_dm_fault_on_fd(
+                    vfd, os.fsync, reload_dm, error_table, linear_table)
             finally:
-                reload_dm(linear_table)
-                os.close(vfd)
+                if vfd_owned:
+                    os.close(vfd)
             errs = []
             if fault_errno != errno.EIO:
                 errs.append(f'offline-cgroup write EIO returned {fault_errno}, expected {errno.EIO}')
@@ -1318,18 +1347,17 @@ def main():
             Path('/proc/sys/vm/drop_caches').write_text('3\n')
 
             rfd = os.open(mp / 'cgwb-hardening' / 'eio-read-source.bin', os.O_RDONLY)
-            if hasattr(os, 'posix_fadvise'):
-                os.posix_fadvise(rfd, 0, 0, os.POSIX_FADV_DONTNEED)
-            read_errno = None
-            reload_dm(error_table)
+            rfd_owned = True
             try:
-                try:
-                    os.pread(rfd, 4096, 0)
-                except OSError as exc:
-                    read_errno = exc.errno
+                if hasattr(os, 'posix_fadvise'):
+                    os.posix_fadvise(rfd, 0, 0, os.POSIX_FADV_DONTNEED)
+                rfd_owned = False
+                read_errno = run_dm_fault_on_fd(
+                    rfd, lambda fd: os.pread(fd, 4096, 0),
+                    reload_dm, error_table, linear_table)
             finally:
-                reload_dm(linear_table)
-                os.close(rfd)
+                if rfd_owned:
+                    os.close(rfd)
             rerrs = []
             if read_errno != errno.EIO:
                 rerrs.append(f'uncached read EIO returned {read_errno}, expected {errno.EIO}')
@@ -1381,15 +1409,8 @@ def main():
                 os.waitpid(pid, 0)
             except (OSError, ChildProcessError):
                 pass
-        if mounted:
-            p = run(['umount', mp], check=False)
-            if p.returncode != 0:
-                result['cleanup_leftovers'].append(f'mount:{mp}')
-        if mapped:
-            run(['dmsetup', 'resume', mapper], check=False)
-            p = run(['dmsetup', 'remove', mapper], check=False)
-            if p.returncode != 0:
-                result['cleanup_leftovers'].append(f'dm:{mapper}')
+        cleanup_mount_and_mapper(
+            mounted, mapped, mp, mapper, run, result['cleanup_leftovers'])
         if loop_dev:
             p = run(['losetup', '-d', loop_dev], check=False)
             if p.returncode != 0:
