@@ -410,15 +410,19 @@ def main():
                     rw['rw_sibling_mount_exit'] = sib.get('sibling_mount_exit')
                     rw['rw_sibling_seed_preserved'] = sib.get('sibling_seed_preserved')
         finally:
-            if mounted:
-                run(['umount', mp], check=False)
+            # Clear a flag only once its teardown succeeded, so the outer cleanup
+            # retries anything left behind.
+            if mounted and run(['umount', mp], check=False).returncode == 0:
                 mounted = False
-            if mounted_sib:
-                run(['umount', mp_sib], check=False)
+            if mounted_sib and run(['umount', mp_sib], check=False).returncode == 0:
                 mounted_sib = False
-            if rw_mapped:
-                run(['dmsetup', 'remove', '--retry', rw_mapper], check=False)
+            if rw_mapped and run(['dmsetup', 'remove', '--retry', rw_mapper],
+                                 check=False).returncode == 0:
                 rw_mapped = False
+        if mounted or mounted_sib or rw_mapped:
+            # The next row would collide with the leftover mount or mapper: stop the run.
+            raise RuntimeError(f'RW snapshot teardown failed: mounted={mounted} '
+                               f'mounted_sib={mounted_sib} rw_mapped={rw_mapped}')
         dmesg_after = run(['dmesg'], check=False).stdout.splitlines()
         rw['rw_kernel_findings'] = kernel_findings(dmesg_after[len(dmesg_before):])
         rw_ok = (
@@ -806,16 +810,23 @@ def main():
         result['error'] = repr(exc)
         result['traceback'] = traceback.format_exc()
     finally:
-        if mounted:
-            run(['umount', mp], check=False)
-        if mounted_sib:
-            run(['umount', mp_sib], check=False)
-        if rw_mapped:
-            run(['dmsetup', 'remove', '--retry', rw_mapper], check=False)
-        if mapped:
-            run(['dmsetup', 'remove', '--retry', mapper], check=False)
+        leftovers = []
+        if mounted and run(['umount', mp], check=False).returncode:
+            leftovers.append(str(mp))
+        if mounted_sib and run(['umount', mp_sib], check=False).returncode:
+            leftovers.append(str(mp_sib))
+        if rw_mapped and run(['dmsetup', 'remove', '--retry', rw_mapper],
+                             check=False).returncode:
+            leftovers.append(f'/dev/mapper/{rw_mapper}')
+        if mapped and run(['dmsetup', 'remove', '--retry', mapper], check=False).returncode:
+            leftovers.append(f'/dev/mapper/{mapper}')
         for lp in reversed(loops):
-            run(['losetup', '-d', lp], check=False)
+            if run(['losetup', '-d', lp], check=False).returncode:
+                leftovers.append(lp)
+        if leftovers:
+            # A run that cannot tear down its own devices is a failed run.
+            result['status'] = 'fail'
+            result['cleanup_leftovers'] = leftovers
         for tmp_path in (working, cand, baseline, log_path, cow_path):
             if tmp_path.is_file() and not tmp_path.is_symlink():
                 tmp_path.unlink()
@@ -828,6 +839,8 @@ def main():
 
     print(f'RESULT {args.workload}: {result["status"].upper()} '
           f'{result.get("summary") or result.get("error")}', flush=True)
+    if leftovers:
+        print(f'CLEANUP LEFT BEHIND: {leftovers}', flush=True)
     return 0 if result['status'] == 'pass' else 1
 
 

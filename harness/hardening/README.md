@@ -72,7 +72,9 @@ sudo python3 harness/hardening/dm-log-writes-crash.py \
   --workload create --verify-rw-remount
 ```
 
-The runner prints its per-run results directory under `--work-dir`.
+The runner prints its per-run results directory under `--work-dir`. A run that
+cannot unmount or remove its own mounts, mappers or loop devices fails and lists
+them under `cleanup_leftovers` in `guest.json`.
 
 ### `xfstests` on disposable loop devices (Linux, root)
 

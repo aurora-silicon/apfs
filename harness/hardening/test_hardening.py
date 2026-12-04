@@ -397,6 +397,58 @@ class CrashRunnerInputSafetyTest(unittest.TestCase):
             self.assertEqual(report['rw_mount_opts'], 'rw,experiment')
             self.assertEqual(report['apfsck_flags'], ['-uw'])
 
+    def test_failed_teardown_fails_the_run(self):
+        # Stubs take the run as far as the dm-log-writes mapper, fail the writable
+        # mount, then refuse to remove the mapper: the run must report it and fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work_dir = tmp_path / 'work'
+            src_img = tmp_path / 'plain.raw'
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            src_img.write_bytes(container)
+
+            stub_bin = tmp_path / 'stub-bin'
+            stub_bin.mkdir()
+            for name, body in (
+                ('modprobe', '#!/bin/sh\nexit 0\n'),
+                ('cp', '#!/bin/sh\nwhile [ "$#" -gt 2 ]; do shift; done\n/bin/cp "$1" "$2"\n'),
+                ('losetup', '#!/bin/sh\nif [ "$1" = "-d" ]; then exit 0; fi\necho /dev/loop99\n'),
+                ('blockdev', '#!/bin/sh\necho 16\n'),
+                ('mount', '#!/bin/sh\ncase "$*" in *rw,*) exit 32;; esac\nexit 0\n'),
+                ('umount', '#!/bin/sh\nexit 0\n'),
+                ('dmsetup', '#!/bin/sh\nif [ "$1" = "remove" ]; then exit 1; fi\nexit 0\n'),
+            ):
+                p = stub_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env['PATH'] = f'{stub_bin}:{env.get("PATH", "")}'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'dm-log-writes-crash.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--no-apfuse',
+                    '--log-size-mib', '1',
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('CLEANUP LEFT BEHIND', proc.stdout)
+            reports = list(work_dir.glob('results-*/guest.json'))
+            self.assertEqual(len(reports), 1)
+            report = json.loads(reports[0].read_text())
+            self.assertEqual(report['status'], 'fail')
+            self.assertEqual(len(report['cleanup_leftovers']), 1)
+            self.assertTrue(report['cleanup_leftovers'][0].startswith('/dev/mapper/apfs-crash-'))
+            self.assertEqual([p for p in work_dir.iterdir() if p.name.startswith('run-')], [])
+
 
 if __name__ == '__main__':
     unittest.main()
