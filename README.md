@@ -27,7 +27,8 @@ Mounting and writing
   `apfuse-mount` says why (`crates/apfs-kmod/src/mount.rs`,
   `crates/apfuse-fuse/src/mount.rs`). A volume made by macOS 27 carries
   incompatible feature 0x40, which is not understood for writing yet; it
-  also mounts read-only, with a note, whatever was asked for. Writes are covered by the KVM suites
+  also mounts read-only, with a note, whatever was asked for, and so do
+  sealed System volumes and snapshots. Writes are covered by the KVM suites
   (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).

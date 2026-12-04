@@ -13,8 +13,12 @@ built with clang.
 
 `-o volume=n` picks a volume within the container, `-o volume_uuid=UUID` picks
 one by its UUID, and `-o snapshot=NAME` mounts one of its snapshots. A mount
-for writing takes `-o experiment` while the write path is new, and is checked
-by the write suites of [kvm-write-suites.md](kvm-write-suites.md). An encrypted
+for writing is the default for a volume without encryption, and is checked by
+the write suites of [kvm-write-suites.md](kvm-write-suites.md). Writing an
+encrypted volume takes `-o experiment`. A volume the module will not write (an
+encrypted one without `experiment`, a sealed one, a snapshot, or one made by
+macOS 27, which carries incompatible feature 0x40) mounts read-only instead,
+and the kernel log says why. An encrypted
 volume needs its passphrase, which `kmod/mount.apfs` asks for and hands to the
 kernel as a file descriptor (`passphrase_fd=`), never as a mount option:
 

@@ -67,6 +67,8 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
         } if *bits == apfuse_core::volume::incompat::RESERVED_40 => Some(
             "it carries macOS 27's incompatible feature 0x40, which is not understood for writing",
         ),
+        // Session::open refuses a writable sealed volume with this.
+        apfuse_core::Error::ReadOnly => Some("a sealed system volume cannot be written"),
         _ => None,
     }
 }

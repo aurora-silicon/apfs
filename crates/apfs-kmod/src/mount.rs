@@ -113,12 +113,17 @@ impl Engine {
         // that did not get to write falls back to reading, and says why, rather
         // than failing. Nothing has been written yet, so the device can still
         // refuse every write from here on.
-        if writable && snapshot.is_none() {
-            let why = if cipher.is_some() && !args.experiment {
+        if writable {
+            let sb = Volume::superblock_in_slot(&cx, slot)?;
+            let why = if snapshot.is_some() {
+                Some("a snapshot cannot be written")
+            } else if sb.is_sealed() {
+                Some("a sealed system volume cannot be written")
+            } else if cipher.is_some() && !args.experiment {
                 Some("writing an encrypted volume is experimental (-o experiment)")
-            } else if Volume::superblock_in_slot(&cx, slot)?.unsupported_incompat()
-                == apfuse_core::volume::incompat::RESERVED_40
-            {
+            } else if cipher.as_ref().is_some_and(|c| !c.writes()) {
+                Some("this machine cannot write with the volume's keys")
+            } else if sb.unsupported_incompat() == apfuse_core::volume::incompat::RESERVED_40 {
                 Some("it carries macOS 27's incompatible feature 0x40, which is not understood for writing")
             } else {
                 None
@@ -128,9 +133,6 @@ impl Engine {
                 dev.make_read_only();
                 writable = false;
             }
-        }
-        if writable && cipher.as_ref().is_some_and(|c| !c.writes()) {
-            return Err(Errno::ROFS);
         }
         if writable && cipher.as_ref().is_some_and(|c| c.file_keys()) {
             crate::kwarn!(
