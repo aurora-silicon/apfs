@@ -54,6 +54,8 @@ struct apfs_mount_args {
 #define APFS_VOL_SEALED		BIT(2)
 /* The volume's blocks are encrypted; its extents say with which key. */
 #define APFS_VOL_ENCRYPTED	BIT(3)
+/* The engine fell back to reading: the mount must be read-only. */
+#define APFS_VOL_READ_ONLY	BIT(4)
 
 struct apfs_volume_info {
 	u32 block_size;

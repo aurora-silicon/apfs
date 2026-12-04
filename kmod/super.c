@@ -4,10 +4,11 @@
  *
  * A container holds several volumes; the options choose one, or one of its
  * snapshots. A volume without encryption mounts for writing unless `ro` is
- * given; writing an encrypted volume takes the `experiment` option, and is
- * refused without it. An encrypted volume takes
- * its passphrase from a file descriptor, which mount.apfs passes as
- * passphrase_fd, and is mounted read-only for now.
+ * given. Writing an encrypted volume takes the `experiment` option; without
+ * it, the volume mounts read-only and the log says so. A volume that carries
+ * a feature the engine cannot write (macOS 27's incompatible flag 0x40) also
+ * falls back to read-only. An encrypted volume takes its passphrase from a
+ * file descriptor, which mount.apfs passes as passphrase_fd.
  *
  * A writable mount does some of its work in the background, on a workqueue
  * of its own: it records data writes as they complete, takes away files
@@ -219,7 +220,8 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",snapshot=");
 		seq_escape(seq, sbi->snapshot, ", \t\n\\");
 	}
-	if (!sb_rdonly(sb))
+	/* Only an encrypted volume needs it to be written. */
+	if (!sb_rdonly(sb) && (sbi->flags & APFS_VOL_ENCRYPTED))
 		seq_puts(seq, ",experiment");
 	return 0;
 }
@@ -422,6 +424,11 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	sbi->block_size = info.block_size;
 	sbi->slot = info.slot;
 	sbi->flags = info.flags;
+	/* The engine has said why in the log. */
+	if (args.writable && (info.flags & APFS_VOL_READ_ONLY)) {
+		args.writable = false;
+		sb->s_flags |= SB_RDONLY;
+	}
 
 	/*
 	 * iomap tracks a folio's blocks in units of the filesystem block, and
@@ -503,7 +510,6 @@ static bool apfs_same_volume(struct super_block *sb,
 
 static int apfs_get_tree(struct fs_context *fc)
 {
-	struct apfs_fs_context *ctx = fc->fs_private;
 	int err;
 
 	err = get_tree_bdev(fc, apfs_fill_super);

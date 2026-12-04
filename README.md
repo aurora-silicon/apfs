@@ -23,8 +23,11 @@ Mounting and writing
 - **Writing:** a volume without encryption mounts for writing unless
   `-o ro` is given, in the kernel module and in the FUSE mount
   (`apfuse-mount`). Writing an encrypted volume needs `-o experiment` in
-  both, and is refused with `EROFS` without it (`crates/apfs-kmod/src/mount.rs`,
-  `crates/apfuse-fuse/src/mount.rs`). Writes are covered by the KVM suites
+  both; without it the volume mounts read-only and the kernel log or
+  `apfuse-mount` says why (`crates/apfs-kmod/src/mount.rs`,
+  `crates/apfuse-fuse/src/mount.rs`). A volume made by macOS 27 carries
+  incompatible feature 0x40, which is not understood for writing yet; it
+  also mounts read-only, with a note, whatever was asked for. Writes are covered by the KVM suites
   (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).

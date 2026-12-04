@@ -174,29 +174,33 @@ fn main() -> ExitCode {
             }
         }
     }
-    let read_only = has("ro") || snapshot.is_some() || pin.is_some();
-    let dev = match apfuse_fs::partition::open_target(Path::new(&device), read_only, partition) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("apfuse-mount: {device}: {e}");
-            return ExitCode::FAILURE;
-        }
+    let mut read_only = has("ro") || snapshot.is_some() || pin.is_some();
+    let open = |read_only: bool| -> Result<mount::Mount, (String, Option<&'static str>)> {
+        let dev = apfuse_fs::partition::open_target(Path::new(&device), read_only, partition)
+            .map_err(|e| (e.to_string(), None))?;
+        mount::Mount::open_at(
+            dev,
+            selector.clone(),
+            read_only,
+            has("experiment"),
+            snapshot.as_deref().map(str::as_bytes),
+        )
+        .map_err(|e| (e.to_string(), mount::read_only_reason(&e)))
     };
-    let mounted = match mount::Mount::open_at(
-        dev,
-        selector,
-        read_only,
-        has("experiment"),
-        snapshot.as_deref().map(str::as_bytes),
-    ) {
-        Ok(m) => m,
-        Err(apfuse_core::Error::ReadOnly) if !read_only && !has("experiment") => {
-            eprintln!(
-                "apfuse-mount: {device}: writing an encrypted volume is experimental; mount with -o experiment, or -o ro"
-            );
-            return ExitCode::FAILURE;
+    // A volume this frontend may not write is still worth reading: a mount
+    // that was not asked to be read-only falls back to it, and says why,
+    // rather than failing. The attempt wrote nothing.
+    let mounted = match open(read_only) {
+        Err((_, Some(why))) if !read_only => {
+            eprintln!("apfuse-mount: {device}: mounting read-only: {why}");
+            read_only = true;
+            open(true)
         }
-        Err(e) => {
+        other => other,
+    };
+    let mounted = match mounted {
+        Ok(m) => m,
+        Err((e, _)) => {
             eprintln!("apfuse-mount: {device}: {e}");
             return ExitCode::FAILURE;
         }

@@ -51,6 +51,26 @@ pub struct Mount {
     lookups: Mutex<HashMap<u64, Lookup>>,
 }
 
+/// What `Mount::open_at` refuses a writable encrypted volume with, when
+/// `experiment` was not given.
+const ENCRYPTED_WRITES: &str = "writing an encrypted volume without -o experiment";
+
+/// Why a writable open failed where a read-only one would not, if it did.
+pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
+    match e {
+        apfuse_core::Error::Unsupported { feature, bits: 0 } if *feature == ENCRYPTED_WRITES => {
+            Some("writing an encrypted volume is experimental (-o experiment)")
+        }
+        apfuse_core::Error::Unsupported {
+            feature: "volume incompatible",
+            bits,
+        } if *bits == apfuse_core::volume::incompat::RESERVED_40 => Some(
+            "it carries macOS 27's incompatible feature 0x40, which is not understood for writing",
+        ),
+        _ => None,
+    }
+}
+
 impl Mount {
     /// Mount a volume, or one of its snapshots when named.
     ///
@@ -65,7 +85,10 @@ impl Mount {
         let (cx, slot) = apfuse_fs::keybag::open_selected(dev, selector)?;
         // Writing an encrypted volume is experimental in both frontends.
         if !read_only && !experiment && snapshot.is_none() && cx.volume_key().is_some() {
-            return Err(apfuse_core::Error::ReadOnly);
+            return Err(apfuse_core::Error::Unsupported {
+                feature: ENCRYPTED_WRITES,
+                bits: 0,
+            });
         }
         let cx = Arc::new(cx);
         let oid = cx.volume_oid(slot)?;
