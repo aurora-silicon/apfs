@@ -25,10 +25,11 @@ For updating Stage 1 or OS firmware on an existing stub, see
 ## Scope: what this tool creates vs. follow-up & 1TR
 
 This tool is scoped to **APFS container creation, firmware staging, and
-Linux-side TSS personalization** (never requiring macOS or `bless`). Signing
-the stub's paired-recovery LocalPolicy from Linux is planned as a follow-up;
-until that lands, policy enrollment and Stage 1 (`fuOS`) enrollment still run
-in **One True recoveryOS (1TR)** after owner authentication:
+Linux-side TSS personalization** (never requiring macOS or `bless`). Creating
+and signing the stub's paired-recovery LocalPolicy (`iSCPreboot/<vgid>/LocalPolicy`)
+is a separate Linux-side follow-up. Once that LocalPolicy is in place,
+Permissive Security and Stage 1 (`fuOS`) enrollment run in **One True
+recoveryOS (1TR)** after owner authentication:
 
 | Step | Performed by | What it writes |
 | --- | --- | --- |
@@ -39,7 +40,7 @@ in **One True recoveryOS (1TR)** after owner authentication:
 | Personalized boot directories (`Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, `boot/active`) | Linux (`aurora-stub create` via Apple TSS or `--apticket`) | Verified `System/Library/Caches/apticket.der`, all `bootcaches.plist` `bless2.BootObjects` stitched with the personalized `IM4M` (rewriting `Img4PayloadType` tags such as `dcpf` -> `dcp2`) or copied raw for `ManifestRule 0` objects, `ExtraPaths` payloads, Recovery `arm64eBaseSystem.dmg` relative symlink, and `boot/active` (`nsih` = uppercase SHA-384 of `apticket.der`) |
 | Recovery BaseSystem (`/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`) | Linux (`aurora-stub create`) | Paired UDIF `BaseSystem` from the IPSW (or decrypted `--basesystem`) |
 | System stub skeleton (armed) | Linux (`aurora-stub create`) | `/System/Library/CoreServices/SystemVersion-disabled.plist` (with `" (stub)"`), `/System/Library/CoreServices/PlatformSupport.plist`, `/usr/standalone/bootcaches.plist`, `/<RestoreBundlePath>` symlink -> `/Volumes/Preboot/<vgid>/<RestoreBundlePath>`, `/.IAPhysicalMedia`, plus optional `Finish Installation.app`, Stage 1 `boot.bin`, and `step2.sh` |
-| Paired-recovery LocalPolicy signing | **Follow-up PR (Linux-side SEP boot-policy client)**; currently still handled in 1TR | `iSCPreboot/<vgid>/LocalPolicy` paired-recovery policy via SEP |
+| Paired-recovery LocalPolicy creation | **Follow-up PR (Linux-side SEP boot-policy client)** | `iSCPreboot/<vgid>/LocalPolicy` paired-recovery policy via SEP |
 | Permissive Security + Stage 1 (`fuOS`) enrollment | **One True recoveryOS (1TR) only** (long-press power boot into `<Name>`, no macOS boot) | Owner authenticates in 1TR; `bputil -nc`/`-nca` sets Permissive Security; `kmutil configure-boot` signs and enrolls Stage 1 (`kernelcache.custom.<coih>`); Finish Installation flips `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and `SystemVersion-disabled.plist` -> `SystemVersion.plist` |
 
 > **Startup safety rule:** never set a Linux-built stub as the default startup
@@ -65,12 +66,13 @@ any bytes to `--device`:
     `--sep-nonce` as needed).
 - **Strict system-firmware pre-flight:**
   - `create` always verifies that the target IPSW is no newer than the Mac's
-    installed system firmware (read from `--isc` `SFR/current/SystemVersion.plist`
-    or `/proc/device-tree/chosen/asahi,system-fw-version`, or supplied
-    explicitly via `--system-firmware <version>` for offline builds). When
-    targeting the running Mac, it also compares `/proc/device-tree/chosen/asahi,iboot1-version`
-    against the IPSW's `iBoot` IM4P version string to catch point-release
-    mismatches.
+    installed system firmware, read from `--isc` (`SFR/current/SystemVersion.plist`)
+    or supplied explicitly via `--system-firmware <version>`. Host
+    `/proc/device-tree/chosen/asahi,system-fw-version` (and
+    `/proc/device-tree/chosen/asahi,iboot1-version` for point-release iBoot1
+    checks) are consulted only when the invocation identifies the running Mac as
+    the target; cross-provisioning for another Mac always requires target
+    firmware evidence via `--isc` or `--system-firmware`.
   - Missing system-firmware information is refused rather than silently
     bypassed. When the IPSW is newer than the system firmware, the refusal
     names both remediation paths: updating macOS, or performing a non-erase
@@ -179,14 +181,17 @@ any bytes to `--device`:
    apfuse space --check-allocation /dev/nvme0n1pX
    ```
 
-4. Complete the Mac-side handoff printed at the end of `aurora-stub create`:
-   Linux-side paired-recovery LocalPolicy creation is planned as a follow-up;
-   until that lands, shut down for 25 seconds, press and hold the power button
-   until "Loading startup options..." appears, enter 1TR for `<Name>`, and
-   authenticate as a Mac owner in Finish Installation so 1TR runs `bputil`
-   (Permissive Security) and `kmutil configure-boot` (Stage 1) and flips the
-   markers. Never set a newly created stub as the default startup volume until
-   it has booted once via the boot picker / one-shot. No macOS boot is required.
+4. Complete the remaining handoff steps printed at the end of `aurora-stub create`:
+   - **Paired-recovery LocalPolicy creation** (`iSCPreboot/<vgid>/LocalPolicy`)
+     is a separate Linux-side follow-up (`aurora-stub create` never writes
+     `iSCPreboot`).
+   - **1TR enrollment** (once the stub has a paired-recovery LocalPolicy): shut
+     down for 25 seconds, press and hold the power button until "Loading startup
+     options..." appears, enter 1TR for `<Name>`, and authenticate as a Mac
+     owner in Finish Installation so 1TR runs `bputil` (Permissive Security) and
+     `kmutil configure-boot` (Stage 1) and flips the markers. Never set a newly
+     created stub as the default startup volume until it has booted once via the
+     boot picker / one-shot. No macOS boot is required.
 
 ## Verification
 
@@ -221,6 +226,6 @@ any bytes to `--device`:
   `apfuse info` / `verify` / `space --check-allocation`, unmodified `apfsck
   -cuw`, and bare-metal `apfs.ko` + `apfuse-mount` read/write round-trips across
   all four volumes.
-- **Not yet verified on hardware:** booting a live NVMe partition created by
-  `aurora-stub create` into 1TR and running first-time SEP LocalPolicy creation,
-  `bputil`, and `kmutil configure-boot` on it.
+- **Not yet verified on hardware:** pairing a live NVMe partition created by
+  `aurora-stub create` with a Linux-created paired-recovery LocalPolicy, then
+  booting it into 1TR and running `bputil` and `kmutil configure-boot` on it.

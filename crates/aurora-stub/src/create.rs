@@ -12,10 +12,10 @@
 //! `/Restore` symlink, `.IAPhysicalMedia`, and optional Stage 1 / `step2.sh` /
 //! recovery app bundle).
 //!
-//! Because main LocalPolicy creation, Permissive Security (`bputil`), and
-//! custom Stage 1 (`fuOS`) enrollment (`kmutil configure-boot`) require One
-//! True recoveryOS (1TR), this command never writes `iSCPreboot`. Linux-side
-//! paired-recovery LocalPolicy creation is planned as a follow-up PR.
+//! This command never writes `iSCPreboot`. Paired-recovery LocalPolicy creation
+//! (`iSCPreboot/<vgid>/LocalPolicy`) is a separate Linux-side follow-up.
+//! Permissive Security (`bputil`) and custom Stage 1 (`fuOS`) enrollment
+//! (`kmutil configure-boot`) remain One True recoveryOS (1TR) enrollment steps.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -627,6 +627,69 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetFirmwareEvidence {
+    system_firmware: Option<String>,
+    system_iboot: Option<String>,
+}
+
+/// Resolve target system firmware and Stage 1 iBoot1 versions.
+///
+/// Explicit `--system-firmware` and target `--isc` (`SFR/current/SystemVersion.plist`)
+/// are target evidence. Host `/proc/device-tree/chosen` properties are used only
+/// when the invocation identifies the running Mac as the target (matching DT
+/// device class, no explicit target identity/ticket flags, and either no `--isc`
+/// or a local block-device `--isc`). Cross-provisioning for another Mac never
+/// borrows the host's `/chosen` release.
+#[allow(clippy::too_many_arguments)]
+fn resolve_target_firmware(
+    args: &CreateArgs,
+    target_device_class: &str,
+    explicit_sfr: Option<String>,
+    isc_sfr: Option<String>,
+    isc_is_block: bool,
+    host_device_class: Option<&str>,
+    chosen_sfr: Option<&str>,
+    chosen_iboot: Option<&str>,
+) -> TargetFirmwareEvidence {
+    let explicit_target_override = args.device_class.is_some()
+        || args.ecid.is_some()
+        || args.board_id.is_some()
+        || args.chip_id.is_some()
+        || args.security_domain.is_some()
+        || args.apticket.is_some();
+    let local_matches_target = host_device_class
+        .is_some_and(|local_dc| local_dc.eq_ignore_ascii_case(target_device_class));
+    let running_mac_is_target =
+        local_matches_target && !explicit_target_override && (args.isc.is_none() || isc_is_block);
+
+    let fallback_chosen_sfr =
+        if explicit_sfr.is_none() && isc_sfr.is_none() && running_mac_is_target {
+            chosen_sfr.map(str::to_string)
+        } else {
+            None
+        };
+    let system_firmware = explicit_sfr.or(isc_sfr).or(fallback_chosen_sfr);
+
+    let same_fw_family = match (chosen_sfr, system_firmware.as_deref()) {
+        (Some(c), Some(s)) => {
+            c == s || s.strip_prefix(c).is_some_and(|rest| rest.starts_with('.'))
+        }
+        _ => false,
+    };
+    let system_iboot = if args.system_firmware.is_none() && running_mac_is_target && same_fw_family
+    {
+        chosen_iboot.map(str::to_string)
+    } else {
+        None
+    };
+
+    TargetFirmwareEvidence {
+        system_firmware,
+        system_iboot,
+    }
+}
+
 pub fn run(args: &CreateArgs) -> Result<()> {
     run_with_output(args, &mut std::io::stdout())
 }
@@ -641,10 +704,11 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
 
+    let host_device_class = detect_device_class();
     let device_class = match &args.device_class {
         Some(c) if !c.is_empty() => c.clone(),
         Some(_) => refuse!("--device-class cannot be empty"),
-        None => match detect_device_class() {
+        None => match host_device_class.clone() {
             Some(c) => {
                 println!("Detected device class {c} from /proc/device-tree/compatible");
                 c
@@ -690,34 +754,25 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
     let chosen_sfr_raw = firmware::system_firmware_from_chosen();
-    let chosen_sfr = if explicit_sfr.is_none() && isc_sfr.is_none() {
-        chosen_sfr_raw.clone()
-    } else {
-        None
-    };
-    let sfr = explicit_sfr.or(isc_sfr).or(chosen_sfr);
-    let local_matches_target = detect_device_class()
-        .is_some_and(|local_dc| local_dc.eq_ignore_ascii_case(&device_class));
+    let chosen_iboot_raw = firmware::system_iboot_from_chosen();
     let isc_is_block = args
         .isc
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
         .is_some_and(|m| m.file_type().is_block_device());
-    let same_fw_family = match (chosen_sfr_raw.as_deref(), sfr.as_deref()) {
-        (Some(c), Some(s)) => {
-            c == s || s.strip_prefix(c).is_some_and(|rest| rest.starts_with('.'))
-        }
-        _ => false,
-    };
-    let sys_iboot = if args.system_firmware.is_none()
-        && local_matches_target
-        && same_fw_family
-        && (args.isc.is_none() || isc_is_block)
-    {
-        firmware::system_iboot_from_chosen()
-    } else {
-        None
-    };
+    let TargetFirmwareEvidence {
+        system_firmware: sfr,
+        system_iboot: sys_iboot,
+    } = resolve_target_firmware(
+        args,
+        &device_class,
+        explicit_sfr,
+        isc_sfr,
+        isc_is_block,
+        host_device_class.as_deref(),
+        chosen_sfr_raw.as_deref(),
+        chosen_iboot_raw.as_deref(),
+    );
     let target = Target {
         device_class,
         board: args
@@ -1195,15 +1250,17 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     Ok(())
 }
 
-fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
+fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
     if personalized {
-        println!(
+        format!(
             "\nNext steps (container creation and Linux TSS personalization complete):\n  \
              1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
-             2. Linux-side paired-recovery LocalPolicy creation is planned as a follow-up.\n     \
-                Until that lands, shut down, wait 25 seconds, press and hold the power button until\n     \
-                \"Loading startup options...\" appears, and enter One True recoveryOS (1TR) for \"{name}\".\n  \
-             3. Inside 1TR (via Finish Installation / step2.sh), authenticate as a Mac owner to:\n     \
+             2. Paired-recovery LocalPolicy creation (`iSCPreboot/{vgid}/LocalPolicy`) is a separate\n     \
+                Linux-side follow-up; `aurora-stub create` does not write `iSCPreboot`.\n  \
+             3. Once the stub has a paired-recovery LocalPolicy, complete One True recoveryOS (1TR)\n     \
+                enrollment for \"{name}\" (shut down, wait 25 seconds, press and hold the power button\n     \
+                until \"Loading startup options...\" appears, select \"{name}\", and authenticate as a\n     \
+                Mac owner via Finish Installation / step2.sh) to:\n     \
                 - set Permissive Security (`bputil -nc -v {vgid}` or `bputil -nca -v {vgid}`),\n     \
                 - enroll Stage 1 (`kmutil configure-boot -c <stage1> -v \"/Volumes/{name}\"`,\n       \
                   adding `--compress` on chips with an execute window), and\n     \
@@ -1211,14 +1268,18 @@ fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
                   `SystemVersion-disabled.plist` -> `SystemVersion.plist`.\n  \
              Note: never set a newly created stub as the default startup volume until it has booted\n  \
              once via the boot picker / one-shot."
-        );
+        )
     } else {
-        println!(
+        format!(
             "\nNote: --no-personalize was set, so Preboot/{vgid}/boot/<nsih> and Recovery/{vgid}/boot/<nsih>\n  \
              were not materialized. Re-run with --isc <iSCPreboot>, --ecid <hex>, or --apticket <im4m>\n  \
-             to personalize the stub's boot objects from Linux before entering 1TR."
-        );
+             to personalize the stub's boot objects from Linux before LocalPolicy creation and 1TR enrollment."
+        )
     }
+}
+
+fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
+    println!("{}", handoff_steps_text(name, vgid, personalized));
 }
 
 #[cfg(test)]
@@ -3345,24 +3406,23 @@ mod tests {
         let img = tmp.path().join("sfr.img");
         blank_image(&img, 32 << 20);
 
-        // 1. Offline build with neither --isc nor --system-firmware (when /chosen
-        //    is absent) must refuse in BOTH dry-run and --commit.
-        if firmware::system_firmware_from_chosen().is_none() {
-            for commit in [false, true] {
-                let case_img = tmp.path().join(format!("sfr-missing-{commit}.img"));
-                blank_image(&case_img, 32 << 20);
-                let mut args = base_args(case_img.clone(), &ipsw);
-                args.system_firmware = None;
-                args.no_personalize = true;
-                args.commit = commit;
-                let err = run(&args).unwrap_err();
-                let msg = err.to_string();
-                assert!(
-                    msg.contains("--isc") && msg.contains("--system-firmware"),
-                    "missing system firmware refusal should mention both flags (commit={commit}): {msg}"
-                );
-                assert!(fs::read(&case_img).unwrap().iter().all(|&b| b == 0));
-            }
+        // 1. Offline / cross-provisioning build with explicit --device-class and
+        //    neither --isc nor --system-firmware must refuse in BOTH dry-run and
+        //    --commit, even on an Apple Silicon host where /chosen is present.
+        for commit in [false, true] {
+            let case_img = tmp.path().join(format!("sfr-missing-{commit}.img"));
+            blank_image(&case_img, 32 << 20);
+            let mut args = base_args(case_img.clone(), &ipsw);
+            args.system_firmware = None;
+            args.no_personalize = true;
+            args.commit = commit;
+            let err = run(&args).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--isc") && msg.contains("--system-firmware"),
+                "missing system firmware refusal should mention both flags (commit={commit}): {msg}"
+            );
+            assert!(fs::read(&case_img).unwrap().iter().all(|&b| b == 0));
         }
 
         // 2. Older --system-firmware must refuse with BOTH fixes named:
@@ -3455,5 +3515,190 @@ mod tests {
         ok_args.no_personalize = true;
         ok_args.commit = true;
         run(&ok_args).expect("offline create with matching --system-firmware succeeds");
+    }
+
+    #[test]
+    fn cross_provisioning_never_borrows_host_chosen_firmware() {
+        let tmp = TempDir::new("chosen-sfr-scope");
+        let ipsw = tmp.path().join("dummy.ipsw");
+        let img = tmp.path().join("stub.img");
+        let make_local = || {
+            let mut a = base_args(img.clone(), &ipsw);
+            a.device_class = None;
+            a.system_firmware = None;
+            a
+        };
+
+        // Local Mac (auto-detected device class, no foreign identity overrides,
+        // no --isc) may use host /chosen system firmware and iBoot1.
+        let local = make_local();
+        let ev = resolve_target_firmware(
+            &local,
+            "j413ap",
+            None,
+            None,
+            false,
+            Some("j413ap"),
+            Some("27.2"),
+            Some("mBoot-20457.80.1"),
+        );
+        assert_eq!(ev.system_firmware.as_deref(), Some("27.2"));
+        assert_eq!(ev.system_iboot.as_deref(), Some("mBoot-20457.80.1"));
+
+        // Local Mac with block-device --isc uses iSC SFR and checks /chosen iBoot1.
+        let mut local_isc = make_local();
+        local_isc.isc = Some(PathBuf::from("/dev/nvme0n1p1"));
+        let ev = resolve_target_firmware(
+            &local_isc,
+            "j413ap",
+            None,
+            Some("27.2.1".into()),
+            true,
+            Some("j413ap"),
+            Some("27.2"),
+            Some("mBoot-20457.80.1"),
+        );
+        assert_eq!(ev.system_firmware.as_deref(), Some("27.2.1"));
+        assert_eq!(ev.system_iboot.as_deref(), Some("mBoot-20457.80.1"));
+
+        // Cross-provisioning for a different device class on an Apple Silicon host
+        // must NOT borrow host /chosen firmware or iBoot1.
+        let mut other_class = make_local();
+        other_class.device_class = Some("j516sap".into());
+        let ev = resolve_target_firmware(
+            &other_class,
+            "j516sap",
+            None,
+            None,
+            false,
+            Some("j413ap"),
+            Some("27.2"),
+            Some("mBoot-20457.80.1"),
+        );
+        assert_eq!(ev.system_firmware, None);
+        assert_eq!(ev.system_iboot, None);
+
+        // Same device class with explicit --device-class, --ecid, --board-id,
+        // --chip-id, --security-domain, --apticket, or file-image --isc also
+        // must NOT borrow host /chosen firmware or iBoot1.
+        let mut same_class_explicit = make_local();
+        same_class_explicit.device_class = Some("j413ap".into());
+        assert_eq!(
+            resolve_target_firmware(
+                &same_class_explicit,
+                "j413ap",
+                None,
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        let mut with_ecid = make_local();
+        with_ecid.ecid = Some("0x123456789abcde".into());
+        assert_eq!(
+            resolve_target_firmware(
+                &with_ecid,
+                "j413ap",
+                None,
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        let mut with_ticket = make_local();
+        with_ticket.apticket = Some(tmp.path().join("other.im4m"));
+        assert_eq!(
+            resolve_target_firmware(
+                &with_ticket,
+                "j413ap",
+                None,
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+
+        // Regular-file --isc without SFR version must NOT fall back to host /chosen;
+        // regular-file --isc WITH SFR version uses only the file's SFR (never host iBoot1).
+        let mut file_isc = make_local();
+        file_isc.isc = Some(tmp.path().join("other-isc.img"));
+        assert_eq!(
+            resolve_target_firmware(
+                &file_isc,
+                "j413ap",
+                None,
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: None,
+                system_iboot: None,
+            }
+        );
+        assert_eq!(
+            resolve_target_firmware(
+                &file_isc,
+                "j413ap",
+                None,
+                Some("26.2".into()),
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: Some("26.2".into()),
+                system_iboot: None,
+            }
+        );
+
+        // Cross-provisioning with explicit --system-firmware uses target evidence only.
+        let mut explicit = other_class;
+        explicit.system_firmware = Some("26.2".into());
+        assert_eq!(
+            resolve_target_firmware(
+                &explicit,
+                "j516sap",
+                Some("26.2".into()),
+                None,
+                false,
+                Some("j413ap"),
+                Some("27.2"),
+                Some("mBoot-20457.80.1"),
+            ),
+            TargetFirmwareEvidence {
+                system_firmware: Some("26.2".into()),
+                system_iboot: None,
+            }
+        );
+
+        // Handoff text keeps paired-recovery LocalPolicy creation as a Linux
+        // follow-up distinct from 1TR enrollment.
+        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true);
+        assert!(handoff.contains("separate") && handoff.contains("Linux-side follow-up"));
+        assert!(!handoff.contains("Until that lands"));
     }
 }
