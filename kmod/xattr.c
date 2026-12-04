@@ -79,8 +79,7 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
 		inode_set_ctime_to_ts(inode, now);
 		if (value)
 			apfs_after_expand(inode, &attr);
-		else
-			apfs_refresh(inode, &attr);
+		apfs_refresh(inode, &attr);
 	}
 	if (compressed)
 		apfs_release_readers(inode);

@@ -103,7 +103,10 @@ impl Engine {
         let end = if report {
             u64::MAX
         } else {
-            inode.size().next_multiple_of(self.block_size)
+            inode
+                .size()
+                .checked_next_multiple_of(self.block_size)
+                .ok_or(Errno::FSCORRUPTED)?
         };
         if pos >= end {
             return Ok(Extent::hole(pos, u64::MAX - pos));

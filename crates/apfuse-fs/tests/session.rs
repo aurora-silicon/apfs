@@ -955,3 +955,185 @@ fn clone_range_batch_splits_fragmented_clone_across_steps() {
     let final_cx = Container::open(Arc::clone(&dev)).expect("reopen final");
     apfuse_fs::allocator::Allocator::check_allocation(&final_cx).expect("final allocation valid");
 }
+
+#[test]
+fn rename_noreplace_rejects_same_and_respelled_name() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let ci = Volume::open(&cx, oid)
+        .expect("open volume")
+        .superblock()
+        .is_case_insensitive();
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"samecase", FILE)
+        })
+        .expect("create samecase");
+
+    let err = session.change(Edit::Namespace, |w, txn| {
+        w.rename_keeping(
+            txn,
+            ROOT_DIR,
+            b"samecase",
+            ROOT_DIR,
+            b"samecase",
+            apfuse_fs::ops::Rename::NoReplace,
+            false,
+        )
+    });
+    assert_eq!(err.err(), Some(apfuse_core::Error::Exists));
+
+    if ci {
+        let err = session.change(Edit::Namespace, |w, txn| {
+            w.rename_keeping(
+                txn,
+                ROOT_DIR,
+                b"samecase",
+                ROOT_DIR,
+                b"SAMECASE",
+                apfuse_fs::ops::Rename::NoReplace,
+                false,
+            )
+        });
+        assert_eq!(err.err(), Some(apfuse_core::Error::Exists));
+    }
+}
+
+#[test]
+fn setid_bits_preserved_for_mandatory_lock_and_internal_writes() {
+    let Some(image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("open container"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("open session");
+    let bs = session.block_size() as u64;
+
+    // 1. User write drops SUID but keeps SGID when group-exec (0o0010) is clear
+    // (mandatory-locking / non-executable SGID).
+    let f1 = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(
+                txn,
+                ROOT_DIR,
+                b"mandlock",
+                NewFile {
+                    mode: 0o106644,
+                    ..FILE
+                },
+            )
+        })
+        .expect("create mandlock");
+    session
+        .change(Edit::Write { offset: 0, len: 4 }, |w, txn| {
+            w.write_at(txn, f1, 0, b"data")
+        })
+        .expect("write mandlock");
+    let mode1 = session.read().volume().inode(f1).unwrap().unwrap().val().mode;
+    assert_eq!(mode1 & 0o7777, 0o2644);
+
+    // 2. Internal zero/allocate paths do not strip setid bits on their own.
+    let f2 = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(
+                txn,
+                ROOT_DIR,
+                b"suid-alloc",
+                NewFile {
+                    mode: 0o104755,
+                    ..FILE
+                },
+            )
+        })
+        .expect("create suid-alloc");
+    session
+        .change(
+            Edit::Fallocate {
+                inode: f2,
+                offset: 0,
+                len: bs,
+                keep_size: false,
+                zero: false,
+            },
+            |w, txn| w.allocate(txn, f2, 0, bs, false),
+        )
+        .expect("allocate");
+    session
+        .change(
+            Edit::Fallocate {
+                inode: f2,
+                offset: 0,
+                len: bs,
+                keep_size: false,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, f2, 0, bs, false),
+        )
+        .expect("zero_range");
+    let mode2 = session.read().volume().inode(f2).unwrap().unwrap().val().mode;
+    assert_eq!(mode2 & 0o7777, 0o4755);
+}
+
+#[test]
+fn snapshot_create_initializes_missing_snap_meta_tree() {
+    let Some(mut image) = corpus("written.img") else {
+        eprintln!("skipping: harness/corpus/written.img not built");
+        return;
+    };
+    let (oid, sb_paddr, bs) = {
+        let dev = Arc::new(MemDevice(Mutex::new(image.clone()))) as Arc<dyn Device>;
+        let cx = Container::open(dev).expect("open container");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let sb_paddr = cx.resolve(cx.omap(), oid).expect("resolve volume sb");
+        (oid, sb_paddr as usize, cx.block_size())
+    };
+
+    // Simulate a volume created without a snapshot metadata tree (oid == 0).
+    let start = sb_paddr * bs;
+    let block = &mut image[start..start + bs];
+    let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block)
+        .expect("parse volume superblock");
+    sb.snap_meta_tree_oid = apfuse_core::le::U64::new(0);
+    sb.snap_meta_tree_type = apfuse_core::le::U32::new(0);
+    apfuse_core::checksum::seal(block);
+
+    let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen container"));
+    let session = Session::open(cx, oid, None, false).expect("open session");
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"in-snap", FILE)
+        })
+        .expect("create");
+    session
+        .change(Edit::Write { offset: 0, len: 5 }, |w, txn| {
+            w.write_at(txn, id, 0, b"hello")
+        })
+        .expect("write");
+    session
+        .change(Edit::SnapshotCreate, |w, txn| {
+            w.create_snapshot(txn, b"lazy-meta")
+        })
+        .expect("create snapshot with zero snap_meta_tree_oid");
+
+    let reopened = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen after snap"));
+    let snap = apfuse_fs::snapshot::named(&reopened, oid, b"lazy-meta")
+        .unwrap()
+        .expect("lazy-meta snapshot exists");
+    let snap_sess = Session::open(reopened, oid, Some(&snap), true).expect("open snapshot");
+    let held = snap_sess.read();
+    let ino = held.volume().inode(id).unwrap().expect("file in snapshot");
+    let mut got = [0u8; 5];
+    assert_eq!(held.volume().read(&ino, 0, &mut got).unwrap(), 5);
+    assert_eq!(&got, b"hello");
+}

@@ -1196,11 +1196,19 @@ fn dispatch_write(
             }
             let end = arg.offset.checked_add(arg.length).ok_or(libc::EINVAL)?;
             let keep = arg.mode & falloc::KEEP_SIZE != 0;
+            // FUSE_FALLOCATE carries no kill flag even when HANDLE_KILLPRIV_V2
+            // suppresses setattr's ATTR_KILL_*, so drop setid bits for
+            // unprivileged callers here just as WRITE does with KILL_SUIDGID.
+            let kill = hdr.uid != 0;
             if punch {
                 let mut at = arg.offset;
                 while at < end {
+                    let first = at == arg.offset;
                     at = mount
                         .change(Edit::Release, |w, txn| {
+                            if kill && first {
+                                w.drop_setid(txn, nodeid)?;
+                            }
                             w.punch_hole_batch(txn, nodeid, at, end - at)
                         })
                         .map_err(errno)?;
@@ -1222,7 +1230,8 @@ fn dispatch_write(
                 } else {
                     (end - at).min(CHUNK)
                 };
-                let whole = at == arg.offset && n < arg.length;
+                let first = at == arg.offset;
+                let whole = first && n < arg.length;
                 let edit = Edit::Fallocate {
                     inode: nodeid,
                     offset: at,
@@ -1236,10 +1245,16 @@ fn dispatch_write(
                             if whole {
                                 w.check_zero_range_space(txn, nodeid, at, arg.length, keep)?;
                             }
+                            if kill && first {
+                                w.drop_setid(txn, nodeid)?;
+                            }
                             w.zero_range(txn, nodeid, at, n, keep)
                         } else {
                             if whole {
                                 w.check_allocate_space(txn, nodeid, at, arg.length, keep)?;
+                            }
+                            if kill && first {
+                                w.drop_setid(txn, nodeid)?;
                             }
                             w.allocate(txn, nodeid, at, n, keep)
                         }

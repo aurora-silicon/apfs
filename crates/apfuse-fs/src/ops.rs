@@ -1154,13 +1154,13 @@ impl VolumeWriter {
         }
 
         let parked = match self.stored_drec(txn, to, to_name)? {
+            Some(_) if how == Rename::NoReplace => return Err(Error::Exists),
             Some((to_key, _)) if to_key == from_key => {
                 if destination == from_key {
                     return Ok(None);
                 }
                 None
             }
-            Some(_) if how == Rename::NoReplace => return Err(Error::Exists),
             Some((_, record)) => {
                 let victim =
                     DrecVal::parse(&record).ok_or(Error::Malformed("short directory entry"))?;

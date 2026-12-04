@@ -211,6 +211,11 @@ pub struct Target {
     /// blocks are written with, each under the tweak of its place in the
     /// file (`first` onwards); zero where the volume's key or none is.
     pub crypto: u64,
+    /// The starting XTS block tweak for encrypted writes: `first` for per-file
+    /// keys (`crypto != 0`), `e.crypto + (first - base)` when rewriting a
+    /// `FEXT_CRYPTO_FLAG` extent in place, or `paddr` for newly allocated
+    /// volume-key blocks and flag-clear `ONEKEY` extents.
+    pub tweak: u64,
 }
 
 /// The key revision a new file key's crypto state records, as the C module
@@ -1870,11 +1875,16 @@ impl VolumeWriter {
         let stamp = self.now();
         inode.mod_time = stamp;
         inode.change_time = stamp;
-        // Writing to a file gives up its setuid and setgid bits, which is what
-        // the kernel would otherwise read an attribute before every write to
-        // check for itself.
-        if inode.mode & 0o4000 != 0 || (inode.mode & 0o2010 == 0o2010) {
-            inode.mode &= !0o6000;
+        // User data writes drop setuid and executable setgid bits; internal
+        // zero/preallocate writes defer setid policy to the caller (e.g. VFS
+        // file_modified() which honours CAP_FSETID).
+        if mode == WriteMode::User {
+            if inode.mode & 0o4000 != 0 {
+                inode.mode &= !0o4000;
+            }
+            if inode.mode & 0o2010 == 0o2010 {
+                inode.mode &= !0o2000;
+            }
         }
         self.put_inode(txn, id, &inode, &fields.encode()?)?;
         if !had_stream {
@@ -2736,11 +2746,23 @@ impl VolumeWriter {
                 let mine = self.unshared_run(txn, phys, run)?;
                 if mine != 0 && at == first {
                     // Rewritten where they lie, the blocks keep the key and
-                    // numbering their extent gave them.
-                    let crypto = if self.file_keys() && e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0 {
-                        e.crypto
+                    // numbering their extent gave them: per-file keys tweak by
+                    // logical block, `FEXT_CRYPTO_FLAG` extents tweak by
+                    // `e.crypto + (at - base)` (which differs from `phys` on
+                    // relocated extents), and flag-clear `ONEKEY` extents tweak
+                    // by `phys`.
+                    let (crypto, tweak) = if self.file_keys()
+                        && e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0
+                    {
+                        (e.crypto, first)
+                    } else if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                        let tweak = e
+                            .crypto
+                            .checked_add(at - base)
+                            .ok_or(Error::Malformed("volume crypto offset"))?;
+                        (0, tweak)
                     } else {
-                        0
+                        (0, phys)
                     };
                     return Ok(Target {
                         first,
@@ -2748,6 +2770,7 @@ impl VolumeWriter {
                         paddr: phys,
                         held: false,
                         crypto,
+                        tweak,
                     });
                 }
                 if mine != 0 {
@@ -2760,11 +2783,6 @@ impl VolumeWriter {
         // New blocks keep an existing per-file key when the stream already has
         // one; ordinary files use the volume key (`crypto = 0`), matching
         // macOS on Apple silicon.
-        let crypto = if self.file_keys() && Self::is_file_crypto_id(st.crypto) {
-            st.crypto
-        } else {
-            0
-        };
         let paddr = loop {
             match txn.hold(copy) {
                 Ok(paddr) => break paddr as u64,
@@ -2772,12 +2790,18 @@ impl VolumeWriter {
                 Err(e) => return Err(e),
             }
         };
+        let (crypto, tweak) = if self.file_keys() && Self::is_file_crypto_id(st.crypto) {
+            (st.crypto, first)
+        } else {
+            (0, paddr)
+        };
         Ok(Target {
             first,
             count: copy,
             paddr,
             held: true,
             crypto,
+            tweak,
         })
     }
 

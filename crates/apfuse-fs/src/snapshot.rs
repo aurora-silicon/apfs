@@ -288,6 +288,7 @@ impl VolumeWriter {
         frozen.omap_oid = U64::new(0);
         frozen.extentref_tree_oid = U64::new(0);
         frozen.snap_meta_tree_oid = U64::new(0);
+        frozen.snap_meta_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
         frozen.snap_meta_ext_oid = U64::new(0);
         frozen.o = ObjPhys {
             cksum: U64::new(0),
@@ -304,7 +305,16 @@ impl VolumeWriter {
 
         let now = crate::ops::now();
         let value = metadata_value(kept_extentref, sblock_oid, now, now, inum, name);
-        let root = self.sb.snap_meta_tree_oid.get();
+        let root = match self.sb.snap_meta_tree_oid.get() {
+            0 => self.create_physical_tree(
+                txn,
+                ObjType::SNAPMETATREE,
+                SNAP_META_TREE_FLAGS,
+                0,
+                0,
+            )? as u64,
+            root => root,
+        };
         let (root, owned) = edit_physical_tree(
             txn,
             self.volume_oid,
@@ -432,6 +442,11 @@ fn metadata_value(
 pub(crate) const EXTENTREF_TREE_FLAGS: u32 = apfuse_core::btree::tree_flag::PHYSICAL
     | apfuse_core::btree::tree_flag::SEQUENTIAL_INSERT
     | apfuse_core::btree::tree_flag::KV_NONALIGNED;
+
+/// A physical variable-width tree of snapshot metadata and name records.
+#[cfg(feature = "rw")]
+const SNAP_META_TREE_FLAGS: u32 =
+    apfuse_core::btree::tree_flag::PHYSICAL | apfuse_core::btree::tree_flag::KV_NONALIGNED;
 
 /// A physical tree of eight-byte transaction ids.
 #[cfg(feature = "rw")]

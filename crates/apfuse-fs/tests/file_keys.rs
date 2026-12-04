@@ -542,3 +542,142 @@ fn volume_key_reflinks_and_streamed_xattrs_on_per_file_volumes() {
         .expect("unlink dst");
     session.sync().expect("sync 3");
 }
+
+#[test]
+fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
+    use apfuse_core::jrec::{FEXT_CRYPTO_FLAG, JFileExtentKey, JFileExtentVal, JKey, RecType};
+    use apfuse_core::le::U64;
+    use apfuse_core::pod;
+    use apfuse_fs::btree_write::Edit as TreeEdit;
+
+    for onekey in [true, false] {
+        let Some(mut image) = corpus("written.img") else {
+            eprintln!("skipping: harness/corpus/written.img not built");
+            return;
+        };
+        let mut marked = 0;
+        for block in image.as_chunks_mut::<BS>().0 {
+            if &block[32..36] != b"APSB" || !apfuse_core::checksum::verify(block) {
+                continue;
+            }
+            let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block)
+                .expect("a volume superblock");
+            let flags = if onekey {
+                (sb.fs_flags.get() & !fs_flag::UNENCRYPTED) | fs_flag::ONEKEY
+            } else {
+                sb.fs_flags.get() & !(fs_flag::UNENCRYPTED | fs_flag::ONEKEY)
+            };
+            sb.fs_flags = U64::new(flags);
+            apfuse_core::checksum::seal(block);
+            marked += 1;
+        }
+        assert!(marked > 0);
+
+        let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
+        let enclave = Arc::new(Enclave {
+            dev: Arc::clone(&dev),
+            made: Mutex::new(HashMap::new()),
+        });
+        let mut cx = Container::open(Arc::clone(&dev)).expect("open");
+        cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
+        let cx = Arc::new(cx);
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("open session");
+
+        let id = session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"relocated", FILE)
+            })
+            .expect("create");
+        let initial = vec![0x11u8; 2 * BS];
+        session
+            .change(Edit::Write { offset: 0, len: initial.len() }, |w, txn| {
+                w.write_at(txn, id, 0, &initial)
+            })
+            .expect("initial write");
+        session.sync().expect("sync initial");
+
+        // Relocate the extent's tweak (crypto_id != phys) while keeping
+        // FEXT_CRYPTO_FLAG set, as macOS defragmentation/relocation produces.
+        let (stream, phys) = {
+            let held = session.read();
+            let vol = held.volume();
+            let ino = vol.inode(id).unwrap().unwrap();
+            let stream = ino.val().private_id;
+            let mut found = None;
+            vol.extents(stream, 0, |e| {
+                if !e.is_hole() {
+                    found = Some(e.phys);
+                    return false;
+                }
+                true
+            })
+            .unwrap();
+            (stream, found.expect("extent"))
+        };
+        let relocated_tweak = phys + 0x1000;
+        enclave
+            .write_volume_blocks(phys, relocated_tweak, &initial)
+            .expect("re-encrypt initial under relocated tweak");
+        session
+            .change(Edit::Data, |w, txn| {
+                let key = pod::as_bytes(&JFileExtentKey {
+                    hdr: JKey::new(stream, RecType::FILE_EXTENT),
+                    logical_addr: U64::new(0),
+                })
+                .to_vec();
+                let val = pod::as_bytes(&JFileExtentVal {
+                    len_and_flags: U64::new((2 * BS as u64) | ((FEXT_CRYPTO_FLAG as u64) << 56)),
+                    phys_block_num: U64::new(phys),
+                    crypto_id: U64::new(relocated_tweak),
+                })
+                .to_vec();
+                w.edit_fs_tree(
+                    txn,
+                    &key,
+                    TreeEdit::Put(&val),
+                    apfuse_fs::keys::file_extent(stream, 0),
+                )
+            })
+            .expect("update extent crypto_id");
+        session.sync().expect("sync relocated extent");
+
+        // In-place writeback at offset 0 must report tweak = relocated_tweak (not paddr).
+        let t0 = session
+            .writeback_target(id, 0, 2 * BS as u64, 2 * BS as u64)
+            .expect("target 0");
+        assert!(!t0.held, "relocated exclusive extent rewrites in place");
+        assert_eq!(t0.crypto, 0);
+        assert_eq!(t0.paddr, phys);
+        assert_eq!(t0.tweak, relocated_tweak);
+
+        // Mid-extent in-place writeback at block 1 must advance tweak by +1.
+        let t1 = session
+            .writeback_target(id, BS as u64, BS as u64, 2 * BS as u64)
+            .expect("target 1");
+        assert!(!t1.held);
+        assert_eq!(t1.crypto, 0);
+        assert_eq!(t1.paddr, phys + 1);
+        assert_eq!(t1.tweak, relocated_tweak + 1);
+
+        // Rewrite both blocks using target.tweak and verify full decryption round-trip.
+        let updated: Vec<u8> = (0..(2 * BS)).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+        enclave
+            .write_volume_blocks(t0.paddr, t0.tweak, &updated[..BS])
+            .expect("write block 0");
+        enclave
+            .write_volume_blocks(t1.paddr, t1.tweak, &updated[BS..])
+            .expect("write block 1");
+        session
+            .written(id, 0, 2, phys, (2 * BS) as u64)
+            .expect("record_written");
+        session.sync().expect("sync updated");
+
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().unwrap();
+        let mut got = vec![0u8; 2 * BS];
+        assert_eq!(vol.read(&ino, 0, &mut got).expect("read"), 2 * BS);
+        assert_eq!(got, updated, "onekey={onekey}: decrypted data must match rewritten blocks");
+    }
+}

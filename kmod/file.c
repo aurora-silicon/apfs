@@ -571,13 +571,19 @@ void apfs_release_readers(struct inode *inode)
  * The engine changed the file; if that expanded it, map it like any other
  * file from now on. The folios already cached hold its expanded contents.
  * Called with the readers held off.
+ *
+ * May be reached from apfs_mmap_prepare() without the exclusive inode lock,
+ * so only clear the compression flags that expansion dropped and update the
+ * block count rather than overwriting all inode flags. Callers that hold the
+ * inode lock and need a full flag refresh call apfs_refresh() themselves.
  */
 void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr)
 {
 	struct apfs_inode_info *ai = APFS_I(inode);
+	u32 clear = 0;
 
 	if (!(attr->flags & APFS_INODE_COMPRESSED) &&
-	    ((ai->flags & APFS_INODE_COMPRESSED) ||
+	    ((READ_ONCE(ai->flags) & APFS_INODE_COMPRESSED) ||
 	     (inode->i_mapping->a_ops == &apfs_copy_aops &&
 	      !(APFS_SB(inode->i_sb)->flags & APFS_VOL_SEALED)))) {
 		inode->i_mapping->a_ops = &apfs_aops;
@@ -587,7 +593,15 @@ void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr)
 			ai->reader = NULL;
 		}
 	}
-	apfs_refresh(inode, attr);
+	if (!(attr->flags & APFS_INODE_COMPRESSED))
+		clear |= APFS_INODE_COMPRESSED;
+	if (!(attr->flags & APFS_INODE_HIDES_CONTENTS))
+		clear |= APFS_INODE_HIDES_CONTENTS;
+	spin_lock(&inode->i_lock);
+	if (clear)
+		WRITE_ONCE(ai->flags, ai->flags & ~clear);
+	inode->i_blocks = attr->blocks;
+	spin_unlock(&inode->i_lock);
 }
 
 /*

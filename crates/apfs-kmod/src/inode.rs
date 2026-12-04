@@ -233,6 +233,9 @@ pub(crate) fn attr_of_inode<V: View>(
             flags |= INODE_WRITABLE;
         }
     }
+    if stat.size > i64::MAX as u64 {
+        return Err(Errno::FSCORRUPTED);
+    }
     Ok(InodeAttr {
         ino,
         stream: val.private_id,

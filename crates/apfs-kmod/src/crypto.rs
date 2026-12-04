@@ -259,14 +259,23 @@ impl Cipher {
     /// The key a mapped extent of `vol` is read with, and the DUN of its
     /// first byte.
     fn extent<V: View>(&self, vol: &Reader<V>, e: &Extent) -> KResult<(*const c_void, u64)> {
-        let (key, tweak) = match e.cipher(self.device.block_size as u64)? {
-            ExtentCipher::Volume { tweak } => (self.volume.as_ptr(), tweak),
-            ExtentCipher::File { crypto_id, tweak } => {
-                let key = self.file_key(crypto_id, || {
-                    let state = vol.crypto_state(crypto_id)?;
-                    Ok((state.protection_class, state.wrapped_ekwk, state.wrapped_ek))
-                })?;
-                (key, tweak)
+        let (key, tweak) = if self.files.is_none() {
+            let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                e.crypto_id
+            } else {
+                e.phys
+            };
+            (self.volume.as_ptr(), tweak)
+        } else {
+            match e.cipher(self.device.block_size as u64)? {
+                ExtentCipher::Volume { tweak } => (self.volume.as_ptr(), tweak),
+                ExtentCipher::File { crypto_id, tweak } => {
+                    let key = self.file_key(crypto_id, || {
+                        let state = vol.crypto_state(crypto_id)?;
+                        Ok((state.protection_class, state.wrapped_ekwk, state.wrapped_ek))
+                    })?;
+                    (key, tweak)
+                }
             }
         };
         Ok((
@@ -313,23 +322,23 @@ impl Cipher {
     }
 
     /// The key file data the page cache writes for `target` is encrypted
-    /// with, and the DUN of its first byte. On a volume with one key, APFS
-    /// numbers every new run by where it sits; with a key for each file, by
-    /// its place in the file, under the key the target names.
+    /// with, and the DUN of its first byte.
     pub(crate) fn data_key<V: View>(
         &self,
         vol: &Reader<V>,
         target: &apfuse_fs::data::Target,
     ) -> KResult<(*const c_void, u64)> {
+        let dun = target
+            .tweak
+            .checked_mul(self.device.units)
+            .ok_or(Errno::FSCORRUPTED)?;
         if target.crypto != 0 && self.files.is_some() {
             let key = self.file_key(target.crypto, || {
                 let state = vol.crypto_state(target.crypto)?;
                 Ok((state.protection_class, state.wrapped_ekwk, state.wrapped_ek))
             })?;
-            let dun = target.first.checked_mul(self.device.units).ok_or(Errno::FSCORRUPTED)?;
             return Ok((key, dun));
         }
-        let dun = target.paddr.checked_mul(self.device.units).ok_or(Errno::FSCORRUPTED)?;
         Ok((self.volume.as_ptr(), dun))
     }
 
