@@ -573,6 +573,15 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (passphrase_fd >= 0) {
+		/*
+		 * Verify the caller's fd before fsopen() can allocate the same
+		 * descriptor number for the fscontext.
+		 */
+		if (fcntl(passphrase_fd, F_GETFL) < 0) {
+			fprintf(stderr, "mount.apfs: passphrase fd %d: %s\n",
+				passphrase_fd, strerror(errno));
+			return 1;
+		}
 		if (mount_when_ready(source, target, options, passphrase_fd) == 0)
 			return 0;
 		fprintf(stderr, "mount.apfs: %s\n", strerror(errno));

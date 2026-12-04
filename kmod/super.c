@@ -243,8 +243,34 @@ struct apfs_fs_context {
 	bool experiment;
 	uuid_t uuid;
 	char *snapshot;
-	struct file *passphrase;
+	u8 *passphrase;
+	size_t passphrase_len;
 };
+
+/* The passphrase, which the caller wipes and frees once it has been used. */
+static int apfs_read_passphrase(struct fs_context *fc, struct file *file,
+				u8 **out, size_t *len)
+{
+	loff_t pos = 0;
+	ssize_t n;
+	u8 *buf;
+
+	if (!(file->f_mode & FMODE_READ))
+		return invalfc(fc, "passphrase_fd= is not open for reading");
+	buf = kmalloc(APFS_PASSPHRASE_MAX + 1, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	n = kernel_read(file, buf, APFS_PASSPHRASE_MAX + 1, &pos);
+	if (n <= 0 || n > APFS_PASSPHRASE_MAX) {
+		kfree_sensitive(buf);
+		if (n < 0)
+			return n;
+		return invalfc(fc, "the passphrase is empty or too long");
+	}
+	*out = buf;
+	*len = n;
+	return 0;
+}
 
 enum { Opt_volume, Opt_volume_uuid, Opt_snapshot, Opt_experiment, Opt_passphrase_fd };
 
@@ -295,46 +321,36 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case Opt_passphrase_fd: {
 		struct file *file;
+		bool owned = false;
+		u8 *buf = NULL;
+		size_t len = 0;
+		int err;
 
+		/*
+		 * Read the passphrase now and drop the file reference instead
+		 * of pinning it in @ctx: storing a struct file * here allows
+		 * a caller to pass the fscontext fd itself (or a cycle of two
+		 * fscontext fds), permanently pinning the context and module.
+		 */
 		if (param->type == fs_value_is_file) {
 			file = param->file;
-			param->file = NULL;
 		} else {
 			file = fget(result.uint_32);
+			owned = true;
 		}
 		if (!file)
 			return invalfc(fc, "passphrase_fd= is not an open file");
-		if (ctx->passphrase)
-			fput(ctx->passphrase);
-		ctx->passphrase = file;
+		err = apfs_read_passphrase(fc, file, &buf, &len);
+		if (owned)
+			fput(file);
+		if (err)
+			return err;
+		kfree_sensitive(ctx->passphrase);
+		ctx->passphrase = buf;
+		ctx->passphrase_len = len;
 		break;
 	}
 	}
-	return 0;
-}
-
-/* The passphrase, which the caller wipes and frees once it has been used. */
-static int apfs_read_passphrase(struct fs_context *fc, struct file *file,
-				u8 **out, size_t *len)
-{
-	loff_t pos = 0;
-	ssize_t n;
-	u8 *buf;
-
-	if (!(file->f_mode & FMODE_READ))
-		return invalfc(fc, "passphrase_fd= is not open for reading");
-	buf = kmalloc(APFS_PASSPHRASE_MAX + 1, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	n = kernel_read(file, buf, APFS_PASSPHRASE_MAX + 1, &pos);
-	if (n <= 0 || n > APFS_PASSPHRASE_MAX) {
-		kfree_sensitive(buf);
-		if (n < 0)
-			return n;
-		return invalfc(fc, "the passphrase is empty or too long");
-	}
-	*out = buf;
-	*len = n;
 	return 0;
 }
 
@@ -368,7 +384,6 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	};
 	struct apfs_volume_info info;
 	struct apfs_sb_info *sbi;
-	u8 *passphrase = NULL;
 	struct inode *root;
 	int err;
 
@@ -390,17 +405,16 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	}
 	memcpy(args.uuid, ctx->uuid.b, sizeof(args.uuid));
 	if (ctx->passphrase) {
-		err = apfs_read_passphrase(fc, ctx->passphrase, &passphrase,
-					   &args.passphrase_len);
-		if (err)
-			return err;
-		args.passphrase = passphrase;
+		args.passphrase = ctx->passphrase;
+		args.passphrase_len = ctx->passphrase_len;
 	}
 
 	scoped_guard(apfs_nofs)
 		err = apfs_engine_open(&sbi->dev, bdev_nr_bytes(sb->s_bdev),
 				       &args, &info, &sbi->engine);
-	kfree_sensitive(passphrase);
+	kfree_sensitive(ctx->passphrase);
+	ctx->passphrase = NULL;
+	ctx->passphrase_len = 0;
 	if (err)
 		return err;
 	sbi->block_size = info.block_size;
@@ -541,8 +555,7 @@ static void apfs_free_fc(struct fs_context *fc)
 
 	if (ctx) {
 		kfree(ctx->snapshot);
-		if (ctx->passphrase)
-			fput(ctx->passphrase);
+		kfree_sensitive(ctx->passphrase);
 	}
 	kfree(ctx);
 }
