@@ -1240,6 +1240,8 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
 	loff_t cur_src, cur_dst, rem, done = 0;
+	loff_t rounding, start, end;
+	pgoff_t first, last;
 	bool src_demoted = false;
 	loff_t ret;
 
@@ -1256,11 +1258,26 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 					    &len, remap_flags);
 	if (ret < 0 || !len)
 		goto out;
+	rounding = max_t(loff_t, i_blocksize(dst), PAGE_SIZE);
+	start = round_down(dst_pos, rounding);
+	end = round_up(dst_pos + len, rounding) - 1;
+	first = start >> PAGE_SHIFT;
+	last = end >> PAGE_SHIFT;
+	unmap_mapping_pages(dst->i_mapping, first, last - first + 1, false);
 	ret = filemap_write_and_wait(dst->i_mapping);
 	if (ret)
 		goto out;
-	truncate_inode_pages_range(dst->i_mapping, round_down(dst_pos, PAGE_SIZE),
-				   round_up(dst_pos + len, PAGE_SIZE) - 1);
+	/*
+	 * Evict destination folios instead of calling truncate_inode_pages_range():
+	 * truncate_inode_partial_folio() zeroes straddling large folios in place
+	 * before splitting/unmapping (and filemap_map_pages() can re-map them
+	 * without taking invalidate_lock), exposing transient zeroes to
+	 * concurrent mmap readers. invalidate_inode_pages2_range() unmaps each
+	 * folio under folio_lock and drops it cleanly without zeroing.
+	 */
+	ret = invalidate_inode_pages2_range(dst->i_mapping, first, last);
+	if (ret)
+		goto out;
 	/*
 	 * Source dirty pages have been flushed and pending DIO drained. When
 	 * cloning between distinct inodes, demote the source locks to shared
