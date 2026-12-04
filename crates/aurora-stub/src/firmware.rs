@@ -28,7 +28,7 @@ use crate::session::Session;
 use crate::source;
 use crate::stage1;
 use crate::stub::{Role, Stub};
-use crate::system::{BOOTCACHES, Markers, NEXT, PLATFORM, SV, SystemState};
+use crate::system::{APPS, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, SV, SystemState};
 use crate::zip::{Archive, Entry};
 
 /// OS firmware versions whose coprocessor interfaces the Asahi GPU driver
@@ -90,6 +90,71 @@ fn identity_release(manifest: &Value, identity: &Value) -> Option<Release> {
     })
 }
 
+/// Parse and validate `bless2.RestoreBundlePath` from `usr/standalone/bootcaches.plist`.
+///
+/// Defaults to `"Restore"` when `bless2` or `RestoreBundlePath` is absent.
+/// Strips an optional leading `"./"` and refuses non-string values, empty or
+/// absolute paths, `.` / `..` segments, and paths that collide with fixed stub
+/// directories or markers (`boot`, `usr`, `Library`, `System`, `System/Library`,
+/// `.IAPhysicalMedia`, recovery apps).
+pub(crate) fn parse_restore_bundle_path(bootcaches: &[u8]) -> Result<String> {
+    let doc = plist::parse(bootcaches)?;
+    let Some(bless2) = doc.get("bless2") else {
+        return Ok("Restore".into());
+    };
+    if bless2.as_dict().is_none() {
+        refuse!("bootcaches.plist bless2 must be a dictionary");
+    }
+    let Some(raw_val) = bless2.get("RestoreBundlePath") else {
+        return Ok("Restore".into());
+    };
+    let Some(raw) = raw_val.as_str() else {
+        refuse!("bootcaches.plist bless2.RestoreBundlePath must be a string");
+    };
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_control())
+    {
+        refuse!("unsupported bootcaches.plist bless2.RestoreBundlePath {raw:?}");
+    }
+    let segments: Vec<&str> = rel.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        refuse!("unsupported bootcaches.plist bless2.RestoreBundlePath {raw:?}");
+    }
+    let first = segments[0];
+    let lower = rel.to_ascii_lowercase();
+    if first.eq_ignore_ascii_case("boot")
+        || first.eq_ignore_ascii_case("usr")
+        || first.eq_ignore_ascii_case("library")
+        || first.eq_ignore_ascii_case(IAPM)
+        || first.eq_ignore_ascii_case(IAPM_OFF)
+        || APPS.iter().any(|app| first.eq_ignore_ascii_case(app))
+        || lower == "system"
+        || lower == "system/library"
+        || lower.starts_with("system/library/")
+    {
+        refuse!(
+            "bootcaches.plist bless2.RestoreBundlePath {raw:?} collides with reserved stub paths"
+        );
+    }
+    Ok(rel.to_string())
+}
+
+/// Read the Restore bundle relative path configured in `System:/usr/standalone/bootcaches.plist`,
+/// defaulting to `"Restore"` when `bootcaches.plist` is absent.
+pub(crate) fn configured_restore_path(stub: &Stub) -> Result<String> {
+    match stub.read_optional(Role::System, BOOTCACHES, 1 << 20)? {
+        Some(bytes) => parse_restore_bundle_path(&bytes),
+        None => Ok("Restore".into()),
+    }
+}
+
 /// The installed Restore bundle: its spelling in Preboot and its release.
 struct Installed {
     bundle: String,
@@ -100,16 +165,24 @@ struct Installed {
 fn installed(stub: &Stub) -> Result<Installed> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();
-    let Some(dir) = crate::stub::find(&vol, &vgid)? else {
-        refuse!("Preboot has no {vgid}");
+    let configured = configured_restore_path(stub)?;
+    let (parent_rel, leaf) = match configured.rsplit_once('/') {
+        Some((p, l)) => (format!("{vgid}/{p}"), l),
+        None => (vgid.clone(), configured.as_str()),
+    };
+    let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
+        refuse!("Preboot has no {parent_rel}");
     };
     let bundles: Vec<String> = crate::stub::list(&vol, &dir)?
         .into_iter()
-        .filter(|(name, n)| n.is_dir() && name.eq_ignore_ascii_case("restore"))
-        .map(|(name, _)| name)
+        .filter(|(name, n)| n.is_dir() && name.eq_ignore_ascii_case(leaf))
+        .map(|(name, _)| match configured.rsplit_once('/') {
+            Some((p, _)) => format!("{p}/{name}"),
+            None => name,
+        })
         .collect();
     let [bundle] = bundles.as_slice() else {
-        refuse!("Preboot/{vgid} has no Restore bundle");
+        refuse!("Preboot/{vgid} has no Restore bundle at {configured}");
     };
     let manifest = plist::parse(&stub.read(
         Role::Preboot,
@@ -153,6 +226,9 @@ pub(crate) struct Plan {
     pub release: Release,
     pub identity: Value,
     pub bootcaches: Vec<u8>,
+    /// Validated relative Restore bundle path from `bootcaches.plist`
+    /// `bless2.RestoreBundlePath` (default `"Restore"`).
+    pub restore_path: String,
     pub ticket: Vec<u8>,
     pub nsih: String,
     pub bundle: Vec<Item>,
@@ -422,6 +498,7 @@ pub(crate) fn plan_ipsw(
         plist::to_xml(&manifest),
     ));
     let bootcaches = member(BOOTCACHES)?;
+    let restore_path = parse_restore_bundle_path(&bootcaches)?;
     for name in ["SystemVersion.plist", "RestoreVersion.plist"] {
         bundle.push(Item::File(name.into(), member(name)?));
     }
@@ -497,6 +574,7 @@ pub(crate) fn plan_ipsw(
         release,
         identity,
         bootcaches,
+        restore_path,
         ticket,
         nsih,
         bundle,

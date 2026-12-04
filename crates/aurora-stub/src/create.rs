@@ -28,7 +28,7 @@ use apfuse_core::jrec::ino;
 use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MAX_FILE_SYSTEMS, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
-use apfuse_fs::Container;
+use apfuse_fs::{Container, Device, Volume};
 use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
 
 use crate::boot::{self, short};
@@ -39,7 +39,7 @@ use crate::m1n1::{self, Format};
 use crate::plist::{self, Value};
 use crate::stage1;
 use crate::stub::{self, Kind, Role, Stub, uuid_text};
-use crate::system::{APPS, BOOT_BIN, IAPM, Markers, STEP2, SV, SV_OFF, SystemState};
+use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, STEP2, SV, SV_OFF, SystemState};
 use crate::tss::{self, PersonalizedBoot, TargetIdentity};
 
 /// Minimum volume slots required by an Aurora stub (Data, System, Preboot, Recovery).
@@ -66,6 +66,7 @@ const RECOMMENDED_1TR_HEADROOM: u64 = 256 << 20;
 pub struct CreateArgs {
     pub device: PathBuf,
     pub container_uuid: Option<[u8; 16]>,
+    pub replace_container: Option<[u8; 16]>,
     pub vgid: Option<[u8; 16]>,
     pub name: String,
     pub ipsw: String,
@@ -297,10 +298,12 @@ fn build_system_ops(
         });
     }
 
-    // Standard symlink from the System volume to the Restore bundle on Preboot.
+    // Standard symlink from the System volume to the configured Restore bundle
+    // path on Preboot (`bootcaches.plist` `bless2.RestoreBundlePath`, default `Restore`).
+    push_parent_dirs(&plan.restore_path, &mut dirs, &mut ops);
     ops.push(Op::Symlink {
-        path: "Restore".into(),
-        target: format!("/Volumes/Preboot/{vgid_text}/Restore"),
+        path: plan.restore_path.clone(),
+        target: format!("/Volumes/Preboot/{vgid_text}/{}", plan.restore_path),
     });
 
     // Optional recovery app bundle copied from --app.
@@ -388,6 +391,242 @@ fn extra_bytes(
     app + s1 + s2 + blocks(1024)
 }
 
+const PROTECTED_VOLUME_NAMES: [&str; 5] = ["iscpreboot", "hardware", "xart", "vm", "update"];
+
+/// Read any APFS UUIDs published by the bootloader in `/proc/device-tree/chosen`
+/// for the currently booted stub container / volume group.
+fn booted_apfs_uuids() -> Vec<[u8; 16]> {
+    let mut out = Vec::new();
+    for prop in ["apfs-preboot-uuid", "apfs-container-uuid"] {
+        let Ok(raw) = fs::read(format!("/proc/device-tree/chosen/{prop}")) else {
+            continue;
+        };
+        if raw.len() == 16 {
+            let mut u = [0u8; 16];
+            u.copy_from_slice(&raw);
+            if u != [0; 16] {
+                out.push(u);
+                continue;
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(u) = stub::parse_uuid(text.trim_end_matches('\0').trim()) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// Detect recognized non-APFS filesystem or partition-table magic bytes in a
+/// 128 KiB target header probe. These are always refused before `--force`.
+fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
+    if probe.get(32..36) == Some(b"NXSB") {
+        return Some("an unreadable APFS container (NXSB magic)");
+    }
+    if probe.get(512..520) == Some(b"EFI PART") || probe.get(4096..4104) == Some(b"EFI PART") {
+        return Some("a GPT partition table");
+    }
+    if probe.get(0..6) == Some(b"LUKS\xba\xbe") {
+        return Some("a LUKS encrypted volume");
+    }
+    if probe.get(0x10040..0x10048) == Some(b"_BHRfS_M") {
+        return Some("a btrfs filesystem");
+    }
+    if probe.get(1080..1082) == Some(&[0x53, 0xEF]) {
+        return Some("an ext2/ext3/ext4 filesystem");
+    }
+    if probe.get(0..4) == Some(b"XFSB") {
+        return Some("an XFS filesystem");
+    }
+    if matches!(probe.get(1024..1026), Some(b"H+" | b"HX")) {
+        return Some("an HFS+ filesystem");
+    }
+    if probe.get(510..512) == Some(&[0x55, 0xAA])
+        && (probe.get(82..90) == Some(b"FAT32   ")
+            || matches!(probe.get(54..62), Some(b"FAT16   " | b"FAT12   ")))
+    {
+        return Some("a FAT filesystem / ESP");
+    }
+    None
+}
+
+/// Inspect `dev` before formatting and before consulting `--force`.
+///
+/// - Any existing APFS container is inspected unconditionally: protected
+///   containers (sealed, encrypted, snapshotted, non-stub roles, firmware/SFR
+///   containers, the currently booted container, or ordinary APFS containers
+///   lacking positive Aurora stub markers) are always refused, even with
+///   `--force` or `--replace-container`.
+/// - Only a positively identified unsealed, unencrypted disposable Aurora stub
+///   container may be replaced, and only when both `--force` and
+///   `--replace-container <exact-existing-uuid>` are given.
+/// - Non-APFS targets with recognized filesystem/partition signatures are
+///   always refused; arbitrary non-zero scratch bytes require `--force`.
+fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &CreateArgs) -> Result<()> {
+    if let Ok(existing) = Container::open(Arc::clone(dev)) {
+        let existing_uuid = existing.superblock().uuid;
+        let existing_uuid_text = uuid_text(&existing_uuid);
+        let booted = booted_apfs_uuids();
+        if booted.contains(&existing_uuid) {
+            refuse!(
+                "{} holds currently booted APFS container {existing_uuid_text}; refusing to overwrite",
+                args.device.display()
+            );
+        }
+
+        for (slot, oid) in existing.volume_slots() {
+            let sb = match Volume::superblock_of(&existing, oid, existing.xid()) {
+                Ok(sb) => sb,
+                Err(e) => refuse!(
+                    "{} holds existing APFS container {existing_uuid_text} with unreadable volume slot {slot} ({e}); refusing to overwrite",
+                    args.device.display()
+                ),
+            };
+            let vol_name = String::from_utf8_lossy(sb.name()).into_owned();
+            if booted.contains(&sb.vol_uuid)
+                || sb.group_id().is_some_and(|g| booted.contains(g))
+            {
+                refuse!(
+                    "{} holds currently booted APFS volume {vol_name:?} in container {existing_uuid_text}; refusing to overwrite",
+                    args.device.display()
+                );
+            }
+            if sb.is_sealed() || sb.integrity_meta_oid.get() != 0 {
+                refuse!(
+                    "{} holds protected sealed APFS volume {vol_name:?} (container {existing_uuid_text}); refusing to overwrite",
+                    args.device.display()
+                );
+            }
+            if sb.is_encrypted() {
+                refuse!(
+                    "{} holds protected encrypted APFS volume {vol_name:?} (container {existing_uuid_text}); refusing to overwrite",
+                    args.device.display()
+                );
+            }
+            if sb.num_snapshots.get() != 0 {
+                refuse!(
+                    "{} holds protected APFS volume {vol_name:?} with {} snapshot(s) (container {existing_uuid_text}); refusing to overwrite",
+                    args.device.display(),
+                    sb.num_snapshots.get()
+                );
+            }
+            if !matches!(
+                sb.role(),
+                VolumeRole::SYSTEM | VolumeRole::DATA | VolumeRole::PREBOOT | VolumeRole::RECOVERY
+            ) {
+                refuse!(
+                    "{} holds protected APFS volume {vol_name:?} with role {:?} (container {existing_uuid_text}); refusing to overwrite",
+                    args.device.display(),
+                    sb.role()
+                );
+            }
+            if PROTECTED_VOLUME_NAMES
+                .iter()
+                .any(|p| vol_name.eq_ignore_ascii_case(p))
+            {
+                refuse!(
+                    "{} holds protected Apple system APFS volume {vol_name:?} (container {existing_uuid_text}); refusing to overwrite",
+                    args.device.display()
+                );
+            }
+            if let Ok(vol) = Volume::open(&existing, oid)
+                && stub::find(&vol, "SFR")?.is_some()
+            {
+                refuse!(
+                    "{} holds Apple system firmware container {existing_uuid_text} (/SFR present); refusing to overwrite",
+                    args.device.display()
+                );
+            }
+        }
+        drop(existing);
+
+        // Positively identify an unsealed, unencrypted disposable Aurora stub.
+        let Ok(stub) = Stub::open(Arc::clone(dev)) else {
+            refuse!(
+                "{} holds existing APFS container {existing_uuid_text}, which is not a disposable Aurora stub; refusing to overwrite",
+                args.device.display()
+            );
+        };
+        let has_stub_version = [SV, SV_OFF].into_iter().any(|p| {
+            stub.read_optional(Role::System, p, 1 << 20)
+                .ok()
+                .flatten()
+                .and_then(|b| plist::parse(&b).ok())
+                .and_then(|v| v.string_at(&["ProductUserVisibleVersion"]).map(str::to_string))
+                .is_some_and(|ver| ver.ends_with(" (stub)"))
+        });
+        let has_stub_marker = [IAPM, IAPM_OFF].into_iter().any(|p| {
+            stub.read_optional(Role::System, p, 1 << 20)
+                .ok()
+                .flatten()
+                .and_then(|b| plist::parse(&b).ok())
+                .and_then(|v| v.string_at(&["AppName"]).map(str::to_string))
+                .is_some_and(|app| APPS.contains(&app.as_str()))
+        });
+        let has_restore_link = (|| -> Option<bool> {
+            let restore_path = firmware::configured_restore_path(&stub).ok()?;
+            let sys_vol = stub.volume(Role::System).ok()?;
+            let node = stub::find(&sys_vol, &restore_path).ok()??;
+            if node.kind != Kind::Symlink {
+                return Some(false);
+            }
+            let expected = format!("/Volumes/Preboot/{}/{restore_path}", stub.vgid_text());
+            Some(sys_vol.readlink(node.id).ok()?.as_deref() == Some(expected.as_bytes()))
+        })()
+        .unwrap_or(false);
+        drop(stub);
+
+        if !(has_stub_version && has_stub_marker && has_restore_link) {
+            refuse!(
+                "{} holds existing APFS container {existing_uuid_text} without positive Aurora stub markers; refusing to overwrite",
+                args.device.display()
+            );
+        }
+
+        match (args.force, args.replace_container) {
+            (true, Some(want)) if want == existing_uuid => {
+                println!(
+                    "Replacing positively identified disposable stub container {existing_uuid_text}"
+                );
+                return Ok(());
+            }
+            (true, Some(want)) => refuse!(
+                "--replace-container {} does not match existing disposable stub container {existing_uuid_text}",
+                uuid_text(&want)
+            ),
+            _ => refuse!(
+                "{} already holds disposable stub container {existing_uuid_text}; pass --force --replace-container {existing_uuid_text} to replace it",
+                args.device.display()
+            ),
+        }
+    }
+
+    if args.replace_container.is_some() {
+        refuse!(
+            "--replace-container was given, but {} does not hold an APFS container",
+            args.device.display()
+        );
+    }
+
+    let probe_len = usize::try_from(dev_size.min(128 << 10)).unwrap_or(128 << 10);
+    let mut probe = vec![0u8; probe_len];
+    dev.read_at(0, &mut probe)?;
+    if let Some(what) = detect_protected_non_apfs(&probe) {
+        refuse!(
+            "{} holds {what}; refusing to overwrite",
+            args.device.display()
+        );
+    }
+    if !args.force && probe.iter().any(|&b| b != 0) {
+        refuse!(
+            "{} is not blank (non-zero bytes in first {} KiB); pass --force to overwrite",
+            args.device.display(),
+            probe_len >> 10
+        );
+    }
+    Ok(())
+}
+
 pub fn run(args: &CreateArgs) -> Result<()> {
     validate_name(&args.name)?;
     if !APPS.contains(&args.app_name.as_str()) {
@@ -412,6 +651,7 @@ pub fn run(args: &CreateArgs) -> Result<()> {
         },
     };
 
+    stub::check_not_live_boot_disk(&args.device)?;
     let dev = stub::open_device(&args.device, args.commit)?;
     let Some(dev_size) = dev.size() else {
         refuse!("cannot determine size of {}", args.device.display());
@@ -424,25 +664,7 @@ pub fn run(args: &CreateArgs) -> Result<()> {
             NX_MINIMUM_CONTAINER_SIZE
         );
     }
-    if !args.force {
-        if let Ok(existing) = Container::open(Arc::clone(&dev)) {
-            refuse!(
-                "{} already holds APFS container {}; pass --force to overwrite",
-                args.device.display(),
-                uuid_text(&existing.superblock().uuid)
-            );
-        }
-        let probe_len = usize::try_from(dev_size.min(64 << 10)).unwrap_or(64 << 10);
-        let mut probe = vec![0u8; probe_len];
-        dev.read_at(0, &mut probe)?;
-        if probe.iter().any(|&b| b != 0) {
-            refuse!(
-                "{} is not blank (non-zero bytes in first {} KiB); pass --force to overwrite",
-                args.device.display(),
-                probe_len >> 10
-            );
-        }
-    }
+    check_target_before_format(&dev, dev_size, args)?;
 
     let isc_identity = match &args.isc {
         Some(isc) => Some(tss::identity_from_isc(isc)?),
@@ -626,10 +848,11 @@ pub fn run(args: &CreateArgs) -> Result<()> {
         let mut ops = vec![Op::Mkdir {
             path: vgid_str.to_string(),
         }];
-        ops.extend(firmware::bundle_ops(
-            &format!("{vgid_str}/Restore"),
-            &plan.bundle,
-        ));
+        let bundle_dir = format!("{vgid_str}/{}", plan.restore_path);
+        let mut pre_dirs = BTreeSet::new();
+        pre_dirs.insert(vgid_str.to_lowercase());
+        push_parent_dirs(&bundle_dir, &mut pre_dirs, &mut ops);
+        ops.extend(firmware::bundle_ops(&bundle_dir, &plan.bundle));
         if let Some(pb) = &personalized {
             ops.extend(pb.preboot_ops(vgid_str));
         }
@@ -813,7 +1036,24 @@ pub fn run(args: &CreateArgs) -> Result<()> {
             root_stat.mode & 0o7777
         )));
     }
-    firmware::check_bundle(&stub, &format!("{vgid_text}/Restore"), &plan)?;
+    let bundle_rel = format!("{vgid_text}/{}", plan.restore_path);
+    firmware::check_bundle(&stub, &bundle_rel, &plan)?;
+    let expected_restore_target = format!("/Volumes/Preboot/{bundle_rel}");
+    let Some(restore_link) = stub::find(&sys_vol, &plan.restore_path)? else {
+        return Err(crate::Error::Verify(format!(
+            "System:/{} Restore symlink missing",
+            plan.restore_path
+        )));
+    };
+    if restore_link.kind != Kind::Symlink
+        || sys_vol.readlink(restore_link.id)?.as_deref()
+            != Some(expected_restore_target.as_bytes())
+    {
+        return Err(crate::Error::Verify(format!(
+            "System:/{} Restore symlink target mismatch (expected {expected_restore_target})",
+            plan.restore_path
+        )));
+    }
     if let Some(pb) = &personalized {
         for role in [Role::Preboot, Role::Recovery] {
             let active = boot::active(&stub, role)?;
@@ -979,6 +1219,7 @@ mod tests {
         tamper_ibss: bool,
         bad_basesystem: bool,
         ota_marker: bool,
+        restore_bundle_path: Option<Value>,
     }
 
     struct SyntheticDigests {
@@ -1137,33 +1378,37 @@ mod tests {
             "SupportedModelProperties".into(),
             Value::Array(vec![Value::String("j413ap".into())]),
         )]));
+        let mut bless2_entries = vec![(
+            "BootObjects".into(),
+            Value::Dict(vec![
+                (
+                    "iBoot".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String("./usr/standalone/firmware/iBoot.img4".into()),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(1)),
+                    ]),
+                ),
+                (
+                    "Ap,DCP2".into(),
+                    Value::Dict(vec![
+                        (
+                            "DestinationPath".into(),
+                            Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
+                        ),
+                        ("ManifestRule".into(), Value::Integer(1)),
+                    ]),
+                ),
+            ]),
+        )];
+        if let Some(rbp) = &opts.restore_bundle_path {
+            bless2_entries.push(("RestoreBundlePath".into(), rbp.clone()));
+        }
         let bootcaches = plist::to_xml(&Value::Dict(vec![(
             "bless2".into(),
-            Value::Dict(vec![(
-                "BootObjects".into(),
-                Value::Dict(vec![
-                    (
-                        "iBoot".into(),
-                        Value::Dict(vec![
-                            (
-                                "DestinationPath".into(),
-                                Value::String("./usr/standalone/firmware/iBoot.img4".into()),
-                            ),
-                            ("ManifestRule".into(), Value::Integer(1)),
-                        ]),
-                    ),
-                    (
-                        "Ap,DCP2".into(),
-                        Value::Dict(vec![
-                            (
-                                "DestinationPath".into(),
-                                Value::String("./usr/standalone/firmware/FUD/DCP.img4".into()),
-                            ),
-                            ("ManifestRule".into(), Value::Integer(1)),
-                        ]),
-                    ),
-                ]),
-            )]),
+            Value::Dict(bless2_entries),
         )]));
         let basesystem = if opts.bad_basesystem {
             vec![0u8; 4096]
@@ -1233,6 +1478,15 @@ mod tests {
     fn blank_image(path: &Path, size: u64) {
         let f = fs::File::create(path).expect("create image");
         f.set_len(size).expect("size image");
+    }
+
+    /// Copy `src` to a fresh inode at `dst` (removing `src`) so no earlier
+    /// `FileDevice` `LOCK_EX` descriptor can transiently collide with a
+    /// concurrent test thread's `fork`/`exec` of `curl`.
+    fn refresh_inode(path: &Path) {
+        let tmp = path.with_extension("fresh");
+        fs::copy(path, &tmp).expect("copy to fresh inode");
+        fs::rename(&tmp, path).expect("replace with fresh inode");
     }
 
     /// Build a synthetic `iSCPreboot` APFS container image containing
@@ -1386,6 +1640,7 @@ mod tests {
         CreateArgs {
             device,
             container_uuid: None,
+            replace_container: None,
             vgid: None,
             name: "Aurora Linux".into(),
             ipsw: ipsw.to_string_lossy().into_owned(),
@@ -1546,6 +1801,7 @@ mod tests {
 
         run(&args).expect("create --commit succeeds");
         server.join().unwrap();
+        refresh_inode(&img);
 
         // Verify on-disk container and volume group invariants directly.
         let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, true).unwrap());
@@ -1721,6 +1977,7 @@ mod tests {
         inspect::run(&inspect_s).expect("inspect works on newly created personalized stub");
         drop(inspect_s);
 
+        refresh_inode(&img);
         let mut disarm_s = Session::open(
             Options {
                 device: img.clone(),
@@ -1739,6 +1996,7 @@ mod tests {
         );
         drop(disarm_s);
 
+        refresh_inode(&img);
         let mut arm_s = Session::open(
             Options {
                 device: img.clone(),
@@ -1787,6 +2045,7 @@ mod tests {
         a.apticket = Some(ticket_path);
         a.commit = true;
         run(&a).expect("offline --apticket create succeeds");
+        refresh_inode(&img_offline);
 
         let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img_offline, true).unwrap());
         let stub = Stub::open(dev).unwrap();
@@ -1807,6 +2066,7 @@ mod tests {
         b.no_personalize = true;
         b.commit = true;
         run(&b).expect("--no-personalize create succeeds");
+        refresh_inode(&img_nopers);
 
         let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img_nopers, true).unwrap());
         let stub = Stub::open(dev).unwrap();
@@ -1834,16 +2094,52 @@ mod tests {
             run(&args).is_err(),
             "non-blank image must be refused without --force"
         );
+        refresh_inode(&dirty_img);
         args.force = true;
         run(&args).expect("--force allows overwriting non-blank image");
+        refresh_inode(&dirty_img);
 
-        // 2. Existing APFS container refused without --force.
+        // 2. Existing disposable stub container: refused without --force,
+        //    refused with --force alone, refused with wrong --replace-container,
+        //    and replaced only with --force --replace-container <exact-uuid>.
+        let old_uuid = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&dirty_img, true).unwrap());
+            Container::open(dev).unwrap().superblock().uuid
+        };
+        refresh_inode(&dirty_img);
         args.force = false;
         let err = run(&args).unwrap_err();
         assert!(
-            err.to_string().contains("already holds APFS container"),
+            err.to_string().contains("already holds disposable stub container"),
             "unexpected error: {err}"
         );
+        refresh_inode(&dirty_img);
+        args.force = true;
+        let err = run(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--replace-container"),
+            "expected --replace-container requirement: {err}"
+        );
+        refresh_inode(&dirty_img);
+        args.replace_container = Some([0x99; 16]);
+        let err = run(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match existing disposable stub"),
+            "expected mismatch refusal: {err}"
+        );
+        refresh_inode(&dirty_img);
+        args.replace_container = Some(old_uuid);
+        let replacement_uuid = stub::parse_uuid("22222222-3333-4444-5555-666666666666").unwrap();
+        args.container_uuid = Some(replacement_uuid);
+        run(&args).expect("--force --replace-container <exact-uuid> replaces disposable stub");
+        refresh_inode(&dirty_img);
+        let new_uuid = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&dirty_img, true).unwrap());
+            Container::open(dev).unwrap().superblock().uuid
+        };
+        assert_eq!(new_uuid, replacement_uuid);
+        args.replace_container = None;
+        args.container_uuid = None;
 
         // 3. Undersized image refused before writing anything.
         let tiny_img = tmp.path().join("tiny.img");
@@ -1976,5 +2272,304 @@ mod tests {
             "mismatched step2 kmutil flags must be refused"
         );
         assert!(fs::read(&img).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn refuses_protected_and_ordinary_apfs_containers_even_with_force() {
+        let tmp = TempDir::new("protected-containers");
+        let ipsw = tmp.path().join("good.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+
+        // 1. Ordinary APFS System/Data container (no stub markers) must be refused
+        //    even with --force and --replace-container <exact-uuid>, leaving its
+        //    container UUID and both volumes untouched.
+        let ordinary_img = tmp.path().join("ordinary-sys-data.img");
+        let orig_uuid = stub::parse_uuid("DEADBEEF-1111-2222-3333-444444444444").unwrap();
+        blank_image(&ordinary_img, 32 << 20);
+        {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&ordinary_img, false).unwrap());
+            let mut data_opts = VolumeOptions::new("Macintosh HD - Data");
+            data_opts.role = VolumeRole::DATA;
+            let cx = format_container(
+                dev,
+                FormatOptions {
+                    block_size: NX_DEFAULT_BLOCK_SIZE,
+                    block_count: None,
+                    uuid: Some(orig_uuid),
+                    max_file_systems: Some(4),
+                    initial_volume: Some(data_opts),
+                },
+            )
+            .unwrap();
+            let mut sys_opts = VolumeOptions::new("Macintosh HD");
+            sys_opts.role = VolumeRole::SYSTEM;
+            sys_opts.group_with = Some(VolumeSelector {
+                slot: Some(0),
+                uuid: None,
+            });
+            let _ = create_volume(&cx, sys_opts).unwrap();
+        }
+        refresh_inode(&ordinary_img);
+
+        for replace in [None, Some(orig_uuid)] {
+            refresh_inode(&ordinary_img);
+            let mut args = base_args(ordinary_img.clone(), &ipsw);
+            args.no_personalize = true;
+            args.force = true;
+            args.replace_container = replace;
+            args.commit = true;
+            let err = run(&args).expect_err("ordinary System/Data container must be refused");
+            assert!(
+                err.to_string().contains("refusing to overwrite"),
+                "unexpected error: {err}"
+            );
+        }
+        // Confirm container UUID and both volumes remain intact.
+        refresh_inode(&ordinary_img);
+        {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&ordinary_img, true).unwrap());
+            let cx = Container::open(dev).unwrap();
+            assert_eq!(cx.superblock().uuid, orig_uuid);
+            assert_eq!(cx.volume_slots().len(), 2);
+            let sb0 = Volume::superblock_in_slot(&cx, 0).unwrap();
+            let sb1 = Volume::superblock_in_slot(&cx, 1).unwrap();
+            assert_eq!(sb0.name(), b"Macintosh HD - Data");
+            assert_eq!(sb1.name(), b"Macintosh HD");
+        }
+
+        // 2. iSCPreboot container (/SFR present) must be refused even with --force.
+        let isc_img = tmp.path().join("isc.img");
+        write_synthetic_isc(
+            &isc_img,
+            TEST_ECID,
+            TEST_BOARD_ID,
+            TEST_CHIP_ID,
+            TEST_SECURITY_DOMAIN,
+        );
+        let isc_uuid = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&isc_img, true).unwrap());
+            Container::open(dev).unwrap().superblock().uuid
+        };
+        refresh_inode(&isc_img);
+        let mut isc_args = base_args(isc_img.clone(), &ipsw);
+        isc_args.no_personalize = true;
+        isc_args.force = true;
+        isc_args.replace_container = Some(isc_uuid);
+        isc_args.commit = true;
+        assert!(
+            run(&isc_args).is_err(),
+            "iSCPreboot container must be refused even with --force"
+        );
+
+        // 3. Container with non-stub role (VM) must be refused even with --force.
+        let vm_img = tmp.path().join("vm.img");
+        blank_image(&vm_img, 32 << 20);
+        let vm_uuid = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&vm_img, false).unwrap());
+            let mut vm_opts = VolumeOptions::new("VM");
+            vm_opts.role = VolumeRole::VM;
+            let cx = format_container(
+                dev,
+                FormatOptions {
+                    block_size: NX_DEFAULT_BLOCK_SIZE,
+                    block_count: None,
+                    uuid: None,
+                    max_file_systems: Some(4),
+                    initial_volume: Some(vm_opts),
+                },
+            )
+            .unwrap();
+            cx.superblock().uuid
+        };
+        refresh_inode(&vm_img);
+        let mut vm_args = base_args(vm_img.clone(), &ipsw);
+        vm_args.no_personalize = true;
+        vm_args.force = true;
+        vm_args.replace_container = Some(vm_uuid);
+        vm_args.commit = true;
+        assert!(
+            run(&vm_args).is_err(),
+            "non-stub VM APFS container must be refused even with --force"
+        );
+
+        // 4. Protected non-APFS signatures (corrupt NXSB, GPT, LUKS, ext4, btrfs, FAT32)
+        //    must be refused even with --force.
+        for (tag, write_sig) in [
+            ("nxsb", Box::new(|buf: &mut [u8]| buf[32..36].copy_from_slice(b"NXSB")) as Box<dyn Fn(&mut [u8])>),
+            ("gpt", Box::new(|buf: &mut [u8]| buf[512..520].copy_from_slice(b"EFI PART"))),
+            ("luks", Box::new(|buf: &mut [u8]| buf[0..6].copy_from_slice(b"LUKS\xba\xbe"))),
+            ("ext4", Box::new(|buf: &mut [u8]| buf[1080..1082].copy_from_slice(&[0x53, 0xEF]))),
+            ("btrfs", Box::new(|buf: &mut [u8]| buf[0x10040..0x10048].copy_from_slice(b"_BHRfS_M"))),
+            (
+                "fat32",
+                Box::new(|buf: &mut [u8]| {
+                    buf[82..90].copy_from_slice(b"FAT32   ");
+                    buf[510..512].copy_from_slice(&[0x55, 0xAA]);
+                }),
+            ),
+        ] {
+            let img = tmp.path().join(format!("sig-{tag}.img"));
+            blank_image(&img, 32 << 20);
+            let mut hdr = vec![0u8; 128 << 10];
+            write_sig(&mut hdr);
+            {
+                let mut f = fs::OpenOptions::new().write(true).open(&img).unwrap();
+                f.write_all(&hdr).unwrap();
+            }
+            let mut a = base_args(img.clone(), &ipsw);
+            a.no_personalize = true;
+            a.force = true;
+            a.commit = true;
+            let err = run(&a).expect_err(&format!("{tag} signature must be refused even with --force"));
+            assert!(
+                err.to_string().contains("refusing to overwrite"),
+                "{tag} unexpected error: {err}"
+            );
+        }
+
+        // 5. --replace-container on a blank image must be refused.
+        let blank = tmp.path().join("blank.img");
+        blank_image(&blank, 32 << 20);
+        let mut a = base_args(blank.clone(), &ipsw);
+        a.no_personalize = true;
+        a.force = true;
+        a.replace_container = Some(orig_uuid);
+        a.commit = true;
+        assert!(run(&a).is_err());
+        assert!(fs::read(&blank).unwrap().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn honors_configured_restore_bundle_path_and_rejects_invalid_paths() {
+        let tmp = TempDir::new("restore-bundle-path");
+
+        // 1. IPSW with bless2.RestoreBundlePath = "./System/Restore":
+        //    must write Preboot/<vgid>/System/Restore, link System:/System/Restore
+        //    -> /Volumes/Preboot/<vgid>/System/Restore, pass read-back and inspect,
+        //    and NOT publish at /<vgid>/Restore or /Restore.
+        let custom_ipsw = tmp.path().join("custom-rbp.ipsw");
+        let digests = write_synthetic_ipsw(
+            &custom_ipsw,
+            &FixtureOpts {
+                restore_bundle_path: Some(Value::String("./System/Restore".into())),
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("custom-rbp.img");
+        blank_image(&img, 32 << 20);
+
+        let (tss_url, server) = spawn_mock_tss_server(digests, None, None, None);
+        let container_uuid = stub::parse_uuid("33333333-4444-5555-6666-777777777777").unwrap();
+        let vgid = stub::parse_uuid("BBBBBBBB-CCCC-DDDD-EEEE-FFFFFFFFFFFF").unwrap();
+        let mut args = base_args(img.clone(), &custom_ipsw);
+        args.container_uuid = Some(container_uuid);
+        args.vgid = Some(vgid);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(tss_url);
+        args.commit = true;
+        run(&args).expect("create with RestoreBundlePath=./System/Restore succeeds");
+        server.join().unwrap();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        assert!(
+            stub.find(Role::Preboot, &format!("{vgid_str}/System/Restore/BuildManifest.plist"))
+                .unwrap()
+                .is_some(),
+            "Preboot/<vgid>/System/Restore/BuildManifest.plist must exist"
+        );
+        assert!(
+            stub.find(
+                Role::Preboot,
+                &format!("{vgid_str}/System/Restore/apticket.j413ap.{TEST_ECID:X}.im4m")
+            )
+            .unwrap()
+            .is_some(),
+            "personalized ticket must live under configured System/Restore"
+        );
+        assert!(
+            stub.find(Role::Preboot, &format!("{vgid_str}/Restore"))
+                .unwrap()
+                .is_none(),
+            "default Preboot/<vgid>/Restore must not be created when RestoreBundlePath=./System/Restore"
+        );
+        assert!(
+            stub.find(Role::System, "Restore").unwrap().is_none(),
+            "default System:/Restore symlink must not be created when RestoreBundlePath=./System/Restore"
+        );
+        let sys_vol = stub.volume(Role::System).unwrap();
+        let link = stub
+            .find(Role::System, "System/Restore")
+            .unwrap()
+            .expect("System:/System/Restore symlink must exist");
+        assert_eq!(link.kind, Kind::Symlink);
+        assert_eq!(
+            sys_vol.readlink(link.id).unwrap().as_deref(),
+            Some(format!("/Volumes/Preboot/{vgid_str}/System/Restore").as_bytes())
+        );
+        drop(stub);
+
+        // inspect must also work cleanly with configured RestoreBundlePath.
+        let journal = tmp.path().join("custom.journal");
+        let inspect_s = Session::open(
+            Options {
+                device: img.clone(),
+                container: None,
+                journal: Some(journal),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s).expect("inspect succeeds on custom RestoreBundlePath stub");
+        drop(inspect_s);
+
+        // Replacing this custom-path disposable stub requires --force --replace-container <exact-uuid>.
+        refresh_inode(&img);
+        let mut replace_args = base_args(img.clone(), &custom_ipsw);
+        replace_args.no_personalize = true;
+        replace_args.force = true;
+        replace_args.replace_container = Some(container_uuid);
+        replace_args.commit = true;
+        run(&replace_args).expect("custom-path disposable stub can be explicitly replaced");
+
+        // 2. Invalid or colliding RestoreBundlePath values must be rejected BEFORE formatting.
+        for (tag, val) in [
+            ("parent-escape", Value::String("../Restore".into())),
+            ("nested-parent", Value::String("./System/../Restore".into())),
+            ("absolute", Value::String("/System/Restore".into())),
+            ("empty", Value::String("".into())),
+            ("dot", Value::String(".".into())),
+            ("boot-collision", Value::String("./boot".into())),
+            ("system-root", Value::String("./System".into())),
+            ("system-lib", Value::String("./System/Library/Restore".into())),
+            ("usr-collision", Value::String("./usr/Restore".into())),
+            ("non-string", Value::Integer(42)),
+        ] {
+            let bad_ipsw = tmp.path().join(format!("rbp-{tag}.ipsw"));
+            let bad_img = tmp.path().join(format!("rbp-{tag}.img"));
+            write_synthetic_ipsw(
+                &bad_ipsw,
+                &FixtureOpts {
+                    restore_bundle_path: Some(val),
+                    ..Default::default()
+                },
+            );
+            blank_image(&bad_img, 32 << 20);
+            let mut a = base_args(bad_img.clone(), &bad_ipsw);
+            a.no_personalize = true;
+            a.commit = true;
+            assert!(
+                run(&a).is_err(),
+                "invalid RestoreBundlePath {tag} must be refused"
+            );
+            assert!(
+                fs::read(&bad_img).unwrap().iter().all(|&b| b == 0),
+                "invalid RestoreBundlePath {tag} must be rejected before formatting"
+            );
+        }
     }
 }

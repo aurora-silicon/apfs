@@ -256,9 +256,11 @@ pub fn run(s: &Session) -> Result<()> {
     {
         staged.push("boot.bin is not the enrolled Stage 1 (Finish Installation enrolls it)");
     }
+    let restore_path = crate::firmware::configured_restore_path(stub)
+        .unwrap_or_else(|_| "Restore".into());
     if !sys.staged.is_empty()
         || stub
-            .find(Role::Preboot, &format!("{vgid}/Restore.next"))?
+            .find(Role::Preboot, &format!("{vgid}/{restore_path}.next"))?
             .is_some()
     {
         staged.push("new OS firmware is being staged");
@@ -359,22 +361,30 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     let vol = stub.volume(Role::Preboot)?;
-    let Some(dir) = crate::stub::find(&vol, &vgid)? else {
+    let configured = crate::firmware::configured_restore_path(stub)
+        .unwrap_or_else(|_| "Restore".into());
+    let (parent_rel, leaf, display_prefix) = match configured.rsplit_once('/') {
+        Some((p, l)) => (format!("{vgid}/{p}"), l.to_string(), format!("{p}/")),
+        None => (vgid.clone(), configured.clone(), String::new()),
+    };
+    let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
         return Ok(None);
     };
+    let leaf_lower = leaf.to_ascii_lowercase();
     let mut ticket = None;
     for (name, n) in crate::stub::list(&vol, &dir)? {
-        if !n.is_dir() || !name.to_lowercase().starts_with("restore") {
+        if !n.is_dir() || !name.to_ascii_lowercase().starts_with(&leaf_lower) {
             continue;
         }
+        let rel = format!("{display_prefix}{name}");
         let manifest = match stub.read_optional(
             Role::Preboot,
-            &format!("{vgid}/{name}/BuildManifest.plist"),
+            &format!("{vgid}/{rel}/BuildManifest.plist"),
             16 << 20,
         )? {
             Some(bytes) => plist::parse(&bytes)?,
             None => {
-                println!("  {name}: no BuildManifest.plist");
+                println!("  {rel}: no BuildManifest.plist");
                 continue;
             }
         };
@@ -386,7 +396,7 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
             .and_then(|i| i.string_at(&["Info", "DeviceClass"]))
             .unwrap_or("?");
         println!(
-            "  {name}: macOS {} ({}), {class} {:?}",
+            "  {rel}: macOS {} ({}), {class} {:?}",
             manifest.string_at(&["ProductVersion"]).unwrap_or("?"),
             manifest.string_at(&["ProductBuildVersion"]).unwrap_or("?"),
             identity
@@ -395,7 +405,7 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
         );
         let t = stub.read_optional(
             Role::Preboot,
-            &format!("{vgid}/{name}/apticket.{class}.im4m"),
+            &format!("{vgid}/{rel}/apticket.{class}.im4m"),
             1 << 20,
         )?;
         if let Some(t) = &t {
@@ -404,7 +414,7 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
                 short(&hex_upper(&sha384(t)))
             );
         }
-        if name.eq_ignore_ascii_case("restore") {
+        if rel.eq_ignore_ascii_case(&configured) {
             ticket = t;
         }
     }

@@ -176,9 +176,11 @@ echo "== Create stub (--commit)"
 sudo "$T" create --device "$PART" "${COMMON_ARGS[@]}" --commit >"$W/create.log"
 cat "$W/create.log"
 
-# Existing APFS container refused without --force.
+# Existing disposable stub container refused without --force and with --force alone.
 sudo "$T" create --device "$PART" "${COMMON_ARGS[@]}" --commit >/dev/null 2>&1 \
-    && fail "overwrote existing APFS container without --force"
+    && fail "overwrote existing stub container without --force"
+sudo "$T" create --device "$PART" "${COMMON_ARGS[@]}" --force --commit >/dev/null 2>&1 \
+    && fail "overwrote existing stub container with --force alone (missing --replace-container)"
 
 echo "== Inspect and userspace integrity checks"
 INSPECT_EXTRA=()

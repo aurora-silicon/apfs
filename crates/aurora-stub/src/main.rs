@@ -71,7 +71,10 @@ commands:
       --app-name <name>        recovery app name in .IAPhysicalMedia
                                (default \"Finish Installation.app\")
       --app <directory>        recovery app bundle directory to copy onto System
-      --force                  overwrite a non-blank partition or existing container
+      --force                  overwrite non-blank scratch bytes (never protected disks/containers)
+      --replace-container <uuid>
+                               with --force, replace an existing disposable stub container
+                               whose container UUID matches <uuid>
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -117,6 +120,7 @@ struct Args {
     journal: Option<PathBuf>,
     commit: bool,
     force: bool,
+    replace_container: Option<String>,
     object: Option<PathBuf>,
     format: Option<String>,
     esp_uuid: Option<String>,
@@ -163,6 +167,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--app-name",
             "--app",
             "--force",
+            "--replace-container",
         ],
         "inspect" => &[],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
@@ -238,6 +243,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         let slot = match flag.as_str() {
             "--device" => a.device.replace(value.into()).map(drop),
             "--container-uuid" => a.container.replace(value).map(drop),
+            "--replace-container" => a.replace_container.replace(value).map(drop),
             "--vgid" => a.vgid.replace(value).map(drop),
             "--name" => a.name.replace(value).map(drop),
             "--device-class" => a.device_class.replace(value).map(drop),
@@ -293,6 +299,13 @@ fn run(a: Args) -> Result<(), Error> {
             Some(text) => Some(stub::parse_uuid(text).ok_or_else(|| usage("--vgid is not a UUID"))?),
             None => None,
         };
+        let replace_container = match &a.replace_container {
+            Some(text) => Some(
+                stub::parse_uuid(text)
+                    .ok_or_else(|| usage("--replace-container is not a UUID"))?,
+            ),
+            None => None,
+        };
         let format = match a.format.as_deref() {
             None => m1n1::Format::Raw,
             Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
@@ -300,6 +313,7 @@ fn run(a: Args) -> Result<(), Error> {
         return create::run(&create::CreateArgs {
             device,
             container_uuid: container,
+            replace_container,
             vgid,
             name: a.name.unwrap_or_else(|| "Aurora Linux".into()),
             ipsw,
@@ -443,6 +457,7 @@ mod tests {
             "--tss-cacert",
             "/tmp/apple-root.pem",
             "--force",
+            "--replace-container=11111111-2222-4333-8444-555555555555",
             "--commit",
         ])
         .unwrap();
@@ -464,6 +479,10 @@ mod tests {
             Some(std::path::Path::new("/tmp/apple-root.pem"))
         );
         assert!(a.force);
+        assert_eq!(
+            a.replace_container.as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
         assert!(a.commit);
 
         let no_pers = parse_args(&[
@@ -491,6 +510,7 @@ mod tests {
     #[test]
     fn rejects_create_only_flags_on_inspect() {
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--force"]).is_err());
+        assert!(parse_args(&["inspect", "--device", "/tmp/x", "--replace-container", "11111111-2222-4333-8444-555555555555"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--name", "Foo"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--ecid", "0x1"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--no-personalize"]).is_err());

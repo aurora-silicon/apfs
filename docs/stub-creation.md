@@ -33,10 +33,10 @@ Stage 1 (`fuOS`) enrollment inside 1TR after owner authentication:
 | GPT partition (`7C3457EF-0000-11AA-AA11-00306543ECAC`) | Linux (`sgdisk` / installer) | Partition entry sized for the stub (typically >= 2.5 GiB) |
 | APFS container (`max_file_systems = clamp(ceil(size / 512 MiB), 4, 100)`, 4096 B blocks) | Linux (`aurora-stub create`) | `NXSB`, space manager, omap, checkpoint ring |
 | 4 volumes: `<Name> - Data` (slot 0, `DATA`), `<Name>` (slot 1, `SYSTEM`, grouped with slot 0 with `VOLGRP_SYSTEM_INO_SPACE` and `0:0 0755` root), `Preboot` (slot 2, `PREBOOT`), `Recovery` (slot 3, `RECOVERY`) | Linux (`aurora-stub create`) | Volume superblocks, volume-group UUID (`vgid` = Data volume UUID), System inode space (`0x0fff_ffff_0000_0010+`) |
-| Preboot Restore bundle (`/<vgid>/Restore/...`) | Linux (`aurora-stub create`) | Single-identity `BuildManifest.plist`, ticket-verified IM4P firmware members, `SystemVersion.plist`, `RestoreVersion.plist`, `usr/standalone/bootcaches.plist`, `Bootability/` tree + symlinks + `Bootability.trustcache`, global `apticket.<class>.im4m`, and personalized `apticket.<class>.<ECID>.im4m` |
+| Preboot Restore bundle (`/<vgid>/<RestoreBundlePath>/...`, default `/<vgid>/Restore/...`) | Linux (`aurora-stub create`) | Single-identity `BuildManifest.plist`, ticket-verified IM4P firmware members, `SystemVersion.plist`, `RestoreVersion.plist`, `usr/standalone/bootcaches.plist`, `Bootability/` tree + symlinks + `Bootability.trustcache`, global `apticket.<class>.im4m`, and personalized `apticket.<class>.<ECID>.im4m` (honoring `bless2.RestoreBundlePath` from `usr/standalone/bootcaches.plist`) |
 | Personalized boot directories (`Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, `boot/active`) | Linux (`aurora-stub create` via Apple TSS or `--apticket`) | Verified `System/Library/Caches/apticket.der`, all `bootcaches.plist` `bless2.BootObjects` stitched with the personalized `IM4M` (rewriting `Img4PayloadType` tags such as `dcpf` -> `dcp2`), `ExtraPaths` payloads, Recovery `arm64eBaseSystem.dmg` relative symlink, and `boot/active` (`nsih` = uppercase SHA-384 of `apticket.der`) |
 | Recovery BaseSystem (`/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`) | Linux (`aurora-stub create`) | Paired UDIF `BaseSystem` from the IPSW (or decrypted `--basesystem`) |
-| System stub skeleton (armed) | Linux (`aurora-stub create`) | `/System/Library/CoreServices/SystemVersion-disabled.plist` (with `" (stub)"`), `/System/Library/CoreServices/PlatformSupport.plist`, `/usr/standalone/bootcaches.plist`, `/Restore` symlink -> `/Volumes/Preboot/<vgid>/Restore`, `/.IAPhysicalMedia`, plus optional `Finish Installation.app`, Stage 1 `boot.bin`, and `step2.sh` |
+| System stub skeleton (armed) | Linux (`aurora-stub create`) | `/System/Library/CoreServices/SystemVersion-disabled.plist` (with `" (stub)"`), `/System/Library/CoreServices/PlatformSupport.plist`, `/usr/standalone/bootcaches.plist`, `/<RestoreBundlePath>` symlink -> `/Volumes/Preboot/<vgid>/<RestoreBundlePath>`, `/.IAPhysicalMedia`, plus optional `Finish Installation.app`, Stage 1 `boot.bin`, and `step2.sh` |
 | LocalPolicy + Permissive Security + Stage 1 (`fuOS`) enrollment | **One True recoveryOS (1TR) only** (long-press power boot into `<Name>`, no macOS boot) | Owner authenticates in 1TR so SEP creates and signs `iSCPreboot/<vgid>/LocalPolicy`; `bputil -nc`/`-nca` sets Permissive Security; `kmutil configure-boot` signs and enrolls Stage 1 (`kernelcache.custom.<coih>`); Finish Installation flips `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and `SystemVersion-disabled.plist` -> `SystemVersion.plist` |
 
 `aurora-stub create` never writes `iSCPreboot` (which is opened strictly
@@ -84,12 +84,21 @@ any bytes to `--device`:
 - **Personalize before touching disk:** any TSS error (`STATUS=94`), network
   failure, or ticket mismatch aborts before `format_container` writes to
   `--device`.
-- **Exclusive device checks:** `--device` must be a partition (never a whole
-  block device) or a regular image file not backing a loop device, and must not
-  be mounted or held by another device. With `--commit`, the device is opened
-  exclusively (`O_EXCL` / file lock).
-- **Refuses non-blank targets unless `--force`:** an existing APFS container or
-  any non-zero byte in the first 64 KiB is refused unless `--force` is given.
+- **Exclusive device & live boot disk checks:** `--device` must be a partition
+  (never a whole block device) or a regular image file not backing a loop
+  device, must not be mounted or held by another device, and must not share a
+  whole disk with the live system's active `/`, `/boot`, `/boot/efi`, or `/efi`
+  mounts (resolving dm-crypt/LUKS/LVM/md slaves and btrfs mount sources). With
+  `--commit`, the device is opened exclusively (`O_EXCL` / file lock).
+- **Protected container and filesystem gates (before `--force`):** any existing
+  APFS container is inspected before `--force` is consulted. Sealed, encrypted,
+  snapshotted, non-stub-role, `iSCPreboot`/SFR, currently booted, or ordinary
+  APFS System/Data containers lacking positive Aurora stub markers — as well as
+  recognized non-APFS filesystems/partition tables (GPT, LUKS, ext2/3/4, btrfs,
+  XFS, HFS+, FAT/ESP, or unreadable `NXSB`) — are always refused, even with
+  `--force`. Replacing an existing unsealed, unencrypted disposable Aurora stub
+  requires both `--force` and `--replace-container <exact-existing-uuid>`.
+  Arbitrary non-zero scratch bytes in the first 128 KiB require `--force`.
 - **No hardcoded model tables:** when `--device-class` is omitted on Apple
   Silicon Linux, the BuildManifest `DeviceClass` is derived directly from
   `/proc/device-tree/compatible` (for example `apple,j413` -> `j413ap`), and
@@ -98,7 +107,8 @@ any bytes to `--device`:
 - **End-to-end read-back verification:** after committing Preboot, Recovery,
   and System in separate atomic transactions, `create` reopens the container
   through `Stub::open`, checks the System root mode/owner (`0:0 0755`),
-  verifies every Restore bundle file (including the personalized ticket copy),
+  verifies every Restore bundle file at the configured `bless2.RestoreBundlePath`
+  (including the personalized ticket copy) and its matching System symlink,
   runs `boot::check_dir` on both `Preboot/<vgid>/boot/<nsih>` and
   `Recovery/<vgid>/boot/<nsih>`, checks the Recovery `arm64eBaseSystem.dmg`
   symlink target, confirms the stub markers are `Armed`, and runs
@@ -129,8 +139,9 @@ any bytes to `--device`:
 
 2. Format, personalize, and populate the stub partition:
 
-   Re-run the same command with `--commit` (and `--force` only when intentionally
-   overwriting a non-blank partition).
+   Re-run the same command with `--commit` (adding `--force` only for non-blank
+   scratch bytes, or `--force --replace-container <existing-uuid>` to replace an
+   existing disposable stub container).
 
 3. Inspect and verify the created stub from Linux:
 
