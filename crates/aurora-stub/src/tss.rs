@@ -387,6 +387,18 @@ pub fn build_request(identity: &Value, target: &TargetIdentity) -> Result<Value>
     {
         req.push(("Ap,Timestamp".into(), ts.clone()));
     }
+    // When the identity's Info has RequiresUIDMode, Apple's TSS refuses the request (STATUS=69,
+    // "This device isn't eligible for the requested build") unless it carries UID_MODE=false and
+    // Ap,SikaFuse=0. libtatsu's tss_request_add_ap_tags sends the same pair.
+    if identity
+        .get("Info")
+        .and_then(|i| i.get("RequiresUIDMode"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        req.push(("UID_MODE".into(), Value::Bool(false)));
+        req.push(("Ap,SikaFuse".into(), Value::Integer(0)));
+    }
 
     let Some(manifest) = identity.get("Manifest").and_then(Value::as_dict) else {
         refuse!("BuildManifest identity has no Manifest");
@@ -1391,6 +1403,41 @@ mod tests {
         let dcp_req = req.get("Ap,DCP2").unwrap();
         assert_eq!(dcp_req.get("EPRO"), Some(&Value::Bool(true)));
         assert_eq!(dcp_req.get("ESEC"), Some(&Value::Bool(true)));
+    }
+
+    #[test]
+    fn requires_uid_mode_adds_uid_mode_and_sika_fuse() {
+        let ibot = im4p(b"ibot", b"iboot-payload");
+        let dcpf = im4p(b"dcpf", b"dcp-payload");
+        let ibot_d = sha384(&ibot);
+        let dcp2_d = Im4p::parse(&dcpf).unwrap().digest_as(*b"dcp2");
+        let target = TargetIdentity {
+            ecid: 0x1234_5678_9abc,
+            board_id: Some(0x28),
+            chip_id: Some(0x8112),
+            security_domain: Some(1),
+            production_mode: true,
+            security_mode: true,
+            ap_nonce: [0xaa; 32],
+            sep_nonce: [0xbb; 20],
+        };
+
+        // Without RequiresUIDMode the request carries neither key.
+        let id = sample_identity(ibot_d, dcp2_d);
+        let req = build_request(&id, &target).unwrap();
+        assert_eq!(req.get("UID_MODE"), None);
+        assert_eq!(req.get("Ap,SikaFuse"), None);
+
+        // With Info.RequiresUIDMode = true the request carries UID_MODE = false and
+        // Ap,SikaFuse = 0, as libtatsu sends them; Apple's TSS answers STATUS=69 otherwise.
+        let mut id = sample_identity(ibot_d, dcp2_d);
+        let Value::Dict(top) = &mut id else { unreachable!() };
+        let (_, info) = top.iter_mut().find(|(k, _)| k == "Info").unwrap();
+        let Value::Dict(info) = info else { unreachable!() };
+        info.push(("RequiresUIDMode".into(), Value::Bool(true)));
+        let req = build_request(&id, &target).unwrap();
+        assert_eq!(req.get("UID_MODE"), Some(&Value::Bool(false)));
+        assert_eq!(req.get("Ap,SikaFuse"), Some(&Value::Integer(0)));
     }
 
     #[test]
