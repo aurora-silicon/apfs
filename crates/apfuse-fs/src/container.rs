@@ -169,7 +169,7 @@ impl Staged {
             core::mem::take(&mut *self.0.write().unwrap_or_else(|e| e.into_inner()))
                 .into_iter()
                 .collect();
-        entries.sort_unstable_by_key(|(paddr, _)| *paddr);
+        apfuse_core::sort::heapsort_by_key(&mut entries, |(paddr, _)| *paddr);
         entries
     }
 }
