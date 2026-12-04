@@ -79,9 +79,10 @@ impl Read {
     }
 }
 
-/// The security mode a new policy starts in. Only Full is built: the owner
-/// lowers it later in recoveryOS.
-pub const SECURITY_FULL: u64 = 1;
+/// The security mode Linux's paired recovery policies were created with
+/// (11-30, T8112): 2. The value goes in the request's tag 3 as is; the
+/// owner sets the main policy's mode later in recoveryOS.
+pub const RECOVERY_MODE: u64 = 2;
 /// The policy schema every request we have sent carries.
 pub const SCHEMA: u64 = 1;
 
@@ -262,6 +263,16 @@ pub fn credential_context_create(seq: u32, uid: u32) -> Vec<u8> {
     r
 }
 
+/// Where a request carries the owner context, the caller puts these bytes;
+/// the kernel's `/dev/sep-pnon` swaps in the context it holds after the
+/// owner proof, which never leaves the kernel. Only the context field of a
+/// create, check or re-sign may hold it.
+pub const OWNER_MARKER: &[u8; 16] = b"aurora-owner-ctx";
+
+/// The largest reply the endpoint delivers; `/dev/sep-pnon` wants a reply
+/// buffer at least this big before it sends anything.
+pub const REPLY_MAX: usize = 5 * POLICY_SLOT;
+
 /// A boot-policy reply: its result code and the bytes after the header.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Reply<'a> {
@@ -297,6 +308,42 @@ pub fn resigned_policy(rep: &[u8]) -> Result<&[u8], Error> {
     let short = || Error::Verify("re-sign reply too short".into());
     let n = u16::from_le_bytes(body.get(..2).ok_or_else(short)?.try_into().unwrap()) as usize;
     body.get(2..2 + n).ok_or_else(short)
+}
+
+/// The signed policy (tag 7) and its 48-byte digest (tag 6) in a
+/// [`create_paired`] reply, whose body is a run of fields like the
+/// request's.
+pub fn created_policy(rep: &[u8]) -> Result<(&[u8], &[u8]), Error> {
+    let body = ok_reply(rep)?;
+    let bad = || Error::Verify("create reply: malformed fields".into());
+    let n = u32::from_le_bytes(body.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+    let mut fields = body.get(4..4 + n).ok_or_else(bad)?;
+    let (mut policy, mut digest) = (None, None);
+    while !fields.is_empty() {
+        let tag = fields[0];
+        if tag & 0xe0 != 0x80 {
+            return Err(bad());
+        }
+        let first = *fields.get(1).ok_or_else(bad)? as usize;
+        let (len, at) = if first < 0x80 {
+            (first, 2)
+        } else {
+            let k = first & 0x7f;
+            let b = fields.get(2..2 + k).filter(|_| k <= 4).ok_or_else(bad)?;
+            (b.iter().fold(0, |a, &x| a << 8 | x as usize), 2 + k)
+        };
+        let value = fields.get(at..at + len).ok_or_else(bad)?;
+        match tag & 0x1f {
+            6 => digest = Some(value),
+            7 => policy = Some(value),
+            _ => {}
+        }
+        fields = &fields[at + len..];
+    }
+    match (policy, digest) {
+        (Some(p), Some(d)) if d.len() == 48 => Ok((p, d)),
+        _ => Err(bad()),
+    }
 }
 
 /// The answer to [`verify_pairing`].
@@ -443,7 +490,7 @@ mod tests {
     fn create_paired_fields() {
         let manifest = vec![0x5A; 0x1234];
         let vgid = [7; 16];
-        let r = create_paired(&manifest, &vgid, b"handle", SECURITY_FULL);
+        let r = create_paired(&manifest, &vgid, b"handle", RECOVERY_MODE);
         assert_eq!(op(&r), 0x52);
         assert_eq!(
             fields(&r),
@@ -451,7 +498,7 @@ mod tests {
                 (8, vec![1]),
                 (1, manifest.clone()),
                 (4, vgid.to_vec()),
-                (3, vec![1]),
+                (3, vec![2]),
                 (5, b"handle".to_vec()),
             ]
         );
@@ -541,6 +588,51 @@ mod tests {
         r[4..8].copy_from_slice(&result.to_le_bytes());
         r.extend_from_slice(body);
         r
+    }
+
+    #[test]
+    fn created_policy_fields() {
+        let policy = vec![0x30; 0x300];
+        let digest = [9u8; 48];
+        let mut body = vec![0x86, 48];
+        body.extend_from_slice(&digest);
+        body.extend_from_slice(&[0x87, 0x82, 0x03, 0x00]);
+        body.extend_from_slice(&policy);
+        let mut fields = (body.len() as u32).to_le_bytes().to_vec();
+        fields.extend_from_slice(&body);
+        let rep = reply(0, &fields);
+        let (p, d) = created_policy(&rep).unwrap();
+        assert_eq!((p, d), (&policy[..], &digest[..]));
+        // Truncated, missing the digest, or refused.
+        assert!(created_policy(&reply(0, &fields[..fields.len() - 1])).is_err());
+        let mut no_digest = 4u32.to_le_bytes().to_vec();
+        no_digest.extend_from_slice(&[0x87, 2, 1, 2]);
+        assert!(created_policy(&reply(0, &no_digest)).is_err());
+        assert!(matches!(
+            created_policy(&reply(11, &fields)),
+            Err(Error::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn owner_marker_is_the_last_field_of_a_create() {
+        // The kernel takes the marker only as the 16-byte tag-5 field that
+        // ends a create or check, or in a re-sign's context slot.
+        let r = create_paired(b"m", &[0; 16], OWNER_MARKER, RECOVERY_MODE);
+        assert_eq!(&r[r.len() - 18..r.len() - 16], &[0x85, 16]);
+        assert_eq!(&r[r.len() - 16..], OWNER_MARKER);
+        let c = check(b"p", b"m", OWNER_MARKER, 0, 1);
+        assert_eq!(
+            &c[c.len() - 18..],
+            &[&[0x85, 16][..], OWNER_MARKER].concat()[..]
+        );
+        let s = resign(b"p", OWNER_MARKER, 0).unwrap();
+        assert_eq!(
+            &s[0x4028..0x403A],
+            &[&[16, 0][..], OWNER_MARKER].concat()[..]
+        );
+        // The largest reply, a re-sign's, fits the buffer the kernel wants.
+        const { assert!(REPLY_MAX >= 0x4024) };
     }
 
     #[test]
