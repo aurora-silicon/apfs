@@ -249,17 +249,86 @@ struct apfs_writepage_ctx {
 
 static int apfs_writeback_submit(struct iomap_writepage_ctx *ctx, int error);
 
-/* Let go of the held blocks of the mapping from where bios reach to `upto`. */
+static void apfs_release_span(struct inode *inode, struct iomap *map,
+			      loff_t pos, loff_t len, bool restore)
+{
+	if (len <= 0)
+		return;
+	scoped_guard(apfs_nofs)
+		apfs_engine_release_unused(APFS_ENGINE(inode), inode->i_ino,
+					   pos, map->addr + (pos - map->offset),
+					   len, restore);
+}
+
+/*
+ * Let go of the held blocks of the mapping from where bios reach to `upto`.
+ * Any subrange that still has dirty page-cache folios (for example when
+ * background writeback stops at wbc->nr_to_write or skips a locked folio)
+ * atomically returns its logical range to the session's promised reservations
+ * so subsequent writes cannot overcommit the container.
+ */
 static void apfs_release_unused(struct apfs_writepage_ctx *wpc, loff_t upto)
 {
+	struct inode *inode = wpc->ctx.inode;
 	struct iomap *map = &wpc->ctx.iomap;
+	loff_t bs = i_blocksize(inode);
+	loff_t cur, dirty_start, dirty_end;
+	pgoff_t index, end_index;
+	struct folio_batch fbatch;
 
 	if (!(map->flags & APFS_IOMAP_HELD) || upto <= wpc->used)
 		return;
-	scoped_guard(apfs_nofs)
-		apfs_engine_release(APFS_ENGINE(wpc->ctx.inode),
-				    map->addr + (wpc->used - map->offset),
-				    upto - wpc->used);
+
+	cur = wpc->used;
+	dirty_start = 0;
+	dirty_end = 0;
+	index = cur >> PAGE_SHIFT;
+	end_index = (upto - 1) >> PAGE_SHIFT;
+	folio_batch_init(&fbatch);
+
+	while (index <= end_index) {
+		unsigned int nr, i;
+
+		nr = filemap_get_folios_tag(inode->i_mapping, &index, end_index,
+					    PAGECACHE_TAG_DIRTY, &fbatch);
+		if (!nr)
+			break;
+		for (i = 0; i < nr; i++) {
+			struct folio *folio = fbatch.folios[i];
+			loff_t fstart = round_down(folio_pos(folio), bs);
+			loff_t fend = round_up(folio_pos(folio) +
+					       folio_size(folio), bs);
+
+			fstart = max(fstart, wpc->used);
+			fend = min(fend, upto);
+			if (fstart >= fend)
+				continue;
+			if (dirty_end > dirty_start && fstart <= dirty_end) {
+				dirty_end = max(dirty_end, fend);
+				continue;
+			}
+			if (dirty_end > dirty_start) {
+				apfs_release_span(inode, map, cur,
+						  dirty_start - cur, false);
+				apfs_release_span(inode, map, dirty_start,
+						  dirty_end - dirty_start,
+						  true);
+				cur = dirty_end;
+			}
+			dirty_start = fstart;
+			dirty_end = fend;
+		}
+		folio_batch_release(&fbatch);
+		if (!index)
+			break;
+	}
+	if (dirty_end > dirty_start) {
+		apfs_release_span(inode, map, cur, dirty_start - cur, false);
+		apfs_release_span(inode, map, dirty_start,
+				  dirty_end - dirty_start, true);
+		cur = dirty_end;
+	}
+	apfs_release_span(inode, map, cur, upto - cur, false);
 	wpc->used = upto;
 }
 
@@ -267,9 +336,25 @@ static int apfs_map_writeback(struct apfs_writepage_ctx *wpc, u64 pos,
 			      unsigned int len)
 {
 	struct inode *inode = wpc->ctx.inode;
+	struct writeback_control *wbc = wpc->ctx.wbc;
 	struct iomap *map = &wpc->ctx.iomap;
 	struct apfs_extent ext;
+	u64 limit = i_size_read(inode);
 	int err;
+
+	if (wbc->range_end != LLONG_MAX)
+		limit = min_t(u64, limit,
+			      round_up((u64)wbc->range_end + 1,
+				       i_blocksize(inode)));
+	if (wbc->sync_mode == WB_SYNC_NONE && wbc->nr_to_write > 0) {
+		u64 budget = max_t(u64, len,
+				   (u64)wbc->nr_to_write << PAGE_SHIFT);
+
+		if (pos <= limit && limit - pos > budget)
+			limit = pos + budget;
+	}
+	if (limit < pos + len)
+		limit = pos + len;
 
 	if (wpc->ctx.wb_ctx) {
 		err = apfs_writeback_submit(&wpc->ctx, 0);
@@ -280,7 +365,7 @@ static int apfs_map_writeback(struct apfs_writepage_ctx *wpc, u64 pos,
 	apfs_release_unused(wpc, map->offset + map->length);
 	scoped_guard(apfs_nofs) {
 		err = apfs_engine_writeback_map(APFS_ENGINE(inode), inode->i_ino,
-						pos, len, i_size_read(inode), &ext);
+						pos, len, limit, &ext);
 		/* The data is lost; so is what was promised for it. */
 		if (err)
 			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
@@ -383,8 +468,10 @@ static int apfs_writepages(struct address_space *mapping,
 	int err;
 
 	down_read(&sbi->snap_rwsem);
+	mutex_lock(&APFS_I(mapping->host)->wb_lock);
 	err = iomap_writepages(&wpc.ctx);
 	apfs_release_unused(&wpc, wpc.ctx.iomap.offset + wpc.ctx.iomap.length);
+	mutex_unlock(&APFS_I(mapping->host)->wb_lock);
 	up_read(&sbi->snap_rwsem);
 	return err;
 }

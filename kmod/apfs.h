@@ -77,6 +77,8 @@ struct apfs_inode_info {
 	/* For a file read through the engine: its reader, made on first use. */
 	struct mutex reader_lock;
 	struct apfs_reader *reader;
+	/* Serializes buffered writeback mappings with concurrent writepages/truncate. */
+	struct mutex wb_lock;
 	/* Writes that have landed, for apfs_end_io() to record. */
 	spinlock_t ioend_lock;
 	struct list_head ioends;

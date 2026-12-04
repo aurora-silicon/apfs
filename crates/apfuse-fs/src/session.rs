@@ -1068,6 +1068,34 @@ impl Session {
             }
         }
     }
+
+    /// Release unused held blocks from a speculative writeback mapping, and
+    /// when `restore_promised` is true atomically restore their logical range
+    /// to `promised` under the same session write lock so `statfs` and
+    /// `admit_growth` never see still-dirty page-cache blocks as free.
+    pub fn release_unused(
+        &self,
+        ino: u64,
+        logical_first: u64,
+        paddr: u64,
+        count: u64,
+        restore_promised: bool,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let mut st = self.write_state();
+        if restore_promised {
+            self.promised()
+                .add(ino, logical_first, logical_first + count);
+        }
+        match &mut st.open {
+            Some(open) => open.txn.release_held(paddr as Paddr, count),
+            None => {
+                st.held.remove(paddr, paddr + count);
+            }
+        }
+    }
 }
 
 /// A reader's hold on a [`Session`]: nothing changes until it is dropped.
