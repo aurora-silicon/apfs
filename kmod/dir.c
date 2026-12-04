@@ -496,7 +496,7 @@ static struct inode *apfs_respelled_victim(struct mnt_idmap *idmap,
 	victim = apfs_iget(dir->i_sb, ino);
 	if (IS_ERR(victim))
 		return victim;
-	if (IS_APPEND(victim) || IS_IMMUTABLE(victim) ||
+	if (IS_SWAPFILE(victim) || IS_APPEND(victim) || IS_IMMUTABLE(victim) ||
 	    __check_sticky(idmap, dir, victim)) {
 		iput(victim);
 		return ERR_PTR(-EPERM);
@@ -581,8 +581,11 @@ static int apfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		d_exchange(old_dentry, new_dentry);
 		goto out;
 	}
-	if (replaced && victim && victim->i_ino == replaced)
+	if (replaced && victim && victim->i_ino == replaced) {
 		apfs_name_gone(victim, now, parked);
+		if (respelled && S_ISDIR(victim->i_mode))
+			victim->i_flags |= S_DEAD;
+	}
 	if (old_dir != new_dir) {
 		apfs_dir_changed(old_dir, now, -1);
 		apfs_dir_changed(new_dir, now, replaced ? 0 : 1);
