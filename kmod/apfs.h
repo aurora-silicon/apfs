@@ -42,7 +42,6 @@ struct apfs_sb_info {
 	u32 block_size;		/* the container's, which may exceed a page */
 	u32 slot;
 	u32 flags;		/* APFS_VOL_* */
-	bool by_uuid;		/* the volume was named by volume_uuid= */
 	char *snapshot;		/* the snapshot mounted, or NULL */
 
 	/* A writable mount's background work, on its own workqueue. */
