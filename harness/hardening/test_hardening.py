@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
 """Offline unit tests for harness/hardening scripts."""
 import base64
+import errno
 import importlib.util
 import json
 import os
@@ -25,6 +26,15 @@ from tree_manifest import manifest  # noqa: E402
 def _load_pack_seeds():
     spec = importlib.util.spec_from_file_location(
         'pack_seeds', HARDENING_DIR / 'syzkaller' / 'pack-seeds.py'
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_cgwb():
+    spec = importlib.util.spec_from_file_location(
+        'cgroup_writeback_hardening', HARDENING_DIR / 'cgroup-writeback-hardening.py'
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -448,6 +458,242 @@ class CrashRunnerInputSafetyTest(unittest.TestCase):
             self.assertEqual(len(report['cleanup_leftovers']), 1)
             self.assertTrue(report['cleanup_leftovers'][0].startswith('/dev/mapper/apfs-crash-'))
             self.assertEqual([p for p in work_dir.iterdir() if p.name.startswith('run-')], [])
+
+
+class CgroupWritebackHardeningTest(unittest.TestCase):
+    def test_io_stat_parsing_deltas_and_accounting_checks(self):
+        cgwb = _load_cgwb()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in (
+                ('root', '253:0 rbytes=4096 wbytes=9437184 rios=1 wios=128 dbytes=0 dios=0\n'),
+                ('tenant', '253:0 rbytes=4096 wbytes=9437184 rios=1 wios=128 dbytes=0 dios=0\n'),
+                ('slow', '253:0 rbytes=4096 wbytes=8388608 rios=1 wios=100 dbytes=0 dios=0\n'),
+                ('fast', '253:0 rbytes=0 wbytes=0 rios=0 wios=0 dbytes=0 dios=0\n'),
+                ('commit', '253:0 rbytes=0 wbytes=1048576 rios=0 wios=28 dbytes=0 dios=0\n'),
+            ):
+                d = root / name
+                d.mkdir()
+                (d / 'io.stat').write_text(text)
+
+            groups = {n: root / n for n in ('root', 'tenant', 'slow', 'fast', 'commit')}
+            zero = {n: {k: 0 for k in cgwb.STAT_KEYS} for n in groups}
+            snap = cgwb.snapshot_io(groups, '253:0')
+            delta = cgwb.io_deltas(zero, snap)
+
+            self.assertEqual(delta['slow']['wbytes'], 8388608)
+            self.assertEqual(delta['commit']['wios'], 28)
+            self.assertEqual(
+                cgwb.check_data_charge(delta, 'slow', 8388608, ('fast', 'commit')),
+                [],
+            )
+            self.assertEqual(cgwb.check_hierarchy(delta), [])
+
+            # Misattributed bytes into sibling 'fast' must fail.
+            bad = {k: dict(v) for k, v in delta.items()}
+            bad['fast']['wbytes'] = 4096
+            errs = cgwb.check_data_charge(bad, 'slow', 8388608, ('fast', 'commit'))
+            self.assertTrue(any('fast received 4096' in e for e in errs))
+            hier_errs = cgwb.check_hierarchy(bad)
+            self.assertTrue(any('tenant wbytes' in e for e in hier_errs))
+
+            # Kernel finding scanner catches KASAN/lockdep/Oops/non-OOM traces
+            # and ignores expected OOM-killer dump_header Call trace lines.
+            self.assertEqual(cgwb.kernel_findings(['apfs: mounted rw', 'ext4: clean']), [])
+            oom_block = [
+                'python3 invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL)',
+                'Call trace:',
+                ' dump_header+0x48/0x120',
+                ' oom_kill_process+0x164/0x2b8',
+                'Memory cgroup stats for /apfs-cgwb/tenant/slow:',
+                'Killed process 1234 (python3)',
+            ]
+            self.assertEqual(cgwb.kernel_findings(oom_block), [])
+            findings = cgwb.kernel_findings([
+                'apfs: mounted',
+                'BUG: KASAN: slab-out-of-bounds in apfs_writepages',
+                'WARNING: possible circular locking dependency detected',
+                'Call trace:',
+            ])
+            self.assertEqual(len(findings), 3)
+
+    def test_apfuse_cli_flag_order_and_passphrase_fd_handling(self):
+        # Verify offline invokes `apfuse verify [--password_file=...] <img>`
+        # and `apfuse space --check-allocation [--password_file=...] <img>`
+        # (subcommand first, no invalid --volume on container-level commands).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            work_dir = tmp_path / 'work'
+            src_img = tmp_path / 'enc.raw'
+            container = bytearray(8192)
+            container[32:36] = b'NXSB'
+            src_img.write_bytes(container)
+            pass_file = tmp_path / 'pass.txt'
+            pass_file.write_text('cgwb-secret-passphrase\n')
+
+            apfuse_log = tmp_path / 'apfuse.log'
+            stub_bin = tmp_path / 'stub-bin'
+            stub_bin.mkdir()
+            for name, body in (
+                ('apfuse', (
+                    f'#!/usr/bin/env python3\n'
+                    f'import sys\n'
+                    f'with open({str(apfuse_log)!r}, "a") as fh:\n'
+                    f'    fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
+                    f'sys.exit(0)\n'
+                )),
+                ('mount.apfs', '#!/bin/sh\nexit 0\n'),
+                ('modprobe', '#!/bin/sh\nexit 0\n'),
+                ('losetup', '#!/bin/sh\nif [ "$1" = "-d" ]; then exit 0; fi\necho /dev/loop98\n'),
+                ('blockdev', '#!/bin/sh\necho 16\n'),
+                ('dmsetup', '#!/bin/sh\nif [ "$1" = "create" ]; then exit 1; fi\nexit 0\n'),
+            ):
+                p = stub_bin / name
+                p.write_text(body)
+                p.chmod(0o755)
+
+            env = os.environ.copy()
+            env['PATH'] = f'{stub_bin}:{env.get("PATH", "")}'
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(HARDENING_DIR / 'cgroup-writeback-hardening.py'),
+                    '--work-dir', str(work_dir),
+                    '--image', str(src_img),
+                    '--apfuse', str(stub_bin / 'apfuse'),
+                    '--mount-apfs', str(stub_bin / 'mount.apfs'),
+                    '--passphrase-file', str(pass_file),
+                    '--vol', '1',
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn('cgwb-secret-passphrase', proc.stdout)
+            if apfuse_log.is_file():
+                lines = apfuse_log.read_text().splitlines()
+                self.assertGreaterEqual(len(lines), 2)
+                self.assertTrue(lines[0].startswith('verify --password_file='))
+                self.assertNotIn('--volume=', lines[0])
+                self.assertTrue(lines[1].startswith('space --check-allocation --password_file='))
+                self.assertNotIn('--volume=', lines[1])
+
+    def test_reload_dm_propagates_resume_failure_and_reload_failure(self):
+        cgwb = _load_cgwb()
+        calls = []
+
+        def make_fake(fail_subcmd):
+            def fake_run(cmd, check=True, **_kwargs):
+                calls.append((list(cmd), check))
+                rc = 1 if len(cmd) > 1 and cmd[1] == fail_subcmd else 0
+                if check and rc != 0:
+                    raise RuntimeError(f'failed {cmd}')
+                return subprocess.CompletedProcess(cmd, rc, stdout='', stderr='')
+            return fake_run
+
+        # suspend + reload succeed, resume fails -> must raise RuntimeError
+        with self.assertRaises(RuntimeError):
+            cgwb.reload_dm_device('apfs-test', '0 16 error', make_fake('resume'))
+        self.assertEqual([c[0][1] for c in calls], ['suspend', 'reload', 'resume'])
+        self.assertTrue(calls[2][1])
+
+        # reload fails -> best-effort resume attempted, original reload error propagates
+        calls.clear()
+        with self.assertRaises(RuntimeError) as ctx:
+            cgwb.reload_dm_device('apfs-test', '0 16 error', make_fake('reload'))
+        self.assertIn('reload', str(ctx.exception))
+        self.assertEqual([c[0][1] for c in calls], ['suspend', 'reload', 'resume'])
+        self.assertFalse(calls[2][1])
+
+    def test_module_option_refuses_preloaded_apfs_module(self):
+        cgwb = _load_cgwb()
+        calls = []
+
+        def fake_run(cmd, check=True, **_kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_ko = tmp_path / 'apfs.ko'
+            fake_ko.write_bytes(b'ELF-fake-kmod')
+            loaded_dir = tmp_path / 'sys-apfs'
+            loaded_dir.mkdir()
+
+            with self.assertRaises(RuntimeError) as ctx:
+                cgwb.load_apfs_module(str(fake_ko), fake_run, sys_module_dir=loaded_dir)
+            self.assertIn('unload the existing apfs module', str(ctx.exception))
+            self.assertEqual(calls, [])
+
+            # When no module is loaded, --module inserts it and marks ownership.
+            loaded_dir.rmdir()
+            owned, digest = cgwb.load_apfs_module(str(fake_ko), fake_run, sys_module_dir=loaded_dir)
+            self.assertTrue(owned)
+            self.assertEqual(len(digest), 64)
+            self.assertEqual(calls, [['insmod', fake_ko.resolve()]])
+
+    def test_fault_fd_closes_and_cleanup_resumes_before_unmount_on_resume_error(self):
+        cgwb = _load_cgwb()
+        events = []
+        resume_attempts = 0
+        leftovers = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_file = Path(tmp) / 'victim.bin'
+            probe_file.write_bytes(b'x' * 4096)
+            fd = os.open(probe_file, os.O_RDWR)
+
+            def fake_run(cmd, check=True, **_kwargs):
+                nonlocal resume_attempts
+                label = cmd[0] if cmd[0] != 'dmsetup' else f'dmsetup-{cmd[1]}'
+                events.append(label)
+                if label == 'dmsetup-resume':
+                    resume_attempts += 1
+                    if resume_attempts == 1:
+                        if check:
+                            raise RuntimeError('transient resume failure')
+                        return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')
+                if label == 'umount':
+                    # Descriptor must already be closed before unmount runs.
+                    with self.assertRaises(OSError) as fd_ctx:
+                        os.fstat(fd)
+                    self.assertEqual(fd_ctx.exception.errno, errno.EBADF)
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+            reload_fn = lambda table: cgwb.reload_dm_device('apfs-test', table, fake_run)
+            with self.assertRaises(RuntimeError):
+                cgwb.run_dm_fault_on_fd(fd, os.fsync, reload_fn, '0 16 error', '0 16 linear /dev/loop0 0')
+
+            # Outer cleanup must retry resume BEFORE umount, then remove.
+            cgwb.cleanup_mount_and_mapper(True, True, Path(tmp) / 'mp', 'apfs-test', fake_run, leftovers)
+            self.assertEqual(leftovers, [])
+            self.assertEqual(
+                events,
+                ['dmsetup-suspend', 'dmsetup-reload', 'dmsetup-resume',
+                 'dmsetup-resume', 'umount', 'dmsetup-remove'],
+            )
+
+            # A failure while restoring the linear table must also close the fd.
+            fd2 = os.open(probe_file, os.O_RDONLY)
+            calls2 = []
+            def fail_restore(cmd, check=True, **_kwargs):
+                calls2.append(cmd)
+                if cmd[:2] == ['dmsetup', 'reload'] and 'linear' in str(cmd[-1]):
+                    if check:
+                        raise RuntimeError('restore linear failed')
+                    return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='')
+                return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+            reload_fn2 = lambda table: cgwb.reload_dm_device('apfs-test', table, fail_restore)
+            with self.assertRaises(RuntimeError):
+                cgwb.run_dm_fault_on_fd(
+                    fd2, lambda f: os.pread(f, 4096, 0),
+                    reload_fn2, '0 16 error', '0 16 linear /dev/loop0 0')
+            with self.assertRaises(OSError) as fd2_ctx:
+                os.fstat(fd2)
+            self.assertEqual(fd2_ctx.exception.errno, errno.EBADF)
 
 
 if __name__ == '__main__':

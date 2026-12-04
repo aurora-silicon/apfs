@@ -19,6 +19,12 @@ image files and loop devices (never touching host disks or host macOS mounts).
   superblock sector tears), and validating every recovered state with `apfuse`
   (and optionally `apfsck`), read-only Linux mounts, sibling-volume isolation,
   and `dmesg` scanning for kernel bugs/KASAN/lockdep findings.
+- `cgroup-writeback-hardening.py` — Linux cgroup v2 writeback accounting,
+  `io.max` throttling isolation, memory reclaim/OOM pressure, offline-CSS
+  writeback & teardown churn, and offline-cgroup block-`EIO` (`dm-flakey`)
+  hardening runner for both plain and passphrase-only (`ONEKEY`) RW volumes,
+  with `apfuse verify`/`space`, optional `apfsck`, sibling-volume isolation,
+  and `dmesg` scanning.
 - `xfstests-loop.sh` — Disposable-loop `xfstests` wrapper (`4 KiB` and `16 KiB`
   kernels) with an `apfs-safe-target` guard that verifies `/sys/class/block`
   loop backing files before formatting, checking, or mounting writable APFS.
@@ -75,6 +81,23 @@ sudo python3 harness/hardening/dm-log-writes-crash.py \
 The runner prints its per-run results directory under `--work-dir`. A run that
 cannot unmount or remove its own mounts, mappers or loop devices fails and lists
 them under `cleanup_leftovers` in `guest.json`.
+
+### Cgroup v2 writeback, `io.max`, memory/OOM, and block-`EIO` hardening (Linux, root)
+
+```sh
+sudo python3 harness/hardening/cgroup-writeback-hardening.py \
+  --work-dir /tmp/apfs-cgwb-run \
+  --image /path/to/disposable-apfs.raw \
+  --module /path/to/apfs.ko \
+  --apfuse /path/to/apfuse \
+  --cycles 16
+```
+
+Pass `--mount-apfs` and `--passphrase-file` (plus `--vol` / `--sibling-vol` and
+optional `--apfsck`) to run the same cgroup v2 writeback, `io.max`, memory/OOM,
+offline-CSS churn, and offline-cgroup `dm-flakey` block-`EIO` matrix against a
+passphrase-only (`ONEKEY`) encrypted APFS volume. `--module` expects no `apfs`
+module to be loaded beforehand and unloads the module it inserts on exit.
 
 ### `xfstests` on disposable loop devices (Linux, root)
 
