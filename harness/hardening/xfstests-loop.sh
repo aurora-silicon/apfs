@@ -97,6 +97,9 @@ scratch_loop=
 status=1
 
 mkdir -p "$results" "$private_bin" "$test_mnt" "$scratch_mnt" "$run/xfstests-results"
+# Non-root and userns xfstests (e.g. generic/079, generic/318) traverse down
+# to the mount points; mktemp -d creates 0700 directories by default.
+chmod 0755 "$run" "$scratch_dir" "$mount_root"
 exec > >(tee -a "$results/worker.log") 2>&1
 
 # shellcheck disable=SC2329 # invoked via trap
@@ -145,6 +148,7 @@ fi
 
 truncate -s "$image_size" "$test_img"
 truncate -s "$image_size" "$scratch_img"
+chmod 0600 "$test_img" "$scratch_img"
 test_loop=$(losetup --find --show "$test_img")
 scratch_loop=$(losetup --find --show "$scratch_img")
 case "$test_loop:$scratch_loop" in
