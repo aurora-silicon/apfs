@@ -332,19 +332,36 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		return opt;
 	switch (opt) {
 	case Opt_volume:
+		if (ctx->slot_set &&
+		    (ctx->slot != result.uint_32 ||
+		     fc->purpose != FS_CONTEXT_FOR_RECONFIGURE))
+			return invalfc(fc, "duplicate or conflicting volume option");
 		ctx->slot = result.uint_32;
 		ctx->slot_set = true;
 		break;
-	case Opt_volume_uuid:
-		if (uuid_parse(param->string, &ctx->uuid) || uuid_is_null(&ctx->uuid))
+	case Opt_volume_uuid: {
+		uuid_t uuid;
+
+		if (uuid_parse(param->string, &uuid) || uuid_is_null(&uuid))
 			return invalfc(fc, "volume_uuid=%s is not a volume UUID",
 				       param->string);
+		if (ctx->uuid_set &&
+		    (!uuid_equal(&ctx->uuid, &uuid) ||
+		     fc->purpose != FS_CONTEXT_FOR_RECONFIGURE))
+			return invalfc(fc, "duplicate or conflicting volume_uuid option");
+		ctx->uuid = uuid;
 		ctx->uuid_set = true;
 		break;
+	}
 	case Opt_snapshot:
 		if (!*param->string)
 			return invalfc(fc, "snapshot= needs a name");
-		kfree(ctx->snapshot);
+		if (ctx->snapshot) {
+			if (strcmp(ctx->snapshot, param->string) ||
+			    fc->purpose != FS_CONTEXT_FOR_RECONFIGURE)
+				return invalfc(fc, "duplicate or conflicting snapshot option");
+			break;
+		}
 		ctx->snapshot = param->string;
 		param->string = NULL;
 		break;
@@ -357,6 +374,9 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		u8 *buf = NULL;
 		size_t len = 0;
 		int err;
+
+		if (ctx->passphrase)
+			return invalfc(fc, "duplicate passphrase_fd option");
 
 		/*
 		 * Read the passphrase now and drop the file reference instead
