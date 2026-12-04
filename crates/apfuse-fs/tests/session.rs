@@ -1668,3 +1668,271 @@ fn session_shrink_cache_evicts_unpinned_blocks_and_reads_recover() {
         "expected re-reads after shrink to repopulate the cache"
     );
 }
+
+#[test]
+fn zero_range_reuses_exclusive_blocks_at_capacity() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroCap")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"cap", FILE)
+        })
+        .expect("create");
+
+    // Take >50% of the container so a second COW copy cannot fit.
+    let span = 9 << 20;
+    let edit_grow = Edit::Fallocate {
+        inode: id,
+        offset: 0,
+        len: span,
+        keep_size: false,
+        zero: true,
+    };
+    session
+        .change(edit_grow, |w, txn| w.zero_range(txn, id, 0, span, false))
+        .expect("initial zero_range");
+    assert!(
+        session.read().statfs().expect("statfs").available * bs < span,
+        "test setup requires remaining space < span"
+    );
+
+    // Repeating zero_range on the open transaction must reuse exclusive blocks.
+    let edit_keep = Edit::Fallocate {
+        inode: id,
+        offset: 0,
+        len: span,
+        keep_size: true,
+        zero: true,
+    };
+    session
+        .change(edit_keep, |w, txn| w.zero_range(txn, id, 0, span, true))
+        .expect("second zero_range in same open transaction");
+    session.sync().expect("sync");
+
+    // Overwrite edges and middle with non-zero bytes, commit, then zero in place
+    // after commit with less than `span` free.
+    let pattern = vec![0xA5u8; (3 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: pattern.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &pattern),
+        )
+        .expect("write pattern");
+    session.sync().expect("sync pattern");
+
+    let sub_off = 17u64;
+    let sub_len = span - 34;
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: sub_off,
+                len: sub_len,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, id, sub_off, sub_len, true),
+        )
+        .expect("committed in-place zero_range at capacity");
+    session.sync().expect("sync after committed zero_range");
+
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().expect("inode");
+    assert_eq!(vol.stat_size(&ino).unwrap(), span);
+    let mut head = vec![0u8; (3 * bs) as usize];
+    assert_eq!(vol.read(&ino, 0, &mut head).unwrap(), head.len());
+    assert!(head[..sub_off as usize].iter().all(|&b| b == 0xA5));
+    assert!(head[sub_off as usize..].iter().all(|&b| b == 0));
+    let mut tail = vec![0u8; 64];
+    assert_eq!(vol.read(&ino, span - 64, &mut tail).unwrap(), 64);
+    assert!(tail.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn zero_range_preserves_shared_clone_and_snapshot_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroCow")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let src = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"src", FILE)
+        })
+        .expect("create src");
+    let dst = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"dst", FILE)
+        })
+        .expect("create dst");
+    let payload = vec![0x5Au8; (4 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: payload.len(),
+            },
+            |w, txn| w.write_at(txn, src, 0, &payload),
+        )
+        .expect("write src");
+    session
+        .change(Edit::Data, |w, txn| {
+            w.clone_range(txn, src, 0, dst, 0, payload.len() as u64)
+        })
+        .expect("clone src -> dst");
+    session.sync().expect("sync clone");
+
+    // Zeroing dst must COW shared extents and leave src intact.
+    session
+        .change(
+            Edit::Fallocate {
+                inode: dst,
+                offset: 0,
+                len: payload.len() as u64,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, dst, 0, payload.len() as u64, true),
+        )
+        .expect("zero_range dst");
+    session.sync().expect("sync dst");
+
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let mut sbuf = vec![0u8; payload.len()];
+        let mut dbuf = vec![0u8; payload.len()];
+        assert_eq!(vol.read(&vol.inode(src).unwrap().unwrap(), 0, &mut sbuf).unwrap(), sbuf.len());
+        assert_eq!(vol.read(&vol.inode(dst).unwrap().unwrap(), 0, &mut dbuf).unwrap(), dbuf.len());
+        assert_eq!(sbuf, payload);
+        assert!(dbuf.iter().all(|&b| b == 0));
+    }
+
+    // Take a snapshot of src, then zero src: snapshot must retain payload.
+    session
+        .change(Edit::SnapshotCreate, |w, txn| {
+            w.create_snapshot(txn, b"snap1")
+        })
+        .expect("create_snapshot");
+    session.sync().expect("sync snap");
+
+    session
+        .change(
+            Edit::Fallocate {
+                inode: src,
+                offset: 0,
+                len: payload.len() as u64,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, src, 0, payload.len() as u64, true),
+        )
+        .expect("zero_range src after snapshot");
+    session.sync().expect("sync src after snapshot");
+
+    let snaps = session.read().published().snapshots().expect("snapshots");
+    let snap = snaps.iter().find(|s| s.name == b"snap1").expect("snap1");
+    let snap_session = Session::open(
+        Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen")),
+        oid,
+        Some(snap),
+        true,
+    )
+    .expect("open snap");
+    let held_snap = snap_session.read();
+    let svol = held_snap.volume();
+    let mut sbuf = vec![0u8; payload.len()];
+    assert_eq!(
+        svol.read(&svol.inode(src).unwrap().unwrap(), 0, &mut sbuf).unwrap(),
+        sbuf.len()
+    );
+    assert_eq!(sbuf, payload);
+}
+
+#[test]
+fn zero_range_clears_previously_staged_small_write_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroStaged")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"staged", FILE)
+        })
+        .expect("create");
+
+    // Small write (< DIRECT_WRITE_MIN = 64 KiB) lands in txn.staged() when
+    // reads_file_data_directly() is false.
+    let small = vec![0xCCu8; (2 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: small.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &small),
+        )
+        .expect("small staged write");
+
+    // Large zero_range (>= 64 KiB) in the SAME open transaction writes zeros
+    // directly to the device and must clear the staged small-write blocks.
+    let big = 128u64 << 10;
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 0,
+                len: big,
+                keep_size: false,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, id, 0, big, false),
+        )
+        .expect("large zero_range over staged small write");
+
+    // Both before and after sync, the file must read all zeros.
+    for phase in ["before-sync", "after-sync"] {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().expect("inode");
+        let mut buf = vec![0xFFu8; big as usize];
+        assert_eq!(vol.read(&ino, 0, &mut buf).unwrap(), buf.len());
+        assert!(buf.iter().all(|&b| b == 0), "{phase}: stale staged bytes survived zero_range");
+        drop(held);
+        if phase == "before-sync" {
+            session.sync().expect("sync");
+        }
+    }
+}

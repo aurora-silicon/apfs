@@ -119,6 +119,17 @@ impl Staged {
         self.insert(paddr, block, false, true)
     }
 
+    /// Remove a staged block, returning it if it was present.
+    #[cfg(feature = "rw")]
+    #[inline]
+    pub fn remove(&self, paddr: Paddr) -> Option<Arc<Block>> {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&paddr)
+            .map(|s| s.block)
+    }
+
     /// Change a staged block where it lies, when nothing else holds it: the
     /// node is then marked to be sealed again at the commit. A block someone
     /// still reads — a reader mid-lookup, a branch of the transaction — is

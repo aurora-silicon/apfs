@@ -610,6 +610,19 @@ impl Ascending {
 }
 
 #[cfg(feature = "rw")]
+struct ZeroPlan {
+    /// Block-aligned byte subranges of `[ns, ne)` requiring COW or new allocation.
+    cow: Vec<(u64, u64)>,
+    /// Block-aligned byte subranges of `[ns, ne)` backed by exclusive unshared
+    /// extents that can be zeroed in place.
+    inplace: Vec<(u64, u64, FileExtent)>,
+    /// Unbacked blocks (holes or beyond existing extents) that count against quota.
+    missing_blocks: u64,
+    /// Total main-device free blocks required before modifying the stream.
+    budget: u64,
+}
+
+#[cfg(feature = "rw")]
 impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// Visit this file's extents from `from` onwards, stopping when `f` says so.
@@ -3303,23 +3316,162 @@ impl VolumeWriter {
             return Err(Error::NotPermitted);
         }
         let before = checked_stream(&Fields::parse(&blob)?)?.size;
-        let bs = txn.block_size() as u64;
-        if zero {
-            let want = end.div_ceil(bs) - offset / bs;
-            let mut budget = want + want / 64;
-            if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
-                let (exp_budget, _) =
-                    self.expansion_space_budget(txn, id, offset, end, keep_size, false)?;
-                budget = budget.max(exp_budget);
-            }
-            Ok((budget, 0))
-        } else if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
-            self.expansion_space_budget(txn, id, offset, end, keep_size, true)
+        if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
+            let reuse_decoded = !zero || !self.retains_snapshots();
+            self.expansion_space_budget(txn, id, offset, end, keep_size, reuse_decoded)
+        } else if zero {
+            let plan =
+                self.zero_range_plan(txn, inode.private_id, before, offset, end, keep_size)?;
+            Ok((plan.budget, plan.missing_blocks))
         } else {
             let (_, missing_blocks, budget) =
                 self.allocation_plan(txn, inode.private_id, before, offset, end, keep_size)?;
             Ok((budget, missing_blocks))
         }
+    }
+
+    #[cfg(feature = "rw")]
+    fn can_zero_in_place(&self, e: &FileExtent) -> bool {
+        !self.sb.is_encrypted()
+            || e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0
+            || e.crypto == e.phys
+    }
+
+    #[cfg(feature = "rw")]
+    fn zero_range_plan(
+        &self,
+        txn: &Transaction,
+        stream: u64,
+        before: u64,
+        offset: u64,
+        end: u64,
+        keep_size: bool,
+    ) -> Result<ZeroPlan> {
+        let bs = txn.block_size() as u64;
+        let ns = offset - offset % bs;
+        let ne = end.next_multiple_of(bs);
+        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        let existing = self.extents_in(txn, stream, ns, ne)?;
+
+        let mut cow: Vec<(u64, u64)> = Vec::new();
+        let mut inplace: Vec<(u64, u64, FileExtent)> = Vec::new();
+        let mut missing_blocks = 0u64;
+        let mut cow_blocks = 0u64;
+        let mut at = ns;
+
+        for e in &existing {
+            let e_from = e.logical.max(ns);
+            let e_to = e.end().min(ne);
+            if e_from >= e_to {
+                continue;
+            }
+            if e_from > at {
+                let blks = (e_from - at) / bs;
+                extend_run(&mut cow, at, e_from);
+                missing_blocks += blks;
+                cow_blocks += blks;
+            }
+            if e.is_hole() {
+                let blks = (e_to - e_from) / bs;
+                extend_run(&mut cow, e_from, e_to);
+                missing_blocks += blks;
+                cow_blocks += blks;
+            } else if exclusive && self.can_zero_in_place(e) {
+                let base_blk = e.logical / bs;
+                let mut blk = e_from / bs;
+                let end_blk = e_to / bs;
+                while blk < end_blk {
+                    let phys = e.phys + (blk - base_blk);
+                    let rem = end_blk - blk;
+                    let (unshared, step) = match self.pext_preceding(txn, phys)? {
+                        Some(p) if p.start + p.len > phys => (
+                            p.refcnt == 1 && p.kind == pext_kind::NEW,
+                            (p.start + p.len - phys).min(rem),
+                        ),
+                        _ => (false, 1),
+                    };
+                    let seg_from = blk * bs;
+                    let seg_to = (blk + step) * bs;
+                    if unshared {
+                        inplace.push((seg_from, seg_to, *e));
+                    } else {
+                        extend_run(&mut cow, seg_from, seg_to);
+                        cow_blocks += step;
+                    }
+                    blk += step;
+                }
+            } else {
+                extend_run(&mut cow, e_from, e_to);
+                cow_blocks += (e_to - e_from) / bs;
+            }
+            at = at.max(e_to);
+        }
+        if ne > at {
+            let blks = (ne - at) / bs;
+            extend_run(&mut cow, at, ne);
+            missing_blocks += blks;
+            cow_blocks += blks;
+        }
+
+        let stale = if !keep_size && ns > before.next_multiple_of(bs) {
+            self.stale_gap(txn, stream, before.next_multiple_of(bs), ns)?
+        } else {
+            Vec::new()
+        };
+        let stale_blocks: u64 = stale.iter().map(|(a, b)| (b - a) / bs).sum();
+        let pad_tail = !keep_size
+            && offset >= before.next_multiple_of(bs)
+            && !before.is_multiple_of(bs)
+            && self
+                .extents_in(txn, stream, before - before % bs, before)?
+                .iter()
+                .any(|e| !e.is_hole());
+        let want = cow_blocks + stale_blocks + u64::from(pad_tail);
+        let budget = if want == 0 {
+            0
+        } else {
+            want + 2 + (want + 2) / 64
+        };
+        Ok(ZeroPlan {
+            cow,
+            inplace,
+            missing_blocks,
+            budget,
+        })
+    }
+
+    #[cfg(feature = "rw")]
+    #[allow(clippy::too_many_arguments)]
+    fn zero_partial_inplace(
+        &self,
+        txn: &mut Transaction,
+        e: &FileExtent,
+        cipher: &DataCipher,
+        blk: u64,
+        phys: u64,
+        before: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        let bs = txn.block_size() as u64;
+        let at = blk * bs;
+        let mut block = Block::zeroed(bs as usize);
+        if at < before && (from > at || to < before.min(at + bs)) {
+            let blk_off = blk - e.logical / bs;
+            let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                e.crypto
+                    .checked_add(blk_off)
+                    .ok_or(Error::Malformed("volume crypto offset"))?
+            } else {
+                e.phys + blk_off
+            };
+            let src = cipher.read(txn, phys, tweak, blk)?;
+            block.copy_from_slice(&src);
+            let live = before.saturating_sub(at).min(bs) as usize;
+            block[live..].fill(0);
+        }
+        block[(from - at) as usize..(to - at) as usize].fill(0);
+        cipher.write(txn, phys, blk, &block)
     }
 
     /// Large FUSE requests publish in batches. Check all missing and stale
@@ -3424,7 +3576,8 @@ impl VolumeWriter {
         Ok(())
     }
 
-    /// Include expansion before clearing a range in a compressed stream.
+    /// Check that the range can be zeroed within available container space and
+    /// volume quota before modifying the stream or expanding a compressed file.
     #[cfg(feature = "rw")]
     pub fn check_zero_range_space(
         &self,
@@ -3434,23 +3587,40 @@ impl VolumeWriter {
         len: u64,
         keep_size: bool,
     ) -> Result<()> {
-        check_zero_space(txn, offset, len)?;
+        let end = extent_end(offset, len, "zero range")?;
         let (inode, blob) = self.read_inode(txn, id)?;
         if !inode.is_reg() {
             return Err(Error::NotPermitted);
         }
-        if inode.bsd_flags & UF_COMPRESSED != 0
-            && checked_stream(&Fields::parse(&blob)?)?.size == 0
-        {
-            self.check_expansion_space(txn, id, offset, offset + len, keep_size, false)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let before = checked_stream(&Fields::parse(&blob)?)?.size;
+        if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
+            return self.check_expansion_space(
+                txn,
+                id,
+                offset,
+                end,
+                keep_size,
+                !self.retains_snapshots(),
+            );
+        }
+        let plan = self.zero_range_plan(txn, inode.private_id, before, offset, end, keep_size)?;
+        if self.sb.fs_quota_block_count.get() != 0 {
+            self.check_quota_growth(plan.missing_blocks)?;
+        }
+        if plan.budget != 0 && !txn.can_afford(plan.budget) {
+            return Err(Error::NoSpace);
         }
         Ok(())
     }
 
     /// Make `[offset, offset + len)` read as zeros, keeping the room for it.
     ///
-    /// `FALLOC_FL_ZERO_RANGE` both clears the range and promises the space, so
-    /// writing zeros over it is exactly the operation, not an approximation.
+    /// Exclusive unshared extents on volumes without snapshots are zeroed in
+    /// place; holes, unmapped ranges, shared extents and snapshot-pinned blocks
+    /// are filled through the COW write path.
     #[cfg(feature = "rw")]
     pub fn zero_range(
         &mut self,
@@ -3466,14 +3636,104 @@ impl VolumeWriter {
         }
         self.check_zero_range_space(txn, id, offset, len, keep_size)?;
         self.inflate_compressed(txn, id)?;
-        let mode = if keep_size { WriteMode::KeepSize } else { WriteMode::Internal };
-        self.zero_bytes(txn, id, offset, len, mode)?;
+
+        let end = extent_end(offset, len, "zero range")?;
+        let bs = txn.block_size() as u64;
+        let ns = offset - offset % bs;
+        let (inode, blob) = self.read_inode(txn, id)?;
+        let before = checked_stream(&Fields::parse(&blob)?)?.size;
+        let stream = inode.private_id;
+        let plan = self.zero_range_plan(txn, stream, before, offset, end, keep_size)?;
+
+        if !keep_size {
+            if ns > before.next_multiple_of(bs)
+                && self.zero_stale_gap(txn, id, stream, before.next_multiple_of(bs), ns)?
+            {
+                txn.settle();
+            }
+            if offset >= before.next_multiple_of(bs) && !before.is_multiple_of(bs) {
+                self.pad_tail(txn, id, offset)?;
+                txn.settle();
+            }
+        }
+
+        const ZERO_CHUNK: u64 = 1 << 20;
+        let mut zeros: Vec<u8> = Vec::new();
+        for &(run_from, run_to, ext) in &plan.inplace {
+            let z_from = run_from.max(offset);
+            let z_to = run_to.min(end);
+            if z_from >= z_to {
+                continue;
+            }
+            let ext_base = ext.logical / bs;
+            let cipher = self.extent_cipher(txn, &ext)?;
+            let mut blk = run_from / bs;
+            let mut end_blk = run_to / bs;
+
+            if z_from > blk * bs {
+                let at = blk * bs;
+                let phys = ext.phys + (blk - ext_base);
+                let blk_end = z_to.min(at + bs);
+                self.zero_partial_inplace(txn, &ext, &cipher, blk, phys, before, z_from, blk_end)?;
+                blk += 1;
+            }
+            let tail_blk = if blk < end_blk && z_to < end_blk * bs {
+                end_blk -= 1;
+                Some(end_blk)
+            } else {
+                None
+            };
+            while blk < end_blk {
+                let chunk_blks = (end_blk - blk).min(ZERO_CHUNK / bs);
+                let chunk_bytes = (chunk_blks * bs) as usize;
+                if zeros.len() < chunk_bytes {
+                    zeros.resize(chunk_bytes, 0);
+                }
+                let phys = ext.phys + (blk - ext_base);
+                cipher.write(txn, phys, blk, &zeros[..chunk_bytes])?;
+                blk += chunk_blks;
+                txn.settle();
+            }
+            if let Some(t_blk) = tail_blk {
+                let at = t_blk * bs;
+                let phys = ext.phys + (t_blk - ext_base);
+                self.zero_partial_inplace(txn, &ext, &cipher, t_blk, phys, before, at, z_to)?;
+            }
+            txn.settle();
+        }
+
+        for &(from, to) in &plan.cow {
+            let z_from = from.max(offset);
+            let z_to = to.min(end);
+            if z_from < z_to {
+                self.zero_bytes(txn, id, z_from, z_to - z_from, WriteMode::KeepSize)?;
+            }
+        }
+
+        let (mut inode, blob) = self.read_inode(txn, id)?;
+        let mut fields = Fields::parse(&blob)?;
+        let had_stream = fields.get(ino_ext::DSTREAM).is_some();
+        let mut st = checked_stream(&fields)?;
+        self.name_key_state(&mut st);
+        let gap = st.size.next_multiple_of(bs);
+        if ns > gap {
+            self.punch_gap(txn, inode.private_id, gap, ns, &mut st)?;
+        }
+        if !keep_size {
+            st.size = before.max(end);
+        }
+        let stamp = self.now();
+        inode.mod_time = stamp;
+        inode.change_time = stamp;
+        self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
+        if !had_stream {
+            self.put_dstream_id(txn, inode.private_id, 1)?;
+        }
         if keep_size {
-            let bs = txn.block_size() as u64;
-            let (inode, blob) = self.read_inode(txn, id)?;
-            let st = checked_stream(&Fields::parse(&blob)?)?;
             let start_blk = (offset / bs).max(st.size.div_ceil(bs));
-            self.note_prealloc(inode.private_id, start_blk, (offset + len).div_ceil(bs));
+            self.note_prealloc(inode.private_id, start_blk, end.div_ceil(bs));
+        } else {
+            self.forget_prealloc(inode.private_id, 0, st.size.div_ceil(bs));
         }
         Ok(())
     }
