@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Volume-level ioctls: APFS snapshot create, delete, and list.
+ * Volume-level ioctls: APFS snapshot create, delete, and list, and the owner
+ * records a new stub's boot policy is created with.
  */
 #include <linux/capability.h>
 #include <linux/compat.h>
@@ -163,6 +164,62 @@ out:
 	return err;
 }
 
+static int apfs_ioctl_owner_records(struct file *file, void __user *argp)
+{
+	struct apfs_ioctl_owner_records __user *ureq = argp;
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+	static const u8 none[16];
+	struct apfs_ioctl_owner_records req;
+	size_t unlock_len, key_len;
+	u8 *unlock = NULL, *key = NULL;
+	int err;
+
+	/* The initial user namespace's admin only, not a namespace root's. */
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&req, ureq, sizeof(req)))
+		return -EFAULT;
+	if (req.flags || req.reserved)
+		return -EINVAL;
+	unlock_len = min(req.unlock_len, APFS_OWNER_RECORD_MAX);
+	key_len = min(req.key_len, APFS_OWNER_RECORD_MAX);
+	/* On the heap: the module's stack has little room to spare. */
+	unlock = kzalloc(unlock_len ?: 1, GFP_KERNEL);
+	key = kzalloc(key_len ?: 1, GFP_KERNEL);
+	if (!unlock || !key) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	/*
+	 * The open file pins the mount, so the engine and sbi->dev stay for the
+	 * whole call. Nothing here writes: no transaction, no device write.
+	 */
+	scoped_guard(apfs_nofs)
+		err = apfs_engine_owner_records(sbi->engine, &sbi->dev,
+						req.volume,
+						memcmp(req.group, none, 16) ?
+							req.group : NULL,
+						req.user, unlock, &unlock_len,
+						key, &key_len);
+	if (err && err != -EOVERFLOW)
+		goto out;
+	if (!err && (copy_to_user(u64_to_user_ptr(req.unlock), unlock, unlock_len) ||
+		     copy_to_user(u64_to_user_ptr(req.key), key, key_len))) {
+		err = -EFAULT;
+		goto out;
+	}
+	/* The lengths: what was copied, or what is needed. */
+	if (put_user((u32)unlock_len, &ureq->unlock_len) ||
+	    put_user((u32)key_len, &ureq->key_len))
+		err = -EFAULT;
+out:
+	kfree_sensitive(key);
+	kfree_sensitive(unlock);
+	return err;
+}
+
 long apfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	void __user *argp = (void __user *)arg;
@@ -174,6 +231,8 @@ long apfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return apfs_ioctl_snap_delete(file, argp);
 	case APFS_IOC_SNAP_LIST:
 		return apfs_ioctl_snap_list(file, argp);
+	case APFS_IOC_OWNER_RECORDS:
+		return apfs_ioctl_owner_records(file, argp);
 	default:
 		return -ENOTTY;
 	}

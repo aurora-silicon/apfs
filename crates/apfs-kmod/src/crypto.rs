@@ -35,7 +35,7 @@ use apfuse_fs::sync::Mutex;
 use apfuse_fs::volume::{Reader, View};
 use apfuse_fs::{Container, Volume};
 
-use crate::errno::{Errno, KResult, check};
+use crate::errno::{Errno, KResult, check, status};
 use crate::mount::Engine;
 
 unsafe extern "C" {
@@ -710,4 +710,84 @@ impl Engine {
             None => Ok((ptr::null(), 0)),
         }
     }
+}
+
+/// The owner records of the volume `volume` (in the volume group `group`,
+/// when not null) for the user `user`, for the Linux owner proof that
+/// creates a new stub's boot policy: that user's unlock record and the
+/// volume's key, both still wrapped (see [`keybag::owner_records`]). No
+/// password is sent; nothing is unwrapped but the container's media key,
+/// which only the controller can use and which is freed before returning.
+///
+/// `*unlock_len` and `*key_len` give the room in `unlock` and `key`. When
+/// either is too small nothing is copied, both lengths are set to what is
+/// needed and the call fails with `EOVERFLOW`. A volume, group or user this
+/// container does not hold, or a volume no password protects, is `ENOKEY`,
+/// whichever it was; a container without the enclave's keybag is
+/// `EOPNOTSUPP`.
+///
+/// # Safety
+/// `engine` is open and `dev` is its mount's device, both held for the
+/// call; `volume`, `user` and, when not null, `group` point to 16 bytes;
+/// `unlock` and `key` are writable for `*unlock_len` and `*key_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_engine_owner_records(
+    engine: *const Engine,
+    dev: *mut c_void,
+    volume: *const u8,
+    group: *const u8,
+    user: *const u8,
+    unlock: *mut u8,
+    unlock_len: *mut usize,
+    key: *mut u8,
+    key_len: *mut usize,
+) -> i32 {
+    // SAFETY: per the contract above.
+    let engine = unsafe { &*engine };
+    let uuid = |p: *const u8| -> [u8; 16] {
+        // SAFETY: per the contract above, `p` points to 16 bytes.
+        unsafe { core::ptr::read_unaligned(p.cast::<[u8; 16]>()) }
+    };
+    let (volume, user) = (uuid(volume), uuid(user));
+    let group = (!group.is_null()).then(|| uuid(group));
+    // Held for the call, so the container's view stays put.
+    let held = engine.session.read();
+    let cx = held.published().container();
+    if cx.superblock().mkb_locker.is_empty() || cx.block_size() != ENCLAVE_UNIT {
+        return status(Err(Errno::OPNOTSUPP));
+    }
+    let enclave = Enclave {
+        cx,
+        device: Device {
+            dev,
+            block_size: ENCLAVE_UNIT,
+            units: 1,
+        },
+    };
+    let found = keybag::owner_records(
+        &enclave,
+        cx.superblock(),
+        cx.block_size(),
+        &volume,
+        group.as_ref(),
+        &user,
+    );
+    let records = match found {
+        Ok(r) => r,
+        Err(Errno::IO) => return status(Err(Errno::IO)),
+        Err(_) => return status(Err(Errno::NOKEY)),
+    };
+    // SAFETY: per the contract above: `unlock` and `key` are writable for
+    // the lengths given, and the lengths are written back.
+    unsafe {
+        let unlock = core::slice::from_raw_parts_mut(unlock, *unlock_len);
+        let key = core::slice::from_raw_parts_mut(key, *key_len);
+        let (copied, result) = match records.copy_into(unlock, key) {
+            Ok(lens) => (lens, Ok(())),
+            Err(needed) => (needed, Err(Errno::OVERFLOW)),
+        };
+        (*unlock_len, *key_len) = copied;
+        status(result)
+    }
+    // `records` wipes itself when it goes.
 }
