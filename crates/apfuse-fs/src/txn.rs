@@ -366,7 +366,9 @@ impl Transaction {
         // A key held elsewhere writes the data straight to the device; what is
         // there is only ever read back through the key.
         if encrypted && self.cx.keyed_writer().is_some() {
-            return self.cx.write_keyed(paddr, bytes);
+            self.cx.write_keyed(paddr, bytes)?;
+            self.clear_staged_data(paddr, blocks);
+            return Ok(());
         }
         self.write_data_plain(paddr, bytes)
     }
@@ -383,7 +385,11 @@ impl Transaction {
         tweak: u64,
     ) -> Result<()> {
         self.edits += 1;
-        self.cx.write_file_keyed(crypto, paddr, tweak, bytes)
+        let bs = self.cx.block_size() as u64;
+        let blocks = (bytes.len() as u64).div_ceil(bs);
+        self.cx.write_file_keyed(crypto, paddr, tweak, bytes)?;
+        self.clear_staged_data(paddr, blocks);
+        Ok(())
     }
 
     /// Read one block of file data through the file's own key.
@@ -443,10 +449,27 @@ impl Transaction {
             .device()
             .write_at(paddr as u64 * bs, bytes)
             .map_err(|_| Error::Io)?;
+        self.clear_staged_data(paddr, blocks);
         for i in 0..blocks {
             self.cx.invalidate(paddr + i as Paddr);
         }
         Ok(())
+    }
+
+    fn clear_staged_data(&mut self, paddr: Paddr, blocks: u64) {
+        if self.opaque.is_empty() {
+            return;
+        }
+        for i in 0..blocks {
+            let addr = paddr + i as Paddr;
+            if self.opaque.remove(&addr)
+                && let Some(displaced) = self.staged.remove(addr)
+                && let Some(buffer) = Arc::into_inner(displaced)
+                && self.pool.len() < POOL_LIMIT
+            {
+                self.pool.push(buffer);
+            }
+        }
     }
 
     /// The blocks this transaction has written but not yet published.
