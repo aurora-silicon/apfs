@@ -594,7 +594,7 @@ pub fn format_container(dev: Arc<dyn Device>, opts: FormatOptions) -> Result<Arc
                 key_size: U32::new(16),
                 val_size: U32::new(8),
             },
-            longest_key: U32::new(0),
+            longest_key: U32::new(16),
             longest_val: U32::new(0),
             key_count: U64::new(0),
             node_count: U64::new(1),
@@ -2233,5 +2233,41 @@ mod tests {
         )
         .expect("exact maximum initial reserve must succeed");
         check_invariants(&cx);
+    }
+
+    #[test]
+    fn empty_container_free_queues_report_fixed_longest_key() {
+        for bs in [4096u32, 16384u32] {
+            let dev = MemDev::new(64 * 1024 * 1024);
+            let cx = format_container(
+                dev as Arc<dyn Device>,
+                FormatOptions {
+                    block_size: bs,
+                    max_file_systems: Some(1),
+                    initial_volume: None,
+                    ..FormatOptions::default()
+                },
+            )
+            .expect("format 0-volume container");
+            assert!(cx.volume_slots().is_empty());
+            check_invariants(&cx);
+
+            let sm_blk = cx
+                .ephemeral(cx.superblock().spaceman_oid.get())
+                .expect("read spaceman");
+            let sm = pod::get::<SpacemanPhys>(&sm_blk).expect("spaceman phys");
+            for (idx, label) in [(SFQ_IP, "SFQ_IP"), (SFQ_MAIN, "SFQ_MAIN")] {
+                let oid = sm.fq[idx].tree_oid.get();
+                let fq_blk = cx.ephemeral(oid).expect("read free queue root");
+                let info = pod::get::<BtreeInfo>(
+                    &fq_blk[fq_blk.len() - apfuse_core::btree::BTREE_INFO_LEN..],
+                )
+                .expect("free queue BtreeInfo");
+                assert_eq!(info.fixed.key_size.get(), 16, "{label} bs={bs} fixed key_size");
+                assert_eq!(info.longest_key.get(), 16, "{label} bs={bs} longest_key");
+                assert_eq!(info.longest_val.get(), 0, "{label} bs={bs} longest_val");
+                assert_eq!(info.key_count.get(), 0, "{label} bs={bs} key_count");
+            }
+        }
     }
 }
