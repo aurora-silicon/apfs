@@ -162,6 +162,12 @@ struct Installed {
     ticket: Vec<u8>,
 }
 
+/// The stub's personalized manifest (its global ticket), which the enclave
+/// creates the stub's first LocalPolicy against.
+pub fn installed_ticket(stub: &Stub) -> Result<Vec<u8>> {
+    Ok(installed(stub)?.ticket)
+}
+
 fn installed(stub: &Stub) -> Result<Installed> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();

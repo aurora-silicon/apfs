@@ -3,11 +3,12 @@
 //!
 //! `create` builds a stub's Data, System, Preboot, and Recovery volumes and
 //! personalizes its boot firmware via Apple's TSS (writing `boot/<nsih>` and
-//! `boot/active` on new stubs). Signing a paired-recovery LocalPolicy from
-//! Linux is planned as a follow-up; until that lands, policy enrollment and
-//! Stage 1 (`fuOS`) enrollment remain in One True recoveryOS (1TR) via
-//! `bputil` and `kmutil configure-boot`. Update commands stage changes beside
-//! what they replace for the owner's single 1TR step. Nothing here writes
+//! `boot/active` on new stubs). `policy` has the Secure Enclave sign the new
+//! stub's paired-recovery LocalPolicy from Linux and writes it to iSCPreboot;
+//! Permissive Security and Stage 1 (`fuOS`) enrollment remain in One True
+//! recoveryOS (1TR) via `bputil` and `kmutil configure-boot`. Update
+//! commands stage changes beside
+//! what they replace for the owner's single 1TR step. Only `policy` writes
 //! `iSCPreboot`.
 //!
 //! Without `--commit` every command prints the operations it would carry out
@@ -24,9 +25,12 @@ mod firmware;
 mod hash;
 mod image4;
 mod inspect;
+mod iscp;
 mod journal;
 mod m1n1;
+mod owner;
 mod plist;
+mod policy;
 #[cfg_attr(not(test), allow(dead_code))]
 mod sepdev;
 mod session;
@@ -92,6 +96,15 @@ commands:
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
   rollback          undo every step of the update in progress
+  policy            create the stub's first LocalPolicy from Linux, through the
+                    Secure Enclave (/dev/sep-pnon); needs --isc
+      --phase plan|txn|write|commit  how far to go (default plan; past plan
+                               needs --commit; commit is irreversible)
+      --owner-container <path> the macOS container (read only)
+      --owner-mount <dir>      its Preboot volume, mounted read only with apfs.ko
+      --owner <uuid>           the owner (default: the only user macOS lists)
+      --uid <n>                the session uid of the owner's context (default 501)
+      --password-fd <n>        read the owner's password from this descriptor
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -137,6 +150,12 @@ struct Args {
     ipsw: Option<String>,
     basesystem: Option<PathBuf>,
     mode: Option<firmware::Mode>,
+    phase: Option<String>,
+    owner_container: Option<PathBuf>,
+    owner_mount: Option<PathBuf>,
+    owner: Option<String>,
+    uid: Option<String>,
+    password_fd: Option<String>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -176,6 +195,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--replace-container",
         ],
         "inspect" => &[],
+        "policy" => &[
+            "--phase",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
+            "--uid",
+            "--password-fd",
+        ],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "update-firmware" => &[
@@ -275,6 +302,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--app" => a.app.replace(value.into()).map(drop),
             "--ipsw" => a.ipsw.replace(value).map(drop),
             "--basesystem" => a.basesystem.replace(value.into()).map(drop),
+            "--phase" => a.phase.replace(value).map(drop),
+            "--owner-container" => a.owner_container.replace(value.into()).map(drop),
+            "--owner-mount" => a.owner_mount.replace(value.into()).map(drop),
+            "--owner" => a.owner.replace(value).map(drop),
+            "--uid" => a.uid.replace(value).map(drop),
+            "--password-fd" => a.password_fd.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -286,7 +319,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
 
 fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
-    let Some(device) = a.device else {
+    let Some(device) = a.device.clone() else {
         return Err(usage("name the stub with --device"));
     };
     let container = match &a.container {
@@ -350,6 +383,9 @@ fn run(a: Args) -> Result<(), Error> {
             commit: a.commit,
         });
     }
+    if a.command == "policy" {
+        return policy_command(a, device, container);
+    }
     let writes = match a.command.as_str() {
         "inspect" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
@@ -411,6 +447,86 @@ fn run(a: Args) -> Result<(), Error> {
         }
         _ => unreachable!("command checked by parse"),
     }
+}
+
+/// `policy`: the stub is only read; iSCPreboot is written from the write
+/// phase on, and the enclave's nonce state changes from the txn phase on.
+fn policy_command(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
+    let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    let phase = match a.phase.as_deref() {
+        None => policy::Phase::Plan,
+        Some(p) => {
+            policy::Phase::parse(p).ok_or_else(|| usage("--phase is plan, txn, write or commit"))?
+        }
+    };
+    if phase > policy::Phase::Plan && !a.commit {
+        return Err(usage("phases past plan need --commit"));
+    }
+    if phase == policy::Phase::Plan && a.commit {
+        return Err(usage("the plan phase never writes; drop --commit"));
+    }
+    let Some(isc_path) = a.isc else {
+        return Err(usage("policy needs --isc <iSCPreboot partition>"));
+    };
+    let s = Session::open(
+        Options {
+            device,
+            container,
+            journal: a.journal,
+            isc: None,
+            commit: false,
+        },
+        false,
+    )?;
+    let manifest = firmware::installed_ticket(&s.stub)?;
+    let mut isc = iscp::Isc::open(&isc_path, phase >= policy::Phase::Write)?;
+    let mut sep = sepdev::SepPnon::open()?;
+    let (mut password, unlock, volume_key) = if phase > policy::Phase::Plan {
+        let (Some(cont), Some(mount), Some(fd)) = (a.owner_container, a.owner_mount, a.password_fd)
+        else {
+            return Err(usage(
+                "past plan, policy needs --owner-container, --owner-mount and --password-fd",
+            ));
+        };
+        let (volume, group) = owner::macos_data_volume(&cont)?;
+        let user = match &a.owner {
+            Some(u) => stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?,
+            None => match owner::owner_candidates(&mount, &group)?.as_slice() {
+                [one] => *one,
+                many => {
+                    return Err(Error::Refused(format!(
+                        "macOS lists {} users; name the owner with --owner",
+                        many.len()
+                    )));
+                }
+            },
+        };
+        let (unlock, key) = owner::records(&mount, &volume, &group, &user)?;
+        let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
+        (owner::password_from_fd(fd)?, unlock, key)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let uid = match &a.uid {
+        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
+        None => 501,
+    };
+    let result = policy::run(
+        &mut sep,
+        &mut isc,
+        &policy::Inputs {
+            vgid: s.stub.vgid,
+            manifest: &manifest,
+            unlock: &unlock,
+            volume_key: &volume_key,
+            password: &password,
+            uid,
+        },
+        phase,
+        &mut |line| println!("{line}"),
+    );
+    owner::wipe(&mut password);
+    result
 }
 
 fn main() -> ExitCode {

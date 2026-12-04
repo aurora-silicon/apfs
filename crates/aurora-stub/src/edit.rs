@@ -25,6 +25,22 @@ use crate::error::{Error, Result, refuse};
 use crate::hash::{Sha256, hex};
 use crate::stub::{self, GROUP, Kind, OWNER, Role, Stub};
 
+/// Who owns the entries a step creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Root and admin: everything the installer writes into a stub.
+pub const STUB_OWNER: Owner = Owner {
+    uid: OWNER,
+    gid: GROUP,
+};
+
+/// Root and wheel, as macOS owns the LocalPolicy files on iSCPreboot.
+pub const ROOT_WHEEL: Owner = Owner { uid: 0, gid: 0 };
+
 /// Hands a file's bytes, in order, to the writer it is given.
 pub type Fill = Box<dyn Fn(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>>;
 
@@ -241,7 +257,7 @@ pub fn apply(
         let (mut w, mut txn) = VolumeWriter::begin(&stub.cx, stub.vol(role).oid)?;
         let mut done = Vec::with_capacity(ops.len());
         for op in ops {
-            done.push(stage(&mut w, &mut txn, &before, op).map_err(|e| match e {
+            done.push(stage(&mut w, &mut txn, &before, op, STUB_OWNER).map_err(|e| match e {
                 Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
                 Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
                 other => other,
@@ -266,6 +282,7 @@ fn stage(
     txn: &mut Transaction,
     before: &apfuse_fs::Volume<'_>,
     op: &Op,
+    owner: Owner,
 ) -> Result<Done> {
     let free = |w: &VolumeWriter, txn: &Transaction, path: &str| -> Result<(u64, Vec<u8>)> {
         let (parent, name) = split(path)?;
@@ -277,8 +294,8 @@ fn stage(
     };
     let attrs = |mode: u16| NewFile {
         mode,
-        uid: OWNER,
-        gid: GROUP,
+        uid: owner.uid,
+        gid: owner.gid,
         rdev: 0,
     };
     Ok(match op {
@@ -327,8 +344,8 @@ fn stage(
             let (dir, name) = free(w, txn, path)?;
             let file = NewFile {
                 mode: 0o755,
-                uid: OWNER,
-                gid: GROUP,
+                uid: owner.uid,
+                gid: owner.gid,
                 rdev: 0,
             };
             w.symlink(txn, dir, &name, target.as_bytes(), file)?;
@@ -463,6 +480,18 @@ pub fn apply_volume(
     oid: u64,
     ops: &[Op],
 ) -> Result<(u64, Arc<Container>, Vec<Done>)> {
+    apply_volume_as(dev, cx, role, oid, ops, STUB_OWNER)
+}
+
+/// As [`apply_volume`], with what it creates owned by `owner`.
+pub fn apply_volume_as(
+    dev: &Arc<dyn Device>,
+    cx: &Arc<Container>,
+    role: Role,
+    oid: u64,
+    ops: &[Op],
+    owner: Owner,
+) -> Result<(u64, Arc<Container>, Vec<Done>)> {
     for op in ops {
         if op.paths().iter().any(|p| p.contains(['\t', '\n', '\0'])) {
             refuse!("a path contains a tab, newline or NUL: {op}");
@@ -473,7 +502,7 @@ pub fn apply_volume(
         let (mut w, mut txn) = VolumeWriter::begin(cx, oid)?;
         let mut done = Vec::with_capacity(ops.len());
         for op in ops {
-            done.push(stage(&mut w, &mut txn, &before, op).map_err(|e| match e {
+            done.push(stage(&mut w, &mut txn, &before, op, owner).map_err(|e| match e {
                 Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
                 Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
                 other => other,
@@ -486,7 +515,7 @@ pub fn apply_volume(
     let (xid, _) = txn.commit()?;
     let reopened = Arc::new(Container::open(Arc::clone(dev))?);
     let vol = Volume::open(&reopened, oid)?;
-    verify_volume(&vol, role, &done)?;
+    verify_volume_as(&vol, role, &done, owner)?;
     apfuse_fs::allocator::Allocator::check_allocation(&reopened)
         .map_err(|e| Error::Verify(format!("allocation maps: {e}")))?;
     reopened.record_clean_unmount()?;
@@ -495,6 +524,11 @@ pub fn apply_volume(
 
 /// Check that `vol` shows what `done` should have left.
 pub fn verify_volume(vol: &Volume<'_>, role: Role, done: &[Done]) -> Result<()> {
+    verify_volume_as(vol, role, done, STUB_OWNER)
+}
+
+/// As [`verify_volume`], for entries `owner` should own.
+pub fn verify_volume_as(vol: &Volume<'_>, role: Role, done: &[Done], owner: Owner) -> Result<()> {
     let fail = |path: &str, what: String| {
         Err(Error::Verify(format!(
             "{}:/{}: {what}",
@@ -510,7 +544,7 @@ pub fn verify_volume(vol: &Volume<'_>, role: Role, done: &[Done]) -> Result<()> 
             (_, None) => return fail(&path, "missing".into()),
             (expect, Some(n)) => {
                 let ours = !matches!(expect, Expect::Present);
-                if ours && (n.uid != OWNER || n.gid != GROUP) {
+                if ours && (n.uid != owner.uid || n.gid != owner.gid) {
                     return fail(&path, format!("owned by {}:{}", n.uid, n.gid));
                 }
                 match expect {
