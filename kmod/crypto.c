@@ -542,6 +542,7 @@ int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 		bio_crypt_set_ctx(source, &key->blk, duns, GFP_NOFS);
 		return iomap_ioend_writeback_submit(wpc, 0);
 	}
+	wpc->wb_ctx = NULL;
 	bio_for_each_segment(bv, source, iter)
 		left++;
 	bio_for_each_segment(bv, source, iter) {
