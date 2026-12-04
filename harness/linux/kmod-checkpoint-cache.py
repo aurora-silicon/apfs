@@ -220,6 +220,12 @@ def exercise(args, mount):
                     raise OSError("short initial write")
                 f.flush()
                 os.fsync(f.fileno())
+                # Share the committed blocks with a clone so the overwrite
+                # below must copy on write rather than updating unshared
+                # extents in place before the checkpoint commits.
+                with (mount / "ordered-clone").open("x+b", buffering=0) as clone:
+                    fcntl.ioctl(clone.fileno(), 0x40049409, f.fileno())
+                    os.fsync(clone.fileno())
                 prior = cache.xid()
                 if os.pwrite(f.fileno(), after, 0) != size:
                     raise OSError("short overwrite")
@@ -272,6 +278,7 @@ def exercise(args, mount):
         try:
             expected = after if committed else before
             assert (mount / "ordered").read_bytes() == expected
+            assert (mount / "ordered-clone").read_bytes() == before
         finally:
             subprocess.run(["umount", mount], check=True)
     if args.snapshot:
