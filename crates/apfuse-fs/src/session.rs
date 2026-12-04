@@ -42,6 +42,7 @@ use apfuse_core::spaceman::SpacemanPhys;
 use apfuse_core::volume::ApfsSuperblock;
 use apfuse_core::{Error, Result};
 
+use crate::cache::BlockCache;
 use crate::clock;
 use crate::collections::BTreeMap;
 use crate::container::{Container, CxRef};
@@ -170,6 +171,9 @@ pub struct Session {
     /// its own, so that data leaving the cache gives its share back without
     /// waiting for the volume.
     promised: Mutex<Reservations>,
+    /// Shared metadata block cache, accessed directly by the kernel shrinker
+    /// without contending on `state`.
+    cache: Arc<BlockCache>,
     oid: Oid,
     read_only: bool,
     block_size: usize,
@@ -286,6 +290,7 @@ impl Session {
         if vol.superblock().is_sealed() && !read_only {
             return Err(Error::ReadOnly);
         }
+        let cache = Arc::clone(cx.cache());
         Ok(Self {
             block_size: cx.block_size(),
             state: crate::sync::rwlock(
@@ -305,6 +310,7 @@ impl Session {
                 Reservations::default(),
                 crate::sync::lock_class::SESSION_PROMISED,
             ),
+            cache,
             oid,
             read_only,
         })
@@ -319,6 +325,18 @@ impl Session {
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Number of metadata blocks currently resident in the container's block cache.
+    #[inline]
+    pub fn cache_resident(&self) -> usize {
+        self.cache.resident()
+    }
+
+    /// Evict up to `max` unpinned metadata blocks from the container's block cache.
+    #[inline]
+    pub fn shrink_cache(&self, max: usize) -> usize {
+        self.cache.shrink(max)
     }
 
     /// Whether an operation failed part-way, so that nothing more will be

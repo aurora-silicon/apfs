@@ -407,6 +407,11 @@ impl Container {
     pub fn block_size(&self) -> usize {
         self.block_size
     }
+    /// The container's shared metadata block cache.
+    #[inline]
+    pub fn cache(&self) -> &Arc<BlockCache> {
+        &self.cache
+    }
     #[inline]
     pub fn superblock(&self) -> &NxSuperblock {
         &self.nxsb

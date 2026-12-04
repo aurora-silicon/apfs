@@ -181,6 +181,8 @@ int apfs_engine_statfs(const struct apfs_engine *engine,
 int apfs_engine_sync(const struct apfs_engine *engine);
 s64 apfs_engine_flush_idle(const struct apfs_engine *engine);
 int apfs_engine_unmount(const struct apfs_engine *engine);
+size_t apfs_engine_cache_count(const struct apfs_engine *engine);
+size_t apfs_engine_cache_shrink(const struct apfs_engine *engine, size_t max);
 
 int apfs_engine_inode(const struct apfs_engine *engine, u64 ino,
 		      struct apfs_inode_attr *out);
