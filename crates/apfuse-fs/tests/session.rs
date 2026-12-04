@@ -1601,3 +1601,70 @@ fn keep_size_allocate_over_foreign_post_eof_extent_does_not_leak_stale_bytes() {
         );
     }
 }
+
+#[test]
+fn session_shrink_cache_evicts_unpinned_blocks_and_reads_recover() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(
+        Arc::clone(&dev) as Arc<dyn Device>,
+        FormatOptions::default(),
+    )
+    .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ShrinkTest")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+
+    // Populate the catalog across multiple B-tree leaves and publish them.
+    let mut ids = Vec::with_capacity(128);
+    for i in 0..128u32 {
+        let name = format!("shrink-{i:03}");
+        let id = session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+            })
+            .expect("create");
+        ids.push((name, id));
+    }
+    session.sync().expect("sync");
+
+    // Walk the volume to populate the block cache with metadata nodes.
+    {
+        let held = session.read();
+        let vol = held.volume();
+        for (name, id) in &ids {
+            assert_eq!(
+                vol.lookup(ROOT_DIR, name.as_bytes())
+                    .unwrap()
+                    .map(|e| e.file_id()),
+                Some(*id)
+            );
+        }
+    }
+
+    let before = session.cache_resident();
+    assert!(before > 2, "expected cached metadata blocks, got {before}");
+    let freed = session.shrink_cache(usize::MAX);
+    assert!(freed > 0, "expected shrink_cache to evict unpinned blocks");
+    assert_eq!(session.cache_resident(), before - freed);
+    // A second unbounded shrink leaves only pinned blocks (e.g. omap roots).
+    assert_eq!(session.shrink_cache(usize::MAX), 0);
+
+    // Subsequent lookups transparently re-read evicted metadata blocks from disk.
+    {
+        let held = session.read();
+        let vol = held.volume();
+        for (name, id) in &ids {
+            assert_eq!(
+                vol.lookup(ROOT_DIR, name.as_bytes())
+                    .unwrap()
+                    .map(|e| e.file_id()),
+                Some(*id)
+            );
+        }
+    }
+    assert!(
+        session.cache_resident() > before - freed,
+        "expected re-reads after shrink to repopulate the cache"
+    );
+}

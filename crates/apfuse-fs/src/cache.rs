@@ -18,6 +18,7 @@ use alloc::{
 use crate::collections::HashMap;
 use crate::sync::{Arc, Mutex};
 use core::hash::{BuildHasherDefault, Hasher};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::block::Block;
 
@@ -89,13 +90,14 @@ impl Shard {
         Arc::ptr_eq(&slot.block, block).then_some(slot)
     }
 
-    fn insert(&mut self, paddr: u64, block: Arc<Block>, verified: bool) {
+    /// Insert or replace `paddr`; returns `true` if a new slot was added.
+    fn insert(&mut self, paddr: u64, block: Arc<Block>, verified: bool) -> bool {
         if let Some(&i) = self.index.get(&paddr) {
             self.slots[i].block = block;
             self.slots[i].referenced = true;
             self.slots[i].verified = verified;
             self.slots[i].digest = None;
-            return;
+            return false;
         }
         if self.slots.len() < self.capacity {
             self.index.insert(paddr, self.slots.len());
@@ -106,7 +108,7 @@ impl Shard {
                 verified,
                 digest: None,
             });
-            return;
+            return true;
         }
         // CLOCK: sweep for the first unreferenced slot, downgrading the ones
         // passed over. Bounded by two full turns.
@@ -126,7 +128,7 @@ impl Shard {
                 verified,
                 digest: None,
             };
-            return;
+            return false;
         }
         let i = self.hand;
         self.index.remove(&self.slots[i].paddr);
@@ -138,12 +140,15 @@ impl Shard {
             verified,
             digest: None,
         };
+        false
     }
 
-    fn invalidate(&mut self, paddr: u64) {
+    fn invalidate(&mut self, paddr: u64) -> bool {
         if let Some(&i) = self.index.get(&paddr) {
             self.remove(i);
+            return true;
         }
+        false
     }
 
     /// Drop slot `i`, moving the last slot into its place. A shard below
@@ -152,8 +157,10 @@ impl Shard {
     fn remove(&mut self, i: usize) {
         let gone = self.slots.swap_remove(i);
         self.index.remove(&gone.paddr);
-        if let Some(moved) = self.slots.get(i) {
-            self.index.insert(moved.paddr, i);
+        if let Some(moved) = self.slots.get(i)
+            && let Some(slot_idx) = self.index.get_mut(&moved.paddr)
+        {
+            *slot_idx = i;
         }
     }
 
@@ -182,6 +189,7 @@ impl Shard {
 pub struct BlockCache {
     shards: Box<[Mutex<Shard>]>,
     mask: usize,
+    resident: AtomicUsize,
 }
 
 impl BlockCache {
@@ -204,6 +212,7 @@ impl BlockCache {
         Self {
             shards,
             mask: shard_count - 1,
+            resident: AtomicUsize::new(0),
         }
     }
 
@@ -220,8 +229,10 @@ impl BlockCache {
     }
 
     pub fn insert(&self, paddr: u64, block: Arc<Block>, verified: bool) {
-        if let Ok(mut s) = self.shard(paddr).lock() {
-            s.insert(paddr, block, verified);
+        if let Ok(mut s) = self.shard(paddr).lock()
+            && s.insert(paddr, block, verified)
+        {
+            self.resident.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -253,8 +264,10 @@ impl BlockCache {
     }
 
     pub fn invalidate(&self, paddr: u64) {
-        if let Ok(mut s) = self.shard(paddr).lock() {
-            s.invalidate(paddr);
+        if let Ok(mut s) = self.shard(paddr).lock()
+            && s.invalidate(paddr)
+        {
+            self.resident.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -280,7 +293,11 @@ impl BlockCache {
                     break;
                 }
                 if let Ok(mut s) = s.lock() {
-                    freed += s.shrink(want);
+                    let dropped = s.shrink(want);
+                    if dropped != 0 {
+                        self.resident.fetch_sub(dropped, Ordering::Relaxed);
+                        freed += dropped;
+                    }
                 }
             }
             if freed == before {
@@ -291,19 +308,23 @@ impl BlockCache {
     }
 
     /// How many blocks the cache holds: a kernel shrinker's count.
+    ///
+    /// Lock-free so a shrinker's `count_objects` can run even under `GFP_NOFS`
+    /// without taking a shard lock that the allocating task may already hold.
     pub fn resident(&self) -> usize {
-        self.shards
-            .iter()
-            .filter_map(|s| s.lock().ok().map(|s| s.slots.len()))
-            .sum()
+        self.resident.load(Ordering::Relaxed)
     }
 
     pub fn clear(&self) {
         for s in &self.shards {
             if let Ok(mut s) = s.lock() {
+                let n = s.slots.len();
                 s.index.clear();
                 s.slots.clear();
                 s.hand = 0;
+                if n != 0 {
+                    self.resident.fetch_sub(n, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -414,5 +435,36 @@ mod tests {
         for (i, b) in pinned.iter().enumerate() {
             assert!(Arc::ptr_eq(&cache.get(i as u64).unwrap().0, b));
         }
+    }
+
+    #[test]
+    fn resident_tracks_replace_evict_invalidate_and_clear() {
+        let cache = BlockCache::new(64);
+        assert_eq!(cache.resident(), 0);
+        for i in 0..200u64 {
+            cache.insert(i, Arc::new(Block::zeroed(4096)), true);
+        }
+        let filled = cache.resident();
+        assert!(filled > 0 && filled <= 200);
+        // Replacing an existing entry does not inflate resident().
+        for i in 0..200u64 {
+            if cache.get(i).is_some() {
+                cache.insert(i, Arc::new(Block::zeroed(4096)), true);
+                break;
+            }
+        }
+        assert_eq!(cache.resident(), filled);
+        // Invalidating an absent key does not underflow; an existing key decrements by 1.
+        cache.invalidate(u64::MAX);
+        assert_eq!(cache.resident(), filled);
+        for i in 0..200u64 {
+            if cache.get(i).is_some() {
+                cache.invalidate(i);
+                assert_eq!(cache.resident(), filled - 1);
+                break;
+            }
+        }
+        cache.clear();
+        assert_eq!(cache.resident(), 0);
     }
 }

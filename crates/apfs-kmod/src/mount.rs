@@ -332,3 +332,26 @@ pub unsafe extern "C" fn apfs_engine_unmount(engine: *const Engine) -> i32 {
     let engine = unsafe { &*engine };
     status(engine.session.unmount().map_err(Errno::from))
 }
+
+/// Number of metadata blocks currently resident in the engine's block cache.
+/// Lock-free, safe to call from a shrinker's `count_objects` under `GFP_NOFS`.
+///
+/// # Safety
+/// `engine` is open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_engine_cache_count(engine: *const Engine) -> usize {
+    // SAFETY: per the contract above.
+    let engine = unsafe { &*engine };
+    engine.session.cache_resident()
+}
+
+/// Drop up to `max` unpinned metadata blocks from the engine's block cache.
+///
+/// # Safety
+/// `engine` is open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_engine_cache_shrink(engine: *const Engine, max: usize) -> usize {
+    // SAFETY: per the contract above.
+    let engine = unsafe { &*engine };
+    engine.session.shrink_cache(max)
+}

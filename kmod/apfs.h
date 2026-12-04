@@ -25,6 +25,7 @@
 #include "apfs_engine.h"
 
 struct iomap_ops;
+struct shrinker;
 
 #define APFS_SUPER_MAGIC	0x41504653	/* "APFS" */
 #define APFS_ROOT_INO		2
@@ -36,6 +37,7 @@ DEFINE_LOCK_GUARD_0(apfs_nofs, _T->flags = memalloc_nofs_save(),
 
 struct apfs_sb_info {
 	struct apfs_engine *engine;
+	struct shrinker *cache_shrinker;
 	struct apfs_dev dev;
 	u32 block_size;		/* the container's, which may exceed a page */
 	u32 slot;

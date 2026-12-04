@@ -20,6 +20,7 @@
 #include <linux/fs_parser.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uuid.h>
@@ -56,6 +57,32 @@ void apfs_changed(struct super_block *sb)
 		queue_delayed_work(sbi->wq, &sbi->flush, 0);
 }
 
+static unsigned long apfs_cache_count(struct shrinker *shrinker,
+				      struct shrink_control *sc)
+{
+	struct apfs_sb_info *sbi = shrinker->private_data;
+	size_t n = apfs_engine_cache_count(sbi->engine);
+
+	return n ?: SHRINK_EMPTY;
+}
+
+static unsigned long apfs_cache_scan(struct shrinker *shrinker,
+				     struct shrink_control *sc)
+{
+	struct apfs_sb_info *sbi = shrinker->private_data;
+	size_t freed;
+
+	/*
+	 * BlockCache allocates while holding a shard lock under apfs_nofs;
+	 * refuse reclaim without __GFP_FS so we cannot re-enter a held shard.
+	 */
+	if (!(sc->gfp_mask & __GFP_FS))
+		return SHRINK_STOP;
+	scoped_guard(apfs_nofs)
+		freed = apfs_engine_cache_shrink(sbi->engine, sc->nr_to_scan);
+	return freed ?: SHRINK_STOP;
+}
+
 /*
  * The engine goes once the inodes have, since evicting them closes their
  * readers, and while the device is still held: an encrypted volume's keys
@@ -65,6 +92,10 @@ static void apfs_teardown(struct apfs_sb_info *sbi)
 {
 	if (!sbi)
 		return;
+	if (sbi->cache_shrinker) {
+		shrinker_free(sbi->cache_shrinker);
+		sbi->cache_shrinker = NULL;
+	}
 	if (sbi->wq) {
 		/* What ran last may have asked for a flush; there is none to make. */
 		flush_workqueue(sbi->wq);
@@ -438,6 +469,13 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 		if (err)
 			return err;
 	}
+	sbi->cache_shrinker = shrinker_alloc(0, "apfs-cache:%s", sb->s_id);
+	if (!sbi->cache_shrinker)
+		return -ENOMEM;
+	sbi->cache_shrinker->count_objects = apfs_cache_count;
+	sbi->cache_shrinker->scan_objects = apfs_cache_scan;
+	sbi->cache_shrinker->private_data = sbi;
+	shrinker_register(sbi->cache_shrinker);
 	sb->s_magic = APFS_SUPER_MAGIC;
 	sb->s_op = &apfs_sops;
 	sb->s_xattr = apfs_xattr_handlers;
