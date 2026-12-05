@@ -17,6 +17,7 @@
 #include <linux/blkdev.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 
 #include "apfs.h"
@@ -63,22 +64,47 @@ static int apfs_dev_rw(struct block_device *bdev, u64 offset, void *buf,
 static bool apfs_dev_direct(struct block_device *bdev, u64 offset,
 			    const void *buf, size_t len)
 {
-	return IS_ALIGNED(offset | len, SECTOR_SIZE) &&
+	return IS_ALIGNED(offset | len, bdev_logical_block_size(bdev)) &&
 	       !((unsigned long)buf & bdev_dma_alignment(bdev));
+}
+
+/*
+ * Allocate a bounce buffer large enough to satisfy both @len and @bdev's DMA
+ * alignment requirement (via kmalloc's power-of-two alignment or vmalloc's
+ * page alignment).
+ */
+static void *apfs_dev_alloc_bounce(struct block_device *bdev, size_t len,
+				   size_t *alloc_len)
+{
+	size_t min_align = bdev_dma_alignment(bdev) + 1;
+	size_t size = max(len, min_align);
+
+	if (alloc_len)
+		*alloc_len = size;
+	return kvmalloc(size, GFP_NOFS);
 }
 
 int apfs_dev_read(struct apfs_dev *dev, u64 offset, void *buf, size_t len)
 {
-	u64 start = round_down(offset, SECTOR_SIZE);
-	size_t span = round_up(offset + len, SECTOR_SIZE) - start;
+	unsigned int lbs = bdev_logical_block_size(dev->bdev);
+	u64 start, end;
+	size_t span;
 	void *bounce;
 	int err;
 
+	if (!len)
+		return 0;
 	if (apfs_dev_direct(dev->bdev, offset, buf, len))
 		return apfs_dev_rw(dev->bdev, offset, buf, len, REQ_OP_READ,
 				   NULL, 0);
-	/* At least a sector, so aligned to one: see kmalloc()'s guarantee. */
-	bounce = kvmalloc(span, GFP_NOFS);
+	if (check_add_overflow(offset, (u64)len, &end))
+		return -EIO;
+	start = round_down(offset, lbs);
+	end = round_up(end, lbs);
+	if (end < start || end - start > SIZE_MAX)
+		return -EIO;
+	span = end - start;
+	bounce = apfs_dev_alloc_bounce(dev->bdev, span, NULL);
 	if (!bounce)
 		return -ENOMEM;
 	err = apfs_dev_rw(dev->bdev, start, bounce, span, REQ_OP_READ, NULL, 0);
@@ -118,15 +144,18 @@ int apfs_dev_write_crypt(struct apfs_dev *dev, const struct apfs_key *key,
 			 u64 offset, const void *buf, size_t len, u64 dun)
 {
 	unsigned long unit = 1UL << key->unit_bits;
+	size_t copy_len;
 	void *copy;
 	int err;
 
-	if (WARN_ON_ONCE(!IS_ALIGNED(offset | len, unit)))
+	if (WARN_ON_ONCE(!IS_ALIGNED(offset | len, unit) ||
+			 !IS_ALIGNED(offset | len,
+				     bdev_logical_block_size(dev->bdev))))
 		return -EINVAL;
 	if (!key->tfm && apfs_dev_direct(dev->bdev, offset, buf, len))
 		return apfs_dev_rw(dev->bdev, offset, (void *)buf, len,
 				   REQ_OP_WRITE, &key->blk, dun);
-	copy = kvmalloc(len, GFP_NOFS);
+	copy = apfs_dev_alloc_bounce(dev->bdev, len, &copy_len);
 	if (!copy)
 		return -ENOMEM;
 	memcpy(copy, buf, len);
@@ -139,7 +168,7 @@ int apfs_dev_write_crypt(struct apfs_dev *dev, const struct apfs_key *key,
 		err = apfs_dev_rw(dev->bdev, offset, copy, len, REQ_OP_WRITE,
 				  &key->blk, dun);
 	}
-	kvfree_sensitive(copy, len);
+	kvfree_sensitive(copy, copy_len);
 	return err;
 }
 
@@ -153,12 +182,13 @@ static int apfs_dev_write_as(struct apfs_dev *dev, u64 offset, const void *buf,
 	void *bounce;
 	int err;
 
-	if (WARN_ON_ONCE(!IS_ALIGNED(offset | len, SECTOR_SIZE)))
+	if (WARN_ON_ONCE(!IS_ALIGNED(offset | len,
+				     bdev_logical_block_size(dev->bdev))))
 		return -EINVAL;
 	if (apfs_dev_direct(dev->bdev, offset, buf, len))
 		return apfs_dev_rw(dev->bdev, offset, (void *)buf, len, opf,
 				   NULL, 0);
-	bounce = kvmalloc(len, GFP_NOFS);
+	bounce = apfs_dev_alloc_bounce(dev->bdev, len, NULL);
 	if (!bounce)
 		return -ENOMEM;
 	memcpy(bounce, buf, len);
