@@ -28,6 +28,8 @@ use crate::uring::{Cqe, OP_URING_CMD, Ring};
 const CMD_REGISTER: u32 = 1;
 /// Answer the request in this entry and fetch the next, in one submission.
 const CMD_COMMIT_AND_FETCH: u32 = 2;
+/// Sentinel `user_data` for the `IORING_OP_POLL_ADD` shutdown wake watch.
+const WAKE_USER_DATA: u64 = u64::MAX;
 
 /// `struct fuse_uring_req_header`: two header blocks and a description of the
 /// payload that goes with them.
@@ -153,13 +155,13 @@ pub fn serve_when_ready(
     // it is not going to: give up rather than hold the process open for a
     // queue that will never start.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while mount.running() && !agreed.ring_agreed() {
+    while mount.running() && !session::is_terminating() && !agreed.ring_agreed() {
         if std::time::Instant::now() > deadline {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    if !mount.running() || ent_fd() < 0 {
+    if !mount.running() || session::is_terminating() || ent_fd() < 0 {
         return Ok(());
     }
     // The kernel counts a queue per processor and will not use the ring until
@@ -213,7 +215,9 @@ pub fn serve(
         .flat_map(|&qid| (0..depth).map(move |_| (qid, ())))
         .map(|(qid, ())| Entry::new(payload, qid))
         .collect();
-    let mut ring = Ring::new(total as u32, polled)?;
+    let wake_fd = session::wake_fd();
+    let ring_slots = (total + usize::from(wake_fd >= 0)) as u32;
+    let mut ring = Ring::new(ring_slots, polled)?;
     let mut reply = Vec::with_capacity(payload);
     let mut open_files = OpenFiles::new(256);
     let qid = queues[0];
@@ -222,6 +226,12 @@ pub fn serve(
     for (i, ent) in entries.iter().enumerate() {
         arm(&mut ring, ent, i as u64, CMD_REGISTER, 0);
         in_flight += 1;
+    }
+    if wake_fd >= 0 {
+        // Wake `io_uring_enter` immediately on a termination signal even if
+        // `MNT_DETACH` left the FUSE connection alive due to an open file.
+        ring.slot()
+            .prepare_poll_add(wake_fd, libc::POLLIN as u16, WAKE_USER_DATA);
     }
     // The first submission is the one that can be refused outright — the
     // module switched off, the kernel too old, the buffers the wrong size —
@@ -238,6 +248,9 @@ pub fn serve(
     let register_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let trace = std::env::var_os("APFUSE_TRACE_RING").is_some();
     loop {
+        if !mount.running() || session::is_terminating() {
+            return Ok(());
+        }
         if in_flight == 0 {
             return Err(io::Error::other("all ring entries failed"));
         }
@@ -247,6 +260,9 @@ pub fn serve(
         ring.submit_and_wait(1)?;
         let mut retry_delay = false;
         while let Some(Cqe { user_data, res }) = ring.reap() {
+            if user_data == WAKE_USER_DATA || session::is_terminating() {
+                return Ok(());
+            }
             in_flight = in_flight.saturating_sub(1);
             if trace {
                 eprintln!("q{qid}: cqe entry={user_data} res={res}");
@@ -373,7 +389,7 @@ pub fn serve(
         if retry_delay && mount.running() {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        if !mount.running() {
+        if !mount.running() || session::is_terminating() {
             return Ok(());
         }
     }

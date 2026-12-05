@@ -614,9 +614,7 @@ fn dispatch(
             // protocol 7.39 there is somewhere to put it.
             let _req: abi::StatxIn = pod::read(body).ok_or(libc::EINVAL)?;
             let inode = vol.inode(nodeid).map_err(errno)?.ok_or(libc::ENOENT)?;
-            let stat = vol
-                .stat(&inode)
-                .unwrap_or_else(|_| Stat::from_record(inode.id, &inode.val(), &inode.xfields()));
+            let stat = vol.stat(&inode).map_err(errno)?;
             ApfsDevice(stat.rdev).to_linux().ok_or(libc::EOVERFLOW)?;
             let out = abi::StatxOut {
                 attr_valid: CACHE_SECONDS,
@@ -786,18 +784,18 @@ fn dispatch(
                 .xattr(nodeid, name)
                 .map_err(errno)?
                 .ok_or(libc::ENODATA)?;
-            let len = attr.len();
+            let len = checked_xattr_len(attr.len())?;
             if req.size == 0 {
                 pod::push(
                     reply,
                     &abi::GetxattrOut {
-                        size: len as u32,
+                        size: len,
                         padding: 0,
                     },
                 );
                 return Ok(Handled::Ok);
             }
-            if len > req.size as u64 {
+            if u64::from(len) > req.size as u64 {
                 return Err(libc::ERANGE);
             }
             if !vol.xattr_read(nodeid, name, reply).map_err(errno)? {
@@ -1512,6 +1510,13 @@ fn new_file(mode: u32, umask: u32, rdev: u32, hdr: &abi::InHeader) -> apfuse_fs:
     }
 }
 
+fn checked_xattr_len(len: u64) -> Result<u32, i32> {
+    if len > apfuse_fs::xattr::XATTR_MAX_SIZE {
+        return Err(libc::EIO);
+    }
+    u32::try_from(len).map_err(|_| libc::E2BIG)
+}
+
 fn trim_nul(b: &[u8]) -> &[u8] {
     match b.iter().position(|&c| c == 0) {
         Some(i) => &b[..i],
@@ -1569,5 +1574,143 @@ mod negotiated_tests {
         plain.set(0, 0);
         plain.mark_init_sent();
         assert!(!plain.ring_agreed());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_xattr_len_rejects_oversized_and_u32_wrapping_streams() {
+        assert_eq!(checked_xattr_len(0), Ok(0));
+        assert_eq!(
+            checked_xattr_len(apfuse_fs::xattr::XATTR_MAX_SIZE),
+            Ok(apfuse_fs::xattr::XATTR_MAX_SIZE as u32)
+        );
+        assert_eq!(
+            checked_xattr_len(apfuse_fs::xattr::XATTR_MAX_SIZE + 1),
+            Err(libc::EIO)
+        );
+        assert_eq!(checked_xattr_len(1u64 << 32), Err(libc::EIO));
+        assert_eq!(checked_xattr_len((1u64 << 32) + 8), Err(libc::EIO));
+    }
+
+    #[test]
+    fn statx_propagates_vol_stat_errors_instead_of_caching_zero_size() {
+        use apfuse_core::jrec::ino::ROOT_DIR;
+        use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+        use std::sync::{Arc, Mutex};
+
+        struct Mem(Mutex<Vec<u8>>);
+        impl apfuse_fs::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn apfuse_fs::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("StatxTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        drop(cx);
+
+        let mount = Mount::open_at(
+            dev as Arc<dyn apfuse_fs::Device>,
+            apfuse_core::volume_select::VolumeSelector {
+                slot: Some(0),
+                uuid: None,
+            },
+            false,
+            None,
+        )
+        .expect("open mount");
+        // Create a UF_COMPRESSED inode whose com.apple.decmpfs xattr is
+        // missing so vol.stat() returns Error::Malformed.
+        let id = mount
+            .change(Edit::Namespace, |w, txn| {
+                let id = w.create(
+                    txn,
+                    ROOT_DIR,
+                    b"broken-compressed",
+                    apfuse_fs::ops::NewFile {
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                    },
+                )?;
+                let mut valid = Vec::with_capacity(18);
+                valid.extend_from_slice(&0x636d_7066u32.to_le_bytes());
+                valid.extend_from_slice(&3u32.to_le_bytes());
+                valid.extend_from_slice(&1u64.to_le_bytes());
+                valid.push(0xff);
+                valid.push(b'a');
+                w.set_xattr(txn, id, b"com.apple.decmpfs", &valid, 0)?;
+                w.setattr(
+                    txn,
+                    id,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(apfuse_fs::decmpfs::UF_COMPRESSED),
+                        ..Default::default()
+                    },
+                )?;
+                w.remove_xattr(txn, id, b"com.apple.decmpfs")?;
+                Ok(id)
+            })
+            .expect("seed broken compressed inode");
+
+        let agreed = Negotiated::default();
+        let mut open_files = OpenFiles::new(16);
+        let mut reply = Vec::new();
+        let mut data = Vec::new();
+        let statx_in = abi::StatxIn {
+            getattr_flags: 0,
+            reserved: 0,
+            fh: 0,
+            sx_flags: 0,
+            sx_mask: abi::statx::BASIC_STATS,
+        };
+        let hdr = abi::InHeader {
+            len: (abi::IN_HEADER_LEN + size_of::<abi::StatxIn>()) as u32,
+            opcode: opcode::STATX,
+            unique: 1,
+            nodeid: to_fuse_ino(id),
+            uid: 0,
+            gid: 0,
+            pid: 1,
+            total_extlen: 0,
+            padding: 0,
+        };
+        assert!(matches!(
+            dispatch(
+                &mount,
+                &agreed,
+                &mut open_files,
+                &hdr,
+                &pod::bytes_of(&statx_in),
+                &mut reply,
+                &mut data,
+            ),
+            Err(libc::EIO)
+        ));
     }
 }

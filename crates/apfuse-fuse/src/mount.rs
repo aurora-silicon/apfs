@@ -196,5 +196,6 @@ impl Mount {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.has_forgotten.notify_all();
     }
 }

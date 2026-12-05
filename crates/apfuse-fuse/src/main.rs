@@ -256,6 +256,10 @@ fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => {
                     mounted.stop();
+                    // Detach the FUSE mount before exiting the scope so any
+                    // already-spawned workers blocked in `read(/dev/fuse)`
+                    // observe `ENODEV` instead of deadlocking `thread::scope`.
+                    let _ = session.unmount();
                     return Err(e);
                 }
             };
