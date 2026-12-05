@@ -511,7 +511,11 @@ static void apfs_finish_ioend(struct iomap_ioend *ioend)
 		else
 			err = apfs_engine_written(engine, inode->i_ino,
 						  ioend->io_offset, bytes, addr,
-						  i_size_read(inode), &attr);
+						  min_t(loff_t,
+							i_size_read(inode),
+							ioend->io_offset +
+							ioend->io_size),
+						  &attr);
 	}
 	if (!err) {
 		atomic64_inc_return(&APFS_I(inode)->extent_seq);
