@@ -3397,3 +3397,105 @@ fn quota_stream_allocation_respects_remaining_quota() {
         .expect_err("streamed xattr exceeding remaining quota must fail");
     assert!(matches!(err, apfuse_core::Error::QuotaExceeded), "got {err:?}");
 }
+
+#[test]
+fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
+    use apfuse_core::le::U64;
+    use apfuse_core::nx::{NxSuperblock, incompat as nx_incompat};
+    use apfuse_core::volume::ApfsSuperblock;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let patch_nx = |mutate: fn(&mut NxSuperblock)| -> (Vec<u8>, u64) {
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Test")).expect("create_volume");
+        let bs = cx.block_size();
+        let sb = cx.superblock();
+        let slot = (sb.xp_desc_index.get() + sb.xp_desc_len.get() - 1) % sb.xp_desc_blocks.get();
+        let active_paddr = (sb.xp_desc_base.get() + i64::from(slot)) as usize;
+        drop(cx);
+
+        let mut image = dev.0.lock().unwrap().clone();
+        for paddr in [0usize, active_paddr] {
+            let block = &mut image[paddr * bs..(paddr + 1) * bs];
+            let nxsb = apfuse_core::pod::read_mut::<NxSuperblock>(block).expect("nxsb");
+            mutate(nxsb);
+            apfuse_core::checksum::seal(block);
+        }
+        (image, oid)
+    };
+
+    // 1. Container with unsupported nx_readonly_compatible_features.
+    let (image, oid) = patch_nx(|sb| {
+        sb.readonly_compatible_features = U64::new(0x1);
+    });
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "container read-only compatible",
+            bits: 0x1,
+        })
+    ));
+    assert!(matches!(
+        cx.record_clean_unmount(),
+        Err(apfuse_core::Error::ReadOnly)
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on nx rocompat");
+
+    // 2. Fusion container (incompat::FUSION is readable, not writable).
+    let (image, oid) = patch_nx(|sb| {
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | nx_incompat::FUSION);
+    });
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "writing a Fusion container",
+            ..
+        })
+    ));
+    assert!(matches!(
+        cx.record_clean_unmount(),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "writing a Fusion container",
+            ..
+        })
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on Fusion container");
+
+    // 3. Volume with unsupported apfs_readonly_compatible_features.
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Test")).expect("create_volume");
+    let bs = cx.block_size();
+    let sb_paddr = cx.resolve(cx.omap(), oid).expect("resolve vol sb") as usize;
+    drop(cx);
+
+    let mut image = dev.0.lock().unwrap().clone();
+    let block = &mut image[sb_paddr * bs..(sb_paddr + 1) * bs];
+    let vsb = apfuse_core::pod::read_mut::<ApfsSuperblock>(block).expect("apsb");
+    vsb.readonly_compatible_features = U64::new(0x1);
+    apfuse_core::checksum::seal(block);
+
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "volume read-only compatible",
+            bits: 0x1,
+        })
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
+}
