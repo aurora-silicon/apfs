@@ -1249,11 +1249,19 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         return Err(Error::Malformed("sealed volume missing physical fext tree"));
     }
     if has_fext_tree {
-        for node_paddr in crate::write::physical_tree_nodes(sb.fext_tree_oid.get() as Paddr, |at| {
-            cx.read_checked(at, ObjType::INVALID)
+        let fext_root = sb.fext_tree_oid.get() as Paddr;
+        for node_paddr in crate::write::physical_tree_nodes(fext_root, |at| {
+            let blk = cx.read_checked(at, ObjType::INVALID)?;
+            if !apfuse_core::integrity::valid_tree_node(&blk, false, at == fext_root) {
+                return Err(Error::Malformed("malformed fext tree node"));
+            }
+            Ok(blk)
         })? {
             add_run(node_paddr as u64, 1)?;
             let blk = cx.read_checked(node_paddr, ObjType::INVALID)?;
+            if !apfuse_core::integrity::valid_tree_node(&blk, false, node_paddr == fext_root) {
+                return Err(Error::Malformed("malformed fext tree node"));
+            }
             let node = Node::new(&blk, 16, 16)
                 .ok_or(Error::Malformed("malformed fext tree node"))?;
             if !node.is_leaf() {
@@ -2710,6 +2718,98 @@ mod tests {
             "fext extent block 1 must be freed"
         );
         check_invariants(&cx);
+    }
+
+    #[test]
+    fn delete_volume_rejects_wrong_subtype_fext_tree_leaf() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("BadFext")).expect("create BadFext");
+
+        let vol_oid = cx.volume_oid(1).expect("vol oid");
+        let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+        let mut sb = Volume::superblock_in_slot(&cx, 1).expect("vol sb");
+        let (fext_root, data_paddr, cx) = {
+            let mut txn = cx.begin().expect("begin");
+            let bs = txn.block_size();
+            let xid = txn.xid();
+            let fext_root = txn.alloc(1).expect("alloc fext root");
+            let data_paddr = txn.alloc(2).expect("alloc data extent");
+
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&100u64.to_le_bytes());
+            let mut v = [0u8; 16];
+            v[..8].copy_from_slice(&((2 * bs) as u64).to_le_bytes());
+            v[8..].copy_from_slice(&(data_paddr as u64).to_le_bytes());
+
+            let entries = [(k.as_slice(), v.as_slice())];
+            let mut fext_blk = txn.take_block();
+            let info = BtreeInfo {
+                fixed: BtreeInfoFixed {
+                    flags: U32::new(tree_flag::PHYSICAL),
+                    node_size: U32::new(bs as u32),
+                    key_size: U32::new(16),
+                    val_size: U32::new(16),
+                },
+                longest_key: U32::new(16),
+                longest_val: U32::new(16),
+                key_count: U64::new(1),
+                node_count: U64::new(1),
+            };
+            // Valid physical B-tree framing and 16-byte records, but wrong subtype (OMAP).
+            let spec = NodeSpec {
+                oid: fext_root as u64,
+                xid,
+                storage: Storage::PHYSICAL,
+                subtype: ObjType::OMAP,
+                level: 0,
+                is_root: true,
+                is_leaf: true,
+                hashed: false,
+                noheader: false,
+                layout: Layout::Fixed {
+                    key_size: 16,
+                    val_size: 16,
+                },
+            };
+            build_btree_node(&mut fext_blk, &spec, entries.into_iter(), Some(&info))
+                .expect("build wrong-subtype root");
+            checksum::seal(&mut fext_blk);
+            txn.stage(fext_root, fext_blk).expect("stage root");
+
+            let new_sb_paddr = txn.alloc(1).expect("alloc vol sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read vol sb")).clone();
+            sb.o.xid = U64::new(xid);
+            sb.fext_tree_oid = U64::new(fext_root as u64);
+            sb.fext_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+            sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 3);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage vol sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("update omap");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit bad fext");
+            next.record_clean_unmount().expect("clean unmount");
+            (fext_root as u64, data_paddr as u64, next)
+        };
+
+        let err = delete_volume(&cx, slot_sel(1)).unwrap_err();
+        assert!(
+            matches!(err, Error::Malformed(_)),
+            "expected Malformed for wrong-subtype fext_tree leaf, got {err:?}"
+        );
+        assert!(is_block_allocated(&cx, fext_root));
+        assert!(is_block_allocated(&cx, data_paddr));
+        assert!(is_block_allocated(&cx, data_paddr + 1));
     }
 
     #[test]
