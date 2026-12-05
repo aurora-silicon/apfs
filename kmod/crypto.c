@@ -18,10 +18,12 @@
 #include <linux/bio.h>
 #include <linux/iomap.h>
 #include <linux/log2.h>
+#include <linux/mempool.h>
 #include <linux/mm.h>
 #include <linux/pagemap.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 
@@ -297,7 +299,12 @@ struct apfs_crypt_bio {
 	struct bio bio;		/* last: the bio_set's front pad ends here */
 };
 
+#define APFS_CRYPT_WRITE_BIOS	32
+#define APFS_CRYPT_BOUNCE_PAGES	32
+
 static struct bio_set apfs_crypt_bioset;
+static struct bio_set apfs_crypt_write_bioset;
+static mempool_t *apfs_crypt_bounce_pool;
 static struct workqueue_struct *apfs_crypt_wq;
 
 static struct apfs_crypt_bio *apfs_crypt_bio(struct bio *bio)
@@ -478,15 +485,22 @@ int apfs_crypt_read_range_sync(const struct iomap_iter *iter,
 	return err;
 }
 
+static void apfs_crypt_free_write_pages(struct bio *bio)
+{
+	struct bio_vec *bv;
+	unsigned int i;
+
+	bio_for_each_bvec_all(bv, bio, i)
+		mempool_free(bv->bv_page, apfs_crypt_bounce_pool);
+}
+
 /* The bounce pages have gone to the device: finish the page cache's bio. */
 static void apfs_crypt_write_end_io(struct bio *bio)
 {
 	struct apfs_crypt_bio *cb = apfs_crypt_bio(bio);
 	struct bio *source = cb->source;
-	struct folio_iter fi;
 
-	bio_for_each_folio_all(fi, bio)
-		folio_put(fi.folio);
+	apfs_crypt_free_write_pages(bio);
 	if (bio->bi_status && !READ_ONCE(source->bi_status))
 		WRITE_ONCE(source->bi_status, bio->bi_status);
 	bio_put(bio);
@@ -502,7 +516,7 @@ static struct bio *apfs_crypt_alloc_write_bio(struct bio *source,
 	struct bio *bio;
 
 	bio = bio_alloc_bioset(source->bi_bdev, nr_vecs, source->bi_opf,
-			       GFP_NOFS, &apfs_crypt_bioset);
+			       GFP_NOFS, &apfs_crypt_write_bioset);
 	bio->bi_iter.bi_sector = sector;
 	bio->bi_write_hint = source->bi_write_hint;
 	bio->bi_end_io = apfs_crypt_write_end_io;
@@ -518,10 +532,11 @@ static struct bio *apfs_crypt_alloc_write_bio(struct bio *source,
  * Send an ioend's data to the device encrypted, with the volume's key, at
  * the DUN of where it lands: APFS numbers each block of a run by where it
  * sits. An inline key travels with the bio itself. A raw one encrypts a copy
- * of the data into order-0 pages of its own, so the page cache keeps the
- * plaintext and large coalesced folios never trigger high-order allocations;
- * the copy is written in the bio's place, split across bios if needed, and
- * the ioend finishes once all of them have.
+ * of the data into order-0 bounce pages, so the page cache keeps the plaintext
+ * and large coalesced folios never trigger high-order allocations. The first
+ * page of each bio comes from a mempool so writeback always makes forward
+ * progress under memory reclaim; additional pages are allocated without
+ * blocking and flush the partial bio immediately when memory is tight.
  */
 int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 			    const struct apfs_key *key, u64 base_dun)
@@ -546,23 +561,33 @@ int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 	bio_for_each_segment(bv, source, iter)
 		left++;
 	bio_for_each_segment(bv, source, iter) {
-		struct folio *copy;
+		struct page *copy = NULL;
 		void *to;
 
+		if (bio) {
+			copy = alloc_page(GFP_NOWAIT | __GFP_NOWARN);
+			if (!copy) {
+				sector += bio->bi_iter.bi_size >> SECTOR_SHIFT;
+				bio_inc_remaining(source);
+				submit_bio(bio);
+				bio = NULL;
+			}
+		}
 		if (!bio) {
 			nr_vecs = min_t(unsigned int, left, BIO_MAX_VECS);
 			bio = apfs_crypt_alloc_write_bio(source, key, dun,
 							 sector, nr_vecs);
+			copy = mempool_alloc(apfs_crypt_bounce_pool, GFP_NOFS);
 		}
-		copy = folio_alloc(GFP_NOFS | __GFP_NOFAIL, 0);
-		to = folio_address(copy);
+		to = page_address(copy);
 		memcpy(to, page_address(bv.bv_page) + bv.bv_offset, bv.bv_len);
 		err = apfs_key_encrypt(key, to, bv.bv_len, dun);
 		if (err) {
-			folio_put(copy);
+			memzero_explicit(to, bv.bv_len);
+			mempool_free(copy, apfs_crypt_bounce_pool);
 			break;
 		}
-		bio_add_folio_nofail(bio, copy, bv.bv_len, 0);
+		__bio_add_page(bio, copy, bv.bv_len, 0);
 		dun += bv.bv_len >> key->unit_bits;
 		left--;
 		if (bio->bi_vcnt == nr_vecs) {
@@ -573,10 +598,7 @@ int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 		}
 	}
 	if (bio) {
-		struct folio_iter fi;
-
-		bio_for_each_folio_all(fi, bio)
-			folio_put(fi.folio);
+		apfs_crypt_free_write_pages(bio);
 		bio_put(bio);
 	}
 	if (err && !READ_ONCE(source->bi_status))
@@ -585,28 +607,49 @@ int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 	return err;
 }
 
-/* Reads must finish while memory is short, as the page cache needs them to. */
+/* Reads and writeback must finish while memory is short, as reclaim needs them. */
 int apfs_crypto_init(void)
 {
 	int err;
 
 	err = bioset_init(&apfs_crypt_bioset, BIO_POOL_SIZE,
 			  offsetof(struct apfs_crypt_bio, bio),
-			  BIOSET_NEED_BVECS);
+			  BIOSET_NEED_BVECS | BIOSET_NEED_RESCUER);
 	if (err)
 		return err;
+	err = bioset_init(&apfs_crypt_write_bioset, APFS_CRYPT_WRITE_BIOS,
+			  offsetof(struct apfs_crypt_bio, bio),
+			  BIOSET_NEED_BVECS | BIOSET_NEED_RESCUER);
+	if (err)
+		goto err_read_bioset;
+	apfs_crypt_bounce_pool =
+		mempool_create_page_pool(APFS_CRYPT_BOUNCE_PAGES, 0);
+	if (!apfs_crypt_bounce_pool) {
+		err = -ENOMEM;
+		goto err_write_bioset;
+	}
 	apfs_crypt_wq = alloc_workqueue("apfs_crypt",
 					WQ_UNBOUND | WQ_HIGHPRI | WQ_MEM_RECLAIM,
 					0);
 	if (!apfs_crypt_wq) {
-		bioset_exit(&apfs_crypt_bioset);
-		return -ENOMEM;
+		err = -ENOMEM;
+		goto err_bounce_pool;
 	}
 	return 0;
+
+err_bounce_pool:
+	mempool_destroy(apfs_crypt_bounce_pool);
+err_write_bioset:
+	bioset_exit(&apfs_crypt_write_bioset);
+err_read_bioset:
+	bioset_exit(&apfs_crypt_bioset);
+	return err;
 }
 
 void apfs_crypto_exit(void)
 {
 	destroy_workqueue(apfs_crypt_wq);
+	mempool_destroy(apfs_crypt_bounce_pool);
+	bioset_exit(&apfs_crypt_write_bioset);
 	bioset_exit(&apfs_crypt_bioset);
 }
