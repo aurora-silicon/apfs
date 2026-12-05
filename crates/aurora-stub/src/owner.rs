@@ -132,37 +132,86 @@ pub fn records(
         });
     }
     let len = |at: usize| u32::from_le_bytes(arg[at..at + 4].try_into().unwrap()) as usize;
-    unlock.truncate(len(56).min(RECORD_MAX));
-    key.truncate(len(60).min(RECORD_MAX));
+    let (ulen, klen) = validate_record_lengths(len(56), len(60))?;
+    unlock.truncate(ulen);
+    key.truncate(klen);
     Ok((unlock, key))
+}
+
+fn validate_record_lengths(ulen: usize, klen: usize) -> Result<(usize, usize)> {
+    if ulen == 0 || ulen > RECORD_MAX {
+        return Err(Error::Verify(format!(
+            "invalid unlock record length {ulen} (expected 1..={RECORD_MAX})"
+        )));
+    }
+    if klen == 0 || klen > RECORD_MAX {
+        return Err(Error::Verify(format!(
+            "invalid volume key record length {klen} (expected 1..={RECORD_MAX})"
+        )));
+    }
+    Ok((ulen, klen))
+}
+
+/// Sensitive bytes zeroized across their full allocation capacity on drop.
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn empty() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl core::ops::Deref for SecretBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        let cap = self.0.capacity();
+        let ptr = self.0.as_mut_ptr();
+        for i in 0..cap {
+            // SAFETY: `ptr` is valid for `cap` bytes owned exclusively by `self.0`.
+            unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+/// Maximum password length accepted by the SEP enclave (`sepdev::PASSWORD_MAX`).
+const PASSWORD_MAX: usize = 256;
+
+fn extract_password_line(mut raw: SecretBytes) -> Result<SecretBytes> {
+    let end = raw.0.iter().position(|&b| b == b'\n').unwrap_or(raw.0.len());
+    if end == 0 {
+        refuse!("the password read from --password-fd is empty");
+    }
+    if end > PASSWORD_MAX {
+        refuse!("the password read from --password-fd exceeds {PASSWORD_MAX} bytes");
+    }
+    raw.0.truncate(end);
+    Ok(raw)
 }
 
 /// The password from file descriptor `fd` (never from the command line): its
 /// bytes up to the first newline.
-pub fn password_from_fd(fd: i32) -> Result<Vec<u8>> {
+pub fn password_from_fd(fd: i32) -> Result<SecretBytes> {
     if fd < 0 {
         refuse!("--password-fd needs a descriptor");
     }
     // SAFETY: the caller hands over `fd` for this read; it is closed when the
     // file drops.
-    let mut f = unsafe { File::from_raw_fd(fd) };
-    let mut raw = Vec::new();
-    f.read_to_end(&mut raw)?;
-    let end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
-    let password = raw[..end].to_vec();
-    wipe(&mut raw);
-    if password.is_empty() {
-        refuse!("the password read from --password-fd is empty");
-    }
-    Ok(password)
-}
-
-/// Overwrite `bytes` in place, in a way the compiler keeps.
-pub fn wipe(bytes: &mut [u8]) {
-    for b in bytes {
-        // SAFETY: `b` is a valid, uniquely borrowed byte.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
+    let f = unsafe { File::from_raw_fd(fd) };
+    // Pre-allocate to avoid reallocating secret bytes onto abandoned heap buffers;
+    // read at most PASSWORD_MAX + 2 bytes so we can detect overlong passwords
+    // without unbounded allocation.
+    let mut raw = SecretBytes(Vec::with_capacity(PASSWORD_MAX + 2));
+    f.take((PASSWORD_MAX + 2) as u64).read_to_end(&mut raw.0)?;
+    extract_password_line(raw)
 }
 
 #[cfg(test)]
@@ -194,7 +243,20 @@ mod tests {
             libc::write(fds[1], b"secret\nrest".as_ptr().cast(), 11);
             libc::close(fds[1]);
         }
-        assert_eq!(password_from_fd(fds[0]).unwrap(), b"secret");
+        assert_eq!(&*password_from_fd(fds[0]).unwrap(), b"secret");
         assert!(password_from_fd(-1).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_record_lengths_and_oversized_passwords() {
+        assert_eq!(validate_record_lengths(1, RECORD_MAX).unwrap(), (1, RECORD_MAX));
+        assert!(validate_record_lengths(0, 16).is_err());
+        assert!(validate_record_lengths(16, 0).is_err());
+        assert!(validate_record_lengths(RECORD_MAX + 1, 16).is_err());
+        assert!(validate_record_lengths(16, RECORD_MAX + 1).is_err());
+
+        assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX])).is_ok());
+        assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX + 1])).is_err());
+        assert!(extract_password_line(SecretBytes(b"\nsecret".to_vec())).is_err());
     }
 }
