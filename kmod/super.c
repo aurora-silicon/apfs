@@ -590,21 +590,25 @@ static int apfs_get_tree(struct fs_context *fc)
 static int apfs_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
+	bool want_ro;
 	int err;
 
 	if (!apfs_same_volume(sb, fc->fs_private, true))
 		return invalfc(fc, "a remount cannot change the volume");
-	if (!(fc->sb_flags & SB_RDONLY) && !APFS_SB(sb)->wq) {
+	if (!(fc->sb_flags_mask & SB_RDONLY))
+		return 0;
+	want_ro = !!(fc->sb_flags & SB_RDONLY);
+	if (!want_ro && !APFS_SB(sb)->wq) {
 		errorfc(fc, "a read-only mount cannot become writable");
 		return -EROFS;
 	}
-	if ((fc->sb_flags & SB_RDONLY) && !sb_rdonly(sb)) {
+	if (want_ro && !sb_rdonly(sb)) {
 		err = sync_filesystem(sb);
 		if (err)
 			return err;
 		return apfs_quiesce(sb, true);
 	}
-	if (!(fc->sb_flags & SB_RDONLY) && sb_rdonly(sb))
+	if (!want_ro && sb_rdonly(sb))
 		apfs_resume(sb);
 	return 0;
 }
