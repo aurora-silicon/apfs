@@ -252,6 +252,7 @@ impl<V: View> Reader<V> {
         let mut found: Option<Inode> = None;
         let mut compressed = None;
         let mut extents = Vec::new();
+        let mut prev_extent_end: Option<u64> = None;
         let mut stream = id;
         let mut order = crate::data::Ascending::new(false);
         while let Some((k, v)) = cur.entry()? {
@@ -277,7 +278,14 @@ impl<V: View> Reader<V> {
                     });
                 }
                 RecType::FILE_EXTENT => {
-                    extents.push(crate::file::Extent::from_catalog(self.container(), k, v)?);
+                    if found.is_some() && stream == id {
+                        let ext = crate::file::Extent::from_catalog(self.container(), k, v)?;
+                        if prev_extent_end.is_some_and(|prev| ext.logical < prev) {
+                            return Err(Error::Malformed("overlapping file extents"));
+                        }
+                        prev_extent_end = Some(ext.end());
+                        extents.push(ext);
+                    }
                 }
                 RecType::XATTR => {
                     // The header saying how large the file really is sits in
@@ -382,5 +390,133 @@ impl<V: View> Reader<V> {
             oid: id,
             xid: self.xid(),
         })
+    }
+}
+
+#[cfg(all(test, feature = "rw"))]
+mod tests {
+    use super::*;
+    use crate::manage::{FormatOptions, VolumeOptions, format_container};
+    use crate::session::{Edit as SessionEdit, Session};
+    use apfuse_core::btree::{BtreeInfo, tree_flag};
+    use apfuse_core::btree_build::{Layout, NodeSpec, build};
+    use apfuse_core::jrec::ino::ROOT_DIR;
+    use apfuse_core::jrec::{JFileExtentKey, JFileExtentVal, JKey};
+    use apfuse_core::le::{U32, U64};
+    use apfuse_core::object::{ObjType, Storage};
+
+    #[test]
+    fn open_file_rejects_overlapping_file_extents() {
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            crate::sync::Arc::clone(&dev) as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("OverlapExt")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let ino = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                let id = w.create(txn, ROOT_DIR, b"f", file)?;
+                w.write_at(txn, id, 0, &[0x42u8; 8192])?;
+                Ok(id)
+            })
+            .expect("create + write");
+        session.sync().expect("sync");
+
+        // Inject an overlapping FILE_EXTENT at logical=4096 inside [0, 8192).
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let mut recs = {
+                    let reader = w.reader(txn);
+                    let tree = reader.fs_tree()?;
+                    let mut out = Vec::new();
+                    let mut iter = tree.iter()?;
+                    while let Some((k, v)) = iter.next_with(|k, v| (k.to_vec(), v.to_vec()))? {
+                        out.push((k, v));
+                    }
+                    out
+                };
+                let overlap_k = apfuse_core::pod::as_bytes(&JFileExtentKey {
+                    hdr: JKey::new(ino, RecType::FILE_EXTENT),
+                    logical_addr: U64::new(4096),
+                })
+                .to_vec();
+                let overlap_v = apfuse_core::pod::as_bytes(&JFileExtentVal {
+                    len_and_flags: U64::new(4096),
+                    phys_block_num: U64::new(0),
+                    crypto_id: U64::new(0),
+                })
+                .to_vec();
+                recs.push((overlap_k, overlap_v));
+                recs.sort_by(|(a, _), (b, _)| crate::keys::fs_key_cmp_with(a, b, true));
+
+                let root_oid = w.sb.root_tree_oid.get();
+                let root_paddr = txn.alloc(1)?;
+                let mut root = txn.take_block();
+                let mut info = BtreeInfo::default();
+                info.fixed.flags = U32::new(tree_flag::KV_NONALIGNED);
+                info.fixed.node_size = U32::new(4096);
+                let spec = NodeSpec {
+                    oid: root_oid,
+                    xid: txn.xid(),
+                    storage: Storage::VIRTUAL,
+                    subtype: ObjType::FSTREE,
+                    level: 0,
+                    is_root: true,
+                    is_leaf: true,
+                    hashed: false,
+                    noheader: false,
+                    layout: Layout::Variable,
+                };
+                build(
+                    &mut root,
+                    &spec,
+                    recs.iter().map(|(k, v)| (&k[..], &v[..])),
+                    Some(&info),
+                )
+                .expect("build root");
+                txn.stage(root_paddr, root)?;
+                w.omap_put(txn, root_oid, root_paddr)?;
+                Ok(())
+            })
+            .expect("inject overlap");
+        session.sync().expect("sync overlap");
+
+        let held = session.read();
+        let err = held
+            .volume()
+            .open_file(ino)
+            .expect_err("open_file must reject overlapping extents");
+        assert!(matches!(err, Error::Malformed("overlapping file extents")));
     }
 }

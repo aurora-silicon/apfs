@@ -115,14 +115,18 @@ pub fn dir_rec_plain(parent: u64, name: &[u8], fold: bool) -> impl FnMut(&[u8]) 
             .get(8..10)
             .and_then(|b| b.try_into().ok())
             .map(u16::from_le_bytes)
+            .map(usize::from)
         else {
             return Ordering::Greater;
         };
-        let n = (len as usize).saturating_sub(1);
-        match stored.get(10..10 + n) {
-            Some(s) if fold => cmp_ascii_fold(s, name),
-            Some(s) => s.cmp(name),
-            None => Ordering::Greater,
+        if len == 0 || stored.len() != 10 + len || stored[10 + len - 1] != 0 {
+            return Ordering::Greater;
+        }
+        let s = &stored[10..10 + len - 1];
+        if fold {
+            cmp_ascii_fold(s, name)
+        } else {
+            s.cmp(name)
         }
     }
 }
@@ -143,14 +147,14 @@ pub fn xattr(obj_id: u64, name: &[u8]) -> impl FnMut(&[u8]) -> Ordering + '_ {
             .get(8..10)
             .and_then(|b| b.try_into().ok())
             .map(u16::from_le_bytes)
+            .map(usize::from)
         else {
             return Ordering::Greater;
         };
-        let n = (len as usize).saturating_sub(1);
-        match stored.get(10..10 + n) {
-            Some(s) => s.cmp(name),
-            None => Ordering::Greater,
+        if len == 0 || stored.len() != 10 + len || stored[10 + len - 1] != 0 {
+            return Ordering::Greater;
         }
+        stored[10..10 + len - 1].cmp(name)
     }
 }
 
@@ -223,8 +227,11 @@ pub fn fs_key_cmp(a: &[u8], b: &[u8]) -> Ordering {
 /// would order inserts by a garbage hash made of the first two bytes of the
 /// name.
 pub fn fs_key_cmp_with(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
-    let (Some(ka), Some(kb)) = (pod::get::<JKey>(a), pod::get::<JKey>(b)) else {
-        return a.len().cmp(&b.len());
+    let (ka, kb) = match (pod::get::<JKey>(a), pod::get::<JKey>(b)) {
+        (Some(ka), Some(kb)) => (ka, kb),
+        (None, None) => return a.cmp(b),
+        (None, Some(_)) => return Ordering::Less,
+        (Some(_), None) => return Ordering::Greater,
     };
     let head = jrec::cmp_jkey_head(&ka, &kb);
     if head != Ordering::Equal {
@@ -236,23 +243,26 @@ pub fn fs_key_cmp_with(a: &[u8], b: &[u8], hashed: bool) -> Ordering {
             // name, and the length it packs alongside is not part of the order.
             match (drec_parts(a), drec_parts(b)) {
                 (Some((ha, na)), Some((hb, nb))) => ha.cmp(&hb).then_with(|| na.cmp(nb)),
-                _ => Ordering::Equal,
+                (None, None) => a.cmp(b),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
             }
         }
-        RecType::DIR_REC => match (named_tail(a), named_tail(b)) {
-            (Some(na), Some(nb)) => na.cmp(nb),
-            _ => Ordering::Equal,
-        },
-        RecType::XATTR | RecType::SNAP_NAME => {
-            let (Some(na), Some(nb)) = (named_tail(a), named_tail(b)) else {
-                return Ordering::Equal;
-            };
-            na.cmp(nb)
+        RecType::DIR_REC | RecType::XATTR | RecType::SNAP_NAME => {
+            match (named_tail(a), named_tail(b)) {
+                (Some(na), Some(nb)) => na.cmp(nb),
+                (None, None) => a.cmp(b),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+            }
         }
         RecType::FILE_EXTENT | RecType::SIBLING_LINK | RecType::FILE_INFO => {
-            let at = tail_u64(a);
-            let bt = tail_u64(b);
-            at.cmp(&bt)
+            match (tail_u64(a), tail_u64(b)) {
+                (Some(at), Some(bt)) => at.cmp(&bt),
+                (None, None) => a.cmp(b),
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+            }
         }
         // Everything else is identified by its header alone.
         _ => Ordering::Equal,
@@ -266,7 +276,10 @@ fn drec_parts(key: &[u8]) -> Option<(u32, &[u8])> {
     // one where the leading field participates in the order.
     let word = pod::get_at::<apfuse_core::le::U32>(key, 8)?.get();
     let len = (word & jrec::J_DREC_LEN_MASK) as usize;
-    let name = key.get(12..12 + len.checked_sub(1)?)?;
+    if len == 0 || key.len() != 12 + len {
+        return None;
+    }
+    let name = key.get(12..12 + len)?.strip_suffix(&[0])?;
     Some((
         (word & jrec::J_DREC_HASH_MASK) >> jrec::J_DREC_HASH_SHIFT,
         name,
@@ -276,11 +289,17 @@ fn drec_parts(key: &[u8]) -> Option<(u32, &[u8])> {
 /// The name a two-byte-length key carries.
 fn named_tail(key: &[u8]) -> Option<&[u8]> {
     let len = pod::get_at::<apfuse_core::le::U16>(key, 8)?.get() as usize;
-    key.get(10..10 + len.checked_sub(1)?)
+    if len == 0 || key.len() != 10 + len {
+        return None;
+    }
+    key.get(10..10 + len)?.strip_suffix(&[0])
 }
 
-fn tail_u64(key: &[u8]) -> u64 {
-    pod::get_at::<apfuse_core::le::U64>(key, 8).map_or(0, |v| v.get())
+fn tail_u64(key: &[u8]) -> Option<u64> {
+    (key.len() == 16)
+        .then(|| pod::get_at::<apfuse_core::le::U64>(key, 8))
+        .flatten()
+        .map(|v| v.get())
 }
 
 /// A comparator that orders stored keys against one held by the caller.
@@ -291,4 +310,122 @@ pub fn fs_record(key: Vec<u8>) -> impl FnMut(&[u8]) -> Ordering {
 /// As [`fs_record`], told which form the volume's directory entry keys take.
 pub fn fs_record_with(key: Vec<u8>, hashed: bool) -> impl FnMut(&[u8]) -> Ordering {
     move |stored: &[u8]| fs_key_cmp_with(stored, &key, hashed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apfuse_core::jrec::{DrecKey, JFileExtentKey, XattrKey};
+    use apfuse_core::le::U64;
+
+    fn assert_strict_total_order(keys: &[Vec<u8>], hashed: bool) {
+        for a in keys {
+            assert_eq!(fs_key_cmp_with(a, a, hashed), Ordering::Equal);
+            for b in keys {
+                let ab = fs_key_cmp_with(a, b, hashed);
+                let ba = fs_key_cmp_with(b, a, hashed);
+                assert_eq!(ab, ba.reverse(), "antisymmetry failed for {a:?} vs {b:?}");
+                for c in keys {
+                    let bc = fs_key_cmp_with(b, c, hashed);
+                    let ac = fs_key_cmp_with(a, c, hashed);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(
+                            ac,
+                            Ordering::Greater,
+                            "transitivity failed for {a:?} <= {b:?} <= {c:?}"
+                        );
+                    }
+                    if ab == Ordering::Equal && bc == Ordering::Equal {
+                        assert_eq!(
+                            ac,
+                            Ordering::Equal,
+                            "equivalence transitivity failed for {a:?} == {b:?} == {c:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fs_key_cmp_with_strict_total_order_on_malformed_keys() {
+        // Hashed DIR_REC: valid keys + truncated + zero-len + trailing-byte + non-NUL.
+        let hdr_drec = pod::as_bytes(&JKey::new(2, RecType::DIR_REC)).to_vec();
+        let mut zero_len_hashed = hdr_drec.clone();
+        zero_len_hashed.extend_from_slice(&0u32.to_le_bytes());
+        let mut trailing_hashed = DrecKey::encode(2, b"alpha", Some((1 << 10) | 6));
+        trailing_hashed.push(0xFF);
+        let mut non_nul_hashed = DrecKey::encode(2, b"alpha", Some((1 << 10) | 6));
+        *non_nul_hashed.last_mut().unwrap() = b'z';
+        assert_strict_total_order(
+            &[
+                vec![1, 2],
+                hdr_drec.clone(),
+                zero_len_hashed,
+                trailing_hashed,
+                non_nul_hashed,
+                DrecKey::encode(2, b"alpha", Some((1 << 10) | 6)),
+                DrecKey::encode(2, b"beta", Some((2 << 10) | 5)),
+            ],
+            true,
+        );
+
+        // Plain DIR_REC + XATTR: valid + truncated + zero-len + trailing-byte + non-NUL.
+        let hdr_xattr = pod::as_bytes(&JKey::new(5, RecType::XATTR)).to_vec();
+        let mut zero_xattr = hdr_xattr.clone();
+        zero_xattr.extend_from_slice(&0u16.to_le_bytes());
+        let mut trailing_xattr = XattrKey::encode(5, b"user.a");
+        trailing_xattr.push(0xAA);
+        let mut non_nul_xattr = XattrKey::encode(5, b"user.a");
+        *non_nul_xattr.last_mut().unwrap() = b'!';
+        assert_strict_total_order(
+            &[
+                hdr_xattr.clone(),
+                zero_xattr.clone(),
+                trailing_xattr.clone(),
+                non_nul_xattr.clone(),
+                XattrKey::encode(5, b"user.a"),
+                XattrKey::encode(5, b"user.b"),
+            ],
+            false,
+        );
+
+        // keys::xattr and keys::dir_rec_plain must never match malformed stored keys.
+        let mut xcmp = xattr(5, b"user.a");
+        assert_eq!(xcmp(&XattrKey::encode(5, b"user.a")), Ordering::Equal);
+        assert_eq!(xcmp(&zero_xattr), Ordering::Greater);
+        assert_eq!(xcmp(&trailing_xattr), Ordering::Greater);
+        assert_eq!(xcmp(&non_nul_xattr), Ordering::Greater);
+
+        let mut dcmp = dir_rec_plain(2, b"a", false);
+        let valid_plain = DrecKey::encode(2, b"a", None);
+        let mut trailing_plain = valid_plain.clone();
+        trailing_plain.push(0);
+        let mut non_nul_plain = valid_plain.clone();
+        *non_nul_plain.last_mut().unwrap() = b'x';
+        let mut zero_plain = hdr_drec.clone();
+        zero_plain.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(dcmp(&valid_plain), Ordering::Equal);
+        assert_eq!(dcmp(&zero_plain), Ordering::Greater);
+        assert_eq!(dcmp(&trailing_plain), Ordering::Greater);
+        assert_eq!(dcmp(&non_nul_plain), Ordering::Greater);
+
+        // FILE_EXTENT: short (< 16B) and oversized (> 16B) must not compare equal to logical=0.
+        let ext0 = pod::as_bytes(&JFileExtentKey {
+            hdr: JKey::new(9, RecType::FILE_EXTENT),
+            logical_addr: U64::new(0),
+        })
+        .to_vec();
+        let ext1 = pod::as_bytes(&JFileExtentKey {
+            hdr: JKey::new(9, RecType::FILE_EXTENT),
+            logical_addr: U64::new(4096),
+        })
+        .to_vec();
+        let short_ext = ext0[..12].to_vec();
+        let mut long_ext = ext0.clone();
+        long_ext.push(0);
+        assert_ne!(fs_key_cmp_with(&short_ext, &ext0, true), Ordering::Equal);
+        assert_ne!(fs_key_cmp_with(&long_ext, &ext0, true), Ordering::Equal);
+        assert_strict_total_order(&[short_ext, long_ext, ext0, ext1], true);
+    }
 }

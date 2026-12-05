@@ -83,16 +83,14 @@ struct Shape {
 
 impl Shape {
     #[inline]
-    fn view<'b>(&self, buf: &'b Block) -> Result<Node<'b>> {
+    fn view<'b>(&self, buf: &'b Block, is_root: bool) -> Result<Node<'b>> {
         if let Some(ty) = self.physical_type {
-            let root = apfuse_core::pod::read::<apfuse_core::btree::BtreeNodeHeader>(buf)
-                .is_some_and(|h| h.flags.get() & apfuse_core::btree::btnode::ROOT != 0);
             let valid = match ty {
                 apfuse_core::object::ObjType::FEXT_TREE => {
-                    apfuse_core::integrity::valid_tree_node(buf, false, root)
+                    apfuse_core::integrity::valid_tree_node(buf, false, is_root)
                 }
                 apfuse_core::object::ObjType::SNAPMETATREE => {
-                    apfuse_core::snapshot::valid_index_node(buf, root)
+                    apfuse_core::snapshot::valid_index_node(buf, is_root)
                 }
                 _ => false,
             };
@@ -100,8 +98,15 @@ impl Shape {
                 return Err(Error::Malformed("invalid physical tree node"));
             }
         }
-        Node::with_hash_size(buf, self.key_size, self.val_size, self.hash_size)
-            .ok_or(Error::Malformed("malformed btree node"))
+        let node = Node::with_hash_size(buf, self.key_size, self.val_size, self.hash_size)
+            .ok_or(Error::Malformed("malformed btree node"))?;
+        if node.is_root() != is_root {
+            return Err(Error::Malformed("btree node root flag mismatch"));
+        }
+        if node.is_leaf() != (node.level() == 0) {
+            return Err(Error::Malformed("btree node leaf flag disagrees with level"));
+        }
+        Ok(node)
     }
 
     fn child_of(&self, node: &Node<'_>, idx: usize) -> Result<Child> {
@@ -138,6 +143,11 @@ pub struct Tree<'s, S: NodeSource + ?Sized> {
 impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     /// Adopt `root` as a tree root, taking geometry from its trailing info.
     pub fn new(src: &'s S, root: Arc<Block>, kind: ChildKind) -> Result<Self> {
+        let hdr = apfuse_core::pod::read::<apfuse_core::btree::BtreeNodeHeader>(&root)
+            .ok_or(Error::Malformed("short btree root header"))?;
+        if hdr.flags.get() & apfuse_core::btree::btnode::ROOT == 0 {
+            return Err(Error::Malformed("btree root missing root flag"));
+        }
         let info = *root
             .len()
             .checked_sub(BTREE_INFO_LEN)
@@ -185,7 +195,7 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     /// Returns `None` once the tree has split past height 1.
     #[cfg(feature = "rw")]
     pub(crate) fn root_leaf_free_bytes(&self) -> Option<usize> {
-        let node = self.shape.view(&self.root).ok()?;
+        let node = self.shape.view(&self.root, true).ok()?;
         node.is_leaf()
             .then(|| usize::from(node.header().free_space.len.get()))
     }
@@ -217,10 +227,12 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     {
         let mut path = Path::new();
         let mut block = Arc::clone(&self.root);
+        let mut expected_level: Option<u16> = None;
 
         loop {
-            let child = {
-                let node = self.shape.view(&block)?;
+            let (child, next_level) = {
+                let node = self.shape.view(&block, path.len == 0)?;
+                let level = check_level(&node, expected_level)?;
                 if node.is_leaf() {
                     let Some((idx, exact)) = node.checked_search_by(&mut cmp).map_err(Error::Malformed)? else {
                         return Ok(None);
@@ -236,8 +248,9 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 let idx = node.checked_search_by(&mut cmp).map_err(Error::Malformed)?.map_or(0, |(i, _)| i);
                 let child = self.child_of(&node, idx)?;
                 path.push(Arc::clone(&block), idx)?;
-                child
+                (child, level - 1)
             };
+            expected_level = Some(next_level);
             block = self.src.node_block(child.oid, self.kind, child.expect())?;
         }
     }
@@ -250,10 +263,12 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     {
         let mut path = Path::new();
         let mut block = Arc::clone(&self.root);
+        let mut expected_level: Option<u16> = None;
 
         loop {
-            let child = {
-                let node = self.shape.view(&block)?;
+            let (child, next_level) = {
+                let node = self.shape.view(&block, path.len == 0)?;
+                let level = check_level(&node, expected_level)?;
                 if node.is_leaf() {
                     let idx = node.checked_lower_bound_by(&mut cmp).map_err(Error::Malformed)?;
                     let past_end = idx >= node.len();
@@ -275,8 +290,9 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 let idx = node.checked_prefix_child_by(&mut cmp).map_err(Error::Malformed)?;
                 let child = self.child_of(&node, idx)?;
                 path.push(Arc::clone(&block), idx)?;
-                child
+                (child, level - 1)
             };
+            expected_level = Some(next_level);
             block = self.src.node_block(child.oid, self.kind, child.expect())?;
         }
     }
@@ -285,9 +301,11 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     pub fn first(&self) -> Result<Option<Cursor<'s, S>>> {
         let mut path = Path::new();
         let mut block = Arc::clone(&self.root);
+        let mut expected_level: Option<u16> = None;
         loop {
-            let child = {
-                let node = self.shape.view(&block)?;
+            let (child, next_level) = {
+                let node = self.shape.view(&block, path.len == 0)?;
+                let level = check_level(&node, expected_level)?;
                 if node.is_empty() {
                     return Ok(None);
                 }
@@ -297,8 +315,9 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 }
                 let child = self.child_of(&node, 0)?;
                 path.push(Arc::clone(&block), 0)?;
-                child
+                (child, level - 1)
             };
+            expected_level = Some(next_level);
             block = self.src.node_block(child.oid, self.kind, child.expect())?;
         }
     }
@@ -403,8 +422,13 @@ impl<S: NodeSource + ?Sized> Cursor<'_, S> {
         if self.exhausted {
             return Ok(None);
         }
-        let (block, idx) = self.path.at(self.path.len - 1);
-        let record = self.shape.view(block)?.entry(*idx).ok_or(Error::Malformed("invalid B-tree cursor entry"))?;
+        let d = self.path.len - 1;
+        let (block, idx) = self.path.at(d);
+        let record = self
+            .shape
+            .view(block, d == 0)?
+            .entry(*idx)
+            .ok_or(Error::Malformed("invalid B-tree cursor entry"))?;
         Ok(Some(record))
     }
 
@@ -414,8 +438,9 @@ impl<S: NodeSource + ?Sized> Cursor<'_, S> {
         if self.exhausted {
             return None;
         }
-        let (block, idx) = self.path.at(self.path.len - 1);
-        self.shape.view(block).ok()?.entry(idx.checked_add(1)?)
+        let d = self.path.len - 1;
+        let (block, idx) = self.path.at(d);
+        self.shape.view(block, d == 0).ok()?.entry(idx.checked_add(1)?)
     }
 
     /// Apply `f` to the current entry.
@@ -429,8 +454,9 @@ impl<S: NodeSource + ?Sized> Cursor<'_, S> {
         if self.exhausted {
             return None;
         }
-        let (block, idx) = self.path.at(self.path.len - 1);
-        let node = self.shape.view(block).ok()?;
+        let d = self.path.len - 1;
+        let (block, idx) = self.path.at(d);
+        let node = self.shape.view(block, d == 0).ok()?;
         let (k, v) = node.entry(*idx)?;
         let base = block.as_ptr() as usize;
         Some((
@@ -485,25 +511,46 @@ impl<S: NodeSource + ?Sized> Cursor<'_, S> {
     }
 
     fn descend_leftmost(&mut self) -> Result<()> {
+        let mut expected_level: Option<u16> = None;
         loop {
-            let child = {
-                let (block, idx) = self.path.at(self.path.len - 1);
-                let node = self.shape.view(block)?;
+            let (child, next_level) = {
+                let d = self.path.len - 1;
+                let (block, idx) = self.path.at(d);
+                let node = self.shape.view(block, d == 0)?;
+                let level = check_level(&node, expected_level)?;
                 if node.is_leaf() {
                     return Ok(());
                 }
-                self.shape.child_of(&node, *idx)?
+                if node.is_empty() {
+                    return Err(Error::Malformed("empty btree interior node"));
+                }
+                (self.shape.child_of(&node, *idx)?, level - 1)
             };
             let block = self.src.node_block(child.oid, self.kind, child.expect())?;
             self.path.push(block, 0)?;
+            expected_level = Some(next_level);
         }
     }
 
     #[inline]
     fn node_len(&self, depth: usize) -> Result<usize> {
         let (block, _) = self.path.at(depth);
-        Ok(self.shape.view(block)?.len())
+        Ok(self.shape.view(block, depth == 0)?.len())
     }
+}
+
+#[inline]
+fn check_level(node: &Node<'_>, expected: Option<u16>) -> Result<u16> {
+    let level = node.level();
+    if level as usize >= MAX_DEPTH {
+        return Err(Error::Malformed("btree deeper than 16 levels"));
+    }
+    if let Some(want) = expected
+        && level != want
+    {
+        return Err(Error::Malformed("btree node level out of order"));
+    }
+    Ok(level)
 }
 
 /// Forward iteration over every entry of a tree.
@@ -534,4 +581,141 @@ impl<S: NodeSource + ?Sized> TreeIter<'_, S> {
 #[inline]
 pub fn slice_of(block: &Block, at: (usize, usize)) -> &[u8] {
     &block[at.0..at.0 + at.1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apfuse_core::btree::{BtreeInfo, BtreeNodeHeader, btnode, tree_flag};
+    use apfuse_core::btree_build::{Layout, NodeSpec, build};
+    use apfuse_core::le::{U16, U32};
+    use apfuse_core::object::{ObjType, Storage};
+
+    struct MapSource(crate::collections::BTreeMap<u64, Arc<Block>>);
+
+    impl NodeSource for MapSource {
+        fn node_block(&self, id: u64, _kind: ChildKind, _hash: Option<&[u8]>) -> Result<Arc<Block>> {
+            self.0
+                .get(&id)
+                .cloned()
+                .ok_or(Error::NoMapping { oid: id, xid: 1 })
+        }
+    }
+
+    fn make_node(
+        oid: u64,
+        level: u16,
+        is_root: bool,
+        is_leaf: bool,
+        entries: &[(u64, u64)],
+    ) -> Arc<Block> {
+        let mut blk = Block::zeroed(4096);
+        let mut info = BtreeInfo::default();
+        info.fixed.flags = U32::new(tree_flag::KV_NONALIGNED);
+        info.fixed.node_size = U32::new(4096);
+        let spec = NodeSpec {
+            oid,
+            xid: 1,
+            storage: Storage::VIRTUAL,
+            subtype: ObjType::FSTREE,
+            level,
+            is_root,
+            is_leaf,
+            hashed: false,
+            noheader: false,
+            layout: Layout::Variable,
+        };
+        let raw: alloc::vec::Vec<([u8; 8], [u8; 8])> = entries
+            .iter()
+            .map(|&(k, v)| (k.to_le_bytes(), v.to_le_bytes()))
+            .collect();
+        build(
+            &mut blk,
+            &spec,
+            raw.iter().map(|(k, v)| (&k[..], &v[..])),
+            is_root.then_some(&info),
+        )
+        .expect("build node");
+        Arc::new(blk)
+    }
+
+    #[test]
+    fn tree_rejects_bad_root_level_and_leaf_flags() {
+        let src = MapSource(crate::collections::BTreeMap::new());
+
+        // 1. Root block missing btnode::ROOT flag is rejected by Tree::new.
+        let non_root = make_node(1, 0, false, true, &[(1, 10)]);
+        assert!(matches!(
+            Tree::new(&src, non_root, ChildKind::Virtual),
+            Err(Error::Malformed("btree root missing root flag"))
+        ));
+
+        // 2. Child with btnode::ROOT set is rejected on descent.
+        let mut map = crate::collections::BTreeMap::new();
+        map.insert(2, make_node(2, 0, true, true, &[(1, 10)]));
+        let root = make_node(1, 1, true, false, &[(1, 2)]);
+        let src = MapSource(map);
+        let tree = Tree::new(&src, root, ChildKind::Virtual).expect("new");
+        assert!(matches!(
+            tree.first(),
+            Err(Error::Malformed("btree node root flag mismatch"))
+        ));
+        assert!(matches!(
+            tree.seek(crate::keys::u64_key(1)),
+            Err(Error::Malformed("btree node root flag mismatch"))
+        ));
+        assert!(matches!(
+            tree.seek_ge(crate::keys::u64_key(1)),
+            Err(Error::Malformed("btree node root flag mismatch"))
+        ));
+
+        // 3. Self-looping interior node (level 1 -> level 1) is rejected on first hop.
+        let mut map = crate::collections::BTreeMap::new();
+        map.insert(2, make_node(2, 1, false, false, &[(1, 2)]));
+        let root = make_node(1, 1, true, false, &[(1, 2)]);
+        let src = MapSource(map);
+        let tree = Tree::new(&src, root, ChildKind::Virtual).expect("new");
+        assert!(matches!(
+            tree.first(),
+            Err(Error::Malformed("btree node level out of order"))
+        ));
+
+        // 4. Skipped level (level 2 -> level 0) is rejected.
+        let mut map = crate::collections::BTreeMap::new();
+        map.insert(2, make_node(2, 0, false, true, &[(1, 10)]));
+        let root = make_node(1, 2, true, false, &[(1, 2)]);
+        let src = MapSource(map);
+        let tree = Tree::new(&src, root, ChildKind::Virtual).expect("new");
+        assert!(matches!(
+            tree.first(),
+            Err(Error::Malformed("btree node level out of order"))
+        ));
+
+        // 5. Leaf flag mismatch (LEAF set with level=1) is rejected.
+        let mut bad_leaf = (*make_node(1, 0, true, true, &[(1, 10)])).clone();
+        {
+            let h = apfuse_core::pod::read_mut::<BtreeNodeHeader>(&mut bad_leaf).unwrap();
+            h.flags = U16::new(btnode::ROOT | btnode::LEAF);
+            h.level = U16::new(1);
+        }
+        let src = MapSource(crate::collections::BTreeMap::new());
+        let tree = Tree::new(&src, Arc::new(bad_leaf), ChildKind::Virtual).expect("new");
+        assert!(matches!(
+            tree.first(),
+            Err(Error::Malformed("btree node leaf flag disagrees with level"))
+        ));
+
+        // 6. descend_leftmost (stepping across siblings via iter) rejects corrupt second child.
+        let mut map = crate::collections::BTreeMap::new();
+        map.insert(2, make_node(2, 0, false, true, &[(1, 10)]));
+        map.insert(3, make_node(3, 0, true, true, &[(2, 20)]));
+        let root = make_node(1, 1, true, false, &[(1, 2), (2, 3)]);
+        let src = MapSource(map);
+        let tree = Tree::new(&src, root, ChildKind::Virtual).expect("new");
+        let mut cur = tree.first().expect("first").expect("entry");
+        assert!(matches!(
+            cur.next(),
+            Err(Error::Malformed("btree node root flag mismatch"))
+        ));
+    }
 }
