@@ -494,6 +494,9 @@ pub fn unlock_with_enclave<E: SecureEnclave>(
     let secret = password.ok_or(Error::NeedsKey)?;
     let users = read_through(enclave, range, Some(&media_key), block_size)?;
     for entry in users.all(tag::VOLUME_UNLOCK_RECORDS) {
+        if entry.data.is_empty() {
+            continue;
+        }
         let user = Credential {
             secret,
             record: &entry.data,
@@ -905,6 +908,27 @@ mod tests {
                 "read 200 with media",
                 "read 300 with media",
                 "volume key wrapped volume key as pw/alice",
+                "volume key wrapped volume key as pw/bob",
+                "class keys wrapped volume key as pw/bob",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_user_record_is_skipped() {
+        let mut enclave = Enclave::new(Some(GROUP), b"bob");
+        let users = [
+            ([0; 16], tag::VOLUME_UNLOCK_RECORDS, &b""[..]),
+            ([2; 16], tag::VOLUME_UNLOCK_RECORDS, &b"bob"[..]),
+        ];
+        enclave
+            .bags
+            .insert(300, bag(OBJECT_TYPE_UNLOCK_RECORDS, &users));
+        let unlocked = unlock(&enclave, Some(b"pw")).unwrap();
+        assert_eq!(unlocked.key, "volume");
+        assert_eq!(
+            enclave.requests.into_inner()[4..],
+            [
                 "volume key wrapped volume key as pw/bob",
                 "class keys wrapped volume key as pw/bob",
             ]
