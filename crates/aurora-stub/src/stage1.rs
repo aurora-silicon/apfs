@@ -18,7 +18,7 @@ use crate::m1n1::{self, Format};
 use crate::session::Session;
 use crate::stub::{Role, uuid_text};
 use crate::system::{
-    BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, STEP2, SV, SV_OFF, SystemState,
+    BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, SV, SV_OFF, SystemState,
 };
 
 /// Largest Stage 1 object accepted, as the Aurora installer does.
@@ -44,12 +44,22 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
     if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
         refuse!("a Stage 1 is already staged; run `disarm` or `rollback` first");
     }
+    let boot_bin_path = sys.boot_bin_path();
+    let step2_path = sys.step2_path();
     let Some(current) = &sys.boot_bin else {
-        refuse!("{BOOT_BIN} is missing");
+        refuse!("{boot_bin_path} is missing");
     };
     let Some(vars) = m1n1::variables(current).filter(|v| !v.is_empty()) else {
         refuse!("the current boot.bin carries no variables to carry over");
     };
+    let meta = std::fs::metadata(&args.object)?;
+    if meta.len() > OBJECT_LIMIT as u64 {
+        refuse!(
+            "{} is {} bytes; a Stage 1 object is at most {OBJECT_LIMIT}",
+            args.object.display(),
+            meta.len()
+        );
+    }
     let object = std::fs::read(&args.object)?;
     if object.len() > OBJECT_LIMIT {
         refuse!(
@@ -95,13 +105,13 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         println!("  identical to the current boot.bin: re-enrolling the same Stage 1");
     }
     let mut ops = vec![Op::Write {
-        path: format!("{BOOT_BIN}{NEXT}"),
+        path: format!("{boot_bin_path}{NEXT}"),
         content: Content::Bytes(new),
         mode: 0o644,
     }];
     if let Some(text) = step2 {
         ops.push(Op::Write {
-            path: format!("{STEP2}{NEXT}"),
+            path: format!("{step2_path}{NEXT}"),
             content: Content::Bytes(text.into_bytes()),
             mode: 0o755,
         });
@@ -162,15 +172,17 @@ pub fn arm_ops(sys: &SystemState, staged: &[&str], stage1: (bool, bool)) -> Resu
             to: into.into(),
         });
     };
+    let boot_bin_path = sys.boot_bin_path();
+    let step2_path = sys.step2_path();
     if stage1.0 {
         let Some(current) = &sys.boot_bin else {
-            refuse!("{BOOT_BIN} is missing");
+            refuse!("{boot_bin_path} is missing");
         };
-        swap(BOOT_BIN, &sha8(current), BOOT_BIN);
+        swap(&boot_bin_path, &sha8(current), &boot_bin_path);
     }
     if stage1.1 {
         let current = sys.step2.as_deref().unwrap_or_default();
-        swap(STEP2, &sha8(current.as_bytes()), STEP2);
+        swap(&step2_path, &sha8(current.as_bytes()), &step2_path);
     }
     for file in [PLATFORM, BOOTCACHES] {
         if staged.contains(&file) {
@@ -253,8 +265,9 @@ pub fn disarm(s: &mut Session) -> Result<()> {
     // After disarming, boot.bin must again be what the policy enrolled. If
     // the 1TR step already enrolled the staged object, disarming would undo
     // half of a finished enrollment.
+    let boot_bin_path = sys.boot_bin_path();
     let restored = step.ops.iter().find_map(|op| match op {
-        Done::Rename { from, to } if from == BOOT_BIN => Some(to.clone()),
+        Done::Rename { from, to } if from == &boot_bin_path || from == BOOT_BIN => Some(to.clone()),
         _ => None,
     });
     if let (Some(prev), Some(enrolled)) = (restored, boot::enrolled(&s.stub)?) {
