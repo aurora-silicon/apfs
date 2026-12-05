@@ -857,7 +857,9 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
         ));
     }
 
-    let extentref = vol.extentref_tree()?;
+    let tree = vol.extentref_tree()?.ok_or(apfuse_core::Error::Malformed(
+        "gigalocker volume has no extentref tree",
+    ))?;
     let mut logical = 0u64;
     let mut table = Vec::new();
     for extent in &file.extents {
@@ -876,48 +878,46 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
         if len == 0 {
             break;
         }
-        if let Some(ref tree) = extentref {
-            let mut pos = extent.phys;
-            let end_blk = extent
-                .phys
-                .checked_add(len / block_size)
-                .ok_or(apfuse_core::Error::Malformed("gigalocker extent overflows"))?;
-            while pos < end_blk {
-                let cur = tree
-                    .seek(apfuse_fs::keys::fs_head(
-                        pos,
-                        apfuse_core::jrec::RecType::EXTENT,
-                    ))?
-                    .ok_or(apfuse_core::Error::Malformed(
-                        "gigalocker extent missing from extentref tree",
-                    ))?;
-                let (k, v) = cur.entry()?.ok_or(apfuse_core::Error::Malformed(
+        let mut pos = extent.phys;
+        let end_blk = extent
+            .phys
+            .checked_add(len / block_size)
+            .ok_or(apfuse_core::Error::Malformed("gigalocker extent overflows"))?;
+        while pos < end_blk {
+            let cur = tree
+                .seek(apfuse_fs::keys::fs_head(
+                    pos,
+                    apfuse_core::jrec::RecType::EXTENT,
+                ))?
+                .ok_or(apfuse_core::Error::Malformed(
                     "gigalocker extent missing from extentref tree",
                 ))?;
-                let start = apfuse_core::jrec::key_header(k)
-                    .filter(|h| h.rec_type() == apfuse_core::jrec::RecType::EXTENT)
-                    .map(|h| h.obj_id())
-                    .ok_or(apfuse_core::Error::Malformed(
-                        "malformed extentref key for gigalocker",
-                    ))?;
-                let run = apfuse_core::jrec::PhysExtVal::parse(v).ok_or(
-                    apfuse_core::Error::Malformed("malformed extentref value for gigalocker"),
-                )?;
-                let run_end = start
-                    .checked_add(run.len)
-                    .ok_or(apfuse_core::Error::Malformed("extentref run overflows"))?;
-                if start > pos || run_end <= pos {
-                    return Err(apfuse_core::Error::Malformed(
-                        "gigalocker extent uncovered in extentref tree",
-                    ));
-                }
-                if run.refcnt != 1 || run.kind != apfuse_core::jrec::pext_kind::NEW {
-                    return Err(apfuse_core::Error::Malformed(
-                        "gigalocker physical extent is shared",
-                    ));
-                }
-                pos = run_end.min(end_blk);
+            let (k, v) = cur.entry()?.ok_or(apfuse_core::Error::Malformed(
+                "gigalocker extent missing from extentref tree",
+            ))?;
+            let start = apfuse_core::jrec::key_header(k)
+                .filter(|h| h.rec_type() == apfuse_core::jrec::RecType::EXTENT)
+                .map(|h| h.obj_id())
+                .ok_or(apfuse_core::Error::Malformed(
+                    "malformed extentref key for gigalocker",
+                ))?;
+            let run = apfuse_core::jrec::PhysExtVal::parse(v).ok_or(
+                apfuse_core::Error::Malformed("malformed extentref value for gigalocker"),
+            )?;
+            let run_end = start
+                .checked_add(run.len)
+                .ok_or(apfuse_core::Error::Malformed("extentref run overflows"))?;
+            if start > pos || run_end <= pos {
+                return Err(apfuse_core::Error::Malformed(
+                    "gigalocker extent uncovered in extentref tree",
+                ));
             }
+            if run.refcnt != 1 || run.kind != apfuse_core::jrec::pext_kind::NEW {
+                return Err(apfuse_core::Error::Malformed(
+                    "gigalocker physical extent is shared",
+                ));
+            }
+            pos = run_end.min(end_blk);
         }
         let phys_sector = extent
             .phys
@@ -2072,6 +2072,34 @@ mod tests {
 
         // Unshared, no snapshots: xart_map succeeds.
         xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").expect("clean xart_map");
+
+        // Missing extentref_tree (`extentref_tree_oid == 0`) must also refuse
+        // writable mapping instead of skipping physical exclusivity checks.
+        {
+            let cx_check = apfuse_fs::Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+                .expect("reopen container");
+            let (_, vol_oid) = cx_check.volume_slots()[0];
+            let vol_paddr = cx_check
+                .resolve(cx_check.omap(), vol_oid)
+                .expect("resolve volume");
+            let bs = cx_check.block_size();
+            let off = vol_paddr as usize * bs;
+            let field_off = std::mem::offset_of!(
+                apfuse_core::volume::ApfsSuperblock,
+                extentref_tree_oid
+            );
+            let mut copy_bytes = dev.0.lock().unwrap().clone();
+            let blk = &mut copy_bytes[off..off + bs];
+            blk[field_off..field_off + 8].fill(0);
+            apfuse_core::checksum::seal(blk);
+            let no_extref_dev = Arc::new(MemDev(Mutex::new(copy_bytes)));
+            let err = xart_map(no_extref_dev as Arc<dyn Device>, "/dev/loop0")
+                .expect_err("xart_map must reject volume with missing extentref_tree");
+            assert!(
+                matches!(err, apfuse_core::Error::Malformed(_)),
+                "expected Malformed, got {err:?}"
+            );
+        }
 
         // Snapshot present: xart_map must refuse.
         session.create_snapshot(b"snap0").expect("snapshot");
