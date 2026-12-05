@@ -919,6 +919,18 @@ static const struct iomap_ops apfs_dio_write_iomap_ops = {
 	.iomap_end	= apfs_dio_write_end,
 };
 
+static void apfs_dio_finish_inflight(struct super_block *sb,
+				     struct apfs_dio_ctx *ctx)
+{
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+
+	if (ctx->inflight) {
+		ctx->inflight = false;
+		if (atomic_dec_and_test(&sbi->inflight_wb))
+			wake_up(&sbi->inflight_wq);
+	}
+}
+
 static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 			   unsigned int flags)
 {
@@ -934,6 +946,7 @@ static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 	ctx->finished = true;
 	if (err || size <= 0) {
 		apfs_dio_release_all(inode, ctx);
+		apfs_dio_finish_inflight(inode->i_sb, ctx);
 		return err;
 	}
 
@@ -979,6 +992,7 @@ static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 		apfs_refresh_blocks(inode, &attr);
 		apfs_changed(inode->i_sb);
 	}
+	apfs_dio_finish_inflight(inode->i_sb, ctx);
 	return err;
 }
 
@@ -990,7 +1004,6 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct apfs_inode_info *ai = APFS_I(inode);
-	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	loff_t start_pos = iocb->ki_pos;
 	size_t count = iov_iter_count(from), len = count;
@@ -1019,8 +1032,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 
 	if (!ctx.finished)
 		apfs_dio_release_all(inode, &ctx);
-	if (ctx.inflight && atomic_dec_and_test(&sbi->inflight_wb))
-		wake_up(&sbi->inflight_wq);
+	apfs_dio_finish_inflight(inode->i_sb, &ctx);
 	if (ctx.mapped < len) {
 		scoped_guard(apfs_nofs)
 			apfs_engine_unreserve(engine, inode->i_ino,
