@@ -214,20 +214,35 @@ fn main() -> ExitCode {
         None => None,
     };
     let selector = VolumeSelector { slot, uuid };
-    if writable {
-        let arguments = match cmd.as_str() {
-            "commit" | "format" => 1,
-            "rm" | "resize" => 2,
-            "volume" => match volume_subcmd {
-                Some("delete" | "rm") => 2,
-                Some("create") => 3,
-                _ => return usage(),
-            },
-            _ => 3,
-        };
-        if positional.len() != arguments {
-            return usage();
-        }
+    let expected_arity = match cmd.as_str() {
+        "info" | "xart-map" | "dump" | "hashes" | "verify" | "walk" | "omap" | "space"
+        | "commit" | "format" => 1..=1,
+        "keybag" => 1..=2,
+        "cat" | "bench" | "rm" | "resize" => 2..=2,
+        "snapshot" => match positional.first().map(String::as_str) {
+            Some("list") => 2..=2,
+            Some("create" | "delete" | "rm") => 3..=3,
+            _ => return usage(),
+        },
+        "volume" => match volume_subcmd {
+            Some("delete" | "rm") => 2..=2,
+            Some("create") => 3..=3,
+            _ => return usage(),
+        },
+        "create" | "mkdir" | "chmod" | "write" | "truncate" | "ln" | "symlink" | "mv"
+        | "setxattr" | "rmxattr" | "clone" | "stress" => 3..=3,
+        _ => return usage(),
+    };
+    if !expected_arity.contains(&positional.len()) {
+        return usage();
+    }
+    let password_file = flag_value("password_file");
+    let password_arg = flag_value("password");
+    if password_file.is_some() && password_arg.is_some() {
+        return usage();
+    }
+    if password_file.as_deref() == Some("-") && matches!(cmd.as_str(), "write" | "setxattr") {
+        return usage();
     }
     let partition = match flag_value("partition") {
         Some(value) => match value.parse::<std::num::NonZeroU32>() {
@@ -257,15 +272,22 @@ fn main() -> ExitCode {
     // whatever the command then does with it.
     // A file keeps the password out of the process's own command line, where
     // anyone on the machine can read it.
-    if let Some(path) = flags.iter().find_map(|f| f.strip_prefix("password_file=")) {
-        match read_password(path) {
-            Ok(password) => apfuse_fs::keybag::set_password(&password),
+    if let Some(pw_path) = password_file {
+        match read_password(&pw_path) {
+            Ok(mut password) => {
+                apfuse_fs::keybag::set_password(&password);
+                for b in &mut password {
+                    // SAFETY: volatile write to owned element to scrub secret bytes before drop.
+                    unsafe { std::ptr::write_volatile(b, 0) };
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
             Err(e) => {
-                eprintln!("apfuse: {path}: {e}");
+                eprintln!("apfuse: {pw_path}: {e}");
                 return ExitCode::FAILURE;
             }
         }
-    } else if let Some(password) = flags.iter().find_map(|f| f.strip_prefix("password=")) {
+    } else if let Some(password) = password_arg {
         apfuse_fs::keybag::set_password(password.as_bytes());
     }
 
@@ -285,7 +307,7 @@ fn main() -> ExitCode {
             },
         ),
         "omap" => omap(dev),
-        "keybag" => keybag(dev, positional.first().cloned()),
+        "keybag" => keybag(dev, (positional.len() == 2).then(|| positional[0].clone())),
         "space" if has("check-allocation") => Container::open(dev).and_then(|cx| {
             let chunks = apfuse_fs::allocator::Allocator::check_allocation(&cx)?;
             println!(
@@ -589,22 +611,26 @@ fn main() -> ExitCode {
             let Ok(count) = count.parse::<u32>() else {
                 return usage();
             };
-            let batch = flags
-                .iter()
-                .find_map(|f| f.strip_prefix("batch="))
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(1);
+            let batch = match flag_value("batch") {
+                Some(v) => match v.parse::<std::num::NonZeroU32>() {
+                    Ok(n) => n.get(),
+                    Err(_) => return usage(),
+                },
+                None => 1,
+            };
             stress(target_volume, count, dir.clone(), batch)
         }
         "bench" => {
             let Some(w) = positional.first().and_then(|s| bench::Workload::parse(s)) else {
                 return usage();
             };
-            let iters = flags
-                .iter()
-                .find_map(|f| f.strip_prefix("iterations="))
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(1);
+            let iters = match flag_value("iterations") {
+                Some(v) => match v.parse::<std::num::NonZeroUsize>() {
+                    Ok(n) => n.get(),
+                    Err(_) => return usage(),
+                },
+                None => 1,
+            };
             bench::run(dev, w, iters)
         }
         _ => return usage(),
@@ -761,6 +787,12 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
     if vol.superblock().is_encrypted() {
         return Err(apfuse_core::Error::Malformed("xART volume is encrypted"));
     }
+    if vol.superblock().is_sealed() {
+        return Err(apfuse_core::Error::Malformed("xART volume is sealed"));
+    }
+    if vol.superblock().num_snapshots.get() != 0 {
+        return Err(apfuse_core::Error::Malformed("xART volume has snapshots"));
+    }
 
     let mut found: Option<(Vec<u8>, u64)> = None;
     vol.readdir(ino::ROOT_DIR, Cookie::START, |name, value, _| {
@@ -797,6 +829,9 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
             "gigalocker ownership or mode is unsafe",
         ));
     }
+    if iv.bsd_flags & apfuse_fs::decmpfs::UF_COMPRESSED != 0 {
+        return Err(apfuse_core::Error::Malformed("gigalocker is compressed"));
+    }
     let ds = inode.dstream().ok_or(apfuse_core::Error::Malformed(
         "gigalocker has no data stream",
     ))?;
@@ -822,6 +857,7 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
         ));
     }
 
+    let extentref = vol.extentref_tree()?;
     let mut logical = 0u64;
     let mut table = Vec::new();
     for extent in &file.extents {
@@ -840,11 +876,56 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
         if len == 0 {
             break;
         }
-        table.push((
-            logical / SECTOR_SIZE,
-            len / SECTOR_SIZE,
-            extent.phys * block_size / SECTOR_SIZE,
-        ));
+        if let Some(ref tree) = extentref {
+            let mut pos = extent.phys;
+            let end_blk = extent
+                .phys
+                .checked_add(len / block_size)
+                .ok_or(apfuse_core::Error::Malformed("gigalocker extent overflows"))?;
+            while pos < end_blk {
+                let cur = tree
+                    .seek(apfuse_fs::keys::fs_head(
+                        pos,
+                        apfuse_core::jrec::RecType::EXTENT,
+                    ))?
+                    .ok_or(apfuse_core::Error::Malformed(
+                        "gigalocker extent missing from extentref tree",
+                    ))?;
+                let (k, v) = cur.entry()?.ok_or(apfuse_core::Error::Malformed(
+                    "gigalocker extent missing from extentref tree",
+                ))?;
+                let start = apfuse_core::jrec::key_header(k)
+                    .filter(|h| h.rec_type() == apfuse_core::jrec::RecType::EXTENT)
+                    .map(|h| h.obj_id())
+                    .ok_or(apfuse_core::Error::Malformed(
+                        "malformed extentref key for gigalocker",
+                    ))?;
+                let run = apfuse_core::jrec::PhysExtVal::parse(v).ok_or(
+                    apfuse_core::Error::Malformed("malformed extentref value for gigalocker"),
+                )?;
+                let run_end = start
+                    .checked_add(run.len)
+                    .ok_or(apfuse_core::Error::Malformed("extentref run overflows"))?;
+                if start > pos || run_end <= pos {
+                    return Err(apfuse_core::Error::Malformed(
+                        "gigalocker extent uncovered in extentref tree",
+                    ));
+                }
+                if run.refcnt != 1 || run.kind != apfuse_core::jrec::pext_kind::NEW {
+                    return Err(apfuse_core::Error::Malformed(
+                        "gigalocker physical extent is shared",
+                    ));
+                }
+                pos = run_end.min(end_blk);
+            }
+        }
+        let phys_sector = extent
+            .phys
+            .checked_mul(block_size / SECTOR_SIZE)
+            .ok_or(apfuse_core::Error::Malformed(
+                "gigalocker physical offset overflows",
+            ))?;
+        table.push((logical / SECTOR_SIZE, len / SECTOR_SIZE, phys_sector));
         logical += len;
         if logical == size {
             break;
@@ -1342,6 +1423,9 @@ fn cat(
     let inode = vol
         .inode(id)?
         .ok_or(apfuse_core::Error::Malformed("no such file"))?;
+    if inode.val().is_dir() {
+        return Err(apfuse_core::Error::IsDir);
+    }
     let mut out = std::io::stdout().lock();
     let mut at = 0u64;
     let mut buf = vec![0u8; 1 << 20];
@@ -1350,9 +1434,10 @@ fn cat(
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n]).ok();
+        out.write_all(&buf[..n]).map_err(|_| apfuse_core::Error::Io)?;
         at += n as u64;
     }
+    out.flush().map_err(|_| apfuse_core::Error::Io)?;
     Ok(())
 }
 
@@ -1701,14 +1786,31 @@ fn fmt_uuid(u: &[u8; 16]) -> String {
 /// A trailing newline is the shell's, not the password's.
 fn read_password(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::{BufRead as _, Read as _};
+    const MAX_PASSWORD_BYTES: usize = 4096;
     let mut buf = Vec::new();
     if path == "-" {
-        std::io::stdin().lock().read_until(b'\n', &mut buf)?;
+        std::io::stdin()
+            .lock()
+            .take((MAX_PASSWORD_BYTES + 2) as u64)
+            .read_until(b'\n', &mut buf)?;
     } else {
-        std::fs::File::open(path)?.read_to_end(&mut buf)?;
+        std::fs::File::open(path)?
+            .take((MAX_PASSWORD_BYTES + 2) as u64)
+            .read_to_end(&mut buf)?;
     }
     while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
         buf.pop();
+    }
+    if buf.len() > MAX_PASSWORD_BYTES {
+        for b in &mut buf {
+            // SAFETY: volatile write to owned element to scrub secret bytes before drop.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "password exceeds 4096-byte limit",
+        ));
     }
     Ok(buf)
 }
@@ -1802,4 +1904,205 @@ fn resize_cmd(dev: Arc<dyn Device>, new_blocks: u64) -> apfuse_core::Result<()> 
         next.xid(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apfuse_core::jrec::ino;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+    use apfuse_fs::ops::NewFile;
+    use apfuse_fs::session::{Edit, Session};
+    use std::sync::Mutex;
+
+    struct MemDev(Mutex<Vec<u8>>);
+
+    impl Device for MemDev {
+        fn size(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let data = self.0.lock().unwrap();
+            let off = offset as usize;
+            let end = off
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::other("overflow"))?;
+            if end > data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ));
+            }
+            buf.copy_from_slice(&data[off..end]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut data = self.0.lock().unwrap();
+            let off = offset as usize;
+            let end = off
+                .checked_add(buf.len())
+                .ok_or_else(|| std::io::Error::other("overflow"))?;
+            if end > data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof",
+                ));
+            }
+            data[off..end].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bench_zero_volume_container_returns_not_found_without_panic() {
+        let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+        format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: None,
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format empty container");
+        let err = bench::run(dev, bench::Workload::Walk, 1).unwrap_err();
+        assert_eq!(err, apfuse_core::Error::NotFound);
+    }
+
+    #[test]
+    fn cat_rejects_directory_and_walk_under_rejects_non_dir() {
+        let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("CliTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, oid) = cx.volume_slots()[0];
+        let session = Session::open(cx, oid, None, false).expect("open");
+        session
+            .change(Edit::Create { attributes: 0 }, |w, txn| {
+                let id = w.create(
+                    txn,
+                    ino::ROOT_DIR,
+                    b"f.txt",
+                    NewFile {
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                    },
+                )?;
+                w.write_at(txn, id, 0, b"hello")
+            })
+            .expect("create file");
+        session.sync().expect("sync");
+
+        let cat_err = cat(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            "/".into(),
+            VolumeSelector::default(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(cat_err, apfuse_core::Error::IsDir);
+
+        let walk_err = walk::walk(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            walk::Options {
+                selector: VolumeSelector::default(),
+                xattrs: false,
+                content: false,
+                under: Some("/f.txt".into()),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(walk_err, apfuse_core::Error::NotDir);
+    }
+
+    #[test]
+    fn xart_map_rejects_snapshots_and_cloned_extents() {
+        let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 24 * 1024 * 1024])));
+        let mut vopts = VolumeOptions::new("xART");
+        vopts.role = apfuse_core::volume::VolumeRole(XART_ROLE);
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(vopts),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, oid) = cx.volume_slots()[0];
+        let session = Session::open(cx, oid, None, false).expect("open");
+        let gl_name = b"00000000-0000-0000-0000-000000000000.gl";
+        let file_id = session
+            .change(Edit::Create { attributes: 0 }, |w, txn| {
+                w.create(
+                    txn,
+                    ino::ROOT_DIR,
+                    gl_name,
+                    NewFile {
+                        mode: 0o100600,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                    },
+                )
+            })
+            .expect("create gl");
+        let chunk = vec![0x11u8; 1024 * 1024];
+        for i in 0..(GIGALOCKER_SIZE / (1024 * 1024)) {
+            session
+                .change(
+                    Edit::Write {
+                        offset: i * 1024 * 1024,
+                        len: chunk.len(),
+                    },
+                    |w, txn| w.write_at(txn, file_id, i * 1024 * 1024, &chunk),
+                )
+                .expect("write gl");
+        }
+        session.sync().expect("sync gl");
+
+        // Unshared, no snapshots: xart_map succeeds.
+        xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").expect("clean xart_map");
+
+        // Snapshot present: xart_map must refuse.
+        session.create_snapshot(b"snap0").expect("snapshot");
+        assert!(xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").is_err());
+
+        // Delete snapshot, then clone the file and detach the clone's stream by
+        // modifying block 0: dstream_refcount returns to 1, while the remaining
+        // physical extents stay shared in extentref_tree (refcnt == 2).
+        session.delete_snapshot(b"snap0").expect("delete snap");
+        session
+            .change(Edit::Create { attributes: 0 }, |w, txn| {
+                w.clone_file(txn, file_id, ino::ROOT_DIR, b"clone.bin")
+                    .map(|_| ())
+            })
+            .expect("clone");
+        session
+            .change(
+                Edit::Write {
+                    offset: 0,
+                    len: 4096,
+                },
+                |w, txn| {
+                    let cid = w.lookup(txn, ino::ROOT_DIR, b"clone.bin")?.unwrap().0;
+                    w.write_at(txn, cid, 0, &[0x22u8; 4096])
+                },
+            )
+            .expect("detach clone");
+        session.sync().expect("sync detached clone");
+        assert!(
+            xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").is_err(),
+            "xart_map must reject physical extents shared in extentref_tree"
+        );
+    }
 }
