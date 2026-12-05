@@ -8,7 +8,8 @@
  * it, the volume mounts read-only and the log says so. A volume that carries
  * a feature the engine cannot write (macOS 27's incompatible flag 0x40) also
  * falls back to read-only. An encrypted volume takes its passphrase from a
- * file descriptor, which mount.apfs passes as passphrase_fd.
+ * file descriptor, which mount.apfs passes as passphrase_fd; its snapshots
+ * cannot be mounted yet.
  *
  * A writable mount does some of its work in the background, on a workqueue
  * of its own: it records data writes as they complete, takes away files
@@ -21,6 +22,7 @@
 #include <linux/fs_parser.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uuid.h>
@@ -57,6 +59,32 @@ void apfs_changed(struct super_block *sb)
 		queue_delayed_work(sbi->wq, &sbi->flush, 0);
 }
 
+static unsigned long apfs_cache_count(struct shrinker *shrinker,
+				      struct shrink_control *sc)
+{
+	struct apfs_sb_info *sbi = shrinker->private_data;
+	size_t n = apfs_engine_cache_count(sbi->engine);
+
+	return n ?: SHRINK_EMPTY;
+}
+
+static unsigned long apfs_cache_scan(struct shrinker *shrinker,
+				     struct shrink_control *sc)
+{
+	struct apfs_sb_info *sbi = shrinker->private_data;
+	size_t freed;
+
+	/*
+	 * BlockCache allocates while holding a shard lock under apfs_nofs;
+	 * refuse reclaim without __GFP_FS so we cannot re-enter a held shard.
+	 */
+	if (!(sc->gfp_mask & __GFP_FS))
+		return SHRINK_STOP;
+	scoped_guard(apfs_nofs)
+		freed = apfs_engine_cache_shrink(sbi->engine, sc->nr_to_scan);
+	return freed ?: SHRINK_STOP;
+}
+
 /*
  * The engine goes once the inodes have, since evicting them closes their
  * readers, and while the device is still held: an encrypted volume's keys
@@ -66,6 +94,10 @@ static void apfs_teardown(struct apfs_sb_info *sbi)
 {
 	if (!sbi)
 		return;
+	if (sbi->cache_shrinker) {
+		shrinker_free(sbi->cache_shrinker);
+		sbi->cache_shrinker = NULL;
+	}
 	if (sbi->wq) {
 		/* What ran last may have asked for a flush; there is none to make. */
 		flush_workqueue(sbi->wq);
@@ -212,10 +244,10 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 	struct super_block *sb = root->d_sb;
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 
-	if (sbi->by_uuid)
-		seq_printf(seq, ",volume_uuid=%pUb", &sb->s_uuid);
-	else if (sbi->slot)
+	if (sbi->slot)
 		seq_printf(seq, ",volume=%u", sbi->slot);
+	if (sbi->flags & APFS_VOL_UNIQUE_UUID)
+		seq_printf(seq, ",volume_uuid=%pUb", &sb->s_uuid);
 	if (sbi->snapshot) {
 		seq_puts(seq, ",snapshot=");
 		seq_escape(seq, sbi->snapshot, ", \t\n\\");
@@ -303,19 +335,36 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		return opt;
 	switch (opt) {
 	case Opt_volume:
+		if (ctx->slot_set &&
+		    (ctx->slot != result.uint_32 ||
+		     fc->purpose != FS_CONTEXT_FOR_RECONFIGURE))
+			return invalfc(fc, "duplicate or conflicting volume option");
 		ctx->slot = result.uint_32;
 		ctx->slot_set = true;
 		break;
-	case Opt_volume_uuid:
-		if (uuid_parse(param->string, &ctx->uuid) || uuid_is_null(&ctx->uuid))
+	case Opt_volume_uuid: {
+		uuid_t uuid;
+
+		if (uuid_parse(param->string, &uuid) || uuid_is_null(&uuid))
 			return invalfc(fc, "volume_uuid=%s is not a volume UUID",
 				       param->string);
+		if (ctx->uuid_set &&
+		    (!uuid_equal(&ctx->uuid, &uuid) ||
+		     fc->purpose != FS_CONTEXT_FOR_RECONFIGURE))
+			return invalfc(fc, "duplicate or conflicting volume_uuid option");
+		ctx->uuid = uuid;
 		ctx->uuid_set = true;
 		break;
+	}
 	case Opt_snapshot:
 		if (!*param->string)
 			return invalfc(fc, "snapshot= needs a name");
-		kfree(ctx->snapshot);
+		if (ctx->snapshot) {
+			if (strcmp(ctx->snapshot, param->string) ||
+			    fc->purpose != FS_CONTEXT_FOR_RECONFIGURE)
+				return invalfc(fc, "duplicate or conflicting snapshot option");
+			break;
+		}
 		ctx->snapshot = param->string;
 		param->string = NULL;
 		break;
@@ -328,6 +377,9 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		u8 *buf = NULL;
 		size_t len = 0;
 		int err;
+
+		if (ctx->passphrase)
+			return invalfc(fc, "duplicate passphrase_fd option");
 
 		/*
 		 * Read the passphrase now and drop the file reference instead
@@ -401,7 +453,6 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&sbi->inflight_wb, 0);
 	init_waitqueue_head(&sbi->inflight_wq);
 	sbi->dev.bdev = sb->s_bdev;
-	sbi->by_uuid = ctx->uuid_set;
 	if (ctx->snapshot) {
 		sbi->snapshot = kstrdup(ctx->snapshot, GFP_KERNEL);
 		if (!sbi->snapshot)
@@ -446,6 +497,13 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 		if (err)
 			return err;
 	}
+	sbi->cache_shrinker = shrinker_alloc(0, "apfs-cache:%s", sb->s_id);
+	if (!sbi->cache_shrinker)
+		return -ENOMEM;
+	sbi->cache_shrinker->count_objects = apfs_cache_count;
+	sbi->cache_shrinker->scan_objects = apfs_cache_scan;
+	sbi->cache_shrinker->private_data = sbi;
+	shrinker_register(sbi->cache_shrinker);
 	sb->s_magic = APFS_SUPER_MAGIC;
 	sb->s_op = &apfs_sops;
 	sb->s_xattr = apfs_xattr_handlers;
@@ -498,7 +556,9 @@ static bool apfs_same_volume(struct super_block *sb,
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 
-	if (ctx->uuid_set && !uuid_equal(&ctx->uuid, &sb->s_uuid))
+	if (ctx->uuid_set &&
+	    (!(sbi->flags & APFS_VOL_UNIQUE_UUID) ||
+	     !uuid_equal(&ctx->uuid, &sb->s_uuid)))
 		return false;
 	if (ctx->slot_set ? sbi->slot != ctx->slot :
 			    !ctx->uuid_set && !remount && sbi->slot)

@@ -10,17 +10,36 @@
 //! planned against a state that has since changed refuses rather than
 //! overwriting anything.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use apfuse_core::jrec::{dt, ino};
 use apfuse_fs::ops::NewFile;
 use apfuse_fs::txn::Transaction;
 use apfuse_fs::write::VolumeWriter;
+use apfuse_fs::{Container, Device, Volume};
 
 use crate::error::{Error, Result, refuse};
 use crate::hash::{Sha256, hex};
 use crate::stub::{self, GROUP, Kind, OWNER, Role, Stub};
+
+/// Who owns the entries a step creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Root and admin: everything the installer writes into a stub.
+pub const STUB_OWNER: Owner = Owner {
+    uid: OWNER,
+    gid: GROUP,
+};
+
+/// Root and wheel, as macOS owns the LocalPolicy files on iSCPreboot.
+pub const ROOT_WHEEL: Owner = Owner { uid: 0, gid: 0 };
 
 /// Hands a file's bytes, in order, to the writer it is given.
 pub type Fill = Box<dyn Fn(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>>;
@@ -104,10 +123,49 @@ pub enum Done {
     },
 }
 
+/// Redact any personalized Apple apticket ECID segment
+/// (`apticket.<device_class>.<HEX_ECID>.im4m`) when formatting paths for
+/// terminal output or error messages, while leaving the on-disk filename
+/// untouched. Global tickets (`apticket.<device_class>.im4m`) are unchanged.
+pub(crate) fn redact_ecid_in_path(path: &str) -> Cow<'_, str> {
+    fn redact_segment(seg: &str) -> Option<String> {
+        let lower = seg.to_ascii_lowercase();
+        if !lower.starts_with("apticket.") || !lower.ends_with(".im4m") {
+            return None;
+        }
+        let prefix = &seg[.."apticket.".len()];
+        let suffix = &seg[seg.len() - ".im4m".len()..];
+        let middle = &seg["apticket.".len()..seg.len() - ".im4m".len()];
+        let (class, id) = middle.rsplit_once('.')?;
+        if class.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(format!("{prefix}{class}.<redacted>{suffix}"))
+    }
+
+    if !path.contains('.') {
+        return Cow::Borrowed(path);
+    }
+    let mut changed = false;
+    let mut out = Vec::new();
+    for seg in path.split('/') {
+        if let Some(redacted) = redact_segment(seg) {
+            changed = true;
+            out.push(Cow::Owned(redacted));
+        } else {
+            out.push(Cow::Borrowed(seg));
+        }
+    }
+    if !changed {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(out.join("/"))
+}
+
 impl fmt::Display for Op {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Op::Mkdir { path } => write!(f, "mkdir   /{path}"),
+            Op::Mkdir { path } => write!(f, "mkdir   /{}", redact_ecid_in_path(path)),
             Op::Write {
                 path,
                 content,
@@ -115,7 +173,8 @@ impl fmt::Display for Op {
             } => {
                 write!(
                     f,
-                    "write   /{path}  ({} bytes, mode {mode:04o}",
+                    "write   /{}  ({} bytes, mode {mode:04o}",
+                    redact_ecid_in_path(path),
                     content.len()
                 )?;
                 if let Content::Bytes(b) = content {
@@ -123,9 +182,23 @@ impl fmt::Display for Op {
                 }
                 f.write_str(")")
             }
-            Op::Symlink { path, target } => write!(f, "symlink /{path} -> {target}"),
-            Op::Rename { from, to } => write!(f, "rename  /{from} -> /{to}"),
-            Op::Remove { path } => write!(f, "remove  /{path}  (and everything under it)"),
+            Op::Symlink { path, target } => write!(
+                f,
+                "symlink /{} -> {}",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(target)
+            ),
+            Op::Rename { from, to } => write!(
+                f,
+                "rename  /{} -> /{}",
+                redact_ecid_in_path(from),
+                redact_ecid_in_path(to)
+            ),
+            Op::Remove { path } => write!(
+                f,
+                "remove  /{}  (and everything under it)",
+                redact_ecid_in_path(path)
+            ),
         }
     }
 }
@@ -135,7 +208,7 @@ fn split(path: &str) -> Result<(&str, &str)> {
     let path = path.trim_matches('/');
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     if name.is_empty() || name == "." || name == ".." {
-        refuse!("bad path /{path}");
+        refuse!("bad path /{}", redact_ecid_in_path(path));
     }
     Ok((parent, name))
 }
@@ -146,8 +219,16 @@ fn dir_in(w: &VolumeWriter, txn: &Transaction, path: &str) -> Result<u64> {
     for part in path.split('/').filter(|p| !p.is_empty()) {
         match w.lookup(txn, id, part.as_bytes())? {
             Some((child, kind)) if kind == dt::DIR => id = child,
-            Some(_) => refuse!("/{path}: {part} is not a directory"),
-            None => refuse!("/{path}: {part} does not exist"),
+            Some(_) => refuse!(
+                "/{}: {} is not a directory",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(part)
+            ),
+            None => refuse!(
+                "/{}: {} does not exist",
+                redact_ecid_in_path(path),
+                redact_ecid_in_path(part)
+            ),
         }
     }
     Ok(id)
@@ -176,7 +257,7 @@ pub fn apply(
         let (mut w, mut txn) = VolumeWriter::begin(&stub.cx, stub.vol(role).oid)?;
         let mut done = Vec::with_capacity(ops.len());
         for op in ops {
-            done.push(stage(&mut w, &mut txn, &before, op).map_err(|e| match e {
+            done.push(stage(&mut w, &mut txn, &before, op, STUB_OWNER).map_err(|e| match e {
                 Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
                 Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
                 other => other,
@@ -192,6 +273,7 @@ pub fn apply(
     verify(stub, role, &done)?;
     apfuse_fs::allocator::Allocator::check_allocation(&stub.cx)
         .map_err(|e| Error::Verify(format!("allocation maps: {e}")))?;
+    stub.cx.record_clean_unmount()?;
     Ok((xid, done))
 }
 
@@ -200,19 +282,20 @@ fn stage(
     txn: &mut Transaction,
     before: &apfuse_fs::Volume<'_>,
     op: &Op,
+    owner: Owner,
 ) -> Result<Done> {
     let free = |w: &VolumeWriter, txn: &Transaction, path: &str| -> Result<(u64, Vec<u8>)> {
         let (parent, name) = split(path)?;
         let dir = dir_in(w, txn, parent)?;
         if w.lookup(txn, dir, name.as_bytes())?.is_some() {
-            refuse!("/{path} already exists");
+            refuse!("/{} already exists", redact_ecid_in_path(path));
         }
         Ok((dir, name.as_bytes().to_vec()))
     };
     let attrs = |mode: u16| NewFile {
         mode,
-        uid: OWNER,
-        gid: GROUP,
+        uid: owner.uid,
+        gid: owner.gid,
         rdev: 0,
     };
     Ok(match op {
@@ -261,8 +344,8 @@ fn stage(
             let (dir, name) = free(w, txn, path)?;
             let file = NewFile {
                 mode: 0o755,
-                uid: OWNER,
-                gid: GROUP,
+                uid: owner.uid,
+                gid: owner.gid,
                 rdev: 0,
             };
             w.symlink(txn, dir, &name, target.as_bytes(), file)?;
@@ -275,7 +358,7 @@ fn stage(
             let (from_parent, from_name) = split(from)?;
             let from_dir = dir_in(w, txn, from_parent)?;
             if w.lookup(txn, from_dir, from_name.as_bytes())?.is_none() {
-                refuse!("/{from} does not exist");
+                refuse!("/{} does not exist", redact_ecid_in_path(from));
             }
             let (to_dir, to_name) = free(w, txn, to)?;
             w.rename(txn, from_dir, from_name.as_bytes(), to_dir, &to_name)?;
@@ -289,7 +372,7 @@ fn stage(
             // read from it; removing children first leaves each directory
             // empty when its turn comes.
             let Some(top) = stub::find(before, path)? else {
-                refuse!("/{path} does not exist");
+                refuse!("/{} does not exist", redact_ecid_in_path(path));
             };
             let mut doomed = if top.is_dir() {
                 stub::walk(before, &top)?
@@ -384,20 +467,84 @@ fn expectations(done: &[Done]) -> BTreeMap<String, (String, Expect)> {
     out
 }
 
-/// Check that the volume shows what `done` should have left.
-pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
-    let vol = stub.volume(role)?;
-    let fail =
-        |path: &str, what: String| Err(Error::Verify(format!("{}:/{path}: {what}", role.name())));
+/// Apply `ops` in one APFS transaction on volume `oid` inside `cx`, commit it,
+/// reopen the container from `dev`, verify every written entry, and check the
+/// container's allocation maps.
+///
+/// Used by `create` while populating a newly formatted container before every
+/// volume has reached the complete stub layout [`Stub::open`] requires.
+pub fn apply_volume(
+    dev: &Arc<dyn Device>,
+    cx: &Arc<Container>,
+    role: Role,
+    oid: u64,
+    ops: &[Op],
+) -> Result<(u64, Arc<Container>, Vec<Done>)> {
+    apply_volume_as(dev, cx, role, oid, ops, STUB_OWNER)
+}
+
+/// As [`apply_volume`], with what it creates owned by `owner`.
+pub fn apply_volume_as(
+    dev: &Arc<dyn Device>,
+    cx: &Arc<Container>,
+    role: Role,
+    oid: u64,
+    ops: &[Op],
+    owner: Owner,
+) -> Result<(u64, Arc<Container>, Vec<Done>)> {
+    for op in ops {
+        if op.paths().iter().any(|p| p.contains(['\t', '\n', '\0'])) {
+            refuse!("a path contains a tab, newline or NUL: {op}");
+        }
+    }
+    let (txn, done) = {
+        let before = Volume::open(cx, oid)?;
+        let (mut w, mut txn) = VolumeWriter::begin(cx, oid)?;
+        let mut done = Vec::with_capacity(ops.len());
+        for op in ops {
+            done.push(stage(&mut w, &mut txn, &before, op, owner).map_err(|e| match e {
+                Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
+                Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
+                other => other,
+            })?);
+        }
+        let (vol_oid, paddr) = w.finish(&mut txn)?;
+        txn.container_omap_put(vol_oid, paddr)?;
+        (txn, done)
+    };
+    let (xid, _) = txn.commit()?;
+    let reopened = Arc::new(Container::open(Arc::clone(dev))?);
+    let vol = Volume::open(&reopened, oid)?;
+    verify_volume_as(&vol, role, &done, owner)?;
+    apfuse_fs::allocator::Allocator::check_allocation(&reopened)
+        .map_err(|e| Error::Verify(format!("allocation maps: {e}")))?;
+    reopened.record_clean_unmount()?;
+    Ok((xid, reopened, done))
+}
+
+/// Check that `vol` shows what `done` should have left.
+pub fn verify_volume(vol: &Volume<'_>, role: Role, done: &[Done]) -> Result<()> {
+    verify_volume_as(vol, role, done, STUB_OWNER)
+}
+
+/// As [`verify_volume`], for entries `owner` should own.
+pub fn verify_volume_as(vol: &Volume<'_>, role: Role, done: &[Done], owner: Owner) -> Result<()> {
+    let fail = |path: &str, what: String| {
+        Err(Error::Verify(format!(
+            "{}:/{}: {what}",
+            role.name(),
+            redact_ecid_in_path(path)
+        )))
+    };
     for (path, expect) in expectations(done).into_values() {
-        let found = stub::find(&vol, &path)?;
+        let found = stub::find(vol, &path)?;
         match (expect, found) {
             (Expect::Absent, None) => {}
             (Expect::Absent, Some(_)) => return fail(&path, "still present".into()),
             (_, None) => return fail(&path, "missing".into()),
             (expect, Some(n)) => {
                 let ours = !matches!(expect, Expect::Present);
-                if ours && (n.uid != OWNER || n.gid != GROUP) {
+                if ours && (n.uid != owner.uid || n.gid != owner.gid) {
                     return fail(&path, format!("owned by {}:{}", n.uid, n.gid));
                 }
                 match expect {
@@ -411,12 +558,12 @@ pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
                                 format!("{:?} of {} bytes, mode {:04o}", n.kind, n.size, n.mode),
                             );
                         }
-                        if stub::sha256_of(&vol, &n)? != sha256 {
+                        if stub::sha256_of(vol, &n)? != sha256 {
                             return fail(&path, "content differs from what was written".into());
                         }
                     }
                     Expect::Link(target)
-                        if n.kind != Kind::Symlink || stub::readlink(&vol, &n)? != target =>
+                        if n.kind != Kind::Symlink || stub::readlink(vol, &n)? != target =>
                     {
                         return fail(&path, "not the link that was written".into());
                     }
@@ -426,6 +573,12 @@ pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Check that the volume shows what `done` should have left.
+pub fn verify(stub: &Stub, role: Role, done: &[Done]) -> Result<()> {
+    let vol = stub.volume(role)?;
+    verify_volume(&vol, role, done)
 }
 
 /// Whether the volume shows what `done` should have left, for deciding if an
@@ -472,16 +625,61 @@ pub fn inverse(done: &[Done]) -> Result<Vec<Op>> {
                     from: to.clone(),
                     to: from.clone(),
                 },
-                Done::Remove { path, .. } => refuse!("/{path} was deleted and cannot be restored"),
+                Done::Remove { path, .. } => refuse!(
+                    "/{} was deleted and cannot be restored",
+                    redact_ecid_in_path(path)
+                ),
             })
         })
         .collect()
 }
 
+/// Write a step's plan to `out`.
+pub fn write_plan(out: &mut impl std::io::Write, role: Role, title: &str, ops: &[Op]) {
+    let _ = writeln!(out, "  {} transaction: {title}", role.name());
+    for op in ops {
+        let _ = writeln!(out, "    {op}");
+    }
+}
+
 /// Print a step's plan.
 pub fn print_plan(role: Role, title: &str, ops: &[Op]) {
-    println!("  {} transaction: {title}", role.name());
-    for op in ops {
-        println!("    {op}");
+    write_plan(&mut std::io::stdout(), role, title, ops);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_ecid_in_personalized_apticket_paths_only() {
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/Restore/apticket.j413ap.123456789ABCDE.im4m"),
+            "AAAA-BBBB/Restore/apticket.j413ap.<redacted>.im4m"
+        );
+        assert_eq!(
+            redact_ecid_in_path("apticket.j413ap.deadbeef.im4m"),
+            "apticket.j413ap.<redacted>.im4m"
+        );
+        // Global ticket carries no ECID and stays unchanged.
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/Restore/apticket.j413ap.im4m"),
+            "AAAA-BBBB/Restore/apticket.j413ap.im4m"
+        );
+        // Unrelated files stay unchanged.
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/boot/ABCD/System/Library/Caches/apticket.der"),
+            "AAAA-BBBB/boot/ABCD/System/Library/Caches/apticket.der"
+        );
+
+        let op = Op::Write {
+            path: "VGID/Restore/apticket.j413ap.123456789ABCDE.im4m".into(),
+            content: Content::Bytes(b"ticket".to_vec()),
+            mode: 0o644,
+        };
+        let rendered = op.to_string();
+        assert!(rendered.contains("apticket.j413ap.<redacted>.im4m"));
+        assert!(!rendered.contains("123456789ABCDE"));
+        assert!(!rendered.contains("123456789abcde"));
     }
 }

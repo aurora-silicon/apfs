@@ -31,6 +31,21 @@ impl RunSet {
         self.blocks
     }
 
+    /// How many disjoint runs the set holds.
+    #[inline]
+    pub fn run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Whether `[start, end)` overlaps or abuts any run already in the set.
+    #[inline]
+    pub fn touches(&self, start: u64, end: u64) -> bool {
+        start < end
+            && self
+                .overlap(start.saturating_sub(1), end.saturating_add(1))
+                .is_some()
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.blocks == 0

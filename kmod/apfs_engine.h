@@ -54,8 +54,10 @@ struct apfs_mount_args {
 #define APFS_VOL_SEALED		BIT(2)
 /* The volume's blocks are encrypted; its extents say with which key. */
 #define APFS_VOL_ENCRYPTED	BIT(3)
+/* The volume's UUID is non-null and unique among all occupied slots. */
+#define APFS_VOL_UNIQUE_UUID	BIT(4)
 /* The engine fell back to reading: the mount must be read-only. */
-#define APFS_VOL_READ_ONLY	BIT(4)
+#define APFS_VOL_READ_ONLY	BIT(5)
 
 struct apfs_volume_info {
 	u32 block_size;
@@ -184,6 +186,8 @@ int apfs_engine_statfs(const struct apfs_engine *engine,
 int apfs_engine_sync(const struct apfs_engine *engine);
 s64 apfs_engine_flush_idle(const struct apfs_engine *engine);
 int apfs_engine_unmount(const struct apfs_engine *engine);
+size_t apfs_engine_cache_count(const struct apfs_engine *engine);
+size_t apfs_engine_cache_shrink(const struct apfs_engine *engine, size_t max);
 
 int apfs_engine_inode(const struct apfs_engine *engine, u64 ino,
 		      struct apfs_inode_attr *out);
@@ -254,6 +258,9 @@ int apfs_engine_written(const struct apfs_engine *engine, u64 ino, u64 pos,
 			u64 len, u64 addr, u64 size,
 			struct apfs_inode_attr *out);
 void apfs_engine_release(const struct apfs_engine *engine, u64 addr, u64 len);
+void apfs_engine_release_unused(const struct apfs_engine *engine, u64 ino,
+				u64 pos, u64 addr, u64 len,
+				bool restore_promised);
 int apfs_engine_fallocate(const struct apfs_engine *engine, u64 ino, u32 mode,
 			  u64 pos, u64 len, struct apfs_time time,
 			  struct apfs_inode_attr *out);
@@ -278,6 +285,12 @@ int apfs_engine_snapshot_delete(const struct apfs_engine *engine,
 int apfs_engine_snapshot_list(const struct apfs_engine *engine,
 			      struct apfs_snap_info *out, u32 cap,
 			      u32 *written_out, u32 *total_out);
+
+int apfs_engine_owner_records(const struct apfs_engine *engine,
+			      struct apfs_dev *dev, const u8 *volume,
+			      const u8 *group, const u8 *user,
+			      u8 *unlock, size_t *unlock_len,
+			      u8 *key, size_t *key_len);
 
 /* What the engine calls back into: dev.c. */
 int apfs_dev_read(struct apfs_dev *dev, u64 offset, void *buf, size_t len);

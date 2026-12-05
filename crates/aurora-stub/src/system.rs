@@ -23,7 +23,7 @@ pub const BOOTCACHES: &str = "usr/standalone/bootcaches.plist";
 pub const NEXT: &str = ".next";
 
 /// Apps a stub's recovery marker may launch.
-const APPS: [&str; 2] = ["Finish Installation.app", "Aurora Installer.app"];
+pub const APPS: [&str; 2] = ["Finish Installation.app", "Aurora Installer.app"];
 
 /// Which of a marker pair is present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

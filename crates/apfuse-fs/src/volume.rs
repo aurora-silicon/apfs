@@ -103,7 +103,9 @@ pub type Volume<'c> = Reader<Mounted<'c>>;
 /// A volume's trees as a published checkpoint, or one of its snapshots, left
 /// them.
 pub struct Mounted<'c> {
-    sb: ApfsSuperblock,
+    /// Boxed: at ~1 KiB it would dominate mount and checkpoint-adopt frames if
+    /// moved by value on a kernel stack.
+    sb: Box<ApfsSuperblock>,
     /// Resolves virtual objects — the filesystem tree and its nodes.
     vctx: TreeCtx<'c>,
     /// Resolves physical objects — the extent reference and snapshot trees.
@@ -119,10 +121,10 @@ pub struct Mounted<'c> {
 
 impl<'c> Volume<'c> {
     /// Read a volume's superblock without opening any of its trees.
-    pub fn superblock_of(cx: &Container, oid: Oid, xid: Xid) -> Result<ApfsSuperblock> {
+    pub fn superblock_of(cx: &Container, oid: Oid, xid: Xid) -> Result<Box<ApfsSuperblock>> {
         let paddr = cx.resolve_at(cx.omap(), oid, xid)?;
         let block = cx.read_checked(paddr, ObjType::FS)?;
-        let sb = *pod::read::<ApfsSuperblock>(&block).ok_or(Error::Malformed("short apsb"))?;
+        let sb = pod::read::<ApfsSuperblock>(&block).ok_or(Error::Malformed("short apsb"))?;
         if sb.o.oid.get() != oid || sb.o.xid.get() > xid {
             return Err(Error::Malformed("mismatched live volume superblock"));
         }
@@ -132,11 +134,11 @@ impl<'c> Volume<'c> {
                 found: sb.magic.get(),
             });
         }
-        Ok(sb)
+        Ok(pod::boxed(sb))
     }
 
     /// Resolve a live table slot and verify the APSB claims that same slot.
-    pub fn superblock_in_slot(cx: &Container, slot: usize) -> Result<ApfsSuperblock> {
+    pub fn superblock_in_slot(cx: &Container, slot: usize) -> Result<Box<ApfsSuperblock>> {
         let sb = Self::superblock_of(cx, cx.volume_oid(slot)?, cx.xid())?;
         if sb.fs_index.get() as usize != slot {
             return Err(Error::Malformed("volume superblock in wrong slot"));
@@ -158,7 +160,9 @@ impl<'c> Volume<'c> {
     /// outlives the scope the container was opened in.
     pub fn mount(cx: CxRef<'c>, oid: Oid, xid: Xid) -> Result<Self> {
         let sb = Self::superblock_of(&cx, oid, xid)?;
-        Self::assemble(cx, sb, xid, sb.omap_oid.get(), sb.extentref_tree_oid.get())
+        let omap_oid = sb.omap_oid.get();
+        let extentref_oid = sb.extentref_tree_oid.get();
+        Self::assemble(cx, sb, xid, omap_oid, extentref_oid)
     }
 
     /// Mount the volume as one of its snapshots froze it.
@@ -202,8 +206,10 @@ impl<'c> Volume<'c> {
         }
         let extentref = record.extentref_tree_oid;
         let block = cx.read_checked(sblock_oid as Paddr, ObjType::FS)?;
-        let sb = *pod::read::<ApfsSuperblock>(&block)
-            .ok_or(Error::Malformed("short snapshot superblock"))?;
+        let sb = pod::boxed(
+            pod::read::<ApfsSuperblock>(&block)
+                .ok_or(Error::Malformed("short snapshot superblock"))?,
+        );
         if !sb.is_snapshot_of(&live, sblock_oid, snap_xid) {
             return Err(Error::Malformed("invalid snapshot superblock"));
         }
@@ -214,7 +220,7 @@ impl<'c> Volume<'c> {
     /// resolve through the live volume's object map at the selected XID.
     fn assemble(
         cx: CxRef<'c>,
-        sb: ApfsSuperblock,
+        sb: Box<ApfsSuperblock>,
         xid: Xid,
         omap_oid: u64,
         extentref_oid: u64,

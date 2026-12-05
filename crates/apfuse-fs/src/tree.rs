@@ -181,6 +181,15 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
         &self.info
     }
 
+    /// If the root is itself a leaf node, return its contiguous free bytes.
+    /// Returns `None` once the tree has split past height 1.
+    #[cfg(feature = "rw")]
+    pub(crate) fn root_leaf_free_bytes(&self) -> Option<usize> {
+        let node = self.shape.view(&self.root).ok()?;
+        node.is_leaf()
+            .then(|| usize::from(node.header().free_space.len.get()))
+    }
+
     #[inline]
     fn cursor(&self, path: Path) -> Cursor<'s, S> {
         Cursor {

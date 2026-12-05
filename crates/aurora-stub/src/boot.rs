@@ -107,6 +107,9 @@ impl Enrolled {
 /// What a boot directory holds, checked against its own ticket.
 pub struct DirCheck {
     pub objects: usize,
+    /// Number of verified unstitched (`ManifestRule == 0`) BootObjects present
+    /// in the boot directory (for example `Ap,ExclaveOS.dmg` or `ftab.bin`).
+    pub raw_objects: usize,
     /// Directory name equals SHA-384 of its `apticket.der`.
     pub named_by_ticket: bool,
     pub ticket: Vec<u8>,
@@ -115,9 +118,43 @@ pub struct DirCheck {
     pub mismatched: Vec<String>,
 }
 
-/// Check every Image4 object in a boot directory against its ticket. The
-/// enrolled Stage 1 carries its own manifest and is checked by [`enrolled`].
+fn selected_identity(stub: &Stub) -> Option<crate::plist::Value> {
+    let restore_path = crate::firmware::configured_restore_path(stub).ok()?;
+    let manifest_path = format!("{}/{restore_path}/BuildManifest.plist", stub.vgid_text());
+    let bytes = stub
+        .read_optional(Role::Preboot, &manifest_path, 16 << 20)
+        .ok()??;
+    let doc = crate::plist::parse(&bytes).ok()?;
+    let ids = doc.get("BuildIdentities")?.as_array()?;
+    match ids {
+        [only] => Some(only.clone()),
+        _ => None,
+    }
+}
+
+/// Check every Image4 object in a boot directory against its ticket, resolving
+/// `bootcaches.plist` against the stub's installed single-identity
+/// `BuildManifest.plist` when present. The enrolled Stage 1 carries its own
+/// manifest and is checked by [`enrolled`].
 pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
+    let identity = selected_identity(stub);
+    let layout = match stub.read_optional(Role::System, crate::system::BOOTCACHES, 1 << 20)? {
+        Some(bytes) => {
+            crate::tss::boot_layout_for_identity(&bytes, identity.as_ref()).unwrap_or_default()
+        }
+        None => crate::tss::BootLayout::default(),
+    };
+    check_dir_with_layout(stub, role, name, &layout)
+}
+
+/// Check every Image4 object (and count every unstitched `ManifestRule == 0`
+/// BootObject) in a boot directory using an explicit resolved `BootLayout`.
+pub(crate) fn check_dir_with_layout(
+    stub: &Stub,
+    role: Role,
+    name: &str,
+    layout: &crate::tss::BootLayout,
+) -> Result<DirCheck> {
     let vol = stub.volume(role)?;
     let root = format!("{}/boot/{name}", stub.vgid_text());
     let Some(dir) = stub::find(&vol, &root)? else {
@@ -131,13 +168,29 @@ pub fn check_dir(stub: &Stub, role: Role, name: &str) -> Result<DirCheck> {
     let manifest = Manifest::parse(&ticket)?;
     let mut check = DirCheck {
         objects: 0,
+        raw_objects: 0,
         named_by_ticket: hex_upper(&sha384(&ticket)) == name,
         ticket,
         mismatched: Vec::new(),
     };
     for (path, node) in stub::walk(&vol, &dir)? {
         let file = path.rsplit('/').next().unwrap_or(&path);
-        if node.kind != Kind::File || file == "apticket.der" || file.starts_with(CUSTOM) {
+        if node.kind != Kind::File
+            || file == "apticket.der"
+            || file.starts_with(CUSTOM)
+            || file.ends_with(".im4m")
+        {
+            continue;
+        }
+        if layout.is_raw_boot_object(&path) {
+            if node.size == 0 {
+                check.mismatched.push(path);
+            } else {
+                check.raw_objects += 1;
+            }
+            continue;
+        }
+        if layout.is_extra_path(&path) || file.ends_with(".dmg") || file == "ftab.bin" {
             continue;
         }
         check.objects += 1;
@@ -163,8 +216,9 @@ pub struct Policies {
 }
 
 /// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, which is opened read only.
-pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
+/// `path`, which is opened read only. Returns `Ok(None)` if `vgid/LocalPolicy`
+/// does not exist yet (e.g., on a newly created stub awaiting 1TR).
+pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
     let dev = stub::open_device(path, false)?;
     let cx = Arc::new(Container::open(dev)?);
     let dir = format!("{vgid}/LocalPolicy");
@@ -193,9 +247,16 @@ pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
                 out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
             }
         }
-        return Ok(out);
+        return Ok(Some(out));
     }
-    refuse!("no {dir} in {}", path.display())
+    Ok(None)
+}
+
+/// Read the policies for volume group `vgid` from the iSCPreboot container at
+/// `path`, refusing if `vgid/LocalPolicy` does not exist.
+pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
+    policies_opt(path, vgid)?
+        .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))
 }
 
 pub fn policy_hash(m: &Manifest, field: &str) -> Option<String> {

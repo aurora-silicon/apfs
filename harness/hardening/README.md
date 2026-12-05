@@ -19,6 +19,12 @@ image files and loop devices (never touching host disks or host macOS mounts).
   superblock sector tears), and validating every recovered state with `apfuse`
   (and optionally `apfsck`), read-only Linux mounts, sibling-volume isolation,
   and `dmesg` scanning for kernel bugs/KASAN/lockdep findings.
+- `cgroup-writeback-hardening.py` — Linux cgroup v2 writeback accounting,
+  `io.max` throttling isolation, memory reclaim/OOM pressure, offline-CSS
+  writeback & teardown churn, and offline-cgroup block-`EIO` (`dm-flakey`)
+  hardening runner for both plain and passphrase-only (`ONEKEY`) RW volumes,
+  with `apfuse verify`/`space`, optional `apfsck`, sibling-volume isolation,
+  and `dmesg` scanning.
 - `xfstests-loop.sh` — Disposable-loop `xfstests` wrapper (`4 KiB` and `16 KiB`
   kernels) with an `apfs-safe-target` guard that verifies `/sys/class/block`
   loop backing files before formatting, checking, or mounting writable APFS.
@@ -49,10 +55,49 @@ sudo python3 harness/hardening/dm-log-writes-crash.py \
 ```
 
 Pass `--sibling-vol 1` for multi-volume containers to assert sibling-volume
-non-interference across every cut and mutation, and `--apfsck /path/to/apfsck`
-to add independent `apfsck` checks alongside `apfuse verify` and
-`apfuse space --check-allocation`.
-The runner prints its per-run results directory under `--work-dir`.
+non-interference across every cut and mutation, `--apfsck /path/to/apfsck`
+to add independent `apfsck` checks (`-uw` on crashed states and `-cuw` after
+clean RW-remount unmounts) alongside `apfuse verify` and
+`apfuse space --check-allocation`, and `--verify-rw-remount` to mount each
+recovered state read-write via a transient `dm-snapshot`, write and `fsync` a
+recovery probe, and re-verify offline and read-only.
+
+For passphrase-only (`ONEKEY`) encrypted volumes, pass `--mount-apfs` and
+`--passphrase-file` (passed via `--passphrase-fd` to `mount.apfs` and
+`--password_file` to `apfuse`):
+
+```sh
+sudo python3 harness/hardening/dm-log-writes-crash.py \
+  --work-dir /tmp/apfs-crash-onekey \
+  --image /path/to/disposable-encrypted.img \
+  --module /path/to/apfs.ko \
+  --mount-apfs /path/to/mount.apfs \
+  --passphrase-file /path/to/passphrase \
+  --apfuse /path/to/apfuse \
+  --vol 1 --sibling-vol 0 \
+  --workload create --verify-rw-remount
+```
+
+The runner prints its per-run results directory under `--work-dir`. A run that
+cannot unmount or remove its own mounts, mappers or loop devices fails and lists
+them under `cleanup_leftovers` in `guest.json`.
+
+### Cgroup v2 writeback, `io.max`, memory/OOM, and block-`EIO` hardening (Linux, root)
+
+```sh
+sudo python3 harness/hardening/cgroup-writeback-hardening.py \
+  --work-dir /tmp/apfs-cgwb-run \
+  --image /path/to/disposable-apfs.raw \
+  --module /path/to/apfs.ko \
+  --apfuse /path/to/apfuse \
+  --cycles 16
+```
+
+Pass `--mount-apfs` and `--passphrase-file` (plus `--vol` / `--sibling-vol` and
+optional `--apfsck`) to run the same cgroup v2 writeback, `io.max`, memory/OOM,
+offline-CSS churn, and offline-cgroup `dm-flakey` block-`EIO` matrix against a
+passphrase-only (`ONEKEY`) encrypted APFS volume. `--module` expects no `apfs`
+module to be loaded beforehand and unloads the module it inserts on exit.
 
 ### `xfstests` on disposable loop devices (Linux, root)
 

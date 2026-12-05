@@ -25,6 +25,7 @@
 #include "apfs_engine.h"
 
 struct iomap_ops;
+struct shrinker;
 
 #define APFS_SUPER_MAGIC	0x41504653	/* "APFS" */
 #define APFS_ROOT_INO		2
@@ -36,11 +37,11 @@ DEFINE_LOCK_GUARD_0(apfs_nofs, _T->flags = memalloc_nofs_save(),
 
 struct apfs_sb_info {
 	struct apfs_engine *engine;
+	struct shrinker *cache_shrinker;
 	struct apfs_dev dev;
 	u32 block_size;		/* the container's, which may exceed a page */
 	u32 slot;
 	u32 flags;		/* APFS_VOL_* */
-	bool by_uuid;		/* the volume was named by volume_uuid= */
 	char *snapshot;		/* the snapshot mounted, or NULL */
 
 	/* A writable mount's background work, on its own workqueue. */
@@ -75,6 +76,8 @@ struct apfs_inode_info {
 	/* For a file read through the engine: its reader, made on first use. */
 	struct mutex reader_lock;
 	struct apfs_reader *reader;
+	/* Serializes buffered writeback mappings with concurrent writepages/truncate. */
+	struct mutex wb_lock;
 	/* Writes that have landed, for apfs_end_io() to record. */
 	spinlock_t ioend_lock;
 	struct list_head ioends;
@@ -83,6 +86,8 @@ struct apfs_inode_info {
 	struct apfs_dio_ctx *dio_ctx;
 	/* Bumped whenever the engine records or changes this inode's extents. */
 	atomic64_t extent_seq;
+	/* Non-zero while this inode is the source of an in-progress remap. */
+	atomic_t remapping;
 };
 
 static inline struct apfs_sb_info *APFS_SB(const struct super_block *sb)
@@ -133,7 +138,7 @@ void apfs_free_reaps(struct apfs_sb_info *sbi);
 										\
 	scoped_guard(apfs_nofs)							\
 		__ret = (call);							\
-	if (__ret == -ENOSPC && apfs_flush_reaps(sb)) {				\
+	if ((__ret == -ENOSPC || __ret == -EDQUOT) && apfs_flush_reaps(sb)) {				\
 		scoped_guard(apfs_nofs)						\
 			__ret = (call);						\
 	}									\

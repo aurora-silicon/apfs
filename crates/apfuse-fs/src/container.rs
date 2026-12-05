@@ -119,6 +119,17 @@ impl Staged {
         self.insert(paddr, block, false, true)
     }
 
+    /// Remove a staged block, returning it if it was present.
+    #[cfg(feature = "rw")]
+    #[inline]
+    pub fn remove(&self, paddr: Paddr) -> Option<Arc<Block>> {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&paddr)
+            .map(|s| s.block)
+    }
+
     /// Change a staged block where it lies, when nothing else holds it: the
     /// node is then marked to be sealed again at the commit. A block someone
     /// still reads — a reader mid-lookup, a branch of the transaction — is
@@ -164,10 +175,13 @@ impl Staged {
     }
 
     /// Everything staged, in address order, which is the order it is written.
-    pub fn drain(&self) -> crate::collections::BTreeMap<Paddr, StagedBlock> {
-        core::mem::take(&mut *self.0.write().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .collect()
+    pub fn drain(&self) -> Vec<(Paddr, StagedBlock)> {
+        let mut entries: Vec<(Paddr, StagedBlock)> =
+            core::mem::take(&mut *self.0.write().unwrap_or_else(|e| e.into_inner()))
+                .into_iter()
+                .collect();
+        apfuse_core::sort::heapsort_by_key(&mut entries, |(paddr, _)| *paddr);
+        entries
     }
 }
 
@@ -323,7 +337,9 @@ pub struct Container {
     block_size: usize,
     /// Cached from the superblock; every block address is bounded by it.
     block_count: u64,
-    nxsb: NxSuperblock,
+    /// Boxed: at ~1.4 KiB it would dominate every mount and commit frame if
+    /// moved by value on a kernel stack.
+    nxsb: Box<NxSuperblock>,
     xid: Xid,
     /// Ephemeral objects reconstructed from the checkpoint data area.
     ephemeral: Arc<HashMap<Oid, EphemeralObject>>,
@@ -375,7 +391,7 @@ impl Container {
             cache: Arc::new(BlockCache::new(DEFAULT_CACHE_BLOCKS)),
             block_size,
             block_count: head.block_count.get(),
-            nxsb: *head,
+            nxsb: pod::boxed(head),
             xid: head.o.xid.get(),
             ephemeral: Arc::new(HashMap::new()),
             #[cfg(feature = "encryption")]
@@ -386,9 +402,9 @@ impl Container {
         };
 
         let (nxsb, desc_index, desc_len) = cx.latest_checkpoint()?;
-        cx.nxsb = nxsb;
         cx.block_count = nxsb.block_count.get();
         cx.xid = nxsb.o.xid.get();
+        cx.nxsb = nxsb;
 
         let unsupported = cx.nxsb.unsupported_incompat();
         if unsupported != 0 {
@@ -406,6 +422,11 @@ impl Container {
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
+    }
+    /// The container's shared metadata block cache.
+    #[inline]
+    pub fn cache(&self) -> &Arc<BlockCache> {
+        &self.cache
     }
     #[inline]
     pub fn superblock(&self) -> &NxSuperblock {
@@ -1006,10 +1027,10 @@ impl Container {
 
     /// Scan the checkpoint descriptor ring for the newest superblock whose
     /// checkpoint is complete.
-    fn latest_checkpoint(&self) -> Result<(NxSuperblock, u32, u32)> {
+    fn latest_checkpoint(&self) -> Result<(Box<NxSuperblock>, u32, u32)> {
         let base = self.nxsb.xp_desc_base.get();
         let count = self.nxsb.xp_desc_blocks.get();
-        let mut best: Option<(NxSuperblock, u32, u32)> = None;
+        let mut best: Option<(Box<NxSuperblock>, u32, u32)> = None;
         for i in 0..count {
             let paddr = base + i as Paddr;
             // An unreadable slot may contain a newer committed checkpoint.
@@ -1032,7 +1053,7 @@ impl Container {
             if !self.checkpoint_is_complete(base, count, index, len, xid)? {
                 continue;
             }
-            best = Some((*sb, index, len));
+            best = Some((pod::boxed(sb), index, len));
         }
 
         best.ok_or(Error::Malformed("no valid checkpoint superblock"))
@@ -1184,7 +1205,7 @@ impl Container {
     #[inline(never)]
     pub fn adopted(
         &self,
-        nxsb: NxSuperblock,
+        nxsb: Box<NxSuperblock>,
         ephemeral: impl IntoIterator<Item = (Oid, (u32, u32, Oid, Arc<Block>))>,
     ) -> Result<Self> {
         let ephemeral = ephemeral
@@ -1201,13 +1222,16 @@ impl Container {
                 )
             })
             .collect();
+        let block_count = nxsb.block_count.get();
+        let xid = nxsb.o.xid.get();
+        let omap_paddr = nxsb.omap_oid.get() as Paddr;
         let mut next = Self {
             dev: Arc::clone(&self.dev),
             cache: Arc::clone(&self.cache),
             block_size: self.block_size,
-            block_count: nxsb.block_count.get(),
+            block_count,
             nxsb,
-            xid: nxsb.o.xid.get(),
+            xid,
             ephemeral: Arc::new(ephemeral),
             #[cfg(feature = "encryption")]
             key: self.key.clone(),
@@ -1215,7 +1239,7 @@ impl Container {
             keyed: self.keyed.clone(),
             omap: None,
         };
-        next.omap = Some(next.load_omap(nxsb.omap_oid.get() as Paddr)?);
+        next.omap = Some(next.load_omap(omap_paddr)?);
         Ok(next)
     }
 

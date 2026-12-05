@@ -506,6 +506,82 @@ pub fn unlock_with_enclave<E: SecureEnclave>(
     Err(Error::NeedsKey.into())
 }
 
+/// What the enclave needs to check one user's password for a volume: that
+/// user's unlock record and the volume's key, both as the keybags hold them,
+/// still wrapped. Neither is any use without the enclave and the password.
+pub struct OwnerRecords {
+    pub unlock_record: Vec<u8>,
+    pub volume_key: Vec<u8>,
+}
+
+impl OwnerRecords {
+    /// Copy both records into `unlock` and `key`, all or nothing. Too
+    /// little room in either is `Err` with the lengths that are needed;
+    /// `Ok` has the lengths copied.
+    pub fn copy_into(
+        &self,
+        unlock: &mut [u8],
+        key: &mut [u8],
+    ) -> core::result::Result<(usize, usize), (usize, usize)> {
+        let lens = (self.unlock_record.len(), self.volume_key.len());
+        if lens.0 > unlock.len() || lens.1 > key.len() {
+            return Err(lens);
+        }
+        unlock[..lens.0].copy_from_slice(&self.unlock_record);
+        key[..lens.1].copy_from_slice(&self.volume_key);
+        Ok(lens)
+    }
+}
+
+impl Drop for OwnerRecords {
+    fn drop(&mut self) {
+        self.unlock_record.zeroize();
+        self.volume_key.zeroize();
+    }
+}
+
+/// The records [`unlock_with_enclave`] would try for `user` on the volume
+/// `uuid` (of the volume group `group`, if it is in one), read through the
+/// enclave without trying any of them: no password is sent, so nothing
+/// counts against the user. A volume, group or user the container does not
+/// hold, or a volume no password protects, is [`Error::NeedsKey`], whichever
+/// it was.
+pub fn owner_records<E: SecureEnclave>(
+    enclave: &E,
+    nx: &NxSuperblock,
+    block_size: usize,
+    uuid: &[u8; 16],
+    group: Option<&[u8; 16]>,
+    user: &[u8; 16],
+) -> core::result::Result<OwnerRecords, E::Error> {
+    let media = read_through(enclave, nx.mkb_locker, None, block_size)?;
+    let wrapped = media
+        .find(&nx.uuid, tag::MEDIA_KEY)
+        .ok_or(Error::Malformed(
+            "the media keybag names no key for the container",
+        ))?;
+    let media_key = enclave.media_key(&wrapped.data, MEDIA_KEY_CLASS)?;
+    let bag = read_through(enclave, nx.keylocker, Some(&media_key), block_size)?;
+    // Every miss below is the same answer, which does not say what was
+    // missing: a volume, group or user of another container, or none.
+    let volume_key = bag
+        .find(uuid, tag::VOLUME_KEY)
+        .ok_or(Error::NeedsKey)?
+        .data
+        .clone();
+    let range = bag.volume_bag(uuid, group).ok_or(Error::NeedsKey)?;
+    let users = read_through(enclave, range, Some(&media_key), block_size)?;
+    let unlock_record = users
+        .find(user, tag::VOLUME_UNLOCK_RECORDS)
+        .ok_or(Error::NeedsKey)?
+        .data
+        .clone();
+    Ok(OwnerRecords {
+        unlock_record,
+        volume_key,
+    })
+}
+
 /// The keybag at `range`, read through the enclave.
 fn read_through<E: SecureEnclave>(
     enclave: &E,
@@ -845,6 +921,69 @@ mod tests {
                 "volume key wrapped volume key as -",
                 "class keys wrapped volume key as -",
             ]
+        );
+    }
+
+    fn records(enclave: &Enclave, user: [u8; 16]) -> Result<OwnerRecords> {
+        let mut nx: NxSuperblock = pod::get(&[0; size_of::<NxSuperblock>()]).unwrap();
+        nx.uuid = CONTAINER;
+        nx.mkb_locker = range(100);
+        nx.keylocker = range(200);
+        owner_records(enclave, &nx, BS, &VOLUME, Some(&GROUP), &user)
+    }
+
+    #[test]
+    fn owner_records_are_read_without_trying_a_password() {
+        let enclave = Enclave::new(Some(GROUP), b"bob");
+        let r = records(&enclave, [2; 16]).unwrap();
+        assert_eq!(r.unlock_record, b"bob");
+        assert_eq!(r.volume_key, b"wrapped volume key");
+        // Only reads and the media key: nothing the enclave counts against a
+        // user, and no class keys loaded.
+        assert_eq!(
+            enclave.requests.into_inner(),
+            [
+                "read 100 with -",
+                "media key wrapped media key class 14",
+                "read 200 with media",
+                "read 300 with media",
+            ]
+        );
+    }
+
+    #[test]
+    fn owner_records_copy_all_or_nothing() {
+        let r = OwnerRecords {
+            unlock_record: b"bob".to_vec(),
+            volume_key: b"wrapped volume key".to_vec(),
+        };
+        let (mut u, mut k) = ([0u8; 8], [0u8; 32]);
+        assert_eq!(r.copy_into(&mut u, &mut k), Ok((3, 18)));
+        assert_eq!(&u[..3], b"bob");
+        assert_eq!(&k[..18], b"wrapped volume key");
+        // Short room in either: nothing copied, the needed lengths given.
+        let (mut u, mut k) = ([0u8; 2], [0u8; 32]);
+        assert_eq!(r.copy_into(&mut u, &mut k), Err((3, 18)));
+        assert!(u.iter().chain(k.iter()).all(|&b| b == 0));
+        let (mut u, mut k) = ([0u8; 8], [0u8; 17]);
+        assert_eq!(r.copy_into(&mut u, &mut k), Err((3, 18)));
+        assert!(u.iter().chain(k.iter()).all(|&b| b == 0));
+    }
+
+    #[test]
+    fn owner_records_need_the_user_and_a_password_protected_volume() {
+        // A user with no record, and the hint, which is not a record.
+        let enclave = Enclave::new(Some(GROUP), b"bob");
+        assert!(matches!(records(&enclave, [3; 16]), Err(Error::NeedsKey)));
+        // A volume no password protects has no records to give.
+        let enclave = Enclave::new(None, b"");
+        assert!(matches!(records(&enclave, [1; 16]), Err(Error::NeedsKey)));
+        assert!(
+            !enclave
+                .requests
+                .into_inner()
+                .iter()
+                .any(|r| r.starts_with("volume key") || r.starts_with("class keys"))
         );
     }
 

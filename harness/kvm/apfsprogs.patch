@@ -95,7 +95,7 @@ index da06f9a..8e0ca6c 100644
  	cat = calloc(1, sizeof(*cat));
  	if (!cat)
 diff --git i/apfsck/extents.c w/apfsck/extents.c
-index 2ca1711..3e5ff09 100644
+index 2ca1711..0424aad 100644
 --- i/apfsck/extents.c
 +++ w/apfsck/extents.c
 @@ -295,7 +295,7 @@ static void verify_dstream_info_hash(struct listed_hash *info, struct dstream *d
@@ -107,6 +107,41 @@ index 2ca1711..3e5ff09 100644
  		else
  			block = apfs_mmap(NULL, sb->s_blocksize, PROT_READ, MAP_PRIVATE, bno * sb->s_blocksize);
  		if (block == MAP_FAILED)
+@@ -355,15 +355,14 @@ static void increase_extent_references(u64 bno, u64 blkcnt, u64 owner, u8 owner_
+ 		}
+ 		extent = get_subextent(base_bno, bno, blkcnt);
+ 
+-		if (extent->e_references) {
+-			if (extent->e_obj_type != owner_type)
+-				report("Physical extent record", "owners have inconsistent types.");
+-			/* Only count the extent once for each owner */
+-			if (extent->e_latest_owner != owner)
+-				extent->e_references++;
+-		} else {
+-			extent->e_references++;
+-		}
++		/*
++		 * Each logical file extent pointing at a physical subextent
++		 * contributes a reference in the extentref tree, including
++		 * non-overlapping same-file reflinks (FICLONERANGE).
++		 */
++		if (extent->e_references && extent->e_obj_type != owner_type)
++			report("Physical extent record", "owners have inconsistent types.");
++		extent->e_references++;
+ 		extent->e_obj_type = owner_type;
+ 		extent->e_latest_owner = owner;
+ 
+@@ -463,10 +462,6 @@ static void attach_extent_to_dstream(u64 paddr, u64 blk_count,
+ 
+ 	/* Entries are ordered by their physical address */
+ 	while (ext) {
+-		/* Count physical extents only once for each owner */
+-		if (paddr == ext->paddr)
+-			return;
+-
+ 		if (paddr < ext->paddr)
+ 			break;
+ 		ext_p = &ext->next;
 diff --git i/apfsck/key.c w/apfsck/key.c
 index fdd09b6..a0dab72 100644
 --- i/apfsck/key.c

@@ -136,7 +136,14 @@ class Cache:
                         sock.sendall(reply)
         except BaseException as exc:
             self.error = exc
-            sock.shutdown(socket.SHUT_RDWR)
+            try:
+                fcntl.ioctl(self.fd, CLEAR_SOCK)
+            except OSError:
+                pass
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def __enter__(self):
         self.fd = os.open(DEVICE, os.O_RDWR)
@@ -180,7 +187,8 @@ class Cache:
         try:
             fcntl.ioctl(self.fd, DO_IT)
         except OSError as exc:
-            self.error = exc
+            if self.error is None:
+                self.error = exc
 
     def stop(self):
         try:
@@ -188,7 +196,10 @@ class Cache:
                 fcntl.ioctl(self.fd, DISCONNECT)
         finally:
             try:
-                self.client.shutdown(socket.SHUT_RDWR)
+                try:
+                    self.client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
                 for thread in (self.kernel, self.io):
                     if thread.ident is not None:
                         thread.join(10)
@@ -220,6 +231,12 @@ def exercise(args, mount):
                     raise OSError("short initial write")
                 f.flush()
                 os.fsync(f.fileno())
+                # Share the committed blocks with a clone so the overwrite
+                # below must copy on write rather than updating unshared
+                # extents in place before the checkpoint commits.
+                with (mount / "ordered-clone").open("x+b", buffering=0) as clone:
+                    fcntl.ioctl(clone.fileno(), 0x40049409, f.fileno())
+                    os.fsync(clone.fileno())
                 prior = cache.xid()
                 if os.pwrite(f.fileno(), after, 0) != size:
                     raise OSError("short overwrite")
@@ -272,6 +289,7 @@ def exercise(args, mount):
         try:
             expected = after if committed else before
             assert (mount / "ordered").read_bytes() == expected
+            assert (mount / "ordered-clone").read_bytes() == before
         finally:
             subprocess.run(["umount", mount], check=True)
     if args.snapshot:

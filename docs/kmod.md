@@ -1165,16 +1165,17 @@ warm, and every read was checked against its expected contents.
 
 ### Recovery after writeback errors
 
-The mount checks both file-data and block-device writeback errors before
-publishing a checkpoint. A failed settle stops further mutations until
-remount. Dirty names or contents visible in cache before unmount do not
-establish what reached disk. A fresh mount selects the last complete
-checkpoint. The device-mapper regression covers both a file extent failing
-writeback and a checkpoint failing to write, followed by restoration of device
-service and a read-only remount. A shared-block read error before a copy
-accepts bytes permits a retry on the same mount. A checkpoint error after
-writing the replacement clone blocks preserves both previously synced siblings
-on remount.
+A failed file-data writeback bio releases its held blocks without recording
+extents or breaking the mount, returning `EIO` to the writer while leaving the
+mount usable once the device recovers. A failed metadata/stream write or
+checkpoint publication stops further mutations until remount. Dirty names or
+contents visible in cache before unmount do not establish what reached disk. A
+fresh mount selects the last complete checkpoint. The device-mapper regression
+covers both file-extent writeback errors and checkpoint/metadata write errors,
+followed by restoration of device service and a read-only remount. A
+shared-block read error before a copy accepts bytes permits a retry on the same
+mount. A checkpoint error after writing the replacement clone blocks preserves
+both previously synced siblings on remount.
 
     sudo harness/linux/kmod-write-errors.py
 

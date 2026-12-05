@@ -41,7 +41,8 @@
  * which FIEMAP and SEEK_DATA count as data. The hole stops short of the
  * first such folio, or that folio is reported as data waiting for blocks.
  */
-static void apfs_report_hole(struct inode *inode, struct iomap *iomap)
+static void apfs_report_hole(struct inode *inode, struct iomap *iomap,
+			     u64 hole_end)
 {
 	static const xa_mark_t tags[] = { PAGECACHE_TAG_DIRTY, PAGECACHE_TAG_WRITEBACK };
 	pgoff_t last = (iomap->offset + iomap->length - 1) >> PAGE_SHIFT;
@@ -69,7 +70,8 @@ static void apfs_report_hole(struct inode *inode, struct iomap *iomap)
 		return;
 	}
 	iomap->type = IOMAP_DELALLOC;
-	iomap->length = min_t(u64, iomap->length, end - iomap->offset);
+	iomap->length = min_t(u64, hole_end - iomap->offset,
+			      end - iomap->offset);
 }
 
 static int apfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
@@ -95,7 +97,7 @@ static int apfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 mapped:
 		iomap->type = IOMAP_MAPPED;
 		iomap->offset = ext.logical;
-		iomap->length = min_t(u64, ext.len, pos + length - ext.logical);
+		iomap->length = ext.len;
 		iomap->addr = ext.addr;
 		if (ext.key)
 			return apfs_crypt_map(iomap, ext.key, ext.dun);
@@ -121,7 +123,7 @@ mapped:
 		 * tag between the engine lookup above and the page-cache
 		 * check, re-read the mapping.
 		 */
-		apfs_report_hole(inode, iomap);
+		apfs_report_hole(inode, iomap, ext.logical + ext.len);
 		smp_rmb();
 		if (iomap->type == IOMAP_HOLE &&
 		    atomic64_read(&ai->extent_seq) != seq) {
@@ -139,7 +141,7 @@ mapped:
 				goto mapped;
 		}
 	} else if (flags & IOMAP_REPORT) {
-		apfs_report_hole(inode, iomap);
+		apfs_report_hole(inode, iomap, ext.logical + ext.len);
 	} else {
 		iomap->type = IOMAP_HOLE;
 	}
@@ -249,17 +251,86 @@ struct apfs_writepage_ctx {
 
 static int apfs_writeback_submit(struct iomap_writepage_ctx *ctx, int error);
 
-/* Let go of the held blocks of the mapping from where bios reach to `upto`. */
+static void apfs_release_span(struct inode *inode, struct iomap *map,
+			      loff_t pos, loff_t len, bool restore)
+{
+	if (len <= 0)
+		return;
+	scoped_guard(apfs_nofs)
+		apfs_engine_release_unused(APFS_ENGINE(inode), inode->i_ino,
+					   pos, map->addr + (pos - map->offset),
+					   len, restore);
+}
+
+/*
+ * Let go of the held blocks of the mapping from where bios reach to `upto`.
+ * Any subrange that still has dirty page-cache folios (for example when
+ * background writeback stops at wbc->nr_to_write or skips a locked folio)
+ * atomically returns its logical range to the session's promised reservations
+ * so subsequent writes cannot overcommit the container.
+ */
 static void apfs_release_unused(struct apfs_writepage_ctx *wpc, loff_t upto)
 {
+	struct inode *inode = wpc->ctx.inode;
 	struct iomap *map = &wpc->ctx.iomap;
+	loff_t bs = i_blocksize(inode);
+	loff_t cur, dirty_start, dirty_end;
+	pgoff_t index, end_index;
+	struct folio_batch fbatch;
 
 	if (!(map->flags & APFS_IOMAP_HELD) || upto <= wpc->used)
 		return;
-	scoped_guard(apfs_nofs)
-		apfs_engine_release(APFS_ENGINE(wpc->ctx.inode),
-				    map->addr + (wpc->used - map->offset),
-				    upto - wpc->used);
+
+	cur = wpc->used;
+	dirty_start = 0;
+	dirty_end = 0;
+	index = cur >> PAGE_SHIFT;
+	end_index = (upto - 1) >> PAGE_SHIFT;
+	folio_batch_init(&fbatch);
+
+	while (index <= end_index) {
+		unsigned int nr, i;
+
+		nr = filemap_get_folios_tag(inode->i_mapping, &index, end_index,
+					    PAGECACHE_TAG_DIRTY, &fbatch);
+		if (!nr)
+			break;
+		for (i = 0; i < nr; i++) {
+			struct folio *folio = fbatch.folios[i];
+			loff_t fstart = round_down(folio_pos(folio), bs);
+			loff_t fend = round_up(folio_pos(folio) +
+					       folio_size(folio), bs);
+
+			fstart = max(fstart, wpc->used);
+			fend = min(fend, upto);
+			if (fstart >= fend)
+				continue;
+			if (dirty_end > dirty_start && fstart <= dirty_end) {
+				dirty_end = max(dirty_end, fend);
+				continue;
+			}
+			if (dirty_end > dirty_start) {
+				apfs_release_span(inode, map, cur,
+						  dirty_start - cur, false);
+				apfs_release_span(inode, map, dirty_start,
+						  dirty_end - dirty_start,
+						  true);
+				cur = dirty_end;
+			}
+			dirty_start = fstart;
+			dirty_end = fend;
+		}
+		folio_batch_release(&fbatch);
+		if (!index)
+			break;
+	}
+	if (dirty_end > dirty_start) {
+		apfs_release_span(inode, map, cur, dirty_start - cur, false);
+		apfs_release_span(inode, map, dirty_start,
+				  dirty_end - dirty_start, true);
+		cur = dirty_end;
+	}
+	apfs_release_span(inode, map, cur, upto - cur, false);
 	wpc->used = upto;
 }
 
@@ -267,9 +338,25 @@ static int apfs_map_writeback(struct apfs_writepage_ctx *wpc, u64 pos,
 			      unsigned int len)
 {
 	struct inode *inode = wpc->ctx.inode;
+	struct writeback_control *wbc = wpc->ctx.wbc;
 	struct iomap *map = &wpc->ctx.iomap;
 	struct apfs_extent ext;
+	u64 limit = i_size_read(inode);
 	int err;
+
+	if (wbc->range_end != LLONG_MAX)
+		limit = min_t(u64, limit,
+			      round_up((u64)wbc->range_end + 1,
+				       i_blocksize(inode)));
+	if (wbc->sync_mode == WB_SYNC_NONE && wbc->nr_to_write > 0) {
+		u64 budget = max_t(u64, len,
+				   (u64)wbc->nr_to_write << PAGE_SHIFT);
+
+		if (pos <= limit && limit - pos > budget)
+			limit = pos + budget;
+	}
+	if (limit < pos + len)
+		limit = pos + len;
 
 	if (wpc->ctx.wb_ctx) {
 		err = apfs_writeback_submit(&wpc->ctx, 0);
@@ -280,7 +367,7 @@ static int apfs_map_writeback(struct apfs_writepage_ctx *wpc, u64 pos,
 	apfs_release_unused(wpc, map->offset + map->length);
 	scoped_guard(apfs_nofs) {
 		err = apfs_engine_writeback_map(APFS_ENGINE(inode), inode->i_ino,
-						pos, len, i_size_read(inode), &ext);
+						pos, len, limit, &ext);
 		/* The data is lost; so is what was promised for it. */
 		if (err)
 			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
@@ -383,8 +470,10 @@ static int apfs_writepages(struct address_space *mapping,
 	int err;
 
 	down_read(&sbi->snap_rwsem);
+	mutex_lock(&APFS_I(mapping->host)->wb_lock);
 	err = iomap_writepages(&wpc.ctx);
 	apfs_release_unused(&wpc, wpc.ctx.iomap.offset + wpc.ctx.iomap.length);
+	mutex_unlock(&APFS_I(mapping->host)->wb_lock);
 	up_read(&sbi->snap_rwsem);
 	return err;
 }
@@ -422,7 +511,11 @@ static void apfs_finish_ioend(struct iomap_ioend *ioend)
 		else
 			err = apfs_engine_written(engine, inode->i_ino,
 						  ioend->io_offset, bytes, addr,
-						  i_size_read(inode), &attr);
+						  min_t(loff_t,
+							i_size_read(inode),
+							ioend->io_offset +
+							ioend->io_size),
+						  &attr);
 	}
 	if (!err) {
 		atomic64_inc_return(&APFS_I(inode)->extent_seq);
@@ -456,6 +549,29 @@ void apfs_end_io(struct work_struct *work)
 }
 
 /*
+ * Swap activation passes IOMAP_REPORT and accumulates raw iomap->length values
+ * directly in iomap_swapfile_iter(), so bound each reported extent to the
+ * requested range (the page-aligned EOF) rather than including any allocated
+ * blocks past i_size.
+ */
+static int apfs_swap_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+				 unsigned int flags, struct iomap *iomap,
+				 struct iomap *srcmap)
+{
+	u64 end = pos + length;
+	int ret;
+
+	ret = apfs_iomap_begin(inode, pos, length, flags, iomap, srcmap);
+	if (!ret && iomap->offset <= end && iomap->length > end - iomap->offset)
+		iomap->length = end - iomap->offset;
+	return ret;
+}
+
+static const struct iomap_ops apfs_swap_iomap_ops = {
+	.iomap_begin	= apfs_swap_iomap_begin,
+};
+
+/*
  * Swap writes directly to the block device, bypassing APFS encryption and
  * CoW. Refuse encrypted, sealed, or compressed files, flush pending orphan
  * reaps so recently unlinked clones release their block refs, and validate
@@ -474,7 +590,7 @@ static int apfs_swap_activate(struct swap_info_struct *sis, struct file *file,
 		return -EINVAL;
 	apfs_flush_reaps(inode->i_sb);
 	guard(rwsem_read)(&sbi->swap_lock);
-	ret = iomap_swapfile_activate(sis, file, span, &apfs_iomap_ops);
+	ret = iomap_swapfile_activate(sis, file, span, &apfs_swap_iomap_ops);
 	if (ret >= 0)
 		atomic_inc(&sbi->swapfiles);
 	return ret;
@@ -646,7 +762,8 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 	ssize_t ret;
 	int err;
 
-	while ((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC &&
+	while (((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC ||
+		err == -EDQUOT) &&
 	       len > i_blocksize(inode))
 		len /= 2;
 	if (err)
@@ -806,6 +923,18 @@ static const struct iomap_ops apfs_dio_write_iomap_ops = {
 	.iomap_end	= apfs_dio_write_end,
 };
 
+static void apfs_dio_finish_inflight(struct super_block *sb,
+				     struct apfs_dio_ctx *ctx)
+{
+	struct apfs_sb_info *sbi = APFS_SB(sb);
+
+	if (ctx->inflight) {
+		ctx->inflight = false;
+		if (atomic_dec_and_test(&sbi->inflight_wb))
+			wake_up(&sbi->inflight_wq);
+	}
+}
+
 static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 			   unsigned int flags)
 {
@@ -821,6 +950,7 @@ static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 	ctx->finished = true;
 	if (err || size <= 0) {
 		apfs_dio_release_all(inode, ctx);
+		apfs_dio_finish_inflight(inode->i_sb, ctx);
 		return err;
 	}
 
@@ -866,6 +996,7 @@ static int apfs_dio_end_io(struct kiocb *iocb, ssize_t size, int error,
 		apfs_refresh_blocks(inode, &attr);
 		apfs_changed(inode->i_sb);
 	}
+	apfs_dio_finish_inflight(inode->i_sb, ctx);
 	return err;
 }
 
@@ -877,7 +1008,6 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct apfs_inode_info *ai = APFS_I(inode);
-	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	loff_t start_pos = iocb->ki_pos;
 	size_t count = iov_iter_count(from), len = count;
@@ -888,7 +1018,8 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 	int err;
 
 	INIT_LIST_HEAD(&ctx.extents);
-	while ((err = apfs_reserve(inode, start_pos, len)) == -ENOSPC &&
+	while (((err = apfs_reserve(inode, start_pos, len)) == -ENOSPC ||
+		err == -EDQUOT) &&
 	       len > i_blocksize(inode))
 		len = round_down(len / 2, i_blocksize(inode));
 	if (err)
@@ -905,8 +1036,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 
 	if (!ctx.finished)
 		apfs_dio_release_all(inode, &ctx);
-	if (ctx.inflight && atomic_dec_and_test(&sbi->inflight_wb))
-		wake_up(&sbi->inflight_wq);
+	apfs_dio_finish_inflight(inode->i_sb, &ctx);
 	if (ctx.mapped < len) {
 		scoped_guard(apfs_nofs)
 			apfs_engine_unreserve(engine, inode->i_ino,
@@ -1015,16 +1145,25 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct folio *folio = page_folio(vmf->page);
+	bool excl = false;
 	vm_fault_t ret;
 	int err;
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
 	filemap_invalidate_lock_shared(inode->i_mapping);
+	if (unlikely(atomic_read(&APFS_I(inode)->remapping))) {
+		filemap_invalidate_unlock_shared(inode->i_mapping);
+		filemap_invalidate_lock(inode->i_mapping);
+		excl = true;
+	}
 	err = apfs_reserve(inode, folio_pos(folio), folio_size(folio));
 	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
 							    &(struct apfs_crypt_map){});
-	filemap_invalidate_unlock_shared(inode->i_mapping);
+	if (excl)
+		filemap_invalidate_unlock(inode->i_mapping);
+	else
+		filemap_invalidate_unlock_shared(inode->i_mapping);
 	sb_end_pagefault(inode->i_sb);
 	return ret;
 }
@@ -1142,6 +1281,9 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
 	loff_t cur_src, cur_dst, rem, done = 0;
+	loff_t rounding, start, end;
+	pgoff_t first, last;
+	bool src_demoted = false;
 	loff_t ret;
 
 	if (remap_flags & REMAP_FILE_DEDUP)
@@ -1157,11 +1299,43 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 					    &len, remap_flags);
 	if (ret < 0 || !len)
 		goto out;
+	if (src != dst) {
+		ret = filemap_write_and_wait(src->i_mapping);
+		if (ret)
+			goto out;
+	}
+	rounding = max_t(loff_t, i_blocksize(dst), PAGE_SIZE);
+	start = round_down(dst_pos, rounding);
+	end = round_up(dst_pos + len, rounding) - 1;
+	first = start >> PAGE_SHIFT;
+	last = end >> PAGE_SHIFT;
+	unmap_mapping_pages(dst->i_mapping, first, last - first + 1, false);
 	ret = filemap_write_and_wait(dst->i_mapping);
 	if (ret)
 		goto out;
-	truncate_inode_pages_range(dst->i_mapping, round_down(dst_pos, PAGE_SIZE),
-				   round_up(dst_pos + len, PAGE_SIZE) - 1);
+	/*
+	 * Evict destination folios instead of calling truncate_inode_pages_range():
+	 * truncate_inode_partial_folio() zeroes straddling large folios in place
+	 * before splitting/unmapping (and filemap_map_pages() can re-map them
+	 * without taking invalidate_lock), exposing transient zeroes to
+	 * concurrent mmap readers. invalidate_inode_pages2_range() unmaps each
+	 * folio under folio_lock and drops it cleanly without zeroing.
+	 */
+	ret = invalidate_inode_pages2_range(dst->i_mapping, first, last);
+	if (ret)
+		goto out;
+	/*
+	 * Source dirty pages have been flushed and pending DIO drained. When
+	 * cloning between distinct inodes, demote the source locks to shared
+	 * so concurrent buffered and direct reads can proceed while the clone
+	 * runs; writers, truncates, and page_mkwrite faults still wait.
+	 */
+	if (src != dst) {
+		atomic_inc(&APFS_I(src)->remapping);
+		downgrade_write(&src->i_mapping->invalidate_lock);
+		downgrade_write(&src->i_rwsem);
+		src_demoted = true;
+	}
 	now = current_time(dst);
 	/*
 	 * A range the VFS let end short of a block ends at the source's end of
@@ -1205,6 +1379,14 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 	}
 out:
 	ret = done ? done : ret;
+	if (src_demoted) {
+		atomic_dec(&APFS_I(src)->remapping);
+		filemap_invalidate_unlock_shared(src->i_mapping);
+		filemap_invalidate_unlock(dst->i_mapping);
+		inode_unlock_shared(src);
+		inode_unlock(dst);
+		return ret;
+	}
 	filemap_invalidate_unlock_two(src->i_mapping, dst->i_mapping);
 unlock:
 	unlock_two_nondirectories(src, dst);

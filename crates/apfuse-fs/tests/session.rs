@@ -1601,3 +1601,970 @@ fn keep_size_allocate_over_foreign_post_eof_extent_does_not_leak_stale_bytes() {
         );
     }
 }
+
+#[test]
+fn session_shrink_cache_evicts_unpinned_blocks_and_reads_recover() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(
+        Arc::clone(&dev) as Arc<dyn Device>,
+        FormatOptions::default(),
+    )
+    .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ShrinkTest")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+
+    // Populate the catalog across multiple B-tree leaves and publish them.
+    let mut ids = Vec::with_capacity(128);
+    for i in 0..128u32 {
+        let name = format!("shrink-{i:03}");
+        let id = session
+            .change(Edit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+            })
+            .expect("create");
+        ids.push((name, id));
+    }
+    session.sync().expect("sync");
+
+    // Walk the volume to populate the block cache with metadata nodes.
+    {
+        let held = session.read();
+        let vol = held.volume();
+        for (name, id) in &ids {
+            assert_eq!(
+                vol.lookup(ROOT_DIR, name.as_bytes())
+                    .unwrap()
+                    .map(|e| e.file_id()),
+                Some(*id)
+            );
+        }
+    }
+
+    let before = session.cache_resident();
+    assert!(before > 2, "expected cached metadata blocks, got {before}");
+    let freed = session.shrink_cache(usize::MAX);
+    assert!(freed > 0, "expected shrink_cache to evict unpinned blocks");
+    assert_eq!(session.cache_resident(), before - freed);
+    // A second unbounded shrink leaves only pinned blocks (e.g. omap roots).
+    assert_eq!(session.shrink_cache(usize::MAX), 0);
+
+    // Subsequent lookups transparently re-read evicted metadata blocks from disk.
+    {
+        let held = session.read();
+        let vol = held.volume();
+        for (name, id) in &ids {
+            assert_eq!(
+                vol.lookup(ROOT_DIR, name.as_bytes())
+                    .unwrap()
+                    .map(|e| e.file_id()),
+                Some(*id)
+            );
+        }
+    }
+    assert!(
+        session.cache_resident() > before - freed,
+        "expected re-reads after shrink to repopulate the cache"
+    );
+}
+
+#[test]
+fn zero_range_reuses_exclusive_blocks_at_capacity() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroCap")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"cap", FILE)
+        })
+        .expect("create");
+
+    // Take >50% of the container so a second COW copy cannot fit.
+    let span = 9 << 20;
+    let edit_grow = Edit::Fallocate {
+        inode: id,
+        offset: 0,
+        len: span,
+        keep_size: false,
+        zero: true,
+    };
+    session
+        .change(edit_grow, |w, txn| w.zero_range(txn, id, 0, span, false))
+        .expect("initial zero_range");
+    assert!(
+        session.read().statfs().expect("statfs").available * bs < span,
+        "test setup requires remaining space < span"
+    );
+
+    // Repeating zero_range on the open transaction must reuse exclusive blocks.
+    let edit_keep = Edit::Fallocate {
+        inode: id,
+        offset: 0,
+        len: span,
+        keep_size: true,
+        zero: true,
+    };
+    session
+        .change(edit_keep, |w, txn| w.zero_range(txn, id, 0, span, true))
+        .expect("second zero_range in same open transaction");
+    session.sync().expect("sync");
+
+    // Overwrite edges and middle with non-zero bytes, commit, then zero in place
+    // after commit with less than `span` free.
+    let pattern = vec![0xA5u8; (3 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: pattern.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &pattern),
+        )
+        .expect("write pattern");
+    session.sync().expect("sync pattern");
+
+    let sub_off = 17u64;
+    let sub_len = span - 34;
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: sub_off,
+                len: sub_len,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, id, sub_off, sub_len, true),
+        )
+        .expect("committed in-place zero_range at capacity");
+    session.sync().expect("sync after committed zero_range");
+
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().expect("inode");
+    assert_eq!(vol.stat_size(&ino).unwrap(), span);
+    let mut head = vec![0u8; (3 * bs) as usize];
+    assert_eq!(vol.read(&ino, 0, &mut head).unwrap(), head.len());
+    assert!(head[..sub_off as usize].iter().all(|&b| b == 0xA5));
+    assert!(head[sub_off as usize..].iter().all(|&b| b == 0));
+    let mut tail = vec![0u8; 64];
+    assert_eq!(vol.read(&ino, span - 64, &mut tail).unwrap(), 64);
+    assert!(tail.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn zero_range_preserves_shared_clone_and_snapshot_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroCow")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let src = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"src", FILE)
+        })
+        .expect("create src");
+    let dst = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"dst", FILE)
+        })
+        .expect("create dst");
+    let payload = vec![0x5Au8; (4 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: payload.len(),
+            },
+            |w, txn| w.write_at(txn, src, 0, &payload),
+        )
+        .expect("write src");
+    session
+        .change(Edit::Data, |w, txn| {
+            w.clone_range(txn, src, 0, dst, 0, payload.len() as u64)
+        })
+        .expect("clone src -> dst");
+    session.sync().expect("sync clone");
+
+    // Zeroing dst must COW shared extents and leave src intact.
+    session
+        .change(
+            Edit::Fallocate {
+                inode: dst,
+                offset: 0,
+                len: payload.len() as u64,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, dst, 0, payload.len() as u64, true),
+        )
+        .expect("zero_range dst");
+    session.sync().expect("sync dst");
+
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let mut sbuf = vec![0u8; payload.len()];
+        let mut dbuf = vec![0u8; payload.len()];
+        assert_eq!(vol.read(&vol.inode(src).unwrap().unwrap(), 0, &mut sbuf).unwrap(), sbuf.len());
+        assert_eq!(vol.read(&vol.inode(dst).unwrap().unwrap(), 0, &mut dbuf).unwrap(), dbuf.len());
+        assert_eq!(sbuf, payload);
+        assert!(dbuf.iter().all(|&b| b == 0));
+    }
+
+    // Take a snapshot of src, then zero src: snapshot must retain payload.
+    session
+        .change(Edit::SnapshotCreate, |w, txn| {
+            w.create_snapshot(txn, b"snap1")
+        })
+        .expect("create_snapshot");
+    session.sync().expect("sync snap");
+
+    session
+        .change(
+            Edit::Fallocate {
+                inode: src,
+                offset: 0,
+                len: payload.len() as u64,
+                keep_size: true,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, src, 0, payload.len() as u64, true),
+        )
+        .expect("zero_range src after snapshot");
+    session.sync().expect("sync src after snapshot");
+
+    let snaps = session.read().published().snapshots().expect("snapshots");
+    let snap = snaps.iter().find(|s| s.name == b"snap1").expect("snap1");
+    let snap_session = Session::open(
+        Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen")),
+        oid,
+        Some(snap),
+        true,
+    )
+    .expect("open snap");
+    let held_snap = snap_session.read();
+    let svol = held_snap.volume();
+    let mut sbuf = vec![0u8; payload.len()];
+    assert_eq!(
+        svol.read(&svol.inode(src).unwrap().unwrap(), 0, &mut sbuf).unwrap(),
+        sbuf.len()
+    );
+    assert_eq!(sbuf, payload);
+}
+
+#[test]
+fn zero_range_clears_previously_staged_small_write_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("ZeroStaged")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"staged", FILE)
+        })
+        .expect("create");
+
+    // Small write (< DIRECT_WRITE_MIN = 64 KiB) lands in txn.staged() when
+    // reads_file_data_directly() is false.
+    let small = vec![0xCCu8; (2 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: small.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &small),
+        )
+        .expect("small staged write");
+
+    // Large zero_range (>= 64 KiB) in the SAME open transaction writes zeros
+    // directly to the device and must clear the staged small-write blocks.
+    let big = 128u64 << 10;
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 0,
+                len: big,
+                keep_size: false,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, id, 0, big, false),
+        )
+        .expect("large zero_range over staged small write");
+
+    // Both before and after sync, the file must read all zeros.
+    for phase in ["before-sync", "after-sync"] {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().expect("inode");
+        let mut buf = vec![0xFFu8; big as usize];
+        assert_eq!(vol.read(&ino, 0, &mut buf).unwrap(), buf.len());
+        assert!(buf.iter().all(|&b| b == 0), "{phase}: stale staged bytes survived zero_range");
+        drop(held);
+        if phase == "before-sync" {
+            session.sync().expect("sync");
+        }
+    }
+}
+
+
+#[test]
+fn quota_reserve_statfs_and_inline_xattr_exact_boundary() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(
+        Arc::clone(&dev) as Arc<dyn Device>,
+        FormatOptions::default(),
+    )
+    .expect("format");
+    let mut vopts = VolumeOptions::new("QuotaReserve");
+    // Fresh empty volume owns 5 metadata blocks; quota 15 leaves exactly 10 free.
+    vopts.reserve_blocks = 15;
+    vopts.quota_blocks = 15;
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    assert_eq!(session.read().statfs().expect("statfs").available, 10);
+
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"exact", FILE)
+        })
+        .expect("create");
+
+    // Promising 5 blocks reduces quota-bound statfs::available by exactly 5,
+    // not by the container metadata cushion.
+    session.reserve(id, 0, 5 * bs).expect("reserve first 5");
+    assert_eq!(session.read().statfs().expect("statfs after 5").available, 5);
+
+    // Promising the remaining 5 blocks fills the 10-block quota exactly.
+    session
+        .reserve(id, 5 * bs, 5 * bs)
+        .expect("reserve remaining 5");
+    assert_eq!(session.read().statfs().expect("statfs after 10").available, 0);
+
+    // An 11th block is rejected with QuotaExceeded.
+    assert!(matches!(
+        session.reserve(id, 10 * bs, bs),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+
+    // Write back and record all 10 promised blocks.
+    let target = session
+        .writeback_target(id, 0, 10 * bs, 10 * bs)
+        .expect("writeback_target");
+    assert_eq!(target.count, 10);
+    assert!(target.held);
+    let payload = vec![0x41u8; (10 * bs) as usize];
+    dev.write_at(target.paddr * bs, &payload).expect("write data");
+    session
+        .written(id, target.first, target.count, target.paddr, 10 * bs)
+        .expect("written");
+    session.sync().expect("sync");
+    assert_eq!(session.read().statfs().expect("statfs after sync").available, 0);
+
+    // Extending past EOF fails with QuotaExceeded, while rewriting an exclusive
+    // block in place and setting an inline xattr both succeed at 0 quota room.
+    assert!(matches!(
+        session.reserve(id, 10 * bs, 1),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+    session
+        .reserve(id, 1, 1)
+        .expect("in-place overwrite needs no quota");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: 4,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| w.set_linux_xattr(txn, id, b"user.kept", b"kept", 0),
+        )
+        .expect("inline xattr at zero quota");
+    session.sync().expect("sync final");
+    assert_eq!(session.read().statfs().expect("statfs final").available, 0);
+}
+
+#[test]
+fn quota_change_with_protects_promised_blocks_and_prior_edits() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(
+        Arc::clone(&dev) as Arc<dyn Device>,
+        FormatOptions::default(),
+    )
+    .expect("format");
+    let mut vopts = VolumeOptions::new("QuotaPromised");
+    vopts.quota_blocks = 15; // 10 blocks free
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let file = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"dirty", FILE)
+        })
+        .expect("create dirty");
+    let marker = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"marker", FILE)
+        })
+        .expect("create marker");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: marker,
+                len: 8,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| w.set_linux_xattr(txn, marker, b"user.kept", b"accepted", 0),
+        )
+        .expect("set kept");
+
+    // Promise 6 blocks to page-cache writeback; 4 quota blocks remain.
+    session.reserve(file, 0, 6 * bs).expect("reserve 6");
+    assert_eq!(session.read().statfs().expect("statfs").available, 4);
+
+    // A 5-block streamed xattr would steal promised quota and must fail with
+    // QuotaExceeded without discarding the earlier accepted xattr.
+    let too_big = vec![0x5Au8; (5 * bs) as usize];
+    let err = session
+        .change(
+            Edit::SetXattr {
+                inode: marker,
+                len: too_big.len() as u64,
+                expands: false,
+                streamed: true,
+            },
+            |w, txn| w.set_linux_xattr(txn, marker, b"user.big", &too_big, 0),
+        )
+        .expect_err("5-block xattr must not steal promised quota");
+    assert!(matches!(err, apfuse_core::Error::QuotaExceeded));
+
+    // A 4-block streamed xattr fits in the remaining 4 quota blocks.
+    let fits = vec![0x59u8; (4 * bs) as usize];
+    session
+        .change(
+            Edit::SetXattr {
+                inode: marker,
+                len: fits.len() as u64,
+                expands: false,
+                streamed: true,
+            },
+            |w, txn| w.set_linux_xattr(txn, marker, b"user.fits", &fits, 0),
+        )
+        .expect("4-block xattr fits alongside 6 promised blocks");
+
+    // Earlier accepted edit survived the refusal, and promised blocks still fit.
+    let target = session
+        .writeback_target(file, 0, 6 * bs, 6 * bs)
+        .expect("writeback_target");
+    assert_eq!(target.count, 6);
+    dev.write_at(target.paddr * bs, &vec![0x33u8; (6 * bs) as usize])
+        .expect("write data");
+    session
+        .written(file, target.first, target.count, target.paddr, 6 * bs)
+        .expect("written");
+    session.sync().expect("sync");
+
+    let held = session.read();
+    let vol = held.volume();
+    let kept_xa = vol
+        .xattr(marker, b"user.kept")
+        .expect("get kept")
+        .expect("user.kept present");
+    assert_eq!(kept_xa.inline(), Some(b"accepted".as_slice()));
+    assert!(vol.xattr(marker, b"user.big").expect("get big").is_none());
+    let fits_xa = vol
+        .xattr(marker, b"user.fits")
+        .expect("get fits")
+        .expect("user.fits present");
+    assert_eq!(fits_xa.len(), fits.len() as u64);
+    assert_eq!(held.statfs().expect("statfs final").available, 0);
+}
+
+#[test]
+fn quota_edit_write_exact_capacity_and_exclusive_overwrite_at_zero() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(
+        Arc::clone(&dev) as Arc<dyn Device>,
+        FormatOptions::default(),
+    )
+    .expect("format");
+    let mut vopts = VolumeOptions::new("QuotaWriteAt");
+    vopts.quota_blocks = 15; // 10 blocks free
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"direct", FILE)
+        })
+        .expect("create");
+
+    // Writing exactly 10 blocks fills the 10-block quota.
+    let full = vec![b'A'; (10 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: full.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &full),
+        )
+        .expect("write exact 10 blocks");
+    session.sync().expect("sync");
+    assert_eq!(session.read().statfs().expect("statfs").available, 0);
+
+    // Extending by 1 byte at 0 quota fails with QuotaExceeded.
+    let err = session
+        .change(
+            Edit::Write {
+                offset: 10 * bs,
+                len: 1,
+            },
+            |w, txn| w.write_at(txn, id, 10 * bs, b"C"),
+        )
+        .expect_err("append at zero quota");
+    assert!(matches!(err, apfuse_core::Error::QuotaExceeded));
+
+    // Overwriting an exclusive block in place succeeds at 0 quota.
+    session
+        .change(
+            Edit::Write { offset: 1, len: 1 },
+            |w, txn| w.write_at(txn, id, 1, b"B"),
+        )
+        .expect("exclusive overwrite at zero quota");
+    session.sync().expect("sync overwrite");
+
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().expect("inode");
+    let mut got = vec![0u8; (10 * bs) as usize];
+    assert_eq!(vol.read(&ino, 0, &mut got).expect("read"), got.len());
+    assert_eq!(&got[..3], b"ABA");
+}
+
+fn run_many_files_quota_writeback(quota_blocks: u64, file_count: u32, concurrent_targets: bool) -> usize {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let mut vopts = VolumeOptions::new("QuotaMany");
+    vopts.quota_blocks = quota_blocks;
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let mut ids = Vec::new();
+    for i in 0..file_count {
+        let name = format!("f{i:04}");
+        let id = session
+            .change(Edit::Create { attributes: 0 }, |w, txn| {
+                w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+            })
+            .expect("create");
+        ids.push(id);
+    }
+    session.sync().expect("sync creates");
+
+    let mut promised = Vec::new();
+    for &id in &ids {
+        if session.read().statfs().expect("statfs").available == 0 {
+            break;
+        }
+        match session.reserve(id, 0, bs) {
+            Ok(()) => promised.push(id),
+            Err(apfuse_core::Error::QuotaExceeded) => break,
+            Err(e) => panic!("unexpected reserve error at quota {quota_blocks}: {e:?}"),
+        }
+    }
+
+    let mut failed = 0usize;
+    if concurrent_targets {
+        let mut in_flight = Vec::with_capacity(promised.len());
+        for &id in &promised {
+            let t = session.writeback_target(id, 0, bs, bs).expect("target");
+            dev.write_at(t.paddr * bs, &vec![0x42u8; bs as usize])
+                .expect("dev write");
+            in_flight.push((id, t));
+        }
+        for (id, t) in in_flight {
+            if session.written(id, t.first, t.count, t.paddr, bs).is_err() {
+                failed += 1;
+            }
+        }
+    } else {
+        for &id in &promised {
+            let t = session.writeback_target(id, 0, bs, bs).expect("target");
+            dev.write_at(t.paddr * bs, &vec![0x42u8; bs as usize])
+                .expect("dev write");
+            if session.written(id, t.first, t.count, t.paddr, bs).is_err() {
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(
+        failed, 0,
+        "promised dirty data failed to write back (quota={quota_blocks}, promised={}, concurrent={concurrent_targets})",
+        promised.len()
+    );
+    session.sync().expect("sync");
+    promised.len()
+}
+
+#[test]
+fn quota_promised_writeback_across_many_files() {
+    // Sweep tight, medium, and large quotas: every promised block must write
+    // back without QuotaExceeded, and utilization stays far above the legacy
+    // 4-blocks-per-file cushion.
+    for quota in [21, 22, 25, 30, 50, 100, 150, 200, 250, 300] {
+        let promised = run_many_files_quota_writeback(quota, 300, false);
+        if quota == 300 {
+            assert!(
+                promised >= 240,
+                "expected high utilization at quota 300, got only {promised} promised"
+            );
+        }
+    }
+    // Concurrent writeback_target() before any written() also succeeds.
+    let promised_concurrent = run_many_files_quota_writeback(300, 300, true);
+    assert!(promised_concurrent >= 240);
+}
+
+#[test]
+fn quota_promised_writeback_adversarial_leaf_boundaries() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    // Case A: Single-leaf tree grown right up to the split boundary (1..40 files)
+    // with tight quotas (1..4 free blocks). Must never admit a promise that fails
+    // writeback when inserting the first extent splits the root leaf.
+    for nfiles in [10u32, 20, 25, 28, 30, 32, 35, 40] {
+        for extra_quota in [1u64, 2, 3, 5] {
+            let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+            let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+                .expect("format");
+            let (oid, cx) = create_volume(&cx, VolumeOptions::new("LeafEdge")).expect("create");
+            let s0 = Session::open(cx, oid, None, false).expect("session");
+            let mut ids = Vec::new();
+            for i in 0..nfiles {
+                let name = format!("edge_file_{i:04}");
+                let id = s0
+                    .change(Edit::Create { attributes: 0 }, |w, txn| {
+                        w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+                    })
+                    .expect("create");
+                ids.push(id);
+            }
+            s0.sync().expect("sync");
+            let used = s0.read().volume().superblock().fs_alloc_count.get();
+            drop(s0);
+
+            // Re-run with quota = used + extra_quota from scratch.
+            let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+            let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+                .expect("format");
+            let mut vopts = VolumeOptions::new("LeafEdge");
+            vopts.quota_blocks = used + extra_quota;
+            let (oid, cx) = create_volume(&cx, vopts).expect("create");
+            let session = Session::open(cx, oid, None, false).expect("session");
+            let bs = session.block_size() as u64;
+            let mut ids = Vec::new();
+            for i in 0..nfiles {
+                let name = format!("edge_file_{i:04}");
+                let id = session
+                    .change(Edit::Create { attributes: 0 }, |w, txn| {
+                        w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+                    })
+                    .expect("create");
+                ids.push(id);
+            }
+            session.sync().expect("sync");
+
+            let mut promised = Vec::new();
+            for &id in &ids {
+                if session.read().statfs().expect("statfs").available == 0 {
+                    break;
+                }
+                match session.reserve(id, 0, bs) {
+                    Ok(()) => promised.push(id),
+                    Err(apfuse_core::Error::QuotaExceeded) => break,
+                    Err(e) => panic!("unexpected reserve error: {e:?}"),
+                }
+            }
+            for &id in &promised {
+                let t = session.writeback_target(id, 0, bs, bs).expect("target");
+                dev.write_at(t.paddr * bs, &vec![0x11u8; bs as usize])
+                    .expect("dev write");
+                session
+                    .written(id, t.first, t.count, t.paddr, bs)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "LeafEdge written() failed (nfiles={nfiles}, extra_quota={extra_quota}, promised={}): {e:?}",
+                            promised.len()
+                        )
+                    });
+            }
+            session.sync().expect("sync");
+        }
+    }
+
+    // Case B: Multi-leaf tree (400 files), strided order touching distinct leaves
+    // at tight/medium quotas, plus competing streamed xattr before writeback.
+    for stride in [1usize, 13, 19, 29] {
+        for extra_quota in [5u64, 15, 30, 80, 200] {
+            let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024])));
+            let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+                .expect("format");
+            let mut vopts = VolumeOptions::new("Strided");
+            vopts.quota_blocks = 30 + extra_quota;
+            let (oid, cx) = create_volume(&cx, vopts).expect("create");
+            let session = Session::open(cx, oid, None, false).expect("session");
+            let bs = session.block_size() as u64;
+            let mut ids = Vec::new();
+            for i in 0..400u32 {
+                let name = format!("s{i:04}");
+                let id = session
+                    .change(Edit::Create { attributes: 0 }, |w, txn| {
+                        w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+                    })
+                    .expect("create");
+                ids.push(id);
+            }
+            session.sync().expect("sync");
+
+            let mut promised = Vec::new();
+            let mut idx = 0usize;
+            for _ in 0..ids.len() {
+                let id = ids[idx];
+                idx = (idx + stride) % ids.len();
+                if session.read().statfs().expect("statfs").available == 0 {
+                    break;
+                }
+                match session.reserve(id, 0, bs) {
+                    Ok(()) => promised.push(id),
+                    Err(apfuse_core::Error::QuotaExceeded) => break,
+                    Err(e) => panic!("unexpected reserve error: {e:?}"),
+                }
+            }
+            // Attempt a competing streamed xattr that should NOT steal the
+            // metadata allowance reserved for promised writeback.
+            let big = vec![0x99u8; (4 * bs) as usize];
+            let _ = session.change(
+                Edit::SetXattr {
+                    inode: ids[0],
+                    len: big.len() as u64,
+                    expands: false,
+                    streamed: true,
+                },
+                |w, txn| w.set_linux_xattr(txn, ids[0], b"user.compete", &big, 0),
+            );
+            for &id in &promised {
+                let t = session.writeback_target(id, 0, bs, bs).expect("target");
+                dev.write_at(t.paddr * bs, &vec![0x55u8; bs as usize])
+                    .expect("dev write");
+                session
+                    .written(id, t.first, t.count, t.paddr, bs)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "Strided written() failed (stride={stride}, extra_quota={extra_quota}, promised={}): {e:?}",
+                            promised.len()
+                        )
+                    });
+            }
+            session.sync().expect("sync");
+        }
+    }
+}
+
+#[test]
+fn quota_promised_writeback_fragmented_single_file() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let mut vopts = VolumeOptions::new("QuotaFrag");
+    vopts.quota_blocks = 220;
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"frag", FILE)
+        })
+        .expect("create");
+    session.sync().expect("sync");
+
+    // Reserve disjoint 1-block runs separated by 1-block holes so each run
+    // inserts its own J_FILE_EXTENT + extentref record at writeback.
+    let mut offsets = Vec::new();
+    for i in 0..300u64 {
+        if session.read().statfs().expect("statfs").available == 0 {
+            break;
+        }
+        let off = i * 2 * bs;
+        match session.reserve(id, off, bs) {
+            Ok(()) => offsets.push(off),
+            Err(apfuse_core::Error::QuotaExceeded) => break,
+            Err(e) => panic!("unexpected reserve error: {e:?}"),
+        }
+    }
+    assert!(
+        offsets.len() >= 190,
+        "expected >=190 disjoint runs promised at quota 220, got {}",
+        offsets.len()
+    );
+    let end_size = offsets.last().copied().unwrap_or(0) + bs;
+    for &off in &offsets {
+        let t = session
+            .writeback_target(id, off, bs, end_size)
+            .expect("target");
+        dev.write_at(t.paddr * bs, &vec![0x37u8; bs as usize])
+            .expect("dev write");
+        session
+            .written(id, t.first, t.count, t.paddr, end_size)
+            .expect("promised disjoint run must write back");
+    }
+    session.sync().expect("sync");
+}
+
+#[test]
+fn release_unused_restores_promised_without_allowing_overcommit() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbRestore")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create");
+
+    // Fill the container with promised dirty blocks up to ENOSPC.
+    let mut promised_blocks = 0u64;
+    for i in 0..4096u64 {
+        match session.reserve(id, i * bs, bs) {
+            Ok(()) => promised_blocks += 1,
+            Err(apfuse_core::Error::NoSpace) => break,
+            Err(e) => panic!("unexpected reserve error: {e:?}"),
+        }
+    }
+    assert!(promised_blocks > 64, "got {promised_blocks}");
+    assert_eq!(session.promised_blocks(id), promised_blocks);
+    let avail_at_full = session.read().statfs().expect("statfs").available;
+
+    // Speculatively map a large contiguous run, write only the first 8 blocks,
+    // and return the remaining still-dirty tail via `release_unused(..., true)`.
+    let t = session
+        .writeback_target(id, 0, bs, promised_blocks * bs)
+        .expect("writeback_target");
+    assert!(t.count > 16, "expected multi-block target, got {}", t.count);
+    let used = 8u64;
+    let unused = t.count - used;
+    session.release_unused(id, t.first + used, t.paddr + used, unused, true);
+
+    // Every still-dirty block outside the 8 in-flight blocks must stay promised,
+    // and the container must still refuse overcommit beyond its free space.
+    assert_eq!(session.promised_blocks(id), promised_blocks - used);
+    assert_eq!(
+        session.read().statfs().expect("statfs").available,
+        avail_at_full
+    );
+    assert!(matches!(
+        session.reserve(id, promised_blocks * bs, 16 * bs),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+
+    // Complete the 8 written blocks, then write back the restored tail cleanly.
+    dev.write_at(t.paddr * bs, &vec![0x5au8; (used * bs) as usize])
+        .expect("dev write");
+    session
+        .written(id, t.first, used, t.paddr, promised_blocks * bs)
+        .expect("written first chunk");
+
+    let mut next_block = used;
+    while next_block < promised_blocks {
+        let t2 = session
+            .writeback_target(id, next_block * bs, bs, promised_blocks * bs)
+            .expect("restored tail must map without ENOSPC");
+        dev.write_at(t2.paddr * bs, &vec![0x5au8; (t2.count * bs) as usize])
+            .expect("dev write");
+        session
+            .written(id, t2.first, t2.count, t2.paddr, promised_blocks * bs)
+            .expect("restored tail must record cleanly");
+        next_block += t2.count;
+    }
+    session.sync().expect("sync");
+    assert_eq!(session.promised_blocks(id), 0);
+}
+
+#[test]
+fn release_unused_without_restore_drops_clean_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbClean")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"sparse", FILE)
+        })
+        .expect("create");
+
+    session.reserve(id, 0, 16 * bs).expect("reserve");
+    let t = session
+        .writeback_target(id, 0, bs, 16 * bs)
+        .expect("writeback_target");
+    assert_eq!(t.count, 16);
+    session.release_unused(id, t.first, t.paddr, t.count, false);
+    assert_eq!(session.promised_blocks(id), 0);
+}

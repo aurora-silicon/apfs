@@ -610,6 +610,19 @@ impl Ascending {
 }
 
 #[cfg(feature = "rw")]
+struct ZeroPlan {
+    /// Block-aligned byte subranges of `[ns, ne)` requiring COW or new allocation.
+    cow: Vec<(u64, u64)>,
+    /// Block-aligned byte subranges of `[ns, ne)` backed by exclusive unshared
+    /// extents that can be zeroed in place.
+    inplace: Vec<(u64, u64, FileExtent)>,
+    /// Unbacked blocks (holes or beyond existing extents) that count against quota.
+    missing_blocks: u64,
+    /// Total main-device free blocks required before modifying the stream.
+    budget: u64,
+}
+
+#[cfg(feature = "rw")]
 impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// Visit this file's extents from `from` onwards, stopping when `f` says so.
@@ -1795,6 +1808,59 @@ impl VolumeWriter {
             )?;
         }
 
+        // The middle of the write is whole blocks of the caller's own bytes,
+        // which go to the device as they stand. Only the two edges have to be
+        // assembled, since only they mix with what was there before.
+        //
+        // Assemble any partial edge blocks BEFORE allocating blocks, updating
+        // block accounting, or creating per-file crypto state: a transient
+        // device read error on an edge block then leaves the transaction
+        // untouched so the mount stays healthy for retry instead of poisoning
+        // the session.
+        let head_partial = offset > ns;
+        let tail_partial = end < ne;
+        // A write that starts and ends inside the same block has one edge, and
+        // assembling it twice would read, patch and stage that block twice.
+        let tail_edge = tail_partial && !(head_partial && hi - lo == 1);
+
+        let assemble_edge = |block_no: u64| -> Result<Block> {
+            let at = block_no * bs;
+            let mut block = Block::zeroed(bs as usize);
+            if at < st.size
+                && (offset > at || end < st.size.min(at + bs))
+                && let Some(e) = overlapping
+                    .iter()
+                    .find(|e| e.logical <= at && e.end() > at && !e.is_hole())
+            {
+                let blk_off = (at - e.logical) / bs;
+                let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                    e.crypto
+                        .checked_add(blk_off)
+                        .ok_or(Error::Malformed("volume crypto offset"))?
+                } else {
+                    e.phys + blk_off
+                };
+                let src = self.extent_cipher(txn, e)?.read(
+                    txn,
+                    e.phys + blk_off,
+                    tweak,
+                    at / bs,
+                )?;
+                block.copy_from_slice(&src);
+                // Whatever the block held past the end of the file was never
+                // part of it and must not become part of it now.
+                let live = st.size.saturating_sub(at).min(bs) as usize;
+                block[live..].fill(0);
+            }
+            let from = at.max(offset);
+            let to = (at + bs).min(end);
+            block[(from - at) as usize..(to - at) as usize]
+                .copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
+            Ok(block)
+        };
+        let head_block = head_partial.then(|| assemble_edge(lo)).transpose()?;
+        let tail_block = tail_edge.then(|| assemble_edge(hi - 1)).transpose()?;
+
         // Take the range in as few runs as the volume can give. A fragmented
         // volume may have the blocks without having them together, and a write
         // that insisted on one run would fail where macOS would not.
@@ -1829,57 +1895,15 @@ impl VolumeWriter {
             inode.internal_flags |= inode_flag::PROT_CLASS_EXPLICIT;
         }
 
-        // The middle of the write is whole blocks of the caller's own bytes,
-        // which go to the device as they stand. Only the two edges have to be
-        // assembled, since only they mix with what was there before.
-        let head_partial = offset > ns;
-        let tail_partial = end < ne;
-        // A write that starts and ends inside the same block has one edge, and
-        // assembling it twice would read, patch and stage that block twice.
-        let tail_edge = tail_partial && !(head_partial && hi - lo == 1);
-
-        let edge = |txn: &mut Transaction, block_no: u64, at_paddr: u64| -> Result<()> {
-            let at = block_no * bs;
-            let mut block = Block::zeroed(bs as usize);
-            if at < st.size && (offset > at || end < st.size.min(at + bs))
-                && let Some(e) = overlapping
-                .iter()
-                .find(|e| e.logical <= at && e.end() > at && !e.is_hole())
-            {
-                let blk_off = (at - e.logical) / bs;
-                let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
-                    e.crypto
-                        .checked_add(blk_off)
-                        .ok_or(Error::Malformed("volume crypto offset"))?
-                } else {
-                    e.phys + blk_off
-                };
-                let src = self.extent_cipher(txn, e)?.read(
-                    txn,
-                    e.phys + blk_off,
-                    tweak,
-                    at / bs,
-                )?;
-                block.copy_from_slice(&src);
-                // Whatever the block held past the end of the file was never
-                // part of it and must not become part of it now.
-                let live = st.size.saturating_sub(at).min(bs) as usize;
-                block[live..].fill(0);
-            }
-            let from = at.max(offset);
-            let to = (at + bs).min(end);
-            block[(from - at) as usize..(to - at) as usize]
-                .copy_from_slice(&data[(from - offset) as usize..(to - offset) as usize]);
-            cipher.write(txn, at_paddr, block_no, &block)
-        };
-
         for &(first, paddr, blocks) in &runs {
             // Within a run, the blocks that are wholly the caller's bytes go
-            // out in one write; an edge block is assembled on its own.
+            // out in one write; an edge block was assembled before allocation.
             let mut from = first;
             let mut to = first + blocks;
-            if head_partial && from == lo {
-                edge(txn, lo, paddr)?;
+            if let Some(ref block) = head_block
+                && from == lo
+            {
+                cipher.write(txn, paddr, lo, block)?;
                 from += 1;
             }
             if tail_partial && to == hi {
@@ -1890,8 +1914,10 @@ impl VolumeWriter {
                 let upto = (to * bs - offset) as usize;
                 cipher.write(txn, paddr + from - first, from, &data[at..upto])?;
             }
-            if tail_edge && first + blocks == hi {
-                edge(txn, hi - 1, paddr + blocks - 1)?;
+            if let Some(ref block) = tail_block
+                && first + blocks == hi
+            {
+                cipher.write(txn, paddr + blocks - 1, hi - 1, block)?;
             }
         }
         self.place_runs(txn, stream, ns, ne, &overlapping, previous, &runs, &mut st, &cipher)?;
@@ -3290,23 +3316,162 @@ impl VolumeWriter {
             return Err(Error::NotPermitted);
         }
         let before = checked_stream(&Fields::parse(&blob)?)?.size;
-        let bs = txn.block_size() as u64;
-        if zero {
-            let want = end.div_ceil(bs) - offset / bs;
-            let mut budget = want + want / 64;
-            if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
-                let (exp_budget, _) =
-                    self.expansion_space_budget(txn, id, offset, end, keep_size, false)?;
-                budget = budget.max(exp_budget);
-            }
-            Ok((budget, 0))
-        } else if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
-            self.expansion_space_budget(txn, id, offset, end, keep_size, true)
+        if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
+            let reuse_decoded = !zero || !self.retains_snapshots();
+            self.expansion_space_budget(txn, id, offset, end, keep_size, reuse_decoded)
+        } else if zero {
+            let plan =
+                self.zero_range_plan(txn, inode.private_id, before, offset, end, keep_size)?;
+            Ok((plan.budget, plan.missing_blocks))
         } else {
             let (_, missing_blocks, budget) =
                 self.allocation_plan(txn, inode.private_id, before, offset, end, keep_size)?;
             Ok((budget, missing_blocks))
         }
+    }
+
+    #[cfg(feature = "rw")]
+    fn can_zero_in_place(&self, e: &FileExtent) -> bool {
+        !self.sb.is_encrypted()
+            || e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0
+            || e.crypto == e.phys
+    }
+
+    #[cfg(feature = "rw")]
+    fn zero_range_plan(
+        &self,
+        txn: &Transaction,
+        stream: u64,
+        before: u64,
+        offset: u64,
+        end: u64,
+        keep_size: bool,
+    ) -> Result<ZeroPlan> {
+        let bs = txn.block_size() as u64;
+        let ns = offset - offset % bs;
+        let ne = end.next_multiple_of(bs);
+        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        let existing = self.extents_in(txn, stream, ns, ne)?;
+
+        let mut cow: Vec<(u64, u64)> = Vec::new();
+        let mut inplace: Vec<(u64, u64, FileExtent)> = Vec::new();
+        let mut missing_blocks = 0u64;
+        let mut cow_blocks = 0u64;
+        let mut at = ns;
+
+        for e in &existing {
+            let e_from = e.logical.max(ns);
+            let e_to = e.end().min(ne);
+            if e_from >= e_to {
+                continue;
+            }
+            if e_from > at {
+                let blks = (e_from - at) / bs;
+                extend_run(&mut cow, at, e_from);
+                missing_blocks += blks;
+                cow_blocks += blks;
+            }
+            if e.is_hole() {
+                let blks = (e_to - e_from) / bs;
+                extend_run(&mut cow, e_from, e_to);
+                missing_blocks += blks;
+                cow_blocks += blks;
+            } else if exclusive && self.can_zero_in_place(e) {
+                let base_blk = e.logical / bs;
+                let mut blk = e_from / bs;
+                let end_blk = e_to / bs;
+                while blk < end_blk {
+                    let phys = e.phys + (blk - base_blk);
+                    let rem = end_blk - blk;
+                    let (unshared, step) = match self.pext_preceding(txn, phys)? {
+                        Some(p) if p.start + p.len > phys => (
+                            p.refcnt == 1 && p.kind == pext_kind::NEW,
+                            (p.start + p.len - phys).min(rem),
+                        ),
+                        _ => (false, 1),
+                    };
+                    let seg_from = blk * bs;
+                    let seg_to = (blk + step) * bs;
+                    if unshared {
+                        inplace.push((seg_from, seg_to, *e));
+                    } else {
+                        extend_run(&mut cow, seg_from, seg_to);
+                        cow_blocks += step;
+                    }
+                    blk += step;
+                }
+            } else {
+                extend_run(&mut cow, e_from, e_to);
+                cow_blocks += (e_to - e_from) / bs;
+            }
+            at = at.max(e_to);
+        }
+        if ne > at {
+            let blks = (ne - at) / bs;
+            extend_run(&mut cow, at, ne);
+            missing_blocks += blks;
+            cow_blocks += blks;
+        }
+
+        let stale = if !keep_size && ns > before.next_multiple_of(bs) {
+            self.stale_gap(txn, stream, before.next_multiple_of(bs), ns)?
+        } else {
+            Vec::new()
+        };
+        let stale_blocks: u64 = stale.iter().map(|(a, b)| (b - a) / bs).sum();
+        let pad_tail = !keep_size
+            && offset >= before.next_multiple_of(bs)
+            && !before.is_multiple_of(bs)
+            && self
+                .extents_in(txn, stream, before - before % bs, before)?
+                .iter()
+                .any(|e| !e.is_hole());
+        let want = cow_blocks + stale_blocks + u64::from(pad_tail);
+        let budget = if want == 0 {
+            0
+        } else {
+            want + 2 + (want + 2) / 64
+        };
+        Ok(ZeroPlan {
+            cow,
+            inplace,
+            missing_blocks,
+            budget,
+        })
+    }
+
+    #[cfg(feature = "rw")]
+    #[allow(clippy::too_many_arguments)]
+    fn zero_partial_inplace(
+        &self,
+        txn: &mut Transaction,
+        e: &FileExtent,
+        cipher: &DataCipher,
+        blk: u64,
+        phys: u64,
+        before: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        let bs = txn.block_size() as u64;
+        let at = blk * bs;
+        let mut block = Block::zeroed(bs as usize);
+        if at < before && (from > at || to < before.min(at + bs)) {
+            let blk_off = blk - e.logical / bs;
+            let tweak = if e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG != 0 {
+                e.crypto
+                    .checked_add(blk_off)
+                    .ok_or(Error::Malformed("volume crypto offset"))?
+            } else {
+                e.phys + blk_off
+            };
+            let src = cipher.read(txn, phys, tweak, blk)?;
+            block.copy_from_slice(&src);
+            let live = before.saturating_sub(at).min(bs) as usize;
+            block[live..].fill(0);
+        }
+        block[(from - at) as usize..(to - at) as usize].fill(0);
+        cipher.write(txn, phys, blk, &block)
     }
 
     /// Large FUSE requests publish in batches. Check all missing and stale
@@ -3411,7 +3576,8 @@ impl VolumeWriter {
         Ok(())
     }
 
-    /// Include expansion before clearing a range in a compressed stream.
+    /// Check that the range can be zeroed within available container space and
+    /// volume quota before modifying the stream or expanding a compressed file.
     #[cfg(feature = "rw")]
     pub fn check_zero_range_space(
         &self,
@@ -3421,23 +3587,40 @@ impl VolumeWriter {
         len: u64,
         keep_size: bool,
     ) -> Result<()> {
-        check_zero_space(txn, offset, len)?;
+        let end = extent_end(offset, len, "zero range")?;
         let (inode, blob) = self.read_inode(txn, id)?;
         if !inode.is_reg() {
             return Err(Error::NotPermitted);
         }
-        if inode.bsd_flags & UF_COMPRESSED != 0
-            && checked_stream(&Fields::parse(&blob)?)?.size == 0
-        {
-            self.check_expansion_space(txn, id, offset, offset + len, keep_size, false)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let before = checked_stream(&Fields::parse(&blob)?)?.size;
+        if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
+            return self.check_expansion_space(
+                txn,
+                id,
+                offset,
+                end,
+                keep_size,
+                !self.retains_snapshots(),
+            );
+        }
+        let plan = self.zero_range_plan(txn, inode.private_id, before, offset, end, keep_size)?;
+        if self.sb.fs_quota_block_count.get() != 0 {
+            self.check_quota_growth(plan.missing_blocks)?;
+        }
+        if plan.budget != 0 && !txn.can_afford(plan.budget) {
+            return Err(Error::NoSpace);
         }
         Ok(())
     }
 
     /// Make `[offset, offset + len)` read as zeros, keeping the room for it.
     ///
-    /// `FALLOC_FL_ZERO_RANGE` both clears the range and promises the space, so
-    /// writing zeros over it is exactly the operation, not an approximation.
+    /// Exclusive unshared extents on volumes without snapshots are zeroed in
+    /// place; holes, unmapped ranges, shared extents and snapshot-pinned blocks
+    /// are filled through the COW write path.
     #[cfg(feature = "rw")]
     pub fn zero_range(
         &mut self,
@@ -3453,14 +3636,104 @@ impl VolumeWriter {
         }
         self.check_zero_range_space(txn, id, offset, len, keep_size)?;
         self.inflate_compressed(txn, id)?;
-        let mode = if keep_size { WriteMode::KeepSize } else { WriteMode::Internal };
-        self.zero_bytes(txn, id, offset, len, mode)?;
+
+        let end = extent_end(offset, len, "zero range")?;
+        let bs = txn.block_size() as u64;
+        let ns = offset - offset % bs;
+        let (inode, blob) = self.read_inode(txn, id)?;
+        let before = checked_stream(&Fields::parse(&blob)?)?.size;
+        let stream = inode.private_id;
+        let plan = self.zero_range_plan(txn, stream, before, offset, end, keep_size)?;
+
+        if !keep_size {
+            if ns > before.next_multiple_of(bs)
+                && self.zero_stale_gap(txn, id, stream, before.next_multiple_of(bs), ns)?
+            {
+                txn.settle();
+            }
+            if offset >= before.next_multiple_of(bs) && !before.is_multiple_of(bs) {
+                self.pad_tail(txn, id, offset)?;
+                txn.settle();
+            }
+        }
+
+        const ZERO_CHUNK: u64 = 1 << 20;
+        let mut zeros: Vec<u8> = Vec::new();
+        for &(run_from, run_to, ext) in &plan.inplace {
+            let z_from = run_from.max(offset);
+            let z_to = run_to.min(end);
+            if z_from >= z_to {
+                continue;
+            }
+            let ext_base = ext.logical / bs;
+            let cipher = self.extent_cipher(txn, &ext)?;
+            let mut blk = run_from / bs;
+            let mut end_blk = run_to / bs;
+
+            if z_from > blk * bs {
+                let at = blk * bs;
+                let phys = ext.phys + (blk - ext_base);
+                let blk_end = z_to.min(at + bs);
+                self.zero_partial_inplace(txn, &ext, &cipher, blk, phys, before, z_from, blk_end)?;
+                blk += 1;
+            }
+            let tail_blk = if blk < end_blk && z_to < end_blk * bs {
+                end_blk -= 1;
+                Some(end_blk)
+            } else {
+                None
+            };
+            while blk < end_blk {
+                let chunk_blks = (end_blk - blk).min(ZERO_CHUNK / bs);
+                let chunk_bytes = (chunk_blks * bs) as usize;
+                if zeros.len() < chunk_bytes {
+                    zeros.resize(chunk_bytes, 0);
+                }
+                let phys = ext.phys + (blk - ext_base);
+                cipher.write(txn, phys, blk, &zeros[..chunk_bytes])?;
+                blk += chunk_blks;
+                txn.settle();
+            }
+            if let Some(t_blk) = tail_blk {
+                let at = t_blk * bs;
+                let phys = ext.phys + (t_blk - ext_base);
+                self.zero_partial_inplace(txn, &ext, &cipher, t_blk, phys, before, at, z_to)?;
+            }
+            txn.settle();
+        }
+
+        for &(from, to) in &plan.cow {
+            let z_from = from.max(offset);
+            let z_to = to.min(end);
+            if z_from < z_to {
+                self.zero_bytes(txn, id, z_from, z_to - z_from, WriteMode::KeepSize)?;
+            }
+        }
+
+        let (mut inode, blob) = self.read_inode(txn, id)?;
+        let mut fields = Fields::parse(&blob)?;
+        let had_stream = fields.get(ino_ext::DSTREAM).is_some();
+        let mut st = checked_stream(&fields)?;
+        self.name_key_state(&mut st);
+        let gap = st.size.next_multiple_of(bs);
+        if ns > gap {
+            self.punch_gap(txn, inode.private_id, gap, ns, &mut st)?;
+        }
+        if !keep_size {
+            st.size = before.max(end);
+        }
+        let stamp = self.now();
+        inode.mod_time = stamp;
+        inode.change_time = stamp;
+        self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
+        if !had_stream {
+            self.put_dstream_id(txn, inode.private_id, 1)?;
+        }
         if keep_size {
-            let bs = txn.block_size() as u64;
-            let (inode, blob) = self.read_inode(txn, id)?;
-            let st = checked_stream(&Fields::parse(&blob)?)?;
             let start_blk = (offset / bs).max(st.size.div_ceil(bs));
-            self.note_prealloc(inode.private_id, start_blk, (offset + len).div_ceil(bs));
+            self.note_prealloc(inode.private_id, start_blk, end.div_ceil(bs));
+        } else {
+            self.forget_prealloc(inode.private_id, 0, st.size.div_ceil(bs));
         }
         Ok(())
     }
@@ -4061,5 +4334,192 @@ mod crypto_rmw_tests {
         let mut after = vec![0u8; BS];
         assert_eq!(vol.read(&inode, 0, &mut after).unwrap(), BS);
         assert_eq!(after, expected);
+    }
+
+    struct FaultOnReadDevice {
+        inner: MemDevice,
+        fail_paddr: Mutex<Option<u64>>,
+    }
+
+    impl FaultOnReadDevice {
+        fn new(size: usize) -> Self {
+            Self {
+                inner: MemDevice(Mutex::new(vec![0u8; size])),
+                fail_paddr: Mutex::new(None),
+            }
+        }
+        fn fail_read_block(&self, paddr: Option<u64>) {
+            *self.fail_paddr.lock().unwrap() = paddr;
+        }
+    }
+
+    impl Device for FaultOnReadDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if let Some(bad) = *self.fail_paddr.lock().unwrap() {
+                let bad_off = bad * BS as u64;
+                if offset <= bad_off && bad_off < offset + buf.len() as u64 {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn partial_edge_read_eio_leaves_session_healthy_for_write_punch_and_zero() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+
+        let dev = Arc::new(FaultOnReadDevice::new(8 * 1024 * 1024));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("EdgeEio")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format container");
+        let (_, oid) = *cx.volume_slots().first().expect("vol");
+        let session = Session::open(cx, oid, None, false).expect("session");
+
+        let file = NewFile { mode: 0o100644, uid: 0, gid: 0, rdev: 0 };
+        let ino = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"edge-eio", file)
+            })
+            .expect("create");
+
+        // Populate 3 blocks (12 KiB) and sync so every data extent sits on disk.
+        let mut expected: Vec<u8> = (0..3 * BS).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+        session
+            .change(SessionEdit::Write { offset: 0, len: expected.len() }, |w, txn| {
+                w.write_at(txn, ino, 0, &expected)
+            })
+            .expect("seed write");
+        session.sync().expect("sync seed");
+
+        let phys_of = |logical_block: u64| -> u64 {
+            let held = session.read();
+            let vol = held.volume();
+            let inode = vol.inode(ino).unwrap().unwrap();
+            let extents = vol.extent_map(inode.val().private_id).unwrap();
+            let off = logical_block * BS as u64;
+            let e = extents
+                .iter()
+                .find(|e| e.logical <= off && e.end() > off && !e.is_hole())
+                .expect("backed block");
+            e.phys + (off - e.logical) / BS as u64
+        };
+
+        let read_all = || -> Vec<u8> {
+            let held = session.read();
+            let vol = held.volume();
+            let inode = vol.inode(ino).unwrap().unwrap();
+            let mut got = vec![0u8; 3 * BS];
+            assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), 3 * BS);
+            got
+        };
+
+        // 1. Sub-block partial write hitting head-edge read EIO must fail cleanly
+        //    without breaking the session, then succeed on retry.
+        dev.fail_read_block(Some(phys_of(0)));
+        let patch_head = [0xAAu8; 1024];
+        let err = session
+            .change(SessionEdit::Write { offset: 512, len: patch_head.len() }, |w, txn| {
+                w.write_at(txn, ino, 512, &patch_head)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: 512, len: patch_head.len() }, |w, txn| {
+                w.write_at(txn, ino, 512, &patch_head)
+            })
+            .expect("retry head partial write after EIO");
+        expected[512..512 + patch_head.len()].copy_from_slice(&patch_head);
+        session.sync().expect("sync after head retry");
+        assert_eq!(read_all(), expected);
+
+        // 2. Multi-block write spanning head + middle + tail where the tail edge
+        //    read hits EIO must leave the session healthy (no leaked allocation)
+        //    and succeed on retry.
+        dev.fail_read_block(Some(phys_of(2)));
+        let span_off = 2048usize;
+        let span_data = vec![0x55u8; 2 * BS]; // [2048, 2*BS + 2048) -> touches blocks 0, 1, 2
+        let err = session
+            .change(SessionEdit::Write { offset: span_off as u64, len: span_data.len() }, |w, txn| {
+                w.write_at(txn, ino, span_off as u64, &span_data)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: span_off as u64, len: span_data.len() }, |w, txn| {
+                w.write_at(txn, ino, span_off as u64, &span_data)
+            })
+            .expect("retry multi-block tail-edge write");
+        expected[span_off..span_off + span_data.len()].copy_from_slice(&span_data);
+        session.sync().expect("sync after tail retry");
+        assert_eq!(read_all(), expected);
+
+        // 3. Sub-block punch_hole edge read EIO must leave session healthy and
+        //    succeed cleanly on retry.
+        dev.fail_read_block(Some(phys_of(0)));
+        let err = session
+            .change(SessionEdit::Write { offset: 1024, len: 1024 }, |w, txn| {
+                w.punch_hole(txn, ino, 1024, 1024)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: 1024, len: 1024 }, |w, txn| {
+                w.punch_hole(txn, ino, 1024, 1024)
+            })
+            .expect("retry punch_hole after edge EIO");
+        expected[1024..2048].fill(0);
+        session.sync().expect("sync after punch retry");
+        assert_eq!(read_all(), expected);
+
+        // 4. Sub-block zero_range edge read EIO must leave session healthy and
+        //    succeed cleanly on retry.
+        dev.fail_read_block(Some(phys_of(2)));
+        let zero_off = (2 * BS + 512) as u64;
+        let err = session
+            .change(SessionEdit::Write { offset: zero_off, len: 1024 }, |w, txn| {
+                w.zero_range(txn, ino, zero_off, 1024, false)
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Io), "expected Error::Io, got {err:?}");
+        dev.fail_read_block(None);
+        assert_eq!(read_all(), expected);
+
+        session
+            .change(SessionEdit::Write { offset: zero_off, len: 1024 }, |w, txn| {
+                w.zero_range(txn, ino, zero_off, 1024, false)
+            })
+            .expect("retry zero_range after edge EIO");
+        expected[2 * BS + 512..2 * BS + 1536].fill(0);
+        session.sync().expect("sync after zero_range retry");
+        assert_eq!(read_all(), expected);
+
+        // Verify allocation bitmap and derived metadata remain completely consistent.
+        let cx_check = crate::Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+            .expect("reopen container");
+        crate::allocator::Allocator::check_allocation(&cx_check).expect("check allocation");
     }
 }
