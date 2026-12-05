@@ -167,10 +167,13 @@ impl<V: View> Reader<V> {
         let Some(mut cur) = tree.seek(keys::file_extent(stream_id, from))? else {
             return Ok(());
         };
+        let mut order = crate::data::Ascending::new(self.superblock().has_hashed_drec());
+        let mut previous_end: Option<u64> = None;
         loop {
             let Some((k, v)) = cur.entry()? else {
                 return Ok(());
             };
+            order.check(k)?;
             let hdr = jrec::key_header(k).ok_or(Error::Malformed("short catalog key"))?;
             match jrec::cmp_jkey_head(&hdr, &target) {
                 Ordering::Less => {
@@ -183,6 +186,12 @@ impl<V: View> Reader<V> {
                 Ordering::Equal => {}
             }
             let ext = Extent::from_catalog(self.container(), k, v)?;
+            if let Some(prev) = previous_end
+                && ext.logical < prev
+            {
+                return Err(Error::Malformed("overlapping file extents"));
+            }
+            previous_end = Some(ext.end());
             if ext.end() > from && !f(ext) {
                 return Ok(());
             }
@@ -203,6 +212,8 @@ impl<V: View> Reader<V> {
         let Some(mut cur) = tree.seek(keys::fext(stream_id, from))? else {
             return Ok(());
         };
+        let mut last_key: Option<(u64, u64)> = None;
+        let mut previous_end: Option<u64> = None;
         loop {
             let Some((k, v)) = cur.entry()? else {
                 return Ok(());
@@ -214,6 +225,13 @@ impl<V: View> Reader<V> {
                 self.container().block_count(),
             )
             .ok_or(Error::Malformed("invalid sealed file extent"))?;
+            let key = (extent.stream, extent.logical);
+            if let Some(prev) = last_key
+                && key <= prev
+            {
+                return Err(Error::Malformed("sealed file extents out of order"));
+            }
+            last_key = Some(key);
             match extent.stream.cmp(&stream_id) {
                 Ordering::Less => {
                     if !cur.next()? {
@@ -231,6 +249,12 @@ impl<V: View> Reader<V> {
                 crypto_id: 0,
                 flags: 0,
             };
+            if let Some(prev) = previous_end
+                && ext.logical < prev
+            {
+                return Err(Error::Malformed("overlapping sealed file extents"));
+            }
+            previous_end = Some(ext.end());
             if ext.end() > from && !f(ext) {
                 return Ok(());
             }
@@ -732,5 +756,114 @@ mod tests {
             }
         );
         assert!(extent(4096 + 512, 900, 41, 0).cipher(4096).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "std", feature = "rw"))]
+mod extent_walk_tests {
+    use std::sync::{Arc, Mutex};
+
+    use apfuse_core::jrec::ino::ROOT_DIR;
+    use apfuse_core::jrec::{JFileExtentKey, JFileExtentVal, JKey, RecType};
+    use apfuse_core::le::U64;
+    use apfuse_core::pod;
+    use apfuse_core::Error;
+
+    use crate::manage::{FormatOptions, VolumeOptions, format_container};
+    use crate::ops::NewFile;
+    use crate::session::{Edit as SessionEdit, Session};
+    use crate::Device;
+
+    struct MemDevice(Mutex<Vec<u8>>);
+
+    impl Device for MemDevice {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let g = self.0.lock().unwrap();
+            buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().len() as u64)
+        }
+    }
+
+    #[test]
+    fn reader_extents_rejects_overlapping_extents() {
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("OverlapExt")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("open");
+        let bs = session.block_size() as u64;
+
+        let id = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(
+                    txn,
+                    ROOT_DIR,
+                    b"f",
+                    NewFile {
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                    },
+                )
+            })
+            .expect("create");
+        session
+            .change(SessionEdit::Write { offset: 0, len: (2 * bs) as usize }, |w, txn| {
+                w.write_at(txn, id, 0, &vec![0xABu8; (2 * bs) as usize])
+            })
+            .expect("write");
+
+        // Inject a second FILE_EXTENT starting at offset `bs` overlapping the
+        // `[0, 2*bs)` extent in fs_tree.
+        let stream = {
+            let held = session.read();
+            held.volume().inode(id).unwrap().unwrap().val().private_id
+        };
+        session
+            .change(SessionEdit::Data, |w, txn| {
+                let key = pod::as_bytes(&JFileExtentKey {
+                    hdr: JKey::new(stream, RecType::FILE_EXTENT),
+                    logical_addr: U64::new(bs),
+                })
+                .to_vec();
+                let val = pod::as_bytes(&JFileExtentVal {
+                    len_and_flags: U64::new(bs),
+                    phys_block_num: U64::new(0),
+                    crypto_id: U64::new(0),
+                })
+                .to_vec();
+                w.edit_fs_tree(
+                    txn,
+                    &key,
+                    crate::btree_write::Edit::Put(&val),
+                    crate::keys::file_extent(stream, bs),
+                )
+            })
+            .expect("inject overlapping extent");
+
+        let held = session.read();
+        let err = held
+            .volume()
+            .extent_map(stream)
+            .expect_err("overlapping extents must be rejected");
+        assert!(matches!(err, Error::Malformed(_)), "expected Malformed, got {err:?}");
     }
 }

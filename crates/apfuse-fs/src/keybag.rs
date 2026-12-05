@@ -229,31 +229,35 @@ impl Keybag {
             .checked_add(size_of::<LockerHeader>())
             .filter(|&e| e <= buf.len())
             .ok_or(Error::Malformed("keybag runs past its blocks"))?;
+        let body = &buf[..end];
+        let max_entries = (end - size_of::<LockerHeader>()) / size_of::<EntryHeader>();
+        let count = header.keys.get() as usize;
+        if count > max_entries {
+            return Err(Error::Malformed("keybag declares more entries than fit"));
+        }
 
-        let mut entries = Vec::with_capacity(header.keys.get() as usize);
+        let mut entries = Vec::with_capacity(count);
         let mut at = size_of::<LockerHeader>();
-        for _ in 0..header.keys.get() {
-            let head = pod::get_at::<EntryHeader>(buf, at)
+        for _ in 0..count {
+            let head = pod::get_at::<EntryHeader>(body, at)
                 .ok_or(Error::Malformed("short keybag entry"))?;
             let from = at + size_of::<EntryHeader>();
             let len = head.len.get() as usize;
-            let data = buf
-                .get(
-                    from..from
-                        .checked_add(len)
-                        .ok_or(Error::Malformed("keybag entry length"))?,
-                )
-                .ok_or(Error::Malformed("keybag entry runs past its blocks"))?;
+            let entry_end = from
+                .checked_add(len)
+                .ok_or(Error::Malformed("keybag entry length"))?;
+            let data = body
+                .get(from..entry_end)
+                .ok_or(Error::Malformed("keybag entry runs past its locker"))?;
             entries.push(Entry {
                 uuid: head.uuid,
                 tag: head.tag.get(),
                 data: data.to_vec(),
             });
             // Entries are laid out on sixteen-byte boundaries.
-            at = (from + len).next_multiple_of(16);
-            if at > end {
-                break;
-            }
+            at = entry_end
+                .checked_next_multiple_of(16)
+                .ok_or(Error::Malformed("keybag entry alignment"))?;
         }
         Ok(Self { entries })
     }
@@ -278,7 +282,15 @@ impl Keybag {
                 }
                 0x83 => blob.wrapped = value.to_vec(),
                 0x84 => {
-                    blob.iterations = value.iter().fold(0u64, |a, &b| (a << 8) | b as u64);
+                    let digits = if value.len() > 1 && value[0] == 0 {
+                        &value[1..]
+                    } else {
+                        value
+                    };
+                    if digits.is_empty() || digits.len() > 8 {
+                        return None;
+                    }
+                    blob.iterations = digits.iter().fold(0u64, |a, &b| (a << 8) | b as u64);
                 }
                 0x85 if value.len() == 16 => blob.salt.copy_from_slice(value),
                 _ => {}
@@ -343,13 +355,25 @@ impl VolumeKey {
             .ok_or(Error::Malformed(
                 "the container names no key for this volume",
             ))?;
+        if wrapped_vek.wrapped.len() < 24 || !wrapped_vek.wrapped.len().is_multiple_of(8) {
+            return Err(Error::Malformed("invalid wrapped volume key length"));
+        }
 
+        let mut total_iterations: u64 = 0;
         for entry in volume.all(tag::VOLUME_UNLOCK_RECORDS) {
             let Some(kek) = Keybag::blob(entry) else {
                 continue;
             };
-            if kek.iterations == 0 || kek.iterations > MAX_ITERATIONS {
+            if kek.iterations == 0
+                || kek.iterations > MAX_ITERATIONS
+                || kek.wrapped.len() < 24
+                || !kek.wrapped.len().is_multiple_of(8)
+            {
                 continue;
+            }
+            total_iterations = total_iterations.saturating_add(kek.iterations);
+            if total_iterations > MAX_ITERATIONS {
+                break;
             }
             let mut derived = [0u8; 32];
             apfuse_crypto::kdf::pbkdf2_sha256(
@@ -373,17 +397,23 @@ impl VolumeKey {
                 derived.zeroize();
                 continue;
             };
+            if vek.len() != 16 && vek.len() != 32 {
+                derived.zeroize();
+                vek.zeroize();
+                return Err(Error::Malformed("unexpected volume key length"));
+            }
             let mut key = [0u8; 32];
-            let n = vek.len().min(32);
-            key[..n].copy_from_slice(&vek[..n]);
+            key[..vek.len()].copy_from_slice(&vek);
             // An AES-128 volume key is half as long as XTS needs. The tweak
             // half is not the data half again: it is derived from it and the
             // volume's UUID, so that the two halves differ.
-            if n == 16 {
+            if vek.len() == 16 {
                 let mut seed = [0u8; 32];
                 seed[..16].copy_from_slice(&key[..16]);
                 seed[16..].copy_from_slice(uuid);
-                key[16..].copy_from_slice(&apfuse_crypto::sha256::digest_zeroize(&seed)[..16]);
+                let mut tweak = apfuse_crypto::sha256::digest_zeroize(&seed);
+                key[16..].copy_from_slice(&tweak[..16]);
+                tweak.zeroize();
                 seed.zeroize();
             }
             derived.zeroize();
@@ -660,16 +690,18 @@ pub fn open_selected(
 }
 
 fn unlock_configured(cx: &mut Container, volume_oid: Option<u64>) -> Result<()> {
-    // Taking it out of the environment on first use keeps it from reaching
-    // anything we go on to run.
     #[cfg(feature = "std")]
-    if PASSWORD.lock().is_ok_and(|slot| slot.is_none())
-        && let Some(from_env) = std::env::var_os("APFUSE_PASSWORD")
     {
-        // SAFETY: no other thread reads the environment; this is the only
-        // place that touches this variable.
-        unsafe { std::env::remove_var("APFUSE_PASSWORD") };
-        set_password(from_env.as_encoded_bytes());
+        use core::sync::atomic::{AtomicBool, Ordering};
+        static ENV_CONSUMED: AtomicBool = AtomicBool::new(false);
+        if !ENV_CONSUMED.swap(true, Ordering::AcqRel)
+            && PASSWORD.lock().is_ok_and(|slot| slot.is_none())
+            && let Some(from_env) = std::env::var_os("APFUSE_PASSWORD")
+        {
+            let mut raw = from_env.into_encoded_bytes();
+            set_password(&raw);
+            raw.zeroize();
+        }
     }
     let held = PASSWORD.lock().ok().and_then(|slot| slot.clone());
     if let Some(mut password) = held {
@@ -1001,5 +1033,151 @@ mod tests {
         let requests = enclave.requests.into_inner();
         assert_eq!(requests.len(), 6);
         assert!(!requests.iter().any(|r| r.starts_with("class keys")));
+    }
+
+    fn seal_keybag(block: &mut [u8], keys: u16, bytes: u32) {
+        block[..32].fill(0);
+        // ObjHeader: type = 0x6B65_7973 ('keys' / OBJ_TYPE_KEYBAG)
+        block[24..28].copy_from_slice(&0x6B65_7973u32.to_le_bytes());
+        block[32..34].copy_from_slice(&KB_VERSION.to_le_bytes());
+        block[34..36].copy_from_slice(&keys.to_le_bytes());
+        block[36..40].copy_from_slice(&bytes.to_le_bytes());
+        apfuse_core::checksum::seal(block);
+    }
+
+    #[test]
+    fn keybag_parse_enforces_locker_bounds_and_caps_entry_count() {
+        // 1. Declaring 0xFFFF keys in a 4 KiB block must fail without a huge allocation.
+        let mut blk = vec![0u8; 4096];
+        seal_keybag(&mut blk, u16::MAX, 4096 - 48);
+        assert!(matches!(Keybag::parse(&blk), Err(Error::Malformed(_))));
+
+        // 2. Entry payload extending past `header.bytes` (`end`) must be rejected.
+        let mut blk2 = vec![0u8; 4096];
+        // Write 1 entry right after ObjPhys (32) + LockerHeader (16) = 48
+        // with EntryHeader (24 bytes) + 32-byte payload, but claim header.bytes == 24 (too short!).
+        let entry_at = size_of::<apfuse_core::object::ObjPhys>() + size_of::<LockerHeader>();
+        blk2[entry_at..entry_at + 16].fill(0xAA);
+        blk2[entry_at + 16..entry_at + 18].copy_from_slice(&tag::VOLUME_KEY.to_le_bytes());
+        blk2[entry_at + 18..entry_at + 20].copy_from_slice(&32u16.to_le_bytes());
+        seal_keybag(&mut blk2, 1, 24);
+        assert!(matches!(Keybag::parse(&blk2), Err(Error::Malformed(_))));
+    }
+
+    #[test]
+    fn keybag_blob_rejects_oversized_der_iteration_counts() {
+        // Build a minimal DER blob with 0x83 wrapped key (24 bytes) and a 9-byte 0x84 integer
+        // whose upper byte would silently wrap if folded into u64 without bounds checks.
+        let mut inner = Vec::new();
+        inner.push(0x83);
+        inner.push(24);
+        inner.extend_from_slice(&[0x11; 24]);
+        inner.push(0x84);
+        inner.push(9);
+        inner.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0, 0x01]);
+        let mut a3_inner = vec![0xa3, inner.len() as u8];
+        a3_inner.extend_from_slice(&inner);
+        let mut a3_outer = vec![0xa3, a3_inner.len() as u8];
+        a3_outer.extend_from_slice(&a3_inner);
+        let mut der = vec![0x30, a3_outer.len() as u8];
+        der.extend_from_slice(&a3_outer);
+        let entry = Entry {
+            uuid: [1; 16],
+            tag: tag::VOLUME_UNLOCK_RECORDS,
+            data: der,
+        };
+        assert!(Keybag::blob(&entry).is_none());
+    }
+
+    #[test]
+    fn volume_key_unlock_rejects_non_16_or_32_byte_vek_and_skips_bad_wrapped_before_kdf() {
+        // Wrap a 24-byte VEK with a 16-byte KEK using RFC 3394 (valid unwrap length, invalid VEK width).
+        fn wrap_key(kek: &[u8], plain: &[u8]) -> Vec<u8> {
+            let aes = apfuse_crypto::aes::Aes::new(kek).unwrap();
+            let n = plain.len() / 8;
+            let mut a = 0xA6A6_A6A6_A6A6_A6A6u64;
+            let mut r: Vec<u64> = plain
+                .chunks_exact(8)
+                .map(|c| u64::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut block = [0u8; 16];
+            for j in 0..6 {
+                for i in 1..=n {
+                    block[..8].copy_from_slice(&a.to_be_bytes());
+                    block[8..].copy_from_slice(&r[i - 1].to_be_bytes());
+                    aes.encrypt_block(&mut block);
+                    let t = (n * j + i) as u64;
+                    a = u64::from_be_bytes(block[..8].try_into().unwrap()) ^ t;
+                    r[i - 1] = u64::from_be_bytes(block[8..].try_into().unwrap());
+                }
+            }
+            let mut out = Vec::with_capacity(8 + plain.len());
+            out.extend_from_slice(&a.to_be_bytes());
+            for w in r {
+                out.extend_from_slice(&w.to_be_bytes());
+            }
+            out
+        }
+        fn make_der(wrapped: &[u8], salt: Option<&[u8; 16]>, iters: Option<u32>) -> Vec<u8> {
+            let mut inner = Vec::new();
+            inner.push(0x83);
+            inner.push(wrapped.len() as u8);
+            inner.extend_from_slice(wrapped);
+            if let Some(it) = iters {
+                inner.push(0x84);
+                inner.push(4);
+                inner.extend_from_slice(&it.to_be_bytes());
+            }
+            if let Some(s) = salt {
+                inner.push(0x85);
+                inner.push(16);
+                inner.extend_from_slice(s);
+            }
+            let mut a3_inner = vec![0xa3, inner.len() as u8];
+            a3_inner.extend_from_slice(&inner);
+            let mut a3_outer = vec![0xa3, a3_inner.len() as u8];
+            a3_outer.extend_from_slice(&a3_inner);
+            let mut der = vec![0x30, a3_outer.len() as u8];
+            der.extend_from_slice(&a3_outer);
+            der
+        }
+
+        let uuid = [0x33; 16];
+        let salt = [0x44; 16];
+        let password = b"secret";
+        let mut derived = [0u8; 32];
+        apfuse_crypto::kdf::pbkdf2_sha256(password, &salt, 10, &mut derived);
+        let kek = [0x55u8; 16];
+        let wrapped_kek = wrap_key(&derived[..16], &kek);
+        let bad_vek = [0x77u8; 24]; // 24 bytes: valid RFC 3394 plaintext, invalid APFS VEK width
+        let wrapped_vek = wrap_key(&kek, &bad_vek);
+
+        let container = Keybag {
+            entries: vec![Entry {
+                uuid,
+                tag: tag::VOLUME_KEY,
+                data: make_der(&wrapped_vek, None, None),
+            }],
+        };
+        // Prepend a bogus unlock record with MAX_ITERATIONS and invalid 17-byte wrapped key:
+        // it must be skipped BEFORE PBKDF2 without exhausting the iteration budget.
+        let volume = Keybag {
+            entries: vec![
+                Entry {
+                    uuid,
+                    tag: tag::VOLUME_UNLOCK_RECORDS,
+                    data: make_der(&[0x99; 17], Some(&salt), Some(MAX_ITERATIONS as u32)),
+                },
+                Entry {
+                    uuid,
+                    tag: tag::VOLUME_UNLOCK_RECORDS,
+                    data: make_der(&wrapped_kek, Some(&salt), Some(10)),
+                },
+            ],
+        };
+        let err = VolumeKey::unlock(&container, &volume, &uuid, password)
+            .err()
+            .expect("24-byte VEK must be rejected");
+        assert!(matches!(err, Error::Malformed(_)), "expected Malformed, got {err:?}");
     }
 }
