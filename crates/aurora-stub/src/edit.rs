@@ -130,7 +130,10 @@ pub enum Done {
 pub(crate) fn redact_ecid_in_path(path: &str) -> Cow<'_, str> {
     fn redact_segment(seg: &str) -> Option<String> {
         let lower = seg.to_ascii_lowercase();
-        if !lower.starts_with("apticket.") || !lower.ends_with(".im4m") {
+        if seg.len() <= "apticket.".len() + ".im4m".len()
+            || !lower.starts_with("apticket.")
+            || !lower.ends_with(".im4m")
+        {
             return None;
         }
         let prefix = &seg[.."apticket.".len()];
@@ -253,11 +256,10 @@ pub fn apply(
         }
     }
     let (txn, done) = {
-        let before = stub.volume(role)?;
         let (mut w, mut txn) = VolumeWriter::begin(&stub.cx, stub.vol(role).oid)?;
         let mut done = Vec::with_capacity(ops.len());
         for op in ops {
-            done.push(stage(&mut w, &mut txn, &before, op, STUB_OWNER).map_err(|e| match e {
+            done.push(stage(&mut w, &mut txn, op, STUB_OWNER).map_err(|e| match e {
                 Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
                 Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
                 other => other,
@@ -280,7 +282,6 @@ pub fn apply(
 fn stage(
     w: &mut VolumeWriter,
     txn: &mut Transaction,
-    before: &apfuse_fs::Volume<'_>,
     op: &Op,
     owner: Owner,
 ) -> Result<Done> {
@@ -368,27 +369,39 @@ fn stage(
             }
         }
         Op::Remove { path } => {
-            // Only what the last checkpoint holds is removed, so the tree is
-            // read from it; removing children first leaves each directory
-            // empty when its turn comes.
-            let Some(top) = stub::find(before, path)? else {
+            // Walk the live transaction tree so paths created or renamed
+            // earlier in the same transaction are removed cleanly, children
+            // before their parent directory.
+            let (parent, name) = split(path)?;
+            let parent_dir = dir_in(w, txn, parent)?;
+            let Some((top_ino, top_kind)) = w.lookup(txn, parent_dir, name.as_bytes())? else {
                 refuse!("/{} does not exist", redact_ecid_in_path(path));
             };
-            let mut doomed = if top.is_dir() {
-                stub::walk(before, &top)?
-            } else {
-                Vec::new()
-            };
-            doomed.reverse();
-            for (rel, _) in &doomed {
-                let full = format!("{path}/{rel}");
-                let (parent, name) = split(&full)?;
-                let dir = dir_in(w, txn, parent)?;
-                w.unlink(txn, dir, name.as_bytes())?;
+            let mut doomed: Vec<(u64, Vec<u8>)> = Vec::new();
+            if top_kind == dt::DIR {
+                let mut stack = vec![top_ino];
+                while let Some(dir_ino) = stack.pop() {
+                    let mut children: Vec<(u64, u16, Vec<u8>)> = Vec::new();
+                    w.reader(txn).readdir(
+                        dir_ino,
+                        apfuse_fs::dir::Cookie::START,
+                        |child_name, val, _| {
+                            children.push((val.file_id, val.file_type(), child_name.to_vec()));
+                            true
+                        },
+                    )?;
+                    for (child_ino, child_kind, child_name) in children {
+                        doomed.push((dir_ino, child_name));
+                        if child_kind == dt::DIR {
+                            stack.push(child_ino);
+                        }
+                    }
+                }
             }
-            let (parent, name) = split(path)?;
-            let dir = dir_in(w, txn, parent)?;
-            w.unlink(txn, dir, name.as_bytes())?;
+            for (dir_ino, child_name) in doomed.iter().rev() {
+                w.unlink(txn, *dir_ino, child_name)?;
+            }
+            w.unlink(txn, parent_dir, name.as_bytes())?;
             Done::Remove {
                 path: path.clone(),
                 entries: doomed.len() as u64 + 1,
@@ -498,11 +511,10 @@ pub fn apply_volume_as(
         }
     }
     let (txn, done) = {
-        let before = Volume::open(cx, oid)?;
         let (mut w, mut txn) = VolumeWriter::begin(cx, oid)?;
         let mut done = Vec::with_capacity(ops.len());
         for op in ops {
-            done.push(stage(&mut w, &mut txn, &before, op, owner).map_err(|e| match e {
+            done.push(stage(&mut w, &mut txn, op, owner).map_err(|e| match e {
                 Error::Refused(why) => Error::Refused(format!("{op}: {why}")),
                 Error::Apfs(e) => Error::Refused(format!("{op}: APFS: {e}")),
                 other => other,
@@ -672,6 +684,13 @@ mod tests {
             "AAAA-BBBB/boot/ABCD/System/Library/Caches/apticket.der"
         );
 
+        // Short "apticket.im4m" (prefix+suffix overlap) must not panic.
+        assert_eq!(
+            redact_ecid_in_path("Restore/apticket.im4m"),
+            "Restore/apticket.im4m"
+        );
+        assert_eq!(redact_ecid_in_path("apticket.im4m"), "apticket.im4m");
+
         let op = Op::Write {
             path: "VGID/Restore/apticket.j413ap.123456789ABCDE.im4m".into(),
             content: Content::Bytes(b"ticket".to_vec()),
@@ -681,5 +700,68 @@ mod tests {
         assert!(rendered.contains("apticket.j413ap.<redacted>.im4m"));
         assert!(!rendered.contains("123456789ABCDE"));
         assert!(!rendered.contains("123456789abcde"));
+    }
+
+    #[test]
+    fn remove_and_inverse_work_on_paths_created_or_renamed_in_same_txn() {
+        use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+        use std::io;
+        use std::sync::Mutex;
+
+        struct Mem(Mutex<Vec<u8>>);
+        impl Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev: Arc<dyn Device> = Arc::new(Mem(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = Arc::new(
+            format_container(
+                Arc::clone(&dev),
+                FormatOptions {
+                    initial_volume: Some(VolumeOptions::new("EditTest")),
+                    ..FormatOptions::default()
+                },
+            )
+            .expect("format"),
+        );
+        let oid = cx.volume_slots()[0].1;
+
+        let ops = vec![
+            Op::Mkdir { path: "a".into() },
+            Op::Mkdir {
+                path: "a/sub".into(),
+            },
+            Op::Write {
+                path: "a/sub/f".into(),
+                content: Content::Bytes(b"hello".to_vec()),
+                mode: 0o644,
+            },
+            Op::Rename {
+                from: "a".into(),
+                to: "b".into(),
+            },
+        ];
+        let (_, cx, done) = apply_volume(&dev, &cx, Role::Preboot, oid, &ops).expect("apply");
+        let inv = inverse(&done).expect("inverse");
+        let (_, cx, _) =
+            apply_volume(&dev, &cx, Role::Preboot, oid, &inv).expect("inverse applies cleanly");
+        let vol = Volume::open(&cx, oid).expect("reopen");
+        assert!(stub::find(&vol, "a").unwrap().is_none());
+        assert!(stub::find(&vol, "b").unwrap().is_none());
     }
 }
