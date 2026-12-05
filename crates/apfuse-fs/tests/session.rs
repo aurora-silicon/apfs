@@ -2814,3 +2814,80 @@ fn full_volume_unlink_batch_flushes_metadata_before_headroom_exhaustion() {
     );
     session.sync().expect("final sync");
 }
+
+#[test]
+fn zero_range_quota_rollback_preserves_committed_data() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    // 32 blocks (128 KiB, >= DIRECT_WRITE_MIN) committed data + small slack,
+    // not enough quota room for another 32 blocks (128 KiB) plus promised data.
+    let mut vopts = VolumeOptions::new("ZeroQuota");
+    vopts.quota_blocks = 56;
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"data", FILE)
+        })
+        .expect("create data");
+    let other = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"other", FILE)
+        })
+        .expect("create other");
+
+    // Write 128 KiB (>= 64 KiB DIRECT_WRITE_MIN) and commit to disk.
+    let payload: Vec<u8> = (0..(32 * bs as usize))
+        .map(|i| ((i * 19 + 5) % 251) as u8)
+        .collect();
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: payload.len(),
+            },
+            |w, txn| w.write_at(txn, id, 0, &payload),
+        )
+        .expect("write 128 KiB");
+    session.sync().expect("sync 128 KiB");
+
+    // Reserve blocks on `other` so `check_zero_range_space` (which only sees
+    // fs_alloc_count) accepts 8 new blocks while Session::change_with's
+    // post-stage promised-block quota check rejects and rolls back.
+    let avail = session.read().statfs().expect("statfs").available;
+    assert!(avail >= 12, "expected >=12 quota blocks free, got {avail}");
+    let reserve_blks = avail - 4;
+    session
+        .reserve(other, 0, reserve_blks * bs)
+        .expect("reserve promised blocks");
+
+    let err = session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 0,
+                len: (32 + 8) * bs,
+                keep_size: false,
+                zero: true,
+            },
+            |w, txn| w.zero_range(txn, id, 0, (32 + 8) * bs, false),
+        )
+        .expect_err("zero_range exceeding remaining quota after promised blocks must fail");
+    assert!(
+        matches!(err, apfuse_core::Error::QuotaExceeded),
+        "expected QuotaExceeded, got {err:?}"
+    );
+
+    // Every committed byte in [0, 128 KiB) MUST still be intact on disk!
+    let held = session.read();
+    let vol = held.volume();
+    let inode = vol.inode(id).unwrap().expect("inode");
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(vol.read(&inode, 0, &mut got).expect("read"), payload.len());
+    assert_eq!(got, payload, "failed zero_range must never overwrite committed data");
+}
