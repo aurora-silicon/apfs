@@ -369,10 +369,6 @@ impl Reservations {
         data.saturating_add(fs_blocks).saturating_add(extref_blocks)
     }
 
-    fn quota_total(&self, held: u64, tree: QuotaTreeState) -> u64 {
-        Self::quota_cost(self.blocks, self.files.len(), self.runs, held, tree)
-    }
-
     /// Blocks of `[first, end)` not promised to `ino` already.
     fn missing(&self, ino: u64, first: u64, end: u64) -> u64 {
         let promised = self.files.get(&ino).map_or(0, |r| r.count(first, end));
@@ -934,7 +930,11 @@ impl Session {
     /// The blocks a byte range of a file touches.
     fn blocks_of(&self, offset: u64, len: u64) -> (u64, u64) {
         let bs = self.block_size as u64;
-        (offset / bs, offset.saturating_add(len).div_ceil(bs))
+        let first = offset / bs;
+        if len == 0 {
+            return (first, first);
+        }
+        (first, offset.saturating_add(len).div_ceil(bs))
     }
 
     /// Promise room for dirty data at `[offset, offset + len)` of file `ino`,
@@ -952,7 +952,7 @@ impl Session {
     /// or [`unreserve`](Self::unreserve) gives it back.
     pub fn reserve(&self, ino: u64, offset: u64, len: u64) -> Result<()> {
         let (first, end) = self.blocks_of(offset, len);
-        if self.promised().missing(ino, first, end) == 0 {
+        if first == end || self.promised().missing(ino, first, end) == 0 {
             return Ok(());
         }
         let mut st = self.editing()?;
@@ -963,39 +963,57 @@ impl Session {
         if unbacked.is_empty() {
             return Ok(());
         }
-        let held = st.held().blocks();
-        let quota_tree = {
+        let until = st
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(st.reclaim_until.unwrap_or(0));
+        loop {
             let open = st.open.as_ref().expect("open for editing");
-            if open.writer.sb.space_policy().quota != 0 {
-                Some(QuotaTreeState::from_view(&open.writer.source(&open.txn))?)
+            let txn = &open.txn;
+            let held = txn.held().blocks();
+            let quota_room = open.writer.quota_room()?;
+            let quota_tree = if quota_room.is_some() {
+                Some(QuotaTreeState::from_view(&open.writer.source(txn))?)
             } else {
                 None
-            }
-        };
-        let (needed, quota_needed) = {
-            let r = self.promised();
-            let want: u64 = unbacked.iter().map(|&(a, b)| r.missing(ino, a, b)).sum();
-            if want == 0 {
-                return Ok(());
-            }
-            let files = r.files.len() + usize::from(!r.files.contains_key(&ino));
-            let runs = r.runs_after(ino, &unbacked);
-            let qn = match quota_tree {
-                Some(tree) => Reservations::quota_cost(r.blocks + want, files, runs, held, tree)
-                    .saturating_sub(r.quota_total(held, tree)),
-                None => want,
             };
-            (
-                Reservations::cost(r.blocks + want, files, held) - r.total(held),
-                qn,
-            )
-        };
-        st.admit_growth(self.oid, needed, quota_needed, &self.promised)?;
-        let mut r = self.promised();
-        for (a, b) in unbacked {
-            r.add(ino, a, b);
+            let (space, quota) = {
+                let mut r = self.promised();
+                let want: u64 = unbacked.iter().map(|&(a, b)| r.missing(ino, a, b)).sum();
+                if want == 0 {
+                    return Ok(());
+                }
+                let files = r.files.len() + usize::from(!r.files.contains_key(&ino));
+                let runs = r.runs_after(ino, &unbacked);
+                let space = txn.available_data() >= Reservations::cost(r.blocks + want, files, held);
+                let quota = match (quota_room, quota_tree) {
+                    (Some(room), Some(tree)) => {
+                        room >= Reservations::quota_cost(r.blocks + want, files, runs, held, tree)
+                    }
+                    _ => true,
+                };
+                if space && quota {
+                    for &(a, b) in &unbacked {
+                        r.add(ino, a, b);
+                    }
+                    return Ok(());
+                }
+                (space, quota)
+            };
+            if space && !quota {
+                return Err(Error::QuotaExceeded);
+            }
+            if txn.xid() >= until {
+                return Err(if space {
+                    Error::QuotaExceeded
+                } else {
+                    Error::NoSpace
+                });
+            }
+            st.publish_or_revert(self.oid)?;
+            st.begin(self.oid)?;
         }
-        Ok(())
     }
 
     /// Give back what was promised to the blocks `[offset, offset + len)` of
@@ -1061,16 +1079,43 @@ impl Session {
     /// writeback of many pages.
     pub fn writeback_target(&self, ino: u64, offset: u64, len: u64, limit: u64) -> Result<Target> {
         let (first, end) = self.blocks_of(offset, len);
+        if first == end {
+            return Err(Error::Invalid("zero-length writeback"));
+        }
         let limit = self
             .blocks_of(offset, limit.saturating_sub(offset).min(WRITEBACK_REACH))
             .1
             .max(end);
-        let end = end.max(self.promised().run_end(ino, first, limit));
         let mut st = self.editing()?;
-        let open = st.open.as_mut().expect("just opened");
-        let target = open
-            .writer
-            .writeback_target(&mut open.txn, ino, first, end - first)?;
+        let until = st
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(st.reclaim_until.unwrap_or(0));
+        let target = loop {
+            let run_end = end.max(self.promised().run_end(ino, first, limit));
+            let need_reclaim = {
+                let open = st.open.as_ref().expect("just opened");
+                open.txn.xid() < until && open.txn.available_data() < run_end - first
+            };
+            if need_reclaim {
+                st.publish_or_revert(self.oid)?;
+                st.begin(self.oid)?;
+                continue;
+            }
+            let open = st.open.as_mut().expect("just opened");
+            match open
+                .writer
+                .writeback_target(&mut open.txn, ino, first, run_end - first)
+            {
+                Ok(target) => break target,
+                Err(Error::NoSpace) if open.txn.xid() < until => {
+                    st.publish_or_revert(self.oid)?;
+                    st.begin(self.oid)?;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         self.promised()
             .remove(ino, target.first, target.first + target.count);
         Ok(target)
@@ -1386,6 +1431,9 @@ impl State {
             };
             if space && quota {
                 return Ok(());
+            }
+            if space && !quota {
+                return Err(Error::QuotaExceeded);
             }
             if txn.xid() >= until {
                 return Err(if space { Error::QuotaExceeded } else { Error::NoSpace });

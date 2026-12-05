@@ -2891,3 +2891,233 @@ fn zero_range_quota_rollback_preserves_committed_data() {
     assert_eq!(vol.read(&inode, 0, &mut got).expect("read"), payload.len());
     assert_eq!(got, payload, "failed zero_range must never overwrite committed data");
 }
+
+#[test]
+fn zero_length_reserve_unreserve_and_writeback_target() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ZeroLen")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"f", FILE)
+        })
+        .expect("create");
+
+    // Non-block-aligned zero-length reserve must not promise block 0.
+    session.reserve(id, 100, 0).expect("zero reserve");
+    assert_eq!(session.promised_blocks(id), 0);
+
+    // Non-block-aligned zero-length unreserve must not strip promised block 0.
+    session.reserve(id, 0, bs).expect("reserve block 0");
+    assert_eq!(session.promised_blocks(id), 1);
+    session.unreserve(id, 100, 0);
+    assert_eq!(session.promised_blocks(id), 1);
+
+    // Zero-length writeback_target must fail cleanly as Invalid without holding blocks.
+    assert!(matches!(
+        session.writeback_target(id, 100, 0, 100),
+        Err(apfuse_core::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        session.writeback_target(id, bs, 0, bs),
+        Err(apfuse_core::Error::Invalid(_))
+    ));
+    assert_eq!(session.promised_blocks(id), 1);
+    session.unreserve(id, 0, bs);
+    assert_eq!(session.promised_blocks(id), 0);
+}
+
+#[test]
+fn writeback_target_reclaims_queued_free_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbReclaim")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let victim = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"victim", FILE)
+        })
+        .expect("create victim");
+    let target = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"target", FILE)
+        })
+        .expect("create target");
+    let filler = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create filler");
+
+    // Allocate 256 blocks in `victim` and sync so unlinking it queues those blocks
+    // in the free queue rather than freeing them immediately.
+    let chunk = vec![0x33u8; (64 * bs) as usize];
+    for i in 0..4u64 {
+        session
+            .change(
+                Edit::Write {
+                    offset: i * 64 * bs,
+                    len: chunk.len(),
+                },
+                |w, txn| w.write_at(txn, victim, i * 64 * bs, &chunk),
+            )
+            .expect("write victim");
+    }
+    // Fill the container with `filler` until almost no free space remains.
+    let mut off = 0u64;
+    let step = (16 * bs) as usize;
+    let buf16 = vec![0x44u8; step];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: step,
+            },
+            |w, txn| w.write_at(txn, filler, off, &buf16),
+        )
+        .is_ok()
+    {
+        off += step as u64;
+    }
+    let one = vec![0x44u8; bs as usize];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: one.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &one),
+        )
+        .is_ok()
+    {
+        off += bs;
+    }
+    session.sync().expect("sync full");
+
+    // Unlink `victim` so its 256 blocks sit in the free queue (`reclaim_until > xid`),
+    // then immediately call `writeback_target` for `target` while the free bitmap is
+    // still exhausted. `writeback_target` must publish checkpoints to reclaim the
+    // free queue instead of failing with `Error::NoSpace`.
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"victim"))
+        .expect("unlink victim");
+
+    let xid_before_wb = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    // Map 128 blocks in flight while `victim`'s 256 blocks sit in the free queue.
+    // Once the checkpoint headroom blocks in the free bitmap are held, subsequent
+    // `writeback_target` calls must publish checkpoints to reclaim the free queue
+    // rather than failing with `Error::NoSpace`.
+    let mut targets = Vec::new();
+    let mut mapped = 0u64;
+    while mapped < 128 {
+        let t = session
+            .writeback_target(target, mapped * bs, bs, 128 * bs)
+            .expect("writeback_target must reclaim queued free blocks");
+        mapped += t.count;
+        targets.push(t);
+    }
+    let xid_after_wb = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert!(
+        xid_after_wb > xid_before_wb,
+        "expected writeback_target to publish checkpoints to reclaim free queue (xid {xid_before_wb} -> {xid_after_wb})"
+    );
+    for t in targets {
+        dev.write_at(t.paddr * bs, &vec![0x77u8; (t.count * bs) as usize])
+            .expect("dev write");
+        session
+            .written(target, t.first, t.count, t.paddr, mapped * bs)
+            .expect("written");
+    }
+    session.sync().expect("sync");
+}
+
+#[test]
+fn quota_exceeded_does_not_publish_empty_checkpoints() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let bs = cx.block_size() as u64;
+    let mut opts = VolumeOptions::new("QuotaNoChurn");
+    opts.quota_blocks = 128;
+    let (oid, cx) = create_volume(&cx, opts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    // Create and unlink a file so the free queue has a pending reclaim_until > xid.
+    let tmp = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"tmp", FILE)
+        })
+        .expect("create tmp");
+    let data = vec![0x11u8; (32 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: data.len(),
+            },
+            |w, txn| w.write_at(txn, tmp, 0, &data),
+        )
+        .expect("write tmp");
+    session.sync().expect("sync tmp");
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"tmp"))
+        .expect("unlink tmp");
+    session.sync().expect("sync unlink");
+
+    let xid_before = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    let big = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"big", FILE)
+        })
+        .expect("create big");
+    session.sync().expect("sync create");
+    let xid_after_create = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert!(xid_after_create > xid_before);
+
+    // Exceeding quota while container space is plentiful must return QuotaExceeded
+    // immediately without publishing empty checkpoints to drain the free queue.
+    assert!(matches!(
+        session.reserve(big, 0, 256 * bs),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+    let xid_after_reserve = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert_eq!(xid_after_reserve, xid_after_create);
+
+    let huge = vec![0x22u8; (256 * bs) as usize];
+    assert!(matches!(
+        session.change(
+            Edit::Write {
+                offset: 0,
+                len: huge.len(),
+            },
+            |w, txn| w.write_at(txn, big, 0, &huge),
+        ),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+    let xid_after_write = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert_eq!(xid_after_write, xid_after_create);
+}
