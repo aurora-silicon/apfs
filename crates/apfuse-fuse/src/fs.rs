@@ -1640,6 +1640,7 @@ mod tests {
                 uuid: None,
             },
             false,
+            false,
             None,
         )
         .expect("open mount");
