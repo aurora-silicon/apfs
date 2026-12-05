@@ -41,7 +41,8 @@
  * which FIEMAP and SEEK_DATA count as data. The hole stops short of the
  * first such folio, or that folio is reported as data waiting for blocks.
  */
-static void apfs_report_hole(struct inode *inode, struct iomap *iomap)
+static void apfs_report_hole(struct inode *inode, struct iomap *iomap,
+			     u64 hole_end)
 {
 	static const xa_mark_t tags[] = { PAGECACHE_TAG_DIRTY, PAGECACHE_TAG_WRITEBACK };
 	pgoff_t last = (iomap->offset + iomap->length - 1) >> PAGE_SHIFT;
@@ -69,7 +70,8 @@ static void apfs_report_hole(struct inode *inode, struct iomap *iomap)
 		return;
 	}
 	iomap->type = IOMAP_DELALLOC;
-	iomap->length = min_t(u64, iomap->length, end - iomap->offset);
+	iomap->length = min_t(u64, hole_end - iomap->offset,
+			      end - iomap->offset);
 }
 
 static int apfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
@@ -95,7 +97,7 @@ static int apfs_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 mapped:
 		iomap->type = IOMAP_MAPPED;
 		iomap->offset = ext.logical;
-		iomap->length = min_t(u64, ext.len, pos + length - ext.logical);
+		iomap->length = ext.len;
 		iomap->addr = ext.addr;
 		if (ext.key)
 			return apfs_crypt_map(iomap, ext.key, ext.dun);
@@ -121,7 +123,7 @@ mapped:
 		 * tag between the engine lookup above and the page-cache
 		 * check, re-read the mapping.
 		 */
-		apfs_report_hole(inode, iomap);
+		apfs_report_hole(inode, iomap, ext.logical + ext.len);
 		smp_rmb();
 		if (iomap->type == IOMAP_HOLE &&
 		    atomic64_read(&ai->extent_seq) != seq) {
@@ -139,7 +141,7 @@ mapped:
 				goto mapped;
 		}
 	} else if (flags & IOMAP_REPORT) {
-		apfs_report_hole(inode, iomap);
+		apfs_report_hole(inode, iomap, ext.logical + ext.len);
 	} else {
 		iomap->type = IOMAP_HOLE;
 	}
@@ -543,6 +545,29 @@ void apfs_end_io(struct work_struct *work)
 }
 
 /*
+ * Swap activation passes IOMAP_REPORT and accumulates raw iomap->length values
+ * directly in iomap_swapfile_iter(), so bound each reported extent to the
+ * requested range (the page-aligned EOF) rather than including any allocated
+ * blocks past i_size.
+ */
+static int apfs_swap_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
+				 unsigned int flags, struct iomap *iomap,
+				 struct iomap *srcmap)
+{
+	u64 end = pos + length;
+	int ret;
+
+	ret = apfs_iomap_begin(inode, pos, length, flags, iomap, srcmap);
+	if (!ret && iomap->offset <= end && iomap->length > end - iomap->offset)
+		iomap->length = end - iomap->offset;
+	return ret;
+}
+
+static const struct iomap_ops apfs_swap_iomap_ops = {
+	.iomap_begin	= apfs_swap_iomap_begin,
+};
+
+/*
  * Swap writes directly to the block device, bypassing APFS encryption and
  * CoW. Refuse encrypted, sealed, or compressed files, flush pending orphan
  * reaps so recently unlinked clones release their block refs, and validate
@@ -561,7 +586,7 @@ static int apfs_swap_activate(struct swap_info_struct *sis, struct file *file,
 		return -EINVAL;
 	apfs_flush_reaps(inode->i_sb);
 	guard(rwsem_read)(&sbi->swap_lock);
-	ret = iomap_swapfile_activate(sis, file, span, &apfs_iomap_ops);
+	ret = iomap_swapfile_activate(sis, file, span, &apfs_swap_iomap_ops);
 	if (ret >= 0)
 		atomic_inc(&sbi->swapfiles);
 	return ret;
