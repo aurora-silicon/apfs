@@ -689,20 +689,35 @@ pub fn open_selected(
     Ok((cx, slot))
 }
 
+#[cfg(feature = "std")]
+fn load_env_password_once(
+    once: &std::sync::Once,
+    slot: &crate::sync::Mutex<Option<Vec<u8>>>,
+    read_env: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    // Serialize one-time initialization through `Once` so concurrent first
+    // opens block until `APFUSE_PASSWORD` has been installed into `slot`
+    // before reading it.
+    once.call_once(|| {
+        if let Ok(mut guard) = slot.lock()
+            && guard.is_none()
+            && let Some(raw) = read_env()
+        {
+            *guard = Some(raw);
+        }
+    });
+    slot.lock().ok().and_then(|guard| guard.clone())
+}
+
 fn unlock_configured(cx: &mut Container, volume_oid: Option<u64>) -> Result<()> {
     #[cfg(feature = "std")]
-    {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        static ENV_CONSUMED: AtomicBool = AtomicBool::new(false);
-        if !ENV_CONSUMED.swap(true, Ordering::AcqRel)
-            && PASSWORD.lock().is_ok_and(|slot| slot.is_none())
-            && let Some(from_env) = std::env::var_os("APFUSE_PASSWORD")
-        {
-            let mut raw = from_env.into_encoded_bytes();
-            set_password(&raw);
-            raw.zeroize();
-        }
-    }
+    let held = {
+        static ENV_INIT: std::sync::Once = std::sync::Once::new();
+        load_env_password_once(&ENV_INIT, &PASSWORD, || {
+            std::env::var_os("APFUSE_PASSWORD").map(std::ffi::OsString::into_encoded_bytes)
+        })
+    };
+    #[cfg(not(feature = "std"))]
     let held = PASSWORD.lock().ok().and_then(|slot| slot.clone());
     if let Some(mut password) = held {
         let unlocked = unlock_with_password_for_volume(cx, &password, volume_oid);
@@ -1179,5 +1194,65 @@ mod tests {
             .err()
             .expect("24-byte VEK must be rejected");
         assert!(matches!(err, Error::Malformed(_)), "expected Malformed, got {err:?}");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn concurrent_first_env_opens_both_see_installed_password() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Once, mpsc};
+
+        let once = Arc::new(Once::new());
+        let slot = Arc::new(crate::sync::Mutex::new(None));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let t1 = {
+            let once = Arc::clone(&once);
+            let slot = Arc::clone(&slot);
+            let calls = Arc::clone(&calls);
+            std::thread::spawn(move || {
+                load_env_password_once(&once, &slot, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Some(b"env-secret".to_vec())
+                })
+            })
+        };
+
+        // Wait until thread 1 has started the one-time init, then launch thread 2
+        // while `slot` is still `None`.
+        entered_rx.recv().unwrap();
+        let t2 = {
+            let once = Arc::clone(&once);
+            let slot = Arc::clone(&slot);
+            let calls = Arc::clone(&calls);
+            std::thread::spawn(move || {
+                load_env_password_once(&once, &slot, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(b"unexpected-second-read".to_vec())
+                })
+            })
+        };
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        release_tx.send(()).unwrap();
+
+        assert_eq!(t1.join().unwrap(), Some(b"env-secret".to_vec()));
+        assert_eq!(t2.join().unwrap(), Some(b"env-secret".to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Clearing the slot after one-time initialization must not re-read env.
+        *slot.lock().unwrap() = None;
+        assert_eq!(
+            load_env_password_once(&once, &slot, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(b"resurrected".to_vec())
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
