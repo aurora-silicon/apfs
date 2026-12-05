@@ -329,6 +329,12 @@ impl Transaction {
     /// is held and what is on the device look the same and both need the
     /// cipher.
     pub fn read_data(&self, paddr: Paddr, encrypted: bool) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
+        if encrypted && self.cx.volume_key().is_none() && self.cx.keyed_writer().is_none() {
+            return Err(Error::NeedsKey);
+        }
         // Never through the object path: a block of file data may happen to
         // look like a sealed object — a disk image on the volume is full of
         // them — and would then be decrypted a second time.
@@ -338,7 +344,10 @@ impl Transaction {
                 // Written through the key, never staged: read the same way.
                 let bs = self.cx.block_size();
                 let mut block = Block::zeroed(bs);
-                self.cx.read_data(None, paddr as u64 * bs as u64, &mut block, true)?;
+                let offset = (paddr as u64)
+                    .checked_mul(bs as u64)
+                    .ok_or(Error::OutOfBounds { paddr })?;
+                self.cx.read_data(None, offset, &mut block, true)?;
                 return Ok(block);
             }
             None => self.cx.fetch(paddr)?,
@@ -357,26 +366,29 @@ impl Transaction {
     /// published afterwards, behind a flush. Keeping megabytes of it in memory
     /// until then would be the expensive way to do the same writes.
     pub fn write_data(&mut self, paddr: Paddr, bytes: &[u8], encrypted: bool) -> Result<()> {
-        self.edits += 1;
         let bs = self.cx.block_size() as u64;
         let blocks = (bytes.len() as u64).div_ceil(bs);
-        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.cx.block_count() {
+        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get() {
             return Err(Error::OutOfBounds { paddr });
         }
         // On an encrypted volume the bytes go through the cipher before they
         // go anywhere, so that what is staged and what is on the device are
         // the same thing, and reading either decrypts.
-        if let Some(key) = self.cx.volume_key().filter(|_| encrypted) {
-            let mut sealed = bytes.to_vec();
-            key.encrypt(&mut sealed, self.cx.block_tweak(paddr));
-            return self.write_data_plain(paddr, &sealed);
-        }
-        // A key held elsewhere writes the data straight to the device; what is
-        // there is only ever read back through the key.
-        if encrypted && self.cx.keyed_writer().is_some() {
-            self.cx.write_keyed(paddr, bytes)?;
-            self.clear_staged_data(paddr, blocks);
-            return Ok(());
+        if encrypted {
+            if let Some(key) = self.cx.volume_key() {
+                let mut sealed = bytes.to_vec();
+                key.encrypt(&mut sealed, self.cx.block_tweak(paddr));
+                return self.write_data_plain(paddr, &sealed);
+            }
+            // A key held elsewhere writes the data straight to the device; what is
+            // there is only ever read back through the key.
+            if self.cx.keyed_writer().is_some() {
+                self.cx.write_keyed(paddr, bytes)?;
+                self.clear_staged_data(paddr, blocks);
+                self.edits += 1;
+                return Ok(());
+            }
+            return Err(Error::NeedsKey);
         }
         self.write_data_plain(paddr, bytes)
     }
@@ -392,11 +404,14 @@ impl Transaction {
         crypto: crate::device::FileCrypto<'_>,
         tweak: u64,
     ) -> Result<()> {
-        self.edits += 1;
         let bs = self.cx.block_size() as u64;
         let blocks = (bytes.len() as u64).div_ceil(bs);
+        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get() {
+            return Err(Error::OutOfBounds { paddr });
+        }
         self.cx.write_file_keyed(crypto, paddr, tweak, bytes)?;
         self.clear_staged_data(paddr, blocks);
+        self.edits += 1;
         Ok(())
     }
 
@@ -408,16 +423,30 @@ impl Transaction {
         crypto: crate::device::FileCrypto<'_>,
         tweak: u64,
     ) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
         let bs = self.cx.block_size() as u64;
         let mut block = Block::zeroed(bs as usize);
-        self.cx
-            .read_file_data(paddr as u64 * bs, tweak * bs, crypto, &mut block)?;
+        self.cx.read_file_data(
+            (paddr as u64)
+                .checked_mul(bs)
+                .ok_or(Error::OutOfBounds { paddr })?,
+            tweak
+                .checked_mul(bs)
+                .ok_or(Error::Malformed("file crypto offset"))?,
+            crypto,
+            &mut block,
+        )?;
         Ok(block)
     }
 
     /// Read one block of file data through the volume key under `tweak`.
     #[cfg(feature = "encryption")]
     pub fn read_volume_data(&self, paddr: Paddr, tweak: u64) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
         if tweak == paddr as u64 {
             return self.read_data(paddr, true);
         }
@@ -453,14 +482,18 @@ impl Transaction {
             }
             return Ok(());
         }
+        let offset = (paddr as u64)
+            .checked_mul(bs)
+            .ok_or(Error::OutOfBounds { paddr })?;
         self.cx
             .device()
-            .write_at(paddr as u64 * bs, bytes)
+            .write_at(offset, bytes)
             .map_err(|_| Error::Io)?;
         self.clear_staged_data(paddr, blocks);
         for i in 0..blocks {
             self.cx.invalidate(paddr + i as Paddr);
         }
+        self.edits += 1;
         Ok(())
     }
 
@@ -494,13 +527,13 @@ impl Transaction {
 
     /// Allocate a run of blocks.
     pub fn alloc(&mut self, count: u64) -> Result<Paddr> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
         // The allocator reads through the container, which this transaction
         // only borrows immutably for the duration of the call.
         let alloc = Arc::make_mut(&mut self.alloc);
         let paddr = alloc.alloc(cx, count)?;
         self.fresh.extend(paddr..paddr + count as Paddr);
+        self.edits += 1;
         Ok(paddr)
     }
 
@@ -512,9 +545,10 @@ impl Transaction {
     /// mebibyte write would otherwise add two hundred and fifty six entries
     /// nothing ever asks about.
     pub fn alloc_data(&mut self, count: u64) -> Result<Paddr> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
-        Arc::make_mut(&mut self.alloc).alloc(cx, count)
+        let paddr = Arc::make_mut(&mut self.alloc).alloc(cx, count)?;
+        self.edits += 1;
+        Ok(paddr)
     }
 
     /// Whether this transaction allocated the block itself.
@@ -545,10 +579,10 @@ impl Transaction {
     /// Allocate held blocks whose data has landed, for this transaction to
     /// name.
     pub fn claim(&mut self, paddr: Paddr, count: u64) -> Result<()> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
         Arc::make_mut(&mut self.alloc).claim(cx, paddr, count)?;
         self.claimed.insert(paddr as u64, paddr as u64 + count);
+        self.edits += 1;
         Ok(())
     }
 
@@ -587,14 +621,16 @@ impl Transaction {
 
     /// Release a run of blocks once no reachable checkpoint still needs them.
     pub fn free(&mut self, paddr: Paddr, count: u64) -> Result<()> {
+        Arc::make_mut(&mut self.alloc).free(paddr, count)?;
         self.edits += 1;
-        Arc::make_mut(&mut self.alloc).free(paddr, count)
+        Ok(())
     }
 
     /// As `free`, for blocks a volume counts as its own.
     pub fn free_owned(&mut self, paddr: Paddr, count: u64, volume: Oid) -> Result<()> {
+        Arc::make_mut(&mut self.alloc).free_owned(paddr, count, volume)?;
         self.edits += 1;
-        Arc::make_mut(&mut self.alloc).free_owned(paddr, count, volume)
+        Ok(())
     }
 
     pub fn reclaim_until(&self) -> Xid {
@@ -752,7 +788,6 @@ impl Transaction {
 
         let stale = self.omap_predecessor(self.nx_omap_root, oid, self.cx.xid())?
             .map(|(_, r)| r.xid);
-        self.edits += 1;
         let xid = self.xid;
         let key = OmapKey::new(oid, xid);
         let value = OmapVal {
@@ -829,7 +864,6 @@ impl Transaction {
                 oid,
                 xid: self.xid,
             })?;
-        self.edits += 1;
         let xid = self.xid;
         let key = OmapKey::new(oid, stale);
         let root = self.nx_omap_root as u64;
@@ -913,7 +947,7 @@ impl Transaction {
             self.read(root)?,
             oid,
             upto,
-            self.cx.block_count(),
+            self.nxsb.block_count.get(),
             |addr| self.read(addr),
         )
     }
@@ -937,7 +971,7 @@ impl Transaction {
             old,
             self.xid(),
             value,
-            self.cx.block_count(),
+            self.nxsb.block_count.get(),
         )
         .map_err(Error::Malformed)?
         {
@@ -1560,5 +1594,129 @@ mod queue_tests {
             before + 1,
             "applied patch must bump txn.edits once"
         );
+    }
+
+    #[test]
+    fn failed_mutations_preserve_edits_enforce_keys_and_resize_bounds() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("TxnGuard")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let mut txn = cx.begin().expect("begin");
+        let before = txn.edits();
+        let page = vec![0xABu8; txn.block_size()];
+
+        // Failed allocations, bounds checks, missing keys, invalid frees/claims must not bump edits.
+        assert!(matches!(txn.alloc(100_000), Err(Error::NoSpace)));
+        assert!(matches!(txn.alloc_data(100_000), Err(Error::NoSpace)));
+        assert!(matches!(
+            txn.write_data(-1, &page, false),
+            Err(Error::OutOfBounds { paddr: -1 })
+        ));
+        assert!(matches!(
+            txn.write_data(10, &page, true),
+            Err(Error::NeedsKey)
+        ));
+        assert!(matches!(
+            txn.read_data(-1, false),
+            Err(Error::OutOfBounds { paddr: -1 })
+        ));
+        assert!(matches!(txn.read_data(10, true), Err(Error::NeedsKey)));
+        assert!(txn.claim(500, 1).is_err());
+        assert!(txn.free(-1, 1).is_err());
+        assert!(txn.free_owned(-1, 1, 1).is_err());
+        assert_eq!(
+            txn.edits(),
+            before,
+            "zero-mutation refusals must leave txn.edits unchanged"
+        );
+
+        #[cfg(feature = "encryption")]
+        {
+            let crypto = crate::device::FileCrypto {
+                crypto_id: 1,
+                protection_class: 0,
+                wrapped_ekwk: &[],
+                wrapped_ek: &[],
+            };
+            assert!(matches!(
+                txn.read_file_data(-1, crypto, 0),
+                Err(Error::OutOfBounds { paddr: -1 })
+            ));
+            assert!(matches!(
+                txn.read_file_data(0, crypto, u64::MAX),
+                Err(Error::Malformed("file crypto offset"))
+            ));
+            assert!(matches!(
+                txn.write_file_data(-1, &page, crypto, 0),
+                Err(Error::OutOfBounds { paddr: -1 })
+            ));
+            assert_eq!(txn.edits(), before);
+        }
+
+        // After shrinking via resize_space, write_data must enforce the shrunk block_count.
+        let orig_blocks = txn.superblock().block_count.get();
+        let shrunk = orig_blocks - 64;
+        txn.resize_space(shrunk).expect("shrink");
+        let after_resize = txn.edits();
+        assert!(matches!(
+            txn.write_data(shrunk as Paddr, &page, false),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert_eq!(txn.edits(), after_resize);
+        drop(txn);
+
+        // In a batched Session, a clean NoSpace refusal on a second edit must not break the session.
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("session");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let created = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"keep", file)
+            })
+            .expect("create keep");
+        let err = session.change(SessionEdit::Namespace, |_w, txn| txn.alloc(100_000));
+        assert!(matches!(err, Err(Error::NoSpace)));
+        assert!(
+            !session.is_broken(),
+            "clean zero-mutation NoSpace must not poison Session"
+        );
+        session.sync().expect("sync preserves earlier edit");
+        let held = session.read();
+        assert!(held.volume().inode(created).expect("inode").is_some());
     }
 }
