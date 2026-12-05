@@ -3039,4 +3039,58 @@ mod tests {
         assert_eq!(cx.superblock().max_file_systems.get(), 1);
         check_invariants(&cx);
     }
+
+    #[test]
+    fn resize_preserves_explicit_max_file_systems_override() {
+        // 2048 MiB sparse backing store (524,288 * 4 KiB blocks).
+        // Format at 768 MiB (196,608 blocks; size-derived default = 2) with explicit max=1.
+        let dev = SparseMemDev::new(2048 << 20);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(196_608), // 768 MiB
+                max_file_systems: Some(1),
+                initial_volume: Some(VolumeOptions::new("Only")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 768 MiB with explicit max_file_systems=1");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        check_invariants(&cx);
+
+        // Same-bucket grow (768 MiB -> 1024 MiB; both default to 2) preserves explicit max=1
+        // and continues to reject a second volume.
+        let cx = resize_container(&cx, 262_144).expect("grow 768 MiB -> 1024 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("Rejected")),
+            Err(Error::NoSpace)
+        ));
+        check_invariants(&cx);
+
+        // Cross-bucket grow (1024 MiB -> 2048 MiB; default 2 -> 4) also preserves explicit max=1.
+        let cx = resize_container(&cx, 524_288).expect("grow 1024 MiB -> 2048 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("StillRejected")),
+            Err(Error::NoSpace)
+        ));
+        check_invariants(&cx);
+
+        // Explicit higher override (64 MiB with max=5, 1 volume) is also preserved across resize.
+        let small_dev = SparseMemDev::new(192 << 20);
+        let cx = format_container(
+            small_dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(16_384), // 64 MiB (default=1)
+                max_file_systems: Some(5),
+                initial_volume: Some(VolumeOptions::new("One")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 64 MiB with explicit max_file_systems=5");
+        let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 5);
+        check_invariants(&cx);
+    }
 }
