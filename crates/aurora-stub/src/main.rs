@@ -500,7 +500,11 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     }
     let mut isc = iscp::Isc::open(&isc_path, phase >= policy::Phase::Write)?;
     let mut sep = sepdev::SepPnon::open()?;
-    let (mut password, unlock, volume_key) = if phase > policy::Phase::Plan {
+    let uid = match &a.uid {
+        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
+        None => 501,
+    };
+    let (password, unlock, volume_key) = if phase > policy::Phase::Plan {
         let (Some(cont), Some(mount), Some(fd)) = (a.owner_container, a.owner_mount, a.password_fd)
         else {
             return Err(usage(
@@ -524,11 +528,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
         (owner::password_from_fd(fd)?, unlock, key)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
-    let uid = match &a.uid {
-        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
-        None => 501,
+        (owner::SecretBytes::empty(), Vec::new(), Vec::new())
     };
     let result = policy::run(
         &mut sep,
@@ -549,7 +549,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             let _ = out.flush();
         },
     );
-    owner::wipe(&mut password);
+    drop(password);
     result
 }
 

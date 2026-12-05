@@ -617,11 +617,44 @@ fn send_request_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(xml_body)?;
+    struct IgnoreSigpipe(libc::sighandler_t);
+    impl IgnoreSigpipe {
+        fn enter() -> Self {
+            // SAFETY: changing SIGPIPE disposition takes integers only; restored on drop.
+            let prev = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+            Self(prev)
+        }
     }
-    let out = child.wait_with_output()?;
+    impl Drop for IgnoreSigpipe {
+        fn drop(&mut self) {
+            if self.0 != libc::SIG_ERR {
+                // SAFETY: restoring the previous SIGPIPE disposition.
+                unsafe {
+                    libc::signal(libc::SIGPIPE, self.0);
+                }
+            }
+        }
+    }
+
+    let _sigpipe = IgnoreSigpipe::enter();
+    let mut child = cmd.spawn()?;
+    let stdin = child.stdin.take();
+    let (write_res, out_res) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut stdin) = stdin {
+                if let Err(e) = stdin.write_all(xml_body)
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(e);
+                }
+            }
+            Ok(())
+        });
+        let out_res = child.wait_with_output();
+        let write_res = writer.join().unwrap_or(Ok(()));
+        (write_res, out_res)
+    });
+    let out = out_res?;
     if !out.status.success() {
         let code = out
             .status
@@ -633,6 +666,7 @@ fn send_request_inner(
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
+    write_res?;
     parse_response(&out.stdout)
 }
 
@@ -1639,6 +1673,25 @@ mod tests {
         assert!(
             untrusted_listener.accept().is_err(),
             "untrusted TLS handshake must never forward a request to the backend"
+        );
+    }
+
+    #[test]
+    fn early_curl_exit_surfaces_stderr_instead_of_broken_pipe_or_sigpipe() {
+        // Large body (> pipe buffer) + nonexistent CA path forces curl to exit
+        // before draining stdin. We must reap curl and surface its stderr rather
+        // than dying on SIGPIPE or returning raw BrokenPipe.
+        let large_body = vec![b'x'; 256 * 1024];
+        let missing_ca = Path::new("/nonexistent/aurora-stub-missing-ca.pem");
+        let err = send_request("https://127.0.0.1:1/TSS/controller", Some(missing_ca), &large_body)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Refused(_)),
+            "expected Refused with curl exit/stderr, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("curl exit"),
+            "expected curl exit diagnostic, got: {err}"
         );
     }
 }
