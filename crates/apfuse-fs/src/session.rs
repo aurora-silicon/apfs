@@ -90,6 +90,9 @@ pub enum Edit {
     Metadata,
     /// Writes `len` bytes at `offset`, and needs room for all of them.
     Write { offset: u64, len: usize },
+    /// Writes `len` bytes at `offset` to `inode`, isolating the batch if the
+    /// file is macOS-compressed so an `ENOSPC` mid-expansion reverts cleanly.
+    WriteInode { inode: u64, offset: u64, len: usize },
     /// Names file data the page cache wrote. Its room was promised when the
     /// data was dirtied, so it is not asked for again.
     Written,
@@ -107,8 +110,12 @@ pub enum Edit {
     /// Removes a name. It frees room rather than taking it, and fails the way
     /// a namespace change does.
     Unlink,
-    /// Gives room back: a hole punched, an attribute removed.
+    /// Gives room back: an attribute removed.
     Release,
+    /// Punches a hole in `inode`. Gives room back on ordinary files, and
+    /// isolates the batch if `inode` is macOS-compressed so an `ENOSPC`
+    /// mid-expansion reverts cleanly.
+    Punch { inode: u64 },
     /// Sets a file's length, which takes room only when it grows.
     SetSize { inode: u64, size: u64 },
     /// Preallocates or clears `[offset, offset + len)` of a file.
@@ -585,8 +592,14 @@ impl Session {
         let limited = open.writer.sb.space_policy().quota != 0;
         let isolated = limited
             || match edit {
-                Edit::Expand { inode } => {
+                Edit::Expand { inode }
+                | Edit::Punch { inode }
+                | Edit::WriteInode { inode, .. }
+                | Edit::Fallocate { inode, .. } => {
                     open.writer.reader(&open.txn).is_compressed(inode)?
+                }
+                Edit::SetSize { inode, size } => {
+                    size > 0 && open.writer.reader(&open.txn).is_compressed(inode)?
                 }
                 Edit::Attribute { len } => {
                     len > apfuse_core::xattr_stream::MAX_EMBEDDED_SIZE as u64
@@ -608,13 +621,27 @@ impl Session {
         let branch = limited
             && !matches!(edit, Edit::SnapshotCreate | Edit::SnapshotDelete)
             && open.txn.staged().len() <= MAX_BRANCH_BLOCKS;
-        // On a full volume (`available_data() == 0`), repeated metadata-only
-        // edits draw from the metadata reserve; flushing after a small handful
-        // of staged blocks lets the checkpoint ring recycle before exhaustion.
+        // On a full volume (`available_data() == 0`), repeated zero-growth
+        // edits (`Metadata`, `Unlink`, `Release`, `Punch`, `Written`, and
+        // shrinking `SetSize`) skip `admit_growth()` and draw COW tree nodes
+        // from the metadata reserve; flushing after a small handful of staged
+        // blocks lets the checkpoint ring recycle before headroom runs out.
         const FULL_VOLUME_METADATA_STAGED: usize = 8;
         let flush_for_isolation =
             isolated && !branch && (open.txn.edits() != 0 || open.mapped_at.is_some());
-        let flush_for_full_metadata = matches!(edit, Edit::Metadata)
+        let full_vol_meta_edit = match edit {
+            Edit::Metadata
+            | Edit::Unlink
+            | Edit::Release
+            | Edit::Punch { .. }
+            | Edit::Written => true,
+            Edit::SetSize { inode, size } => {
+                let reader = open.writer.reader(&open.txn);
+                size <= reader.stat_size(&reader.inode_required(inode)?)?
+            }
+            _ => false,
+        };
+        let flush_for_full_metadata = full_vol_meta_edit
             && open.txn.available_data() == 0
             && open.txn.staged().len() >= FULL_VOLUME_METADATA_STAGED;
         if flush_for_isolation || flush_for_full_metadata {
@@ -623,9 +650,12 @@ impl Session {
         }
         let open = st.open.as_ref().expect("open for editing");
         let (needed, quota_needed) = match edit {
-            Edit::Unlink | Edit::Release | Edit::Written | Edit::Metadata | Edit::SnapshotDelete => {
-                (0, 0)
-            }
+            Edit::Unlink
+            | Edit::Release
+            | Edit::Punch { .. }
+            | Edit::Written
+            | Edit::Metadata
+            | Edit::SnapshotDelete => (0, 0),
             Edit::SetSize { inode, size } => {
                 let reader = open.writer.reader(&open.txn);
                 let n = if size <= reader.stat_size(&reader.inode_required(inode)?)? {
@@ -635,7 +665,7 @@ impl Session {
                 };
                 (n, 0)
             }
-            Edit::Write { offset, len } => {
+            Edit::Write { offset, len } | Edit::WriteInode { offset, len, .. } => {
                 let n = crate::data::write_block_budget(offset, len, self.block_size as u64);
                 (n, 0)
             }

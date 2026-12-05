@@ -283,9 +283,11 @@ pub unsafe extern "C" fn apfs_engine_promised(engine: *const Engine, ino: u64) -
             FALLOC_PUNCH_HOLE if keep => {
                 let mut at = pos;
                 while at < end {
-                    at = self.session.change_at(Edit::Release, time, |w, txn| {
-                        w.punch_hole_batch(txn, ino, at, end - at)
-                    })?;
+                    at = self
+                        .session
+                        .change_at(Edit::Punch { inode: ino }, time, |w, txn| {
+                            w.punch_hole_batch(txn, ino, at, end - at)
+                        })?;
                 }
             }
             0 | FALLOC_ZERO_RANGE => {

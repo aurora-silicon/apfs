@@ -1084,7 +1084,8 @@ fn dispatch_write(
             let kill = arg.write_flags & abi::write_flag::KILL_SUIDGID != 0;
             let written = mount
                 .change(
-                    Edit::Write {
+                    Edit::WriteInode {
+                        inode: nodeid,
                         offset: arg.offset,
                         len: bytes.len(),
                     },
@@ -1205,7 +1206,7 @@ fn dispatch_write(
                 while at < end {
                     let first = at == arg.offset;
                     at = mount
-                        .change(Edit::Release, |w, txn| {
+                        .change(Edit::Punch { inode: nodeid }, |w, txn| {
                             if kill && first {
                                 w.drop_setid(txn, nodeid)?;
                             }
