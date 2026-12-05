@@ -315,9 +315,8 @@ static const struct fs_parameter_spec apfs_param_spec[] = {
 	fsparam_string("volume_uuid", Opt_volume_uuid),
 	fsparam_string("snapshot", Opt_snapshot),
 	/*
-	 * Writing is not finished, and a volume holding anything worth keeping
-	 * should not be written by this driver yet: a writable mount takes
-	 * saying so.
+	 * Writing an encrypted volume has no hardware coverage yet: a writable
+	 * mount of one takes this flag, and falls back to read-only without it.
 	 */
 	fsparam_flag("experiment", Opt_experiment),
 	fsparam_fd("passphrase_fd", Opt_passphrase_fd),
