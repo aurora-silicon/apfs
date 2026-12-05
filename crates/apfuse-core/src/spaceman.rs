@@ -203,12 +203,16 @@ impl SpacemanPhys {
 
     /// Blocks free across every device the container spans.
     pub fn total_free_blocks(&self) -> u64 {
-        self.dev.iter().map(|d| d.free_count.get()).sum()
+        self.dev
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.free_count.get()))
     }
 
     #[inline]
     pub fn total_blocks(&self) -> u64 {
-        self.dev.iter().map(|d| d.block_count.get()).sum()
+        self.dev
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.block_count.get()))
     }
 }
 
@@ -290,5 +294,17 @@ mod geometry_tests {
         assert!(!chunk.valid_for(u64::MAX, 128, 135));
         chunk.free_count = 8.into();
         assert!(!chunk.valid_for(1, 128, 135));
+    }
+
+    #[test]
+    fn total_block_counts_saturate_on_overflow() {
+        let mut raw = [0u8; size_of::<SpacemanPhys>()];
+        let sm = crate::pod::read_mut::<SpacemanPhys>(&mut raw).unwrap();
+        sm.dev[SD_MAIN].block_count = (u64::MAX - 5).into();
+        sm.dev[SD_TIER2].block_count = 10.into();
+        sm.dev[SD_MAIN].free_count = (u64::MAX - 3).into();
+        sm.dev[SD_TIER2].free_count = 10.into();
+        assert_eq!(sm.total_blocks(), u64::MAX);
+        assert_eq!(sm.total_free_blocks(), u64::MAX);
     }
 }

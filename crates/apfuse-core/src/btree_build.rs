@@ -420,6 +420,22 @@ where
     {
         return Some(LeafPut::Rebuild);
     }
+    // Verify the claimed free window [free, end) does not overlap any existing
+    // live key or non-ghost value before writing into the node in place.
+    let base = buf.as_ptr().addr();
+    for i in 0..n {
+        let (k, v) = node.entry(i)?;
+        let k_off = k.as_ptr().addr().checked_sub(base)?;
+        if k_off.checked_add(k.len())? > free {
+            return None;
+        }
+        if !node.is_ghost(i)? {
+            let v_off = v.as_ptr().addr().checked_sub(base)?;
+            if v_off < end {
+                return None;
+            }
+        }
+    }
     let val = end - value.len();
     let loc = KvLoc {
         k: NLoc {
@@ -676,6 +692,62 @@ mod split_tests {
                 |_| true
             ),
             None
+        );
+    }
+
+    #[test]
+    fn put_leaf_rejects_free_space_overlapping_live_keys_or_values() {
+        let k0 = 10u64.to_le_bytes();
+        let v0 = [0xAAu8; 16];
+        let k1 = 30u64.to_le_bytes();
+        let v1 = [0xBBu8; 16];
+        let k_mid = 20u64.to_le_bytes();
+        let v_mid = [0xCCu8; 16];
+
+        let mut base = alloc::vec![0u8; 4096];
+        let info = BtreeInfo::default();
+        let spec = NodeSpec {
+            oid: 1,
+            xid: 1,
+            storage: crate::object::Storage::VIRTUAL,
+            subtype: crate::object::ObjType::FS,
+            level: 0,
+            is_root: true,
+            is_leaf: true,
+            hashed: false,
+            noheader: false,
+            layout: Layout::Variable,
+        };
+        let recs: [(&[u8], Option<&[u8]>); 2] = [(&k0[..], Some(&v0[..])), (&k1[..], Some(&v1[..]))];
+        assert!(build_unsealed(&mut base, &spec, recs.into_iter(), Some(&info)).is_some());
+
+        // Corrupt free_space.off backwards so it overlaps k1 in the key area.
+        let mut bad_key = base.clone();
+        {
+            let h = pod::read_mut::<BtreeNodeHeader>(&mut bad_key).unwrap();
+            let orig_off = h.free_space.off.get();
+            assert!(orig_off >= 4);
+            h.free_space.off = (orig_off - 4).into();
+        }
+        let snap = bad_key.clone();
+        assert_eq!(put_leaf(&mut bad_key, &k_mid, &v_mid, |k| k.cmp(&k_mid[..])), None);
+        assert_eq!(bad_key, snap, "must not mutate node when free_space overlaps a key");
+
+        // Corrupt free_space.len forwards so end overlaps v0/v1 in the value area.
+        let mut bad_val = base.clone();
+        {
+            let h = pod::read_mut::<BtreeNodeHeader>(&mut bad_val).unwrap();
+            let orig_len = h.free_space.len.get();
+            h.free_space.len = (orig_len + 4).into();
+        }
+        let snap = bad_val.clone();
+        assert_eq!(put_leaf(&mut bad_val, &k_mid, &v_mid, |k| k.cmp(&k_mid[..])), None);
+        assert_eq!(bad_val, snap, "must not mutate node when free_space overlaps a value");
+
+        // Uncorrupted node inserts cleanly.
+        assert_eq!(
+            put_leaf(&mut base, &k_mid, &v_mid, |k| k.cmp(&k_mid[..])),
+            Some(LeafPut::Inserted)
         );
     }
 }

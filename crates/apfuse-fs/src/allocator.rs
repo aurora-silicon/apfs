@@ -830,6 +830,11 @@ impl Allocator {
                 bits: sm.dev[SD_TIER2].block_count.get(),
             });
         }
+        if sm.dev[SD_TIER2].free_count.get() != 0 {
+            return Err(Error::Malformed(
+                "non-zero tier2 free count on single-device container",
+            ));
+        }
         let dev = &sm.dev[SD_MAIN];
         let reservations = Reservations::new(
             cx.superblock(),
