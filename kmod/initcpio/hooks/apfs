@@ -11,7 +11,7 @@ apfs_mount_handler() {
     local dev="$root"
     local opts="${rwopt:-ro}${rootflags:+,$rootflags}"
 
-    if dev="$(resolve_device "$root")"; then
+    if dev="$(resolve_device "$root" "$rootdelay")"; then
         :
     else
         dev="$root"

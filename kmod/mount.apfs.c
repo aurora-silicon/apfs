@@ -6,6 +6,7 @@
 #include <linux/mount.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -275,17 +276,33 @@ static int mount_when_ready(const char *source, const char *target,
 	return -1;
 }
 
+static int write_all(int fd, const char *buf, size_t len)
+{
+	while (len > 0) {
+		ssize_t n = write(fd, buf, len);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		buf += n;
+		len -= (size_t)n;
+	}
+	return 0;
+}
+
 static int read_passphrase_tty(const char *path,
 			       char password[PASSWORD_MAX + 1], size_t *length)
 {
 	sigset_t blocked, old_mask;
 	struct termios old_term, term;
-	FILE *tty;
-	bool term_changed = false;
-	int err = -1, saved;
+	bool term_changed = false, got_any = false, overflow = false;
+	size_t total = 0;
+	int fd, err = -1, saved;
 
-	tty = fopen(path, "r+");
-	if (!tty)
+	fd = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY);
+	if (fd < 0)
 		return -1;
 	if (mlock(password, PASSWORD_MAX + 1) < 0)
 		goto out;
@@ -296,38 +313,57 @@ static int read_passphrase_tty(const char *path,
 	sigaddset(&blocked, SIGQUIT);
 	if (sigprocmask(SIG_BLOCK, &blocked, &old_mask) < 0)
 		goto unlock;
-	if (tcgetattr(fileno(tty), &old_term) < 0)
+	if (tcgetattr(fd, &old_term) < 0)
 		goto restore_mask;
 	term = old_term;
 	term.c_lflag &= ~(ECHO | ECHONL);
-	if (tcsetattr(fileno(tty), TCSAFLUSH, &term) < 0)
+	if (tcsetattr(fd, TCSAFLUSH, &term) < 0)
 		goto restore_mask;
 	term_changed = true;
-	fputs("APFS password: ", tty);
-	fflush(tty);
-	errno = 0;
-	if (!fgets(password, PASSWORD_MAX + 1, tty)) {
-		if (!errno)
-			errno = EIO;
+	if (write_all(fd, "APFS password: ", 15) < 0)
+		goto restore_term;
+	for (;;) {
+		char ch = 0;
+		ssize_t n = read(fd, &ch, 1);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			goto restore_term;
+		}
+		if (n == 0)
+			break;
+		got_any = true;
+		if (ch == '\n') {
+			explicit_bzero(&ch, sizeof(ch));
+			break;
+		}
+		if (total < PASSWORD_MAX)
+			password[total++] = ch;
+		else
+			overflow = true;
+		explicit_bzero(&ch, sizeof(ch));
+	}
+	if (!got_any) {
+		errno = EIO;
 		goto restore_term;
 	}
-	*length = strcspn(password, "\n");
-	if (*length == PASSWORD_MAX && password[*length] != '\n') {
+	if (overflow) {
 		errno = EOVERFLOW;
 		goto restore_term;
 	}
-	password[*length] = '\0';
-	if (!*length) {
+	password[total] = '\0';
+	if (!total) {
 		errno = EINVAL;
 		goto restore_term;
 	}
+	*length = total;
 	err = 0;
 restore_term:
 	saved = errno;
 	if (term_changed) {
-		tcsetattr(fileno(tty), TCSAFLUSH, &old_term);
-		fputc('\n', tty);
-		fflush(tty);
+		tcsetattr(fd, TCSAFLUSH, &old_term);
+		(void)write_all(fd, "\n", 1);
 	}
 	errno = saved;
 restore_mask:
@@ -343,9 +379,60 @@ unlock:
 	}
 out:
 	saved = errno;
-	fclose(tty);
+	close(fd);
 	errno = saved;
 	return err;
+}
+
+static int read_passphrase_fd(int fd, char password[PASSWORD_MAX + 1],
+			      size_t *length)
+{
+	size_t total = 0;
+	bool overflow = false;
+	int saved;
+
+	if (mlock(password, PASSWORD_MAX + 1) < 0)
+		return -1;
+	/* Match kernel_read(..., &pos = 0) on seekable files; ignore ESPIPE on pipes. */
+	if (lseek(fd, 0, SEEK_SET) < 0 && errno != ESPIPE) {
+		saved = errno;
+		goto unlock;
+	}
+	for (;;) {
+		char discard[64];
+		ssize_t n;
+
+		if (total < PASSWORD_MAX)
+			n = read(fd, password + total, PASSWORD_MAX - total);
+		else
+			n = read(fd, discard, sizeof(discard));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			saved = errno;
+			goto unlock;
+		}
+		if (n == 0)
+			break;
+		if (total < PASSWORD_MAX)
+			total += (size_t)n;
+		else {
+			explicit_bzero(discard, sizeof(discard));
+			overflow = true;
+		}
+	}
+	if (overflow || !total) {
+		saved = EINVAL;
+		goto unlock;
+	}
+	password[total] = '\0';
+	*length = total;
+	return 0;
+unlock:
+	explicit_bzero(password, PASSWORD_MAX + 1);
+	munlock(password, PASSWORD_MAX + 1);
+	errno = saved;
+	return -1;
 }
 
 static int read_passphrase_systemd(const char *source,
@@ -383,14 +470,22 @@ static int read_passphrase_systemd(const char *source,
 		int devnull = open("/dev/null", O_RDONLY);
 
 		if (devnull >= 0) {
-			dup2(devnull, STDIN_FILENO);
-			if (devnull > STDERR_FILENO)
+			if (devnull != STDIN_FILENO) {
+				if (dup2(devnull, STDIN_FILENO) < 0)
+					_exit(127);
 				close(devnull);
+			}
 		}
-		if (dup2(fds[1], STDOUT_FILENO) < 0)
-			_exit(127);
-		close(fds[0]);
-		close(fds[1]);
+		if (fds[1] == STDOUT_FILENO) {
+			if (fcntl(fds[1], F_SETFD, 0) < 0)
+				_exit(127);
+		} else {
+			if (dup2(fds[1], STDOUT_FILENO) < 0)
+				_exit(127);
+			close(fds[1]);
+		}
+		if (fds[0] != STDIN_FILENO && fds[0] != STDOUT_FILENO)
+			close(fds[0]);
 		execv(SYSTEMD_ASK_PASSWORD, argv);
 		_exit(127);
 	}
@@ -526,17 +621,44 @@ fail:
 	return -1;
 }
 
+static int append_options(char **options, const char *extra)
+{
+	size_t cur_len, add_len;
+	char *joined;
+
+	if (!extra || !*extra)
+		return 0;
+	if (!*options) {
+		*options = strdup(extra);
+		return *options ? 0 : -1;
+	}
+	cur_len = strlen(*options);
+	add_len = strlen(extra);
+	if (cur_len > SIZE_MAX - add_len - 2) {
+		errno = ENOMEM;
+		return -1;
+	}
+	joined = realloc(*options, cur_len + 1 + add_len + 1);
+	if (!joined)
+		return -1;
+	joined[cur_len] = ',';
+	memcpy(joined + cur_len + 1, extra, add_len + 1);
+	*options = joined;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	char password[PASSWORD_MAX + 1] = {};
-	const char *source, *target, *options = NULL;
+	const char *source, *target;
+	char *options = NULL;
 	struct passphrase_file passphrase = {
 		.fd = -1,
 		.mapping = MAP_FAILED,
 	};
 	size_t password_len = 0;
 	bool password_locked = false;
-	int i, attempt, passphrase_fd = -1, saved;
+	int i, attempt, passphrase_fd = -1, saved, ret = 1;
 
 	if (argc < 3) {
 		fprintf(stderr,
@@ -546,53 +668,84 @@ int main(int argc, char **argv)
 	source = argv[1];
 	target = argv[2];
 	for (i = 3; i < argc; i++) {
-		if (!strcmp(argv[i], "-o") && i + 1 < argc)
-			options = argv[++i];
-		else if (!strcmp(argv[i], "--passphrase-fd") && i + 1 < argc) {
+		if (!strcmp(argv[i], "-o")) {
+			if (i + 1 >= argc) {
+				fprintf(stderr, "mount.apfs: -o requires an argument\n");
+				free(options);
+				return 2;
+			}
+			if (append_options(&options, argv[++i]) < 0) {
+				fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
+				free(options);
+				return 1;
+			}
+		} else if (!strcmp(argv[i], "--passphrase-fd")) {
+			const char *arg;
 			char *end;
 			long value;
 
-			errno = 0;
-			value = strtol(argv[++i], &end, 10);
-			if (errno || *end || value < 0 || value > INT_MAX) {
-				fprintf(stderr, "mount.apfs: invalid passphrase fd\n");
+			if (i + 1 >= argc) {
+				fprintf(stderr,
+					"mount.apfs: --passphrase-fd requires an argument\n");
+				free(options);
 				return 2;
 			}
-			passphrase_fd = value;
+			arg = argv[++i];
+			errno = 0;
+			value = strtol(arg, &end, 10);
+			if (errno || end == arg || *end || value < 0 || value > INT_MAX) {
+				fprintf(stderr, "mount.apfs: invalid passphrase fd\n");
+				free(options);
+				return 2;
+			}
+			passphrase_fd = (int)value;
 		}
 	}
 	if (has_remount_option(options)) {
 		if (passphrase_fd >= 0) {
 			fprintf(stderr,
 				"mount.apfs: --passphrase-fd cannot be used with remount\n");
+			free(options);
 			return 2;
 		}
-		if (remount_once(target, options) == 0)
+		if (remount_once(target, options) == 0) {
+			free(options);
 			return 0;
+		}
 		fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
+		free(options);
 		return 1;
 	}
 	if (passphrase_fd >= 0) {
 		/*
-		 * Verify the caller's fd before fsopen() can allocate the same
-		 * descriptor number for the fscontext.
+		 * Verify and buffer the caller's fd into a sealed memfd before
+		 * fsopen() so pipes/FIFOs survive EAGAIN retries in
+		 * mount_when_ready() and cannot collide with newly opened fds.
 		 */
 		if (fcntl(passphrase_fd, F_GETFL) < 0) {
 			fprintf(stderr, "mount.apfs: passphrase fd %d: %s\n",
 				passphrase_fd, strerror(errno));
+			free(options);
 			return 1;
 		}
-		if (mount_when_ready(source, target, options, passphrase_fd) == 0)
-			return 0;
-		fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
-		return 1;
+		if (read_passphrase_fd(passphrase_fd, password, &password_len) < 0)
+			goto fail;
+		password_locked = true;
+		if (passphrase_memfd(password, password_len, &passphrase) < 0)
+			goto fail;
+		wipe_passphrase(password, &password_locked);
+		if (mount_when_ready(source, target, options, passphrase.fd) == 0) {
+			ret = 0;
+			goto out;
+		}
+		goto fail;
 	}
-	if (mount_when_ready(source, target, options, -1) == 0)
-		return 0;
-	if (errno != ENOKEY) {
-		fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
-		return 1;
+	if (mount_when_ready(source, target, options, -1) == 0) {
+		ret = 0;
+		goto out;
 	}
+	if (errno != ENOKEY)
+		goto fail;
 	for (attempt = 0; attempt < PASSWORD_ATTEMPTS; attempt++) {
 		if (read_passphrase(source, password, &password_len) < 0)
 			goto fail;
@@ -601,8 +754,8 @@ int main(int argc, char **argv)
 			goto fail;
 		wipe_passphrase(password, &password_locked);
 		if (mount_when_ready(source, target, options, passphrase.fd) == 0) {
-			passphrase_file_close(&passphrase);
-			return 0;
+			ret = 0;
+			goto out;
 		}
 		saved = errno;
 		passphrase_file_close(&passphrase);
@@ -614,8 +767,10 @@ int main(int argc, char **argv)
 	}
 fail:
 	saved = errno;
+	fprintf(stderr, "mount.apfs: %s\n", strerror(saved));
+out:
 	passphrase_file_close(&passphrase);
 	wipe_passphrase(password, &password_locked);
-	fprintf(stderr, "mount.apfs: %s\n", strerror(saved));
-	return 1;
+	free(options);
+	return ret;
 }
