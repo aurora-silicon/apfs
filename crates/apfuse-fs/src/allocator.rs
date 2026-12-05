@@ -190,6 +190,7 @@ pub struct Committed {
     pub ip_relocated: bool,
     pub ip_block_count: u64,
     pub ip_bm_size_in_blocks: u32,
+    pub ip_bm_tx_multiplier: u32,
     pub ip_bm_block_count: u32,
     pub ip_bm_base: Paddr,
     pub ip_base: Paddr,
@@ -670,16 +671,43 @@ impl Allocator {
                 }
             }
 
-            // Allocate a fresh contiguous region in main space for the new
-            // internal pool bitmap ring followed by the new internal pool.
+            // On grow, refresh reservations' device_blocks to new_blocks while
+            // keeping the old IP reserved so materialising newly added or
+            // extended chunks during IP allocation succeeds.
+            if new_blocks > old_blocks {
+                next.reservations = Reservations::new(
+                    new_nxsb,
+                    old_ip_base,
+                    old_ip_blocks,
+                    old_ip_bm_base,
+                    self.sm.ip_bm_block_count.get(),
+                )
+                .ok_or(Error::NoSpace)?;
+            }
+
+            // Allocate a fresh region in main space for the new internal pool
+            // bitmap ring and the new internal pool. Try one combined
+            // contiguous run first (which may span chunk boundaries), and fall
+            // back to two separate contiguous runs on fragmented containers.
             let need = u64::from(new_ip_bm_blocks)
                 .checked_add(new_ip_blocks)
                 .ok_or(Error::NoSpace)?;
             next.cursor = 0;
             next.within = 0;
-            let new_ip_bm_base = next.alloc(cx, need)?;
-            let new_ip_base = new_ip_bm_base + i64::from(new_ip_bm_blocks);
-            if new_ip_bm_base < 0 || (new_ip_bm_base as u64) + need > new_blocks {
+            let (new_ip_bm_base, new_ip_base) = match next.alloc_contiguous(cx, need) {
+                Ok(base) => (base, base + i64::from(new_ip_bm_blocks)),
+                Err(Error::NoSpace) => {
+                    let bm_base = next.alloc_contiguous(cx, u64::from(new_ip_bm_blocks))?;
+                    let ip_base = next.alloc_contiguous(cx, new_ip_blocks)?;
+                    (bm_base, ip_base)
+                }
+                Err(e) => return Err(e),
+            };
+            if new_ip_bm_base < 0
+                || new_ip_base < 0
+                || (new_ip_bm_base as u64) + u64::from(new_ip_bm_blocks) > new_blocks
+                || (new_ip_base as u64) + new_ip_blocks > new_blocks
+            {
                 return Err(Error::NoSpace);
             }
 
@@ -746,6 +774,7 @@ impl Allocator {
 
             next.sm.ip_block_count = U64::new(new_ip_blocks);
             next.sm.ip_bm_size_in_blocks = apfuse_core::le::U32::new(new_ip_bm_size);
+            next.sm.ip_bm_tx_multiplier = apfuse_core::le::U32::new(16);
             next.sm.ip_bm_block_count = apfuse_core::le::U32::new(new_ip_bm_blocks);
             next.sm.ip_bm_base = I64::new(new_ip_bm_base);
             next.sm.ip_base = I64::new(new_ip_base);
@@ -1180,6 +1209,100 @@ impl Allocator {
         Err(Error::NoSpace)
     }
 
+    /// Find the first contiguous run of `count` free, unheld blocks across the
+    /// container, allowing the run to span adjacent chunks.
+    fn find_contiguous(&mut self, cx: &Container, count: u64) -> Result<u64> {
+        if count == 0 {
+            return Err(Error::Malformed("zero-length allocation"));
+        }
+        if count > self.usable_free() {
+            return Err(Error::NoSpace);
+        }
+        let mut run_start = 0u64;
+        let mut run_len = 0u64;
+        for ci in 0..self.cibs.len() {
+            for ki in 0..self.cibs[ci].chunks.len() {
+                let base = self.cibs[ci].chunks[ki].info.addr.get();
+                let len = u64::from(self.cibs[ci].chunks[ki].info.block_count.get());
+                let free = u64::from(self.cibs[ci].chunks[ki].free_count());
+                if run_len > 0 && run_start + run_len != base {
+                    run_len = 0;
+                }
+                if free == 0 {
+                    run_len = 0;
+                    continue;
+                }
+                if free == len && self.held.overlap(base, base + len).is_none() {
+                    if run_len == 0 {
+                        run_start = base;
+                    }
+                    run_len += len;
+                    if run_len >= count {
+                        return Ok(run_start);
+                    }
+                    continue;
+                }
+                self.materialise(cx, ci, ki)?;
+                let bits = len as usize;
+                let mut pos = 0usize;
+                while pos < bits {
+                    let Some((s, e)) = self.cibs[ci].chunks[ki].next_free_span(pos) else {
+                        break;
+                    };
+                    let mut sub_s = base + s as u64;
+                    let span_e = base + e as u64;
+                    while sub_s < span_e {
+                        let (seg_e, next_s) = match self.held.overlap(sub_s, span_e) {
+                            None => (span_e, span_e),
+                            Some((hs, he)) => (hs.max(sub_s), he.min(span_e)),
+                        };
+                        if seg_e > sub_s {
+                            if run_len > 0 && run_start + run_len == sub_s {
+                                run_len += seg_e - sub_s;
+                            } else {
+                                run_start = sub_s;
+                                run_len = seg_e - sub_s;
+                            }
+                            if run_len >= count {
+                                return Ok(run_start);
+                            }
+                        } else {
+                            run_len = 0;
+                        }
+                        sub_s = next_s;
+                    }
+                    pos = e;
+                }
+                if run_len > 0 && run_start + run_len != base + len {
+                    run_len = 0;
+                }
+            }
+        }
+        Err(Error::NoSpace)
+    }
+
+    /// Allocate a contiguous run of `count` blocks, potentially spanning
+    /// adjacent chunks.
+    fn alloc_contiguous(&mut self, cx: &Container, count: u64) -> Result<Paddr> {
+        let start = self.find_contiguous(cx, count)?;
+        let mut remaining = count;
+        let mut cur = start;
+        while remaining > 0 {
+            let (ci, ki) = self
+                .chunk_of(cur as Paddr)
+                .ok_or(Error::Malformed("contiguous run outside chunks"))?;
+            self.materialise(cx, ci, ki)?;
+            let chunk_base = self.cibs[ci].chunks[ki].info.addr.get();
+            let chunk_len = u64::from(self.cibs[ci].chunks[ki].info.block_count.get());
+            let offset = (cur - chunk_base) as usize;
+            let take_n = remaining.min(chunk_len - (cur - chunk_base)) as usize;
+            self.take(ci, ki, offset, take_n)?;
+            cur += take_n as u64;
+            remaining -= take_n as u64;
+        }
+        Ok(start as Paddr)
+    }
+
     /// The first run of `count` blocks from `from` in a chunk that its bitmap
     /// has free and that nothing holds.
     fn free_run(&self, ci: usize, ki: usize, count: usize, mut from: usize) -> Option<usize> {
@@ -1476,6 +1599,7 @@ impl Allocator {
             ip_relocated: self.ip_relocated,
             ip_block_count: self.sm.ip_block_count.get(),
             ip_bm_size_in_blocks: self.sm.ip_bm_size_in_blocks.get(),
+            ip_bm_tx_multiplier: self.sm.ip_bm_tx_multiplier.get(),
             ip_bm_block_count: self.sm.ip_bm_block_count.get(),
             ip_bm_base: self.sm.ip_bm_base.get(),
             ip_base: self.sm.ip_base.get(),
@@ -1576,6 +1700,38 @@ impl Chunk {
             .as_mut()
             .and_then(|bm| bitmap::set_run(bm, start, count, allocated))
             .unwrap_or(0)
+    }
+
+    /// Next maximal contiguous run `[start, end)` of clear bits at or after `from`.
+    fn next_free_span(&self, from: usize) -> Option<(usize, usize)> {
+        let bm = self.bitmap.as_ref()?;
+        let bits = self.info.block_count.get() as usize;
+        let start = bitmap::free_bit(bm, from, bits)?;
+        let mut cur = start + 1;
+        while cur < bits && (cur & 63) != 0 {
+            if (bm[cur / 8] >> (cur % 8)) & 1 != 0 {
+                return Some((start, cur));
+            }
+            cur += 1;
+        }
+        while cur + 64 <= bits {
+            let word = u64::from_le_bytes(
+                bm[cur / 8..cur / 8 + 8]
+                    .try_into()
+                    .expect("eight bytes"),
+            );
+            if word != 0 {
+                return Some((start, cur + word.trailing_zeros() as usize));
+            }
+            cur += 64;
+        }
+        while cur < bits {
+            if (bm[cur / 8] >> (cur % 8)) & 1 != 0 {
+                return Some((start, cur));
+            }
+            cur += 1;
+        }
+        Some((start, bits))
     }
 }
 
@@ -1784,5 +1940,124 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn next_free_span_matches_naive_scan() {
+        for seed in 1..40u64 {
+            for &density in &[0, 5, 50, 95, 100] {
+                for &len in &[1usize, 7, 63, 64, 65, 200, 1000] {
+                    let bits = seeded(seed, len, density);
+                    let c = chunk(&bits);
+                    let mut got = Vec::new();
+                    let mut pos = 0;
+                    while let Some((s, e)) = c.next_free_span(pos) {
+                        got.push((s, e));
+                        pos = e;
+                    }
+                    let mut want = Vec::new();
+                    let mut i = 0;
+                    while i < len {
+                        if !bits[i] {
+                            let s = i;
+                            while i < len && !bits[i] {
+                                i += 1;
+                            }
+                            want.push((s, i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    assert_eq!(got, want, "seed={seed} density={density} len={len}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn alloc_contiguous_spans_chunks_and_respects_held() {
+        use crate::device::Device;
+        use crate::manage::{FormatOptions, format_container};
+        use alloc::sync::Arc;
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Format a tiny dummy container just to satisfy `&Container` (never read because
+        // all synthetic chunks below are already materialised in memory).
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(dev as Arc<dyn Device>, FormatOptions::default()).expect("format");
+        let mut alloc = Allocator::load(&cx, cx.xid() + 1).expect("load allocator");
+        let header = alloc.cibs[0].header;
+
+        // Replace chunk table with 3 adjacent 64-block chunks:
+        // chunk 0: [0..64) with [0..40) allocated, [40..64) free (24 trailing free)
+        // chunk 1: [64..128) wholly free (64 free)
+        // chunk 2: [128..192) with [128..160) free, [160..192) allocated (32 leading free)
+        // Total contiguous free run across chunks 0..=2 is [40..160) = 120 blocks (> 64!).
+        let make_chunk = |addr: u64, used_ranges: &[(usize, usize)]| {
+            let mut bm = Block::zeroed(4096);
+            let mut used = 0u32;
+            for &(s, e) in used_ranges {
+                used += bitmap::set_run(&mut bm, s, e - s, true).unwrap() as u32;
+            }
+            Chunk {
+                info: ChunkInfo {
+                    xid: U64::new(1),
+                    addr: U64::new(addr),
+                    block_count: apfuse_core::le::U32::new(64),
+                    free_count: apfuse_core::le::U32::new(64 - used),
+                    bitmap_addr: I64::new(0),
+                },
+                bitmap: Some(bm),
+                dirty: false,
+            }
+        };
+        alloc.cibs = vec![Cib {
+            addr: 0,
+            header,
+            chunks: vec![
+                make_chunk(0, &[(0, 40)]),
+                make_chunk(64, &[]),
+                make_chunk(128, &[(32, 64)]),
+            ],
+            dirty: false,
+        }];
+        alloc.chunk_count = 3;
+        alloc.sm.blocks_per_chunk = apfuse_core::le::U32::new(64);
+        alloc.sm.dev[SD_MAIN].block_count = U64::new(192);
+        alloc.sm.dev[SD_MAIN].chunk_count = U64::new(3);
+        alloc.sm.dev[SD_MAIN].free_count = U64::new(120);
+        alloc.free_delta = 0;
+        alloc.protected = 0;
+
+        // Hold [50..60) inside chunk 0's trailing free region:
+        // largest unheld contiguous run is now [60..160) = 100 blocks (spans all 3 chunks!).
+        alloc.held.insert(50, 60);
+        assert!(matches!(alloc.alloc_contiguous(&cx, 101), Err(Error::NoSpace)));
+
+        let start = alloc.alloc_contiguous(&cx, 100).expect("cross-chunk alloc");
+        assert_eq!(start, 60);
+        assert_eq!(alloc.cibs[0].chunks[0].free_count(), 20); // [40..60) left free
+        assert_eq!(alloc.cibs[0].chunks[1].free_count(), 0);  // [64..128) all taken
+        assert_eq!(alloc.cibs[0].chunks[2].free_count(), 0);  // [128..160) all taken
+        assert_eq!(alloc.free_blocks(), 20);
     }
 }

@@ -2432,4 +2432,101 @@ mod tests {
         assert_eq!(read_file(&cx, keep_oid, ino::ROOT_DIR, b"keep.bin"), keep_data);
         check_invariants(&cx);
     }
+
+    #[test]
+    fn resize_grow_across_chunk_boundary_relocates_ip_into_new_chunk() {
+        // 34000 4 KiB blocks (~132.8 MiB): starts as 1 full chunk (32768 blocks),
+        // grows across the chunk boundary into chunk 1 (32768..34000).
+        let dev = MemDev::new(34000 * 4096);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(32768),
+                initial_volume: Some(VolumeOptions::new("FullChunk")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 1-chunk container");
+        let vol_oid = cx.volume_slots()[0].1;
+
+        // Fill chunk 0 until fewer than 16 blocks remain free (using a direct
+        // transaction so Session's checkpoint headroom does not leave a 250-block
+        // gap), forcing relocated IP (ip_bm_blocks = 16, ip_blocks = 9) into
+        // newly added chunk 1 (paddr >= 32768).
+        let cx = {
+            let mut txn = cx.begin().expect("begin fill txn");
+            let mut w = crate::write::VolumeWriter::open(&cx, vol_oid).expect("open writer");
+            let file_ino = w
+                .create(&mut txn, ino::ROOT_DIR, b"fill.bin", FILE_MODE)
+                .expect("create fill.bin");
+            let mut offset = 0u64;
+            for step_blocks in [16384u64, 8192, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1] {
+                loop {
+                    // Leave a small margin (~10 blocks) so txn.commit() can write
+                    // its own CoW metadata blocks while leaving < 16 blocks free.
+                    if txn.free_blocks() < 12 + step_blocks {
+                        break;
+                    }
+                    let len = step_blocks * 4096;
+                    match w.allocate(&mut txn, file_ino, offset, len, false) {
+                        Ok(()) => offset += len,
+                        Err(Error::NoSpace) => break,
+                        Err(e) => panic!("unexpected allocate error: {e:?}"),
+                    }
+                }
+            }
+            // Drain the remaining checkpoint headroom blocks in chunk 0 via
+            // held writeback extents so fewer than 16 free blocks remain in
+            // chunk 0 before growing across the chunk boundary.
+            while txn.free_blocks() > 12 {
+                let take = (txn.free_blocks() - 12).min(64);
+                let Ok(paddr) = txn.hold(take) else {
+                    break;
+                };
+                w.record_written(
+                    &mut txn,
+                    file_ino,
+                    offset / 4096,
+                    take,
+                    paddr as u64,
+                    offset + take * 4096,
+                )
+                .expect("record_written");
+                offset += take * 4096;
+            }
+            w.finish(&mut txn).expect("finish writer");
+            let (_, next) = txn.commit().expect("commit fill txn");
+            next.record_clean_unmount().expect("clean unmount");
+            next
+        };
+
+        let free_before = {
+            let sm_blk = cx.ephemeral(cx.superblock().spaceman_oid.get()).expect("spaceman");
+            pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys").dev[SD_MAIN]
+                .free_count
+                .get()
+        };
+        assert!(
+            free_before < 16,
+            "expected chunk 0 to have < 16 free blocks before grow, got {free_before}"
+        );
+
+        let grown = resize_container(&cx, 34000).expect("grow across chunk boundary with full chunk 0");
+        assert_eq!(grown.block_count(), 34000);
+        let sm_blk = grown.ephemeral(grown.superblock().spaceman_oid.get()).expect("spaceman");
+        let sm = pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys");
+        assert_eq!(sm.dev[SD_MAIN].chunk_count.get(), 2);
+        assert_eq!(sm.ip_bm_tx_multiplier.get(), 16);
+        assert_eq!(
+            sm.ip_bm_block_count.get(),
+            sm.ip_bm_tx_multiplier.get() * sm.ip_bm_size_in_blocks.get()
+        );
+        assert!(
+            sm.ip_bm_base.get() >= 32768 || sm.ip_base.get() >= 32768,
+            "relocated IP must land in newly added chunk 1 (ip_bm_base={}, ip_base={})",
+            sm.ip_bm_base.get(),
+            sm.ip_base.get()
+        );
+        check_invariants(&grown);
+    }
 }
