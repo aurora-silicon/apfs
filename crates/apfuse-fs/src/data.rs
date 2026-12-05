@@ -1051,21 +1051,25 @@ impl VolumeWriter {
         // A file written straight through extends the run it just added, and
         // the transaction remembers that one rather than looking it up again.
         if let Some((start, len, ref_owner)) = self.last_pext
-            && start + len == paddr
+            && start.checked_add(len) == Some(paddr)
             && ref_owner == owner
+            && let Some(merged) = len.checked_add(count)
+            && merged <= apfuse_core::jrec::PEXT_LEN_MASK
         {
-            self.put_pext(txn, start, len + count, owner, 1)?;
-            self.last_pext = Some((start, len + count, owner));
+            self.put_pext(txn, start, merged, owner, 1)?;
+            self.last_pext = Some((start, merged, owner));
             return Ok(());
         }
         if let Some(p) = self.pext_preceding(txn, paddr)?
-            && p.start + p.len == paddr
+            && p.start.checked_add(p.len) == Some(paddr)
             && p.owner == owner
             && p.refcnt == 1
             && p.kind == pext_kind::NEW
+            && let Some(merged) = p.len.checked_add(count)
+            && merged <= apfuse_core::jrec::PEXT_LEN_MASK
         {
-            self.put_pext(txn, p.start, p.len + count, owner, 1)?;
-            self.last_pext = Some((p.start, p.len + count, owner));
+            self.put_pext(txn, p.start, merged, owner, 1)?;
+            self.last_pext = Some((p.start, merged, owner));
             return Ok(());
         }
         self.put_pext(txn, paddr, count, owner, 1)?;
@@ -1111,11 +1115,17 @@ impl VolumeWriter {
                     return Err(Error::Malformed("blocks have no extent reference"));
                 }
                 let taken = self.unheld_run(txn, at, left)?;
+                let next_at = at
+                    .checked_add(taken)
+                    .ok_or(Error::Malformed("extent reference address overflow"))?;
                 self.adjust_pext(txn, at, taken, delta)?;
-                at += taken;
+                at = next_at;
                 left -= taken;
                 continue;
             };
+            if !matches!(p.kind, pext_kind::NEW | pext_kind::UPDATE) {
+                return Err(Error::Malformed("invalid extent reference kind"));
+            }
             let edit = apfuse_core::extent::RefEdit::plan(
                 p.start,
                 p.len,
@@ -1138,7 +1148,9 @@ impl VolumeWriter {
                 txn.free_owned(at as Paddr, edit.taken, self.volume_oid)?;
                 self.note_blocks(-(edit.taken as i64))?;
             }
-            at += edit.taken;
+            at = at
+                .checked_add(edit.taken)
+                .ok_or(Error::Malformed("extent reference address overflow"))?;
             left -= edit.taken;
         }
         Ok(())
@@ -1170,6 +1182,9 @@ impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// The reference record with the greatest start at or below `paddr`.
     pub(crate) fn pext_preceding(&self, txn: &Transaction, paddr: u64) -> Result<Option<Pext>> {
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         // No tree at all: nothing is shared, so nothing precedes.
         if self.extentref_root() == 0 {
             return Ok(None);
@@ -1180,21 +1195,28 @@ impl VolumeWriter {
         let Some(cur) = tree.seek(keys::phys_ext(paddr))? else {
             return Ok(None);
         };
-        let found = cur.with_entry(|k, v| {
-            let stored = pod::get::<JKey>(k)?;
-            if stored.rec_type() != RecType::EXTENT {
-                return None;
-            }
-            let val = PhysExtVal::parse(v)?;
-            Some(Pext {
-                start: stored.obj_id(),
-                len: val.len,
-                owner: val.owning_obj_id,
-                refcnt: val.refcnt,
-                kind: val.kind,
-            })
-        })?;
-        Ok(found.flatten().filter(|p| p.start <= paddr))
+        let found = cur
+            .with_entry(|k, v| -> Result<Pext> {
+                if k.len() != 8 {
+                    return Err(Error::Malformed("invalid extent reference key"));
+                }
+                let stored =
+                    pod::get::<JKey>(k).ok_or(Error::Malformed("invalid extent reference key"))?;
+                if stored.rec_type() != RecType::EXTENT {
+                    return Err(Error::Malformed("unexpected extent reference record type"));
+                }
+                let val = PhysExtVal::parse(v)
+                    .ok_or(Error::Malformed("invalid extent reference value"))?;
+                Ok(Pext {
+                    start: stored.obj_id(),
+                    len: val.len,
+                    owner: val.owning_obj_id,
+                    refcnt: val.refcnt,
+                    kind: val.kind,
+                })
+            })?
+            .transpose()?;
+        Ok(found.filter(|p| p.start <= paddr))
     }
 
     #[cfg(feature = "rw")]
@@ -1212,25 +1234,27 @@ impl VolumeWriter {
         let mut out = Vec::new();
         let mut iter = tree.iter()?;
         let mut order = Ascending::new(false);
-        while let Some(entry) = iter.next_with(|k, v| -> Result<Option<Pext>> {
+        while let Some(entry) = iter.next_with(|k, v| -> Result<Pext> {
             order.check(k)?;
-            let Some(stored) = pod::get::<JKey>(k) else {
-                return Ok(None);
-            };
-            if stored.rec_type() != RecType::EXTENT {
-                return Ok(None);
+            if k.len() != 8 {
+                return Err(Error::Malformed("invalid extent reference key"));
             }
-            Ok(PhysExtVal::parse(v).map(|val| Pext {
+            let stored =
+                pod::get::<JKey>(k).ok_or(Error::Malformed("invalid extent reference key"))?;
+            if stored.rec_type() != RecType::EXTENT {
+                return Err(Error::Malformed("unexpected extent reference record type"));
+            }
+            let val =
+                PhysExtVal::parse(v).ok_or(Error::Malformed("invalid extent reference value"))?;
+            Ok(Pext {
                 start: stored.obj_id(),
                 len: val.len,
                 owner: val.owning_obj_id,
                 refcnt: val.refcnt,
                 kind: val.kind,
-            }))
+            })
         })? {
-            if let Some(e) = entry? {
-                out.push(e);
-            }
+            out.push(entry?);
         }
         Ok(out)
     }
@@ -1242,20 +1266,33 @@ impl VolumeWriter {
     /// into blocks the volume has a record for, and the two are written down
     /// differently, so the run stops where the next record begins.
     pub(crate) fn unheld_run(&self, txn: &Transaction, at: u64, left: u64) -> Result<u64> {
-        if self.extentref_root() == 0 {
+        if at > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
+        if self.extentref_root() == 0 || at == apfuse_core::jrec::OBJ_ID_MASK {
             return Ok(left);
         }
+        let next_at = at + 1;
         let src = self.source(txn);
         let root = txn.read(self.extentref_root())?;
         let tree = Tree::new(&src, root, ChildKind::Physical)?;
-        let Some(cur) = tree.seek_ge(keys::phys_ext(at + 1))? else {
+        let Some(cur) = tree.seek_ge(keys::phys_ext(next_at))? else {
             return Ok(left);
         };
-        let next = cur.with_entry(|k, _| {
-            let stored = pod::get::<JKey>(k)?;
-            (stored.rec_type() == RecType::EXTENT).then(|| stored.obj_id())
-        })?;
-        Ok(match next.flatten() {
+        let next = cur
+            .with_entry(|k, _| -> Result<u64> {
+                if k.len() != 8 {
+                    return Err(Error::Malformed("invalid extent reference key"));
+                }
+                let stored =
+                    pod::get::<JKey>(k).ok_or(Error::Malformed("invalid extent reference key"))?;
+                if stored.rec_type() != RecType::EXTENT {
+                    return Err(Error::Malformed("unexpected extent reference record type"));
+                }
+                Ok(stored.obj_id())
+            })?
+            .transpose()?;
+        Ok(match next {
             Some(start) if start > at => left.min(start - at),
             _ => left,
         })
@@ -1326,6 +1363,16 @@ impl VolumeWriter {
         refcnt: i32,
         kind: u8,
     ) -> Result<()> {
+        if count == 0 || count > apfuse_core::jrec::PEXT_LEN_MASK {
+            return Err(Error::Malformed("extent reference length out of range"));
+        }
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK
+            || paddr
+                .checked_add(count)
+                .is_none_or(|end| end > apfuse_core::jrec::OBJ_ID_MASK + 1)
+        {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         let key = pod::as_bytes(&JKey::new(paddr, RecType::EXTENT)).to_vec();
         let bytes = PhysExtVal {
             len: count,
@@ -1340,6 +1387,9 @@ impl VolumeWriter {
 
     #[cfg(feature = "rw")]
     pub(crate) fn remove_pext(&mut self, txn: &mut Transaction, paddr: u64) -> Result<()> {
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         let key = pod::as_bytes(&JKey::new(paddr, RecType::EXTENT)).to_vec();
         let cmp = keys::phys_ext(paddr);
         self.edit_extentref(txn, &key, Edit::Remove, cmp)

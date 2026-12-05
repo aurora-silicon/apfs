@@ -507,21 +507,37 @@ impl VolumeWriter {
         // the snapshot is holding.
         let merged = (|w: &mut Self, txn: &mut Transaction| -> Result<Paddr> {
             for d in deltas {
-                if d.kind == apfuse_core::jrec::pext_kind::UPDATE {
-                    w.merge_delta(txn, d.start, d.len, d.refcnt)?;
-                } else {
-                    if d.refcnt <= 0 {
-                        return Err(Error::Malformed("non-positive extent reference count"));
+                match d.kind {
+                    apfuse_core::jrec::pext_kind::UPDATE => {
+                        if d.refcnt == 0 {
+                            continue;
+                        }
+                        w.merge_delta(txn, d.start, d.len, d.refcnt)?;
                     }
-                    if let Some(prev) = w.pext_preceding(txn, d.start)?
-                        && prev.start + prev.len > d.start
-                    {
-                        return Err(Error::Malformed("overlapping extent reference record"));
+                    apfuse_core::jrec::pext_kind::NEW => {
+                        if d.refcnt <= 0 {
+                            return Err(Error::Malformed("non-positive extent reference count"));
+                        }
+                        if d.start > apfuse_core::jrec::OBJ_ID_MASK
+                            || d.start
+                                .checked_add(d.len)
+                                .is_none_or(|end| end > apfuse_core::jrec::OBJ_ID_MASK + 1)
+                        {
+                            return Err(Error::Malformed("extent reference range overflow"));
+                        }
+                        if let Some(prev) = w.pext_preceding(txn, d.start)?
+                            && prev.start.checked_add(prev.len).is_none_or(|end| end > d.start)
+                        {
+                            return Err(Error::Malformed("overlapping extent reference record"));
+                        }
+                        if w.unheld_run(txn, d.start, d.len)? < d.len {
+                            return Err(Error::Malformed("overlapping extent reference record"));
+                        }
+                        w.write_pext(txn, d.start, d.len, d.owner, d.refcnt, d.kind)?;
                     }
-                    if w.unheld_run(txn, d.start, d.len)? < d.len {
-                        return Err(Error::Malformed("overlapping extent reference record"));
+                    _ => {
+                        return Err(Error::Malformed("invalid extent reference kind"));
                     }
-                    w.write_pext(txn, d.start, d.len, d.owner, d.refcnt, d.kind)?;
                 }
             }
             let merged = w.extentref_root();
@@ -565,18 +581,34 @@ impl VolumeWriter {
         while left > 0 {
             let found = self
                 .pext_preceding(txn, at)?
-                .filter(|p| p.start <= at && at < p.start + p.len);
+                .filter(|p| at.checked_sub(p.start).is_some_and(|n| n < p.len));
             let Some(p) = found else {
                 // The count this adjusts is held by a snapshot older still,
                 // so the adjustment carries over as it is. Only the run up to
                 // the next record can be taken in one go.
                 let taken = self.unheld_run(txn, at, left)?;
+                let next_at = at
+                    .checked_add(taken)
+                    .ok_or(Error::Malformed("extent reference address overflow"))?;
                 self.adjust_pext(txn, at, taken, delta)?;
-                at += taken;
+                at = next_at;
                 left -= taken;
                 continue;
             };
-            let end = (p.start + p.len).min(at + left);
+            if !matches!(
+                p.kind,
+                apfuse_core::jrec::pext_kind::NEW | apfuse_core::jrec::pext_kind::UPDATE
+            ) {
+                return Err(Error::Malformed("invalid extent reference kind"));
+            }
+            let p_end = p
+                .start
+                .checked_add(p.len)
+                .ok_or(Error::Malformed("extent reference range overflow"))?;
+            let req_end = at
+                .checked_add(left)
+                .ok_or(Error::Malformed("extent reference range overflow"))?;
+            let end = p_end.min(req_end);
             let taken = end - at;
             self.split_pext(txn, &p, at, end)?;
             let refcnt = p
@@ -1009,5 +1041,400 @@ mod tests {
             after.flags, want_flags,
             "deleting older snapshot must preserve successor snapshot flags"
         );
+    }
+
+    #[test]
+    fn extentref_corrupt_value_fails_closed() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::{JKey, RecType};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("ExtRefVal")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        session.create_snapshot(b"snap1").expect("create snap1");
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let key = pod::as_bytes(&JKey::new(500, RecType::EXTENT)).to_vec();
+                w.edit_extentref(txn, &key, Edit::Put(&[0u8; 4]), crate::keys::phys_ext(500))?;
+                assert!(
+                    matches!(
+                        w.extentref_records(txn, w.extentref_root()),
+                        Err(Error::Malformed(_))
+                    ),
+                    "extentref_records must reject truncated PhysExtVal"
+                );
+                assert!(
+                    matches!(w.pext_preceding(txn, 500), Err(Error::Malformed(_))),
+                    "pext_preceding must reject truncated PhysExtVal"
+                );
+                assert!(
+                    matches!(w.delete_snapshot(txn, b"snap1"), Err(Error::Malformed(_))),
+                    "delete_snapshot must reject corrupt extentref record"
+                );
+                Ok(())
+            })
+            .expect("check 1");
+    }
+
+    #[test]
+    fn extentref_unknown_kind_fails_closed() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::{JKey, PhysExtVal, RecType};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("ExtRefKind")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        session.create_snapshot(b"snap1").expect("create snap1");
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let key = pod::as_bytes(&JKey::new(600, RecType::EXTENT)).to_vec();
+                let bad_kind = PhysExtVal {
+                    len: 2,
+                    kind: 3,
+                    owning_obj_id: 99,
+                    refcnt: 1,
+                }
+                .encode();
+                w.edit_extentref(txn, &key, Edit::Put(&bad_kind), crate::keys::phys_ext(600))?;
+                assert!(
+                    matches!(w.pext_retain(txn, 600, 1), Err(Error::Malformed(_))),
+                    "change_refs must reject unknown pext_kind"
+                );
+                assert!(
+                    matches!(w.delete_snapshot(txn, b"snap1"), Err(Error::Malformed(_))),
+                    "delete_snapshot must reject unknown pext_kind"
+                );
+                Ok(())
+            })
+            .expect("check 2");
+    }
+
+    #[test]
+    fn snapshot_clone_unlink_and_zero_delta_delete_succeed() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::ops::NewFile;
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("SnapCloneUnlink")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        let bs = session.block_size();
+        let data = vec![0x42u8; 2 * bs];
+
+        let file = NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let a = session
+            .change(SessionEdit::Create { attributes: 0 }, |w, txn| {
+                w.create(txn, ROOT_DIR, b"a", file)
+            })
+            .expect("create a");
+        session
+            .change(
+                SessionEdit::Write {
+                    offset: 0,
+                    len: data.len(),
+                },
+                |w, txn| w.write_at(txn, a, 0, &data),
+            )
+            .expect("write a");
+        session.create_snapshot(b"s1").expect("create s1");
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.clone_file(txn, a, ROOT_DIR, b"b")
+            })
+            .expect("clone a -> b");
+        session.unlink(ROOT_DIR, b"b").expect("unlink b");
+        session.sync().expect("sync after unlink");
+
+        // Cancelling UPDATE(+1) with -1 must erase the UPDATE record instead of
+        // leaving a zero-delta UPDATE behind.
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let recs = w.extentref_records(txn, w.extentref_root())?;
+                assert!(
+                    recs.iter()
+                        .all(|r| !(r.kind == apfuse_core::jrec::pext_kind::UPDATE && r.refcnt == 0)),
+                    "live extentref tree must not retain zero-delta UPDATE records"
+                );
+                Ok(())
+            })
+            .expect("check live extentref");
+
+        session
+            .delete_snapshot(b"s1")
+            .expect("delete_snapshot after clone+unlink must succeed");
+        session.sync().expect("sync after delete_snapshot");
+
+        let held = session.read();
+        let vol = held.volume();
+        let ino_a = vol.inode(a).unwrap().unwrap();
+        let mut got = vec![0u8; data.len()];
+        assert_eq!(vol.read(&ino_a, 0, &mut got).unwrap(), data.len());
+        assert_eq!(got, data);
+        drop(held);
+
+        // Pre-existing volumes carrying a zero-delta UPDATE record must still
+        // delete snapshots cleanly by skipping it.
+        session.create_snapshot(b"s2").expect("create s2");
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                w.adjust_pext(txn, 700, 2, 0)?;
+                w.delete_snapshot(txn, b"s2")?;
+                Ok(())
+            })
+            .expect("delete_snapshot must skip pre-existing zero-delta UPDATE");
+    }
+
+    #[test]
+    fn extentref_unheld_run_max_addr_and_bad_key_fail_closed() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::{JKey, OBJ_ID_MASK, PhysExtVal, RecType, pext_kind};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("ExtRefUnheld")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                assert!(
+                    matches!(w.unheld_run(txn, u64::MAX, 5), Err(Error::Malformed(_))),
+                    "unheld_run must reject paddr > OBJ_ID_MASK"
+                );
+                assert_eq!(w.unheld_run(txn, OBJ_ID_MASK, 5)?, 5);
+                let bad_key = pod::as_bytes(&JKey::new(800, RecType::INODE)).to_vec();
+                let val = PhysExtVal {
+                    len: 1,
+                    kind: pext_kind::NEW,
+                    owning_obj_id: 99,
+                    refcnt: 1,
+                }
+                .encode();
+                w.edit_extentref(txn, &bad_key, Edit::Put(&val), crate::keys::phys_ext(800))?;
+                assert!(
+                    matches!(w.unheld_run(txn, 790, 20), Err(Error::Malformed(_))),
+                    "unheld_run must reject unexpected record type in extentref tree"
+                );
+                Ok(())
+            })
+            .expect("check 4");
+    }
+
+    #[test]
+    fn extentref_write_pext_bounds_fail_closed() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::{JKey, OBJ_ID_MASK, PEXT_LEN_MASK, PhysExtVal, RecType, pext_kind};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("ExtRefLen")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        session.create_snapshot(b"snap1").expect("create snap1");
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                assert!(
+                    matches!(
+                        w.write_pext(txn, 900, 0, 1, 1, pext_kind::NEW),
+                        Err(Error::Malformed(_))
+                    ),
+                    "write_pext must reject zero count"
+                );
+                assert!(
+                    matches!(
+                        w.write_pext(txn, 900, PEXT_LEN_MASK + 1, 1, 1, pext_kind::NEW),
+                        Err(Error::Malformed(_))
+                    ),
+                    "write_pext must reject count > PEXT_LEN_MASK"
+                );
+                assert!(
+                    matches!(
+                        w.write_pext(txn, OBJ_ID_MASK + 1, 1, 1, 1, pext_kind::NEW),
+                        Err(Error::Malformed(_))
+                    ),
+                    "write_pext must reject paddr > OBJ_ID_MASK"
+                );
+                assert!(
+                    matches!(
+                        w.write_pext(txn, OBJ_ID_MASK, 2, 1, 1, pext_kind::NEW),
+                        Err(Error::Malformed(_))
+                    ),
+                    "write_pext must reject paddr + count exceeding 60-bit OBJ_ID_MASK"
+                );
+                assert!(
+                    matches!(
+                        w.pext_preceding(txn, OBJ_ID_MASK + 1),
+                        Err(Error::Malformed(_))
+                    ),
+                    "pext_preceding must reject paddr > OBJ_ID_MASK"
+                );
+                // Inject a wrapping NEW record at OBJ_ID_MASK with len=2 and confirm
+                // delete_snapshot fails closed before writing it.
+                let edge_key = pod::as_bytes(&JKey::new(OBJ_ID_MASK, RecType::EXTENT)).to_vec();
+                let edge_val = PhysExtVal {
+                    len: 2,
+                    kind: pext_kind::NEW,
+                    owning_obj_id: 99,
+                    refcnt: 1,
+                }
+                .encode();
+                w.edit_extentref(
+                    txn,
+                    &edge_key,
+                    Edit::Put(&edge_val),
+                    crate::keys::phys_ext(OBJ_ID_MASK),
+                )?;
+                assert!(
+                    matches!(w.delete_snapshot(txn, b"snap1"), Err(Error::Malformed(_))),
+                    "delete_snapshot must reject NEW record overflowing OBJ_ID_MASK"
+                );
+                Ok(())
+            })
+            .expect("check 5");
     }
 }

@@ -231,8 +231,9 @@ impl RefEdit {
         let span = ExtentWindow::new(start, blocks, at, count)?;
         let updated = users.checked_add(delta)?;
         let free = updated == 0 && !snapshot_delta;
+        let drop_piece = updated == 0;
         let mut edit = Self {
-            erase_original: span.before == 0 && free,
+            erase_original: span.before == 0 && drop_piece,
             free_blocks: free,
             taken: span.within,
             ..Self::default()
@@ -248,7 +249,7 @@ impl RefEdit {
         if span.before != 0 {
             append(start, span.before, users);
         }
-        if !free {
+        if !drop_piece {
             append(at, span.within, updated);
         }
         if span.after != 0 {
@@ -928,6 +929,17 @@ mod tests {
         assert_eq!(last.nr, 1);
         let snapshot = RefEdit::plan(10, 9, 0, true, 10, 9, -1).unwrap();
         assert!(!snapshot.free_blocks && snapshot.pieces[0].users == -1);
+        let cancel_full = RefEdit::plan(10, 9, 1, true, 10, 9, -1).unwrap();
+        assert!(cancel_full.erase_original && !cancel_full.free_blocks && cancel_full.nr == 0);
+        let cancel_mid = RefEdit::plan(10, 9, 1, true, 12, 3, -1).unwrap();
+        assert!(!cancel_mid.erase_original && !cancel_mid.free_blocks && cancel_mid.nr == 2);
+        assert_eq!(
+            cancel_mid.pieces[..2]
+                .iter()
+                .map(|p| (p.start, p.blocks, p.users))
+                .collect::<Vec<_>>(),
+            vec![(10, 2, 1), (15, 4, 1)]
+        );
         assert!(RefEdit::plan(10, 9, i32::MAX, false, 10, 1, 1).is_none());
     }
 
