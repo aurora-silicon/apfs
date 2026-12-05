@@ -387,10 +387,11 @@ impl<'a> Node<'a> {
 
     /// Hash recorded alongside child `i` in a sealed volume's tree.
     pub fn child_hash(&self, i: usize) -> Option<&'a [u8]> {
-        if !self.is_hashed() || self.is_leaf() {
+        if !self.is_hashed() || self.is_leaf() || self.hash_size == 0 {
             return None;
         }
-        self.value(i)?.get(CHILD_PTR_LEN..)
+        let hash = self.value(i)?.get(CHILD_PTR_LEN..)?;
+        (hash.len() == self.hash_size).then_some(hash)
     }
 
     /// Index of the last entry whose key compares `Less` or `Equal` to the
@@ -557,5 +558,31 @@ mod layout_tests {
         let hdr = pod::read_mut::<BtreeNodeHeader>(block).unwrap();
         hdr.nkeys = U32::new(2);
         assert!(Node::new(block, 0, 0).is_none());
+    }
+
+    #[test]
+    fn child_hash_requires_exact_hash_size() {
+        let mut words = [0u64; 32];
+        let block = pod::as_bytes_mut(&mut words);
+        let hdr = pod::read_mut::<BtreeNodeHeader>(block).unwrap();
+        hdr.flags = U16::new(btnode::HASHED);
+        hdr.level = U16::new(1);
+        hdr.nkeys = U32::new(1);
+        hdr.table_space.len = U16::new(8);
+        // k.off=0, k.len=8, v.off=40, v.len=40 (8-byte ptr + 32-byte hash)
+        let exact = [0u16, 8, 40, 40];
+        for (i, v) in exact.into_iter().enumerate() {
+            block[HDR_LEN + i * 2..HDR_LEN + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(Node::with_hash_size(block, 0, 0, 32).unwrap().child_hash(0).unwrap().len(), 32);
+
+        // Short hash (31 bytes) and oversized hash (33 bytes) must both be rejected.
+        for bad_vlen in [39u16, 41u16] {
+            let toc = [0u16, 8, bad_vlen, bad_vlen];
+            for (i, v) in toc.into_iter().enumerate() {
+                block[HDR_LEN + i * 2..HDR_LEN + i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            assert!(Node::with_hash_size(block, 0, 0, 32).unwrap().child_hash(0).is_none());
+        }
     }
 }

@@ -31,7 +31,11 @@ pub enum SetError {
 /// The stored name length includes its single trailing NUL.
 pub fn key_name(key: &[u8]) -> Option<&[u8]> {
     let length = u16::from_le_bytes(key.get(8..10)?.try_into().ok()?) as usize;
-    let name = key.get(10..10 + length)?.strip_suffix(&[0])?;
+    let end = 10usize.checked_add(length)?;
+    if end != key.len() {
+        return None;
+    }
+    let name = key.get(10..end)?.strip_suffix(&[0])?;
     (!name.is_empty() && !name.contains(&0)).then_some(name)
 }
 
@@ -167,5 +171,17 @@ mod tests {
             record[2] = 0;
             assert!(value_parts(&record).is_none());
         }
+    }
+
+    #[test]
+    fn key_name_rejects_trailing_bytes() {
+        let mut key = [0u8; 14];
+        key[8..10].copy_from_slice(&4u16.to_le_bytes());
+        key[10..14].copy_from_slice(b"foo\0");
+        assert_eq!(key_name(&key), Some(&b"foo"[..]));
+        let mut trailing = [0u8; 15];
+        trailing[..14].copy_from_slice(&key);
+        trailing[14] = b'x';
+        assert_eq!(key_name(&trailing), None);
     }
 }

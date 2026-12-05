@@ -209,14 +209,18 @@ fn i32_at(b: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
 }
 
-/// A name stored as `len`-prefixed bytes where `len` counts the NUL.
+/// A name stored as `len`-prefixed bytes where `len` counts the trailing NUL,
+/// spanning exactly the remainder of `b` with no embedded NULs.
 #[inline]
 fn nul_name(b: &[u8], off: usize, len_with_nul: usize) -> Option<&[u8]> {
     let n = len_with_nul.checked_sub(1)?;
+    if n == 0 || off.checked_add(len_with_nul)? != b.len() {
+        return None;
+    }
     let s = b.get(off..off + n)?;
-    // macOS always writes the terminator; reject records that omit it rather
-    // than silently accepting a name that would round-trip differently.
-    (b.get(off + n) == Some(&0)).then_some(s)
+    // macOS always writes the terminator; reject records that omit it or embed
+    // interior NULs rather than silently accepting malformed names.
+    (b.get(off + n) == Some(&0) && !s.contains(&0)).then_some(s)
 }
 
 // ------------------------------------------------------------ directories
@@ -636,18 +640,27 @@ pub const J_PHYS_EXT_VAL_LEN: usize = 20;
 
 impl PhysExtVal {
     pub fn encode(&self) -> [u8; J_PHYS_EXT_VAL_LEN] {
+        debug_assert!(self.len <= PEXT_LEN_MASK);
         let mut out = [0u8; J_PHYS_EXT_VAL_LEN];
-        out[..8]
-            .copy_from_slice(&(self.len | ((self.kind as u64) << PEXT_KIND_SHIFT)).to_le_bytes());
+        out[..8].copy_from_slice(
+            &((self.len & PEXT_LEN_MASK) | ((self.kind as u64) << PEXT_KIND_SHIFT)).to_le_bytes(),
+        );
         out[8..16].copy_from_slice(&self.owning_obj_id.to_le_bytes());
         out[16..].copy_from_slice(&self.refcnt.to_le_bytes());
         out
     }
 
     pub fn parse(v: &[u8]) -> Option<Self> {
+        if v.len() != J_PHYS_EXT_VAL_LEN {
+            return None;
+        }
         let lk = u64_at(v, 0)?;
+        let len = lk & PEXT_LEN_MASK;
+        if len == 0 {
+            return None;
+        }
         Some(Self {
-            len: lk & PEXT_LEN_MASK,
+            len,
             kind: (lk >> PEXT_KIND_SHIFT) as u8,
             owning_obj_id: u64_at(v, 8)?,
             refcnt: i32_at(v, 16)?,
@@ -718,9 +731,16 @@ impl SiblingVal<'_> {
 
 impl<'a> SiblingVal<'a> {
     pub fn parse(v: &'a [u8]) -> Option<Self> {
+        let name = nul_name(v, 10, u16_at(v, 8)? as usize)?;
+        if name.len() > crate::directory::MAX_NAME_BYTES
+            || matches!(name, b"." | b"..")
+            || name.contains(&b'/')
+        {
+            return None;
+        }
         Some(Self {
             parent_id: u64_at(v, 0)?,
-            name: nul_name(v, 10, u16_at(v, 8)? as usize)?,
+            name,
         })
     }
 }
@@ -812,4 +832,67 @@ impl<'a> FileDataHash<'a> {
 #[inline]
 pub fn key_header(key: &[u8]) -> Option<JKey> {
     pod::get(key)
+}
+
+#[cfg(test)]
+mod codec_validation_tests {
+    use super::*;
+
+    #[test]
+    fn sibling_and_snap_name_reject_empty_embedded_nul_trailing_and_bad_components() {
+        let ok = SiblingVal::encode(2, b"linkname");
+        let parsed = SiblingVal::parse(&ok).unwrap();
+        assert_eq!(parsed.parent_id, 2);
+        assert_eq!(parsed.name, b"linkname");
+
+        // Trailing garbage rejected.
+        let mut trailing = ok.clone();
+        trailing.push(0x41);
+        assert!(SiblingVal::parse(&trailing).is_none());
+
+        // Empty, embedded NUL, slash, dot, dotdot rejected.
+        assert!(SiblingVal::parse(&SiblingVal::encode(2, b"")).is_none());
+        assert!(SiblingVal::parse(&SiblingVal::encode(2, b"a\0b")).is_none());
+        assert!(SiblingVal::parse(&SiblingVal::encode(2, b"a/b")).is_none());
+        assert!(SiblingVal::parse(&SiblingVal::encode(2, b".")).is_none());
+        assert!(SiblingVal::parse(&SiblingVal::encode(2, b"..")).is_none());
+
+        // SnapNameKey: valid vs empty, embedded NUL, trailing bytes.
+        let make_snap = |name: &[u8], extra: &[u8]| {
+            let mut buf = alloc::vec::Vec::new();
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&((name.len() + 1) as u16).to_le_bytes());
+            buf.extend_from_slice(name);
+            buf.push(0);
+            buf.extend_from_slice(extra);
+            buf
+        };
+        assert_eq!(SnapNameKey::parse(&make_snap(b"snap1", b"")).unwrap().name, b"snap1");
+        assert!(SnapNameKey::parse(&make_snap(b"", b"")).is_none());
+        assert!(SnapNameKey::parse(&make_snap(b"a\0b", b"")).is_none());
+        assert!(SnapNameKey::parse(&make_snap(b"snap1", b"X")).is_none());
+    }
+
+    #[test]
+    fn phys_ext_val_checks_exact_len_nonzero_and_masks_kind_bits() {
+        let p = PhysExtVal {
+            len: 4,
+            kind: pext_kind::NEW,
+            owning_obj_id: 16,
+            refcnt: 1,
+        };
+        let encoded = p.encode();
+        let parsed = PhysExtVal::parse(&encoded).unwrap();
+        assert_eq!(parsed.len, 4);
+        assert_eq!(parsed.kind, pext_kind::NEW);
+
+        // Trailing bytes rejected.
+        let mut with_extra = encoded.to_vec();
+        with_extra.push(0);
+        assert!(PhysExtVal::parse(&with_extra).is_none());
+
+        // Zero-length extent rejected.
+        let zero = PhysExtVal { len: 0, ..p }.encode();
+        assert!(PhysExtVal::parse(&zero).is_none());
+    }
 }
