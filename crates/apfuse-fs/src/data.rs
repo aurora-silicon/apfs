@@ -1115,8 +1115,11 @@ impl VolumeWriter {
                     return Err(Error::Malformed("blocks have no extent reference"));
                 }
                 let taken = self.unheld_run(txn, at, left)?;
+                let next_at = at
+                    .checked_add(taken)
+                    .ok_or(Error::Malformed("extent reference address overflow"))?;
                 self.adjust_pext(txn, at, taken, delta)?;
-                at += taken;
+                at = next_at;
                 left -= taken;
                 continue;
             };
@@ -1145,7 +1148,9 @@ impl VolumeWriter {
                 txn.free_owned(at as Paddr, edit.taken, self.volume_oid)?;
                 self.note_blocks(-(edit.taken as i64))?;
             }
-            at += edit.taken;
+            at = at
+                .checked_add(edit.taken)
+                .ok_or(Error::Malformed("extent reference address overflow"))?;
             left -= edit.taken;
         }
         Ok(())
@@ -1177,6 +1182,9 @@ impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// The reference record with the greatest start at or below `paddr`.
     pub(crate) fn pext_preceding(&self, txn: &Transaction, paddr: u64) -> Result<Option<Pext>> {
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         // No tree at all: nothing is shared, so nothing precedes.
         if self.extentref_root() == 0 {
             return Ok(None);
@@ -1258,12 +1266,13 @@ impl VolumeWriter {
     /// into blocks the volume has a record for, and the two are written down
     /// differently, so the run stops where the next record begins.
     pub(crate) fn unheld_run(&self, txn: &Transaction, at: u64, left: u64) -> Result<u64> {
-        if self.extentref_root() == 0 {
+        if at > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
+        if self.extentref_root() == 0 || at == apfuse_core::jrec::OBJ_ID_MASK {
             return Ok(left);
         }
-        let Some(next_at) = at.checked_add(1) else {
-            return Ok(left);
-        };
+        let next_at = at + 1;
         let src = self.source(txn);
         let root = txn.read(self.extentref_root())?;
         let tree = Tree::new(&src, root, ChildKind::Physical)?;
@@ -1357,6 +1366,13 @@ impl VolumeWriter {
         if count == 0 || count > apfuse_core::jrec::PEXT_LEN_MASK {
             return Err(Error::Malformed("extent reference length out of range"));
         }
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK
+            || paddr
+                .checked_add(count)
+                .is_none_or(|end| end > apfuse_core::jrec::OBJ_ID_MASK + 1)
+        {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         let key = pod::as_bytes(&JKey::new(paddr, RecType::EXTENT)).to_vec();
         let bytes = PhysExtVal {
             len: count,
@@ -1371,6 +1387,9 @@ impl VolumeWriter {
 
     #[cfg(feature = "rw")]
     pub(crate) fn remove_pext(&mut self, txn: &mut Transaction, paddr: u64) -> Result<()> {
+        if paddr > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::Malformed("extent reference address out of range"));
+        }
         let key = pod::as_bytes(&JKey::new(paddr, RecType::EXTENT)).to_vec();
         let cmp = keys::phys_ext(paddr);
         self.edit_extentref(txn, &key, Edit::Remove, cmp)
