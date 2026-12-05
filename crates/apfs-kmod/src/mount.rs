@@ -35,6 +35,8 @@ pub struct Engine {
     pub(crate) block_size: u64,
     /// The keys of an encrypted volume, which the container reads with too.
     pub(crate) cipher: Option<Arc<Cipher>>,
+    /// The mount was opened for reading only, asked for or fallen back to.
+    read_only: bool,
 }
 
 // Calls arrive from any task at once; the session locks itself.
@@ -58,6 +60,8 @@ pub struct MountArgs {
     /// What unlocks an encrypted volume, when not null.
     passphrase: *const u8,
     passphrase_len: usize,
+    /// Writing an encrypted volume is allowed.
+    experiment: bool,
 }
 
 /// Directory entries carry a hash of a normalised name, so names that differ
@@ -71,6 +75,8 @@ const VOL_SEALED: u32 = 1 << 2;
 const VOL_ENCRYPTED: u32 = 1 << 3;
 /// The volume's UUID is non-null and unique among all occupied slots.
 const VOL_UNIQUE_UUID: u32 = 1 << 4;
+/// The engine opened the volume for reading only, which the mount must be.
+const VOL_READ_ONLY: u32 = 1 << 5;
 
 /// What the C side needs to know about the volume it mounted.
 #[repr(C)]
@@ -102,19 +108,43 @@ impl Engine {
         passphrase: Option<&[u8]>,
     ) -> KResult<Box<Self>> {
         let ctx = dev.ctx();
-        let mut cx = open_container(dev)?;
+        let dev = Arc::new(dev);
+        let mut cx = open_container(dev.clone())?;
         let (slot, oid, unique_uuid) = select(&cx, args)?;
         let cipher = crypto::unlock(&mut cx, ctx, slot, passphrase)?;
-        if args.writable && cipher.as_ref().is_some_and(|c| !c.writes()) {
-            return Err(Errno::ROFS);
+        let mut writable = args.writable;
+        // A volume this engine may not write is still worth reading: a mount
+        // that did not get to write falls back to reading, and says why, rather
+        // than failing. Nothing has been written yet, so the device can still
+        // refuse every write from here on.
+        if writable {
+            let sb = Volume::superblock_in_slot(&cx, slot)?;
+            let why = if snapshot.is_some() {
+                Some("a snapshot cannot be written")
+            } else if sb.is_sealed() {
+                Some("a sealed system volume cannot be written")
+            } else if cipher.is_some() && !args.experiment {
+                Some("writing an encrypted volume is experimental (-o experiment)")
+            } else if cipher.as_ref().is_some_and(|c| !c.writes()) {
+                Some("this machine cannot write with the volume's keys")
+            } else if sb.unsupported_incompat() == apfuse_core::volume::incompat::RESERVED_40 {
+                Some("it carries macOS 27's incompatible feature 0x40, which is not understood for writing")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                crate::kwarn!("apfs: volume {slot} mounted read-only: {why}");
+                dev.make_read_only();
+                writable = false;
+            }
         }
-        if args.writable && cipher.as_ref().is_some_and(|c| c.file_keys()) {
+        if writable && cipher.as_ref().is_some_and(|c| c.file_keys()) {
             crate::kwarn!(
                 "apfs: volume {slot} supports per-file keys; new files use the volume key"
             );
         }
         let block_size = cx.block_size() as u64;
-        let session = open_session(cx.into(), slot, oid, snapshot, args.writable)?;
+        let session = open_session(cx.into(), slot, oid, snapshot, writable)?;
         let engine = Box::new(Self {
             session,
             slot,
@@ -122,8 +152,9 @@ impl Engine {
             unique_uuid,
             block_size,
             cipher,
+            read_only: !writable,
         });
-        if args.writable {
+        if writable {
             let swept = engine.session.reap_orphans()?;
             if swept != 0 {
                 crate::kwarn!("apfs: removed {swept} files left open by an unclean unmount");
@@ -149,6 +180,9 @@ impl Engine {
         }
         if sb.is_encrypted() {
             flags |= VOL_ENCRYPTED;
+        }
+        if self.read_only {
+            flags |= VOL_READ_ONLY;
         }
         if self.unique_uuid {
             flags |= VOL_UNIQUE_UUID;
@@ -184,8 +218,8 @@ impl Engine {
 // step starts: a mount runs on a kernel stack below the whole of the VFS.
 
 #[inline(never)]
-fn open_container(dev: KernelDevice) -> KResult<Box<Container>> {
-    match Container::open(Arc::new(dev)) {
+fn open_container(dev: Arc<KernelDevice>) -> KResult<Box<Container>> {
+    match Container::open(dev) {
         Ok(cx) => Ok(Box::new(cx)),
         Err(Error::BadMagic { .. }) => {
             crate::kwarn!("apfs: not an APFS container");

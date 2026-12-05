@@ -3,11 +3,13 @@
  * The apfs filesystem type: mount options, the superblock and the module.
  *
  * A container holds several volumes; the options choose one, or one of its
- * snapshots. Writing is not finished: a writable mount takes the
- * `experiment` option, and is refused without it. An encrypted volume takes
- * its passphrase from a file descriptor, which mount.apfs passes as
- * passphrase_fd; it can be written like any other, and its snapshots cannot
- * be mounted yet.
+ * snapshots. A volume without encryption mounts for writing unless `ro` is
+ * given. Writing an encrypted volume takes the `experiment` option; without
+ * it, the volume mounts read-only and the log says so. A volume that carries
+ * a feature the engine cannot write (macOS 27's incompatible flag 0x40) also
+ * falls back to read-only. An encrypted volume takes its passphrase from a
+ * file descriptor, which mount.apfs passes as passphrase_fd; its snapshots
+ * cannot be mounted yet.
  *
  * A writable mount does some of its work in the background, on a workqueue
  * of its own: it records data writes as they complete, takes away files
@@ -250,7 +252,8 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 		seq_puts(seq, ",snapshot=");
 		seq_escape(seq, sbi->snapshot, ", \t\n\\");
 	}
-	if (!sb_rdonly(sb))
+	/* Only an encrypted volume needs it to be written. */
+	if (!sb_rdonly(sb) && (sbi->flags & APFS_VOL_ENCRYPTED))
 		seq_puts(seq, ",experiment");
 	return 0;
 }
@@ -312,9 +315,8 @@ static const struct fs_parameter_spec apfs_param_spec[] = {
 	fsparam_string("volume_uuid", Opt_volume_uuid),
 	fsparam_string("snapshot", Opt_snapshot),
 	/*
-	 * Writing is not finished, and a volume holding anything worth keeping
-	 * should not be written by this driver yet: a writable mount takes
-	 * saying so.
+	 * Writing an encrypted volume has no hardware coverage yet: a writable
+	 * mount of one takes this flag, and falls back to read-only without it.
 	 */
 	fsparam_flag("experiment", Opt_experiment),
 	fsparam_fd("passphrase_fd", Opt_passphrase_fd),
@@ -433,6 +435,7 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 		.snapshot = ctx->snapshot,
 		.snapshot_len = ctx->snapshot ? strlen(ctx->snapshot) : 0,
 		.writable = !(fc->sb_flags & SB_RDONLY),
+		.experiment = ctx->experiment,
 	};
 	struct apfs_volume_info info;
 	struct apfs_sb_info *sbi;
@@ -471,6 +474,11 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	sbi->block_size = info.block_size;
 	sbi->slot = info.slot;
 	sbi->flags = info.flags;
+	/* The engine has said why in the log. */
+	if (args.writable && (info.flags & APFS_VOL_READ_ONLY)) {
+		args.writable = false;
+		sb->s_flags |= SB_RDONLY;
+	}
 
 	/*
 	 * iomap tracks a folio's blocks in units of the filesystem block, and
@@ -561,13 +569,8 @@ static bool apfs_same_volume(struct super_block *sb,
 
 static int apfs_get_tree(struct fs_context *fc)
 {
-	struct apfs_fs_context *ctx = fc->fs_private;
 	int err;
 
-	if (!(fc->sb_flags & SB_RDONLY) && !ctx->experiment) {
-		errorfc(fc, "writing is experimental; mount with -o experiment, or -o ro");
-		return -EROFS;
-	}
 	err = get_tree_bdev(fc, apfs_fill_super);
 	if (err)
 		return err;

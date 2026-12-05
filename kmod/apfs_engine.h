@@ -43,6 +43,7 @@ struct apfs_mount_args {
 	bool writable;
 	const u8 *passphrase;	/* what unlocks an encrypted volume, or NULL */
 	size_t passphrase_len;
+	bool experiment;	/* writing an encrypted volume is allowed */
 };
 
 /* Names are compared in a normal form, so the dcache must compare them too. */
@@ -55,6 +56,8 @@ struct apfs_mount_args {
 #define APFS_VOL_ENCRYPTED	BIT(3)
 /* The volume's UUID is non-null and unique among all occupied slots. */
 #define APFS_VOL_UNIQUE_UUID	BIT(4)
+/* The engine fell back to reading: the mount must be read-only. */
+#define APFS_VOL_READ_ONLY	BIT(5)
 
 struct apfs_volume_info {
 	u32 block_size;
