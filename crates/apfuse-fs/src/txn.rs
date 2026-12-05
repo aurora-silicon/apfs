@@ -936,8 +936,19 @@ impl Transaction {
             .data
             .len();
 
+        let new_bytes = new_blocks
+            .checked_mul(u64::from(self.nxsb.block_size.get()))
+            .ok_or(Error::Invalid("container size overflow"))?;
+        let min_slots = self
+            .nxsb
+            .volumes()
+            .last()
+            .map_or(0, |(slot, _)| (slot + 1) as u32);
+        let new_max_fs = crate::manage::default_max_file_systems(new_bytes).max(min_slots);
+
         let mut candidate_nxsb = *self.nxsb;
         candidate_nxsb.block_count = U64::new(new_blocks);
+        candidate_nxsb.max_file_systems = U32::new(new_max_fs);
         Arc::make_mut(&mut self.alloc).resize(
             &self.cx,
             &candidate_nxsb,
@@ -945,6 +956,7 @@ impl Transaction {
             sm_len,
         )?;
         self.nxsb.block_count = U64::new(new_blocks);
+        self.nxsb.max_file_systems = U32::new(new_max_fs);
         self.edits += 1;
         Ok(())
     }

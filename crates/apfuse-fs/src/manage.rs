@@ -54,6 +54,18 @@ const SYSTEM_INO_SPACE_BASE: u64 = 0x0fff_ffff_0000_0000;
 /// is container-level and excluded from `fs_alloc_count`).
 const INITIAL_VOL_OWNED_BLOCKS: u64 = 5;
 
+/// Default container size unit for `nx_max_file_systems` (512 MiB per volume slot).
+const MAX_FILE_SYSTEMS_STRIDE: u64 = 512 << 20;
+
+/// Compute the default `nx_max_file_systems` slot limit for a container of
+/// `container_bytes` bytes, matching Apple's `newfs_apfs` and `apfsck` rule:
+/// `ceil(container_bytes / 512 MiB)`, clamped to `1..=NX_MAX_FILE_SYSTEMS`.
+pub fn default_max_file_systems(container_bytes: u64) -> u32 {
+    container_bytes
+        .div_ceil(MAX_FILE_SYSTEMS_STRIDE)
+        .clamp(1, NX_MAX_FILE_SYSTEMS as u64) as u32
+}
+
 /// Options for formatting a new APFS container.
 #[derive(Clone, Debug)]
 pub struct FormatOptions {
@@ -63,7 +75,8 @@ pub struct FormatOptions {
     pub block_count: Option<u64>,
     /// Container UUID (generated if omitted).
     pub uuid: Option<[u8; 16]>,
-    /// Maximum volume slots (`1..=100`; defaults to `NX_MAX_FILE_SYSTEMS`).
+    /// Maximum volume slots (`1..=100`; defaults to
+    /// `default_max_file_systems(container_bytes)`).
     pub max_file_systems: Option<u32>,
     /// Optional initial volume created immediately after container creation.
     pub initial_volume: Option<VolumeOptions>,
@@ -219,7 +232,9 @@ pub fn format_container(dev: Arc<dyn Device>, opts: FormatOptions) -> Result<Arc
         return Err(Error::Invalid("container block count"));
     }
 
-    let max_fs = opts.max_file_systems.unwrap_or(NX_MAX_FILE_SYSTEMS as u32);
+    let max_fs = opts
+        .max_file_systems
+        .unwrap_or_else(|| default_max_file_systems(container_bytes));
     if max_fs == 0 || max_fs as usize > NX_MAX_FILE_SYSTEMS {
         return Err(Error::Invalid("max_file_systems"));
     }
@@ -1697,6 +1712,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_size: 16384,
+                max_file_systems: Some(2),
                 initial_volume: Some(initial),
                 ..FormatOptions::default()
             },
@@ -1934,6 +1950,7 @@ mod tests {
         let cx = format_container(
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2094,6 +2111,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_count: Some(16384),
+                max_file_systems: Some(5),
                 initial_volume: Some(data_opts),
                 ..FormatOptions::default()
             },
@@ -2412,6 +2430,7 @@ mod tests {
         let cx = format_container(
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2629,6 +2648,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_count: Some(4096),
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2727,6 +2747,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_count: Some(4096),
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2819,6 +2840,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_count: Some(4096),
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2868,6 +2890,153 @@ mod tests {
         let cx = rewrite_flags(&cx, true, true);
         let cx = delete_volume(&cx, slot_sel(1)).expect("delete locked volume with authoritative extentref");
         assert_eq!(cx.volume_slots().len(), 1);
+        check_invariants(&cx);
+    }
+
+    struct SparseMemDev {
+        size: u64,
+        pages: Mutex<std::collections::BTreeMap<u64, [u8; 4096]>>,
+    }
+
+    impl SparseMemDev {
+        fn new(size: u64) -> Arc<Self> {
+            Arc::new(Self {
+                size,
+                pages: Mutex::new(std::collections::BTreeMap::new()),
+            })
+        }
+    }
+
+    impl Device for SparseMemDev {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            if end > self.size {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let guard = self.pages.lock().unwrap();
+            let mut pos = offset;
+            let mut out = 0usize;
+            while out < buf.len() {
+                let page_idx = pos / 4096;
+                let page_off = (pos % 4096) as usize;
+                let take = (4096 - page_off).min(buf.len() - out);
+                match guard.get(&page_idx) {
+                    Some(page) => buf[out..out + take].copy_from_slice(&page[page_off..page_off + take]),
+                    None => buf[out..out + take].fill(0),
+                }
+                pos += take as u64;
+                out += take;
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            if end > self.size {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let mut guard = self.pages.lock().unwrap();
+            let mut pos = offset;
+            let mut inp = 0usize;
+            while inp < buf.len() {
+                let page_idx = pos / 4096;
+                let page_off = (pos % 4096) as usize;
+                let take = (4096 - page_off).min(buf.len() - inp);
+                let page = guard.entry(page_idx).or_insert([0u8; 4096]);
+                page[page_off..page_off + take].copy_from_slice(&buf[inp..inp + take]);
+                pos += take as u64;
+                inp += take;
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> Option<u64> {
+            Some(self.size)
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn default_max_file_systems_matches_size_boundaries() {
+        assert_eq!(default_max_file_systems(0), 1);
+        assert_eq!(default_max_file_systems(64 << 20), 1);
+        assert_eq!(default_max_file_systems((512 << 20) - 4096), 1);
+        assert_eq!(default_max_file_systems(512 << 20), 1);
+        assert_eq!(default_max_file_systems((512 << 20) + 4096), 2);
+        assert_eq!(default_max_file_systems(1024 << 20), 2);
+        assert_eq!(default_max_file_systems((1024 << 20) + 4096), 3);
+        assert_eq!(default_max_file_systems(50u64 << 30), 100);
+        assert_eq!(default_max_file_systems(100u64 << 30), 100);
+        assert_eq!(default_max_file_systems(u64::MAX), 100);
+    }
+
+    #[test]
+    fn format_and_resize_update_max_file_systems_across_512m_boundary() {
+        // 1024 MiB sparse backing store (262,144 * 4 KiB blocks).
+        let dev = SparseMemDev::new(1024 << 20);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(131_072), // 512 MiB
+                initial_volume: Some(VolumeOptions::new("Vol0")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 512 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        check_invariants(&cx);
+
+        // Slot 1 is unavailable at 512 MiB default max_file_systems=1.
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("Blocked")),
+            Err(Error::NoSpace)
+        ));
+
+        // Growing one block past 512 MiB raises nx_max_file_systems to 2.
+        let cx = resize_container(&cx, 131_073).expect("grow to 512 MiB + 4 KiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        check_invariants(&cx);
+
+        // Growing to 1024 MiB keeps nx_max_file_systems at 2 and allows a second volume.
+        let cx = resize_container(&cx, 262_144).expect("grow to 1024 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        let (vol1_oid, cx) = create_volume(&cx, VolumeOptions::new("Vol1")).expect("create Vol1");
+        let (_, cx) = write_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt", b"slot1-alive");
+        check_invariants(&cx);
+
+        // Shrinking back to 512 MiB while slot 1 is occupied must not hide slot 1.
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink to 512 MiB with 2 volumes");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        assert_eq!(read_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt"), b"slot1-alive");
+        check_invariants(&cx);
+
+        // Even if slot 0 is deleted while slot 1 stays occupied, resizing preserves slot 1.
+        let cx = resize_container(&cx, 262_144).expect("grow back to 1024 MiB");
+        let cx = delete_volume(&cx, slot_sel(0)).expect("delete Vol0");
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink to 512 MiB with slot 1 occupied");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        assert_eq!(read_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt"), b"slot1-alive");
+        check_invariants(&cx);
+
+        // Once slot 1 is deleted, shrinking to 512 MiB drops nx_max_file_systems back to 1.
+        let cx = resize_container(&cx, 262_144).expect("grow to 1024 MiB");
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete Vol1");
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink empty container to 512 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
         check_invariants(&cx);
     }
 }

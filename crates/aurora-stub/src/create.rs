@@ -24,11 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use apfuse_core::jrec::ino;
-use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MAX_FILE_SYSTEMS, NX_MINIMUM_CONTAINER_SIZE};
+use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
 use apfuse_fs::{Container, Device, Volume};
-use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+use apfuse_fs::manage::{
+    FormatOptions, VolumeOptions, create_volume, default_max_file_systems, format_container,
+};
 
 use crate::boot::{self, short};
 use crate::edit::{self, Content, Op};
@@ -42,15 +44,13 @@ use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, STEP2, SV, SV_OFF, 
 use crate::tss::{self, PersonalizedBoot, TargetIdentity};
 
 /// Minimum volume slots required by an Aurora stub (Data, System, Preboot, Recovery).
-const STUB_MIN_VOLUMES: u64 = 4;
+const STUB_MIN_VOLUMES: u32 = 4;
 
 /// Compute `nx_max_file_systems` matching Apple's `newfs_apfs` and `apfsck`
 /// rule (`ceil(container_bytes / 512 MiB)`), clamped to `[4, 100]` so all four
 /// stub volumes fit even on small test images.
 pub(crate) fn max_file_systems_for_size(bytes: u64) -> u32 {
-    bytes
-        .div_ceil(512 << 20)
-        .clamp(STUB_MIN_VOLUMES, NX_MAX_FILE_SYSTEMS as u64) as u32
+    default_max_file_systems(bytes).max(STUB_MIN_VOLUMES)
 }
 
 /// Minimum metadata overhead reserved when checking whether a container can
