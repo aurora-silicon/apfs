@@ -211,7 +211,7 @@ impl Pieces {
                 } else {
                     let n = held
                         .checked_sub(HEADER_LEN as u64)
-                        .filter(|&n| n <= crate::xattr::XATTR_MAX_SIZE)
+                        .filter(|&n| n <= apfuse_compress::format::MAX_INLINE_STORED as u64)
                         .ok_or(Error::Malformed("invalid inline attribute size"))?
                         as usize;
                     if !c.plausible(n) {
@@ -284,5 +284,36 @@ fn compress_error(e: apfuse_compress::Error) -> Error {
         apfuse_compress::Error::Truncated => Error::Malformed("compressed piece ends early"),
         apfuse_compress::Error::TooLong => Error::Malformed("compressed piece runs long"),
         apfuse_compress::Error::Malformed(what) => Error::Malformed(what),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_streamed_inline_decmpfs_is_rejected_before_allocation() {
+        // Construct a valid inline kind=3 header claiming 1 byte of expanded output,
+        // paired with a 64 MiB sparse stream-backed com.apple.decmpfs attribute.
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..4].copy_from_slice(&0x636d7066u32.to_le_bytes());
+        hdr[4..8].copy_from_slice(&3u32.to_le_bytes());
+        hdr[8..16].copy_from_slice(&1u64.to_le_bytes());
+        let c = parse(&hdr).expect("valid header");
+
+        let mut pieces = Pieces::default();
+        let mut out = [0u8; 1];
+        for held in [
+            HEADER_LEN as u64 + apfuse_compress::format::MAX_INLINE_STORED as u64 + 1,
+            64 << 20,
+        ] {
+            let err = pieces
+                .read(&c, held, 0, &mut out, |_, _| {
+                    panic!("oversized inline decmpfs must be rejected before reading or allocating")
+                })
+                .expect_err("oversized inline decmpfs must fail");
+            assert!(matches!(err, Error::Malformed(_)));
+            assert!(pieces.raw.is_empty());
+        }
     }
 }
