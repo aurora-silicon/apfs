@@ -473,10 +473,15 @@ int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 						     current_time(inode));
 
 	if (valid & ATTR_SIZE) {
+		loff_t oldsize = i_size_read(inode);
 		bool compressed;
+		bool tail_write = iattr->ia_size != oldsize &&
+				  !IS_ALIGNED(min(iattr->ia_size, oldsize),
+					      i_blocksize(inode));
 
-		if (iattr->ia_size &&
-		    (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED)) {
+		if (tail_write ||
+		    (iattr->ia_size &&
+		     (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED))) {
 			err = apfs_make_writable(inode);
 			if (err)
 				return err;
