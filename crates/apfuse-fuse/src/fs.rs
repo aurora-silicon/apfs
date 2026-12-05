@@ -265,6 +265,10 @@ pub struct Negotiated {
     /// Whether the mount asked for its requests on a ring, and whether the
     /// kernel agreed once it said what it supports.
     wanted: std::sync::atomic::AtomicBool,
+    /// Set only after the `FUSE_INIT` reply has been written to `/dev/fuse`,
+    /// so ring workers do not race `CMD_REGISTER` ahead of the kernel's
+    /// `process_init_reply`.
+    ring_ready: std::sync::atomic::AtomicBool,
 }
 
 impl Negotiated {
@@ -282,6 +286,13 @@ impl Negotiated {
             u64::from(flags) | (u64::from(extended) << 32),
             std::sync::atomic::Ordering::Release,
         );
+    }
+
+    fn mark_init_sent(&self) {
+        if self.has_extended(abi::OVER_IO_URING_2) {
+            self.ring_ready
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     fn file_open_flags(&self, flags: u32) -> u32 {
@@ -304,9 +315,9 @@ impl Negotiated {
         self.wanted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Whether the kernel agreed to it, once the connection is initialised.
+    /// Whether the kernel agreed to it and the `FUSE_INIT` reply has been sent.
     pub fn ring_agreed(&self) -> bool {
-        self.has_extended(abi::OVER_IO_URING_2)
+        self.ring_ready.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -351,7 +362,13 @@ pub fn serve(dev: &File, mount: &Mount, agreed: &Negotiated, stats: &Stats) -> i
         ) {
             Ok(Handled::None) => Ok(()),
             Ok(Handled::Data(n)) => session::send(dev, hdr.unique, 0, &data[..n], &[]),
-            Ok(Handled::Ok) => session::send(dev, hdr.unique, 0, &reply, &[]),
+            Ok(Handled::Ok) => {
+                let res = session::send(dev, hdr.unique, 0, &reply, &[]);
+                if res.is_ok() && hdr.opcode == opcode::INIT {
+                    agreed.mark_init_sent();
+                }
+                res
+            }
             Err(e) => session::send_error(dev, hdr.unique, e),
         };
         if let Some(t) = started {
@@ -1526,5 +1543,30 @@ pub fn send_forgotten(dev: &File, mount: &Mount) {
                 &tail,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod negotiated_tests {
+    use super::*;
+
+    #[test]
+    fn ring_agreed_waits_until_init_reply_is_sent() {
+        let agreed = Negotiated::default();
+        agreed.want_ring();
+        agreed.set(abi::INIT_EXT, abi::OVER_IO_URING_2);
+        assert!(
+            !agreed.ring_agreed(),
+            "ring_agreed must stay false until FUSE_INIT reply has been sent"
+        );
+        agreed.mark_init_sent();
+        assert!(agreed.ring_agreed());
+
+        // Without OVER_IO_URING_2 negotiated, mark_init_sent leaves ring_agreed false.
+        let plain = Negotiated::default();
+        plain.want_ring();
+        plain.set(0, 0);
+        plain.mark_init_sent();
+        assert!(!plain.ring_agreed());
     }
 }

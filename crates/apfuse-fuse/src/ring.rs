@@ -52,6 +52,8 @@ struct Entry {
     commit_id: u64,
     /// Which of the kernel's queues this entry belongs to.
     qid: u16,
+    /// Whether this entry has completed initial registration with the kernel.
+    registered: bool,
 }
 
 impl Entry {
@@ -62,6 +64,7 @@ impl Entry {
             iov: Box::new([0; 4]),
             commit_id: 0,
             qid,
+            registered: false,
         };
         ent.iov[0] = ent.header.as_ptr() as u64;
         ent.iov[1] = HEADER_LEN as u64;
@@ -201,18 +204,24 @@ pub fn serve(
 ) -> io::Result<()> {
     let payload = session::buffer_len().max(abi::FUSE_MIN_READ_BUFFER);
     let total = depth as usize * queues.len();
-    let mut ring = Ring::new(total as u32, polled)?;
+    // `entries` MUST be declared before `ring` so that Rust's reverse drop
+    // order tears down `ring` (closing its fd, stopping SQPOLL, cancelling
+    // every in-flight kernel `URING_CMD`, and unmapping the rings) strictly
+    // before any kernel-referenced `Entry` heap buffer is freed.
     let mut entries: Vec<Entry> = queues
         .iter()
         .flat_map(|&qid| (0..depth).map(move |_| (qid, ())))
         .map(|(qid, ())| Entry::new(payload, qid))
         .collect();
+    let mut ring = Ring::new(total as u32, polled)?;
     let mut reply = Vec::with_capacity(payload);
     let mut open_files = OpenFiles::new(256);
     let qid = queues[0];
 
+    let mut in_flight: usize = 0;
     for (i, ent) in entries.iter().enumerate() {
         arm(&mut ring, ent, i as u64, CMD_REGISTER, 0);
+        in_flight += 1;
     }
     // The first submission is the one that can be refused outright — the
     // module switched off, the kernel too old, the buffers the wrong size —
@@ -226,30 +235,50 @@ pub fn serve(
         eprintln!("apfuse-mount: ring queue {qid} registered {depth} entries");
     }
 
+    let register_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let trace = std::env::var_os("APFUSE_TRACE_RING").is_some();
     loop {
+        if in_flight == 0 {
+            return Err(io::Error::other("all ring entries failed"));
+        }
         if trace {
             eprintln!("q{qid}: waiting");
         }
         ring.submit_and_wait(1)?;
+        let mut retry_delay = false;
         while let Some(Cqe { user_data, res }) = ring.reap() {
+            in_flight = in_flight.saturating_sub(1);
             if trace {
                 eprintln!("q{qid}: cqe entry={user_data} res={res}");
             }
             let i = user_data as usize;
             if res < 0 {
-                // The connection is going away, or the kernel refused this
-                // command. Either way the queue is finished: what it was
-                // carrying, the ordinary path carries.
-                let e = io::Error::from_raw_os_error(-res);
-                if !mount.running() || matches!(-res, libc::ENOTCONN | libc::ECANCELED) {
-                    return Ok(());
+                let err = -res;
+                let registered = entries.get(i).is_some_and(|e| e.registered);
+                let can_retry = std::time::Instant::now() < register_deadline;
+                match classify_cqe_error(err, mount.running(), registered, can_retry) {
+                    CqeErrorAction::Stop => return Ok(()),
+                    CqeErrorAction::RetryRegister => {
+                        if let Some(ent) = entries.get(i) {
+                            retry_delay = true;
+                            arm(&mut ring, ent, i as u64, CMD_REGISTER, 0);
+                            in_flight += 1;
+                        }
+                        continue;
+                    }
+                    CqeErrorAction::KeepServing => {
+                        if trace {
+                            eprintln!("q{qid}: entry {i} error {err}; keeping remaining entries active");
+                        }
+                        continue;
+                    }
+                    CqeErrorAction::Fatal => return Err(io::Error::from_raw_os_error(err)),
                 }
-                return Err(e);
             }
             let Some(ent) = entries.get_mut(i) else {
                 continue;
             };
+            ent.registered = true;
             let Some(hdr) = ent.in_header() else { continue };
             ent.commit_id = u64::from_ne_bytes(
                 ent.header[ENT_COMMIT_ID_AT..ENT_COMMIT_ID_AT + 8]
@@ -339,10 +368,47 @@ pub fn serve(
             let commit_id = ent.commit_id;
             let ent = &entries[i];
             arm(&mut ring, ent, i as u64, CMD_COMMIT_AND_FETCH, commit_id);
+            in_flight += 1;
+        }
+        if retry_delay && mount.running() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if !mount.running() {
             return Ok(());
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CqeErrorAction {
+    /// Connection is shutting down; exit cleanly.
+    Stop,
+    /// `FUSE_INIT` has not finished inside the kernel yet; re-arm `CMD_REGISTER`.
+    RetryRegister,
+    /// Ring is already active on this queue; drop this entry but keep serving
+    /// the remaining entries so CPUs mapped to this worker do not deadlock.
+    KeepServing,
+    /// Registration failed before the ring activated; fall back to `/dev/fuse`.
+    Fatal,
+}
+
+fn classify_cqe_error(
+    err: i32,
+    running: bool,
+    registered: bool,
+    can_retry_register: bool,
+) -> CqeErrorAction {
+    if !running || matches!(err, libc::ENOTCONN | libc::ECANCELED | libc::ECONNABORTED) {
+        return CqeErrorAction::Stop;
+    }
+    if !registered {
+        if err == libc::EAGAIN && can_retry_register {
+            CqeErrorAction::RetryRegister
+        } else {
+            CqeErrorAction::Fatal
+        }
+    } else {
+        CqeErrorAction::KeepServing
     }
 }
 
@@ -370,4 +436,55 @@ fn ent_fd() -> i32 {
 
 pub fn set_connection(session: &session::Session) {
     FUSE_FD.store(session.raw_fd(), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cqe_error_classification_retries_eagain_and_keeps_active_ring_alive() {
+        // Teardown errors stop cleanly regardless of registration state.
+        for err in [libc::ENOTCONN, libc::ECANCELED, libc::ECONNABORTED] {
+            assert_eq!(
+                classify_cqe_error(err, true, false, true),
+                CqeErrorAction::Stop
+            );
+            assert_eq!(
+                classify_cqe_error(err, true, true, false),
+                CqeErrorAction::Stop
+            );
+        }
+        assert_eq!(
+            classify_cqe_error(libc::EINVAL, false, false, false),
+            CqeErrorAction::Stop
+        );
+
+        // Unregistered entry hitting EAGAIN retries while within deadline,
+        // and becomes Fatal once the deadline expires.
+        assert_eq!(
+            classify_cqe_error(libc::EAGAIN, true, false, true),
+            CqeErrorAction::RetryRegister
+        );
+        assert_eq!(
+            classify_cqe_error(libc::EAGAIN, true, false, false),
+            CqeErrorAction::Fatal
+        );
+        // Other pre-registration failures fall back to /dev/fuse.
+        assert_eq!(
+            classify_cqe_error(libc::ENOSYS, true, false, true),
+            CqeErrorAction::Fatal
+        );
+
+        // Once registered (ring active), per-entry errors like ENOENT must not
+        // tear down the worker and deadlock the CPUs mapped to its queues.
+        assert_eq!(
+            classify_cqe_error(libc::ENOENT, true, true, false),
+            CqeErrorAction::KeepServing
+        );
+        assert_eq!(
+            classify_cqe_error(libc::EINVAL, true, true, false),
+            CqeErrorAction::KeepServing
+        );
+    }
 }
