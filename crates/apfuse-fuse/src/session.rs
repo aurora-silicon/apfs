@@ -4,6 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::abi::{self, InHeader, OutHeader};
@@ -54,6 +55,7 @@ impl Session {
         let dev = OpenOptions::new()
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NONBLOCK)
             .open("/dev/fuse")?;
 
         // SAFETY: both calls just read the current process's ids.
@@ -74,6 +76,7 @@ impl Session {
         }
 
         let target = cstring(mountpoint.as_os_str().as_encoded_bytes())?;
+        install_wake_pipe()?;
         let source = c"apfuse";
         let fstype = c"fuse";
         // SAFETY: every pointer is a live NUL-terminated string, and `opts`
@@ -110,6 +113,8 @@ impl Session {
     }
 
     pub fn unmount(&self) -> io::Result<()> {
+        TERMINATING.store(true, std::sync::atomic::Ordering::Release);
+        wake_workers();
         let target = cstring(self.mountpoint.as_os_str().as_encoded_bytes())?;
         // SAFETY: `target` is a live NUL-terminated string.
         let rc = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
@@ -130,6 +135,56 @@ static MOUNTED_PTR: std::sync::atomic::AtomicPtr<libc::c_char> =
 /// and marking the container cleanly unmounted). A second signal bypasses the
 /// graceful drain and terminates immediately.
 static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Self-pipe used by the signal handler and `Session::unmount()` to wake all
+/// idle `/dev/fuse` worker threads out of `poll()` even when a lazy detach
+/// (`MNT_DETACH`) leaves the FUSE connection alive due to an open file.
+static WAKE_RD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static WAKE_WR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn install_wake_pipe() -> io::Result<()> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element output buffer for `pipe2`.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let old_rd = WAKE_RD.swap(fds[0], std::sync::atomic::Ordering::AcqRel);
+    let old_wr = WAKE_WR.swap(fds[1], std::sync::atomic::Ordering::AcqRel);
+    // SAFETY: closing previously installed pipe descriptors if any.
+    unsafe {
+        if old_rd >= 0 {
+            libc::close(old_rd);
+        }
+        if old_wr >= 0 {
+            libc::close(old_wr);
+        }
+    }
+    Ok(())
+}
+
+/// Whether a termination signal or `Session::unmount()` has requested a clean
+/// shutdown.
+pub fn is_terminating() -> bool {
+    TERMINATING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Read end of the shutdown wake pipe, or `-1` if no session has installed one.
+pub fn wake_fd() -> libc::c_int {
+    WAKE_RD.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Async-signal-safe wakeup for all workers waiting in `recv()`.
+fn wake_workers() {
+    let wr = WAKE_WR.load(std::sync::atomic::Ordering::Acquire);
+    if wr >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe; `wr` is a non-blocking pipe
+        // write end kept open for the lifetime of the mount.
+        unsafe {
+            libc::write(wr, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
 
 extern "C" fn detach_on_signal(sig: libc::c_int) {
     let target = MOUNTED_PTR.load(std::sync::atomic::Ordering::Acquire);
@@ -138,9 +193,12 @@ extern "C" fn detach_on_signal(sig: libc::c_int) {
         // `MOUNTED` for the rest of the process, and `umount2` is async-signal-safe.
         unsafe { libc::umount2(target, libc::MNT_DETACH) };
     }
-    if !TERMINATING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        // Let `/dev/fuse` deliver `ENODEV` to the worker threads so `main` can
-        // flush any open read-write transaction and cleanly unmount the volume.
+    let already_terminating = TERMINATING.swap(true, std::sync::atomic::Ordering::AcqRel);
+    wake_workers();
+    if !already_terminating {
+        // Wake every idle worker out of `poll()` so `main` exits the worker
+        // scope, flushes any open read-write transaction, and cleanly unmounts
+        // even if another process still holds an open fd on the detached mount.
         return;
     }
     // Second signal: restore default action and re-raise as an escape hatch.
@@ -179,9 +237,41 @@ impl Drop for Session {
 }
 
 /// Read one request. Returns the number of bytes placed in `buf`, or `None`
-/// when the connection has been torn down.
+/// when the connection has been torn down or a termination signal arrived.
 pub fn recv(dev: &File, buf: &mut [u8]) -> io::Result<Option<usize>> {
     loop {
+        if TERMINATING.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(None);
+        }
+        let wake_rd = WAKE_RD.load(std::sync::atomic::Ordering::Acquire);
+        let mut fds = [
+            libc::pollfd {
+                fd: dev.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if wake_rd >= 0 { 2 } else { 1 };
+        // SAFETY: `fds` has at least `nfds` initialized `pollfd` entries.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds, -1) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(err);
+        }
+        if TERMINATING.load(std::sync::atomic::Ordering::Acquire)
+            || (nfds == 2
+                && (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0)
+        {
+            return Ok(None);
+        }
         // SAFETY: `buf` is a live, writable slice of `buf.len()` bytes.
         let n = unsafe { libc::read(dev.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
         if n >= 0 {
@@ -189,7 +279,8 @@ pub fn recv(dev: &File, buf: &mut [u8]) -> io::Result<Option<usize>> {
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
-            // A request was cancelled between queueing and delivery.
+            // A request was cancelled between queueing and delivery, or another
+            // worker claimed it before our non-blocking read.
             Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
             // The filesystem has been unmounted.
             Some(libc::ENODEV) => return Ok(None),
@@ -301,5 +392,40 @@ mod tests {
         let err = writev_retry(|| Err(io::Error::from_raw_os_error(libc::EIO)))
             .expect_err("other errors must propagate");
         assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn recv_wakes_immediately_on_termination_even_while_dev_stays_open() {
+        use std::os::fd::FromRawFd;
+
+        // Simulate a live /dev/fuse descriptor whose connection stays open
+        // (e.g. another process holds an open file across MNT_DETACH).
+        let mut dev_fds = [-1 as libc::c_int; 2];
+        // SAFETY: valid 2-element pipe buffer.
+        assert_eq!(
+            unsafe { libc::pipe2(dev_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        // SAFETY: fresh valid pipe descriptors.
+        let dev_rd = unsafe { File::from_raw_fd(dev_fds[0]) };
+        let _dev_wr = unsafe { File::from_raw_fd(dev_fds[1]) };
+
+        TERMINATING.store(false, std::sync::atomic::Ordering::Release);
+        install_wake_pipe().expect("wake pipe");
+
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            recv(&dev_rd, &mut buf)
+        });
+
+        // Give the worker thread a moment to block in `poll()`.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Simulate first termination signal while `_dev_wr` remains open.
+        TERMINATING.store(true, std::sync::atomic::Ordering::Release);
+        wake_workers();
+
+        let res = handle.join().expect("worker joined");
+        assert_eq!(res.expect("recv clean"), None);
     }
 }
