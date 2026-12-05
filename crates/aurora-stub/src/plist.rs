@@ -90,7 +90,10 @@ fn bad(what: &'static str) -> Error {
 
 pub fn parse(text: &[u8]) -> Result<Value, Error> {
     let text = core::str::from_utf8(text).map_err(|_| bad("not UTF-8"))?;
-    let mut p = Parser { rest: text };
+    let mut p = Parser {
+        rest: text,
+        depth: 0,
+    };
     p.skip_prolog()?;
     let open = p.tag()?;
     if !matches!(open, Tag::Open(ref name) if name == "plist") {
@@ -114,8 +117,11 @@ enum Tag {
     Empty(String),
 }
 
+const MAX_DEPTH: usize = 128;
+
 struct Parser<'a> {
     rest: &'a str,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -228,32 +234,44 @@ impl Parser<'_> {
     }
 
     fn dict(&mut self) -> Result<Value, Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(bad("plist nesting too deep"));
+        }
+        self.depth += 1;
         let mut entries = Vec::new();
-        loop {
+        let res = loop {
             match self.tag()? {
-                Tag::Close(name) if name == "dict" => return Ok(Value::Dict(entries)),
+                Tag::Close(name) if name == "dict" => break Ok(Value::Dict(entries)),
                 Tag::Open(name) if name == "key" => {
                     let key = self.text("key")?;
                     entries.push((key, self.value()?));
                 }
                 Tag::Empty(name) if name == "key" => entries.push((String::new(), self.value()?)),
-                _ => return Err(bad("expected <key>")),
+                _ => break Err(bad("expected <key>")),
             }
-        }
+        };
+        self.depth -= 1;
+        res
     }
 
     fn array(&mut self) -> Result<Value, Error> {
+        if self.depth >= MAX_DEPTH {
+            return Err(bad("plist nesting too deep"));
+        }
+        self.depth += 1;
         let mut items = Vec::new();
-        loop {
+        let res = loop {
             self.skip_space_and_comments()?;
             if self.rest.starts_with("</") {
-                return match self.tag()? {
+                break match self.tag()? {
                     Tag::Close(name) if name == "array" => Ok(Value::Array(items)),
                     _ => Err(bad("mismatched </array>")),
                 };
             }
             items.push(self.value()?);
-        }
+        };
+        self.depth -= 1;
+        res
     }
 }
 
@@ -462,5 +480,18 @@ mod tests {
         ] {
             assert!(parse(text).is_err(), "{}", String::from_utf8_lossy(text));
         }
+    }
+
+    #[test]
+    fn refuses_excessively_nested_plists_without_stack_overflow() {
+        let mut deep = String::from("<plist>");
+        for _ in 0..(MAX_DEPTH + 16) {
+            deep.push_str("<array>");
+        }
+        for _ in 0..(MAX_DEPTH + 16) {
+            deep.push_str("</array>");
+        }
+        deep.push_str("</plist>");
+        assert!(matches!(parse(deep.as_bytes()), Err(Error::Plist(_))));
     }
 }

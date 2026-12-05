@@ -389,6 +389,31 @@ pub(crate) struct PlanPolicy<'a> {
     pub strict_gates: bool,
 }
 
+fn parse_manifest_hex_u64(raw: &str, label: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16)
+        .map_err(|_| crate::Error::Refused(format!("invalid {label} {raw:?}")))
+}
+
+fn verify_ticket_board_chip(
+    signed: &Manifest,
+    ticket_name: &str,
+    board: &str,
+    chip: &str,
+) -> Result<()> {
+    let want_board = parse_manifest_hex_u64(board, "ApBoardID")?;
+    let want_chip = parse_manifest_hex_u64(chip, "ApChipID")?;
+    let prop = |k: &str| signed.property(k).and_then(|v| v.int());
+    if prop("BORD") != Some(want_board) || prop("CHIP") != Some(want_chip) {
+        refuse!("{ticket_name} is not for board {board} chip {chip}");
+    }
+    Ok(())
+}
+
 /// Read, select and cryptographically verify a Restore bundle (and optional
 /// BaseSystem) from `location` for `target`.
 pub(crate) fn plan_ipsw(
@@ -524,15 +549,7 @@ pub(crate) fn plan_ipsw(
         "Firmware/Manifests/restore/{variant}/{ticket_name}"
     ))?;
     let signed = Manifest::parse(&ticket)?;
-    let prop = |k: &str| signed.property(k).and_then(|v| v.int());
-    let want = |hex: &str| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok();
-    if prop("BORD") != want(&release.board) || prop("CHIP") != want(&release.chip) {
-        refuse!(
-            "{ticket_name} is not for board {} chip {}",
-            release.board,
-            release.chip
-        );
-    }
+    verify_ticket_board_chip(&signed, &ticket_name, &release.board, &release.chip)?;
     if signed.property("ECID").is_some() {
         refuse!("{ticket_name} is personalized to one Mac; a stub needs the global ticket");
     }
@@ -1241,4 +1258,28 @@ fn finalize(s: &mut Session) -> Result<()> {
         println!("Update complete; its journal is kept as {}", kept.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod ticket_board_chip_tests {
+    use super::*;
+    use crate::image4::Value as Im4Value;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn accepts_uppercase_0x_and_rejects_missing_bord_or_chip() {
+        let mut props = BTreeMap::new();
+        props.insert("BORD".into(), Im4Value::Int(0x0a));
+        props.insert("CHIP".into(), Im4Value::Int(0x8112));
+        let valid = Manifest {
+            properties: props,
+            objects: BTreeMap::new(),
+        };
+        verify_ticket_board_chip(&valid, "apticket.j413ap.im4m", "0X0A", "0X8112").unwrap();
+
+        // Missing BORD/CHIP in manifest must fail even if board/chip strings are malformed or uppercase.
+        let empty = Manifest::default();
+        assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "0X0A", "0X8112").is_err());
+        assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "not-hex", "0x8112").is_err());
+    }
 }
