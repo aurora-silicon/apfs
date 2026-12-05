@@ -952,6 +952,16 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
 
     let max_volumes = max_file_systems_for_size(dev_size);
 
+    let data_ops = [
+        "private",
+        "private/var",
+        "private/var/db",
+        "private/var/db/dslocal",
+    ]
+    .into_iter()
+    .map(|path| Op::Mkdir { path: path.into() })
+    .collect::<Vec<_>>();
+
     let build_preboot_ops = |vgid_str: &str| -> Vec<Op> {
         let mut ops = vec![Op::Mkdir {
             path: vgid_str.to_string(),
@@ -1014,7 +1024,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
         println!("  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview})");
         println!(
-            "  create volume slot 1: {:?} (role System, grouped with slot 0, root 0:0 0755)",
+            "  create volume slot 1: {:?} (role System, bootable, grouped with slot 0, root 0:0 0755)",
             args.name
         );
         println!("  create volume slot 2: \"Preboot\" (role Preboot)");
@@ -1041,6 +1051,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         } else {
             "populate BaseSystem"
         };
+        edit::write_plan(out, Role::Data, "create empty directory service path", &data_ops);
         edit::write_plan(out, Role::Preboot, preboot_label, &preboot_ops);
         edit::write_plan(out, Role::Recovery, recovery_label, &recovery_ops);
         edit::write_plan(out, Role::System, "populate System stub (armed)", &system_ops);
@@ -1068,6 +1079,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     //    leaves System's root inode root:wheel 0755).
     let mut sys_opts = VolumeOptions::new(&args.name);
     sys_opts.role = VolumeRole::SYSTEM;
+    sys_opts.bootable = true;
     sys_opts.group_with = Some(VolumeSelector {
         slot: Some(0),
         uuid: None,
@@ -1085,6 +1097,12 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
 
     let data_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 0)?;
     let pre_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 2)?;
+    // Only the freshly formatted Data volume is populated. Existing stub
+    // update paths must continue to reject writes to Data.
+    edit::write_plan(out, Role::Data, "create empty directory service path", &data_ops);
+    let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Data, data_sb.o.oid.get(), &data_ops)?;
+    let _ = writeln!(out, "    committed as checkpoint {xid} and read back");
+
     let vgid_text = uuid_text(&data_sb.volume_group_id);
     let preboot_uuid_text = uuid_text(&pre_sb.vol_uuid);
     let container_uuid_text = uuid_text(&cx.superblock().uuid);
@@ -2147,6 +2165,13 @@ mod tests {
         let rec_sb = apfuse_fs::Volume::superblock_in_slot(&stub.cx, 3).unwrap();
         assert_eq!(VolumeRole(data_sb.role.get()), VolumeRole::DATA);
         assert_eq!(VolumeRole(sys_sb.role.get()), VolumeRole::SYSTEM);
+        use apfuse_core::volume::fs_flag;
+        assert_ne!(sys_sb.fs_flags.get() & fs_flag::BOOTABLE, 0);
+        assert_eq!(data_sb.fs_flags.get() & fs_flag::BOOTABLE, 0);
+        let data = stub.volume(Role::Data).unwrap();
+        let dslocal = stub::find(&data, "private/var/db/dslocal").unwrap().unwrap();
+        assert_eq!((dslocal.uid, dslocal.gid, dslocal.mode), (0, 80, 0o755));
+        assert!(stub.check_writable(Role::Data).is_err());
         assert_eq!(VolumeRole(pre_sb.role.get()), VolumeRole::PREBOOT);
         assert_eq!(VolumeRole(rec_sb.role.get()), VolumeRole::RECOVERY);
         assert_eq!(data_sb.vol_uuid, vgid);
