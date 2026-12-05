@@ -1166,7 +1166,9 @@ impl ReadGuard<'_> {
         // checkpoints, and a writer short of room publishes those.
         let (free, reserves, policy) = match &st.open {
             Some(open) => (
-                open.txn.free_blocks() + open.txn.queued_blocks(),
+                open.txn
+                    .free_blocks()
+                    .saturating_add(open.txn.queued_blocks()),
                 open.txn.volume_reserves(),
                 open.writer.sb.space_policy(),
             ),
@@ -1191,7 +1193,8 @@ impl ReadGuard<'_> {
                         .space_policy()
                 };
                 (
-                    sm.total_free_blocks() + sm.fq[apfuse_core::spaceman::SFQ_MAIN].count.get(),
+                    sm.total_free_blocks()
+                        .saturating_add(sm.fq[apfuse_core::spaceman::SFQ_MAIN].count.get()),
                     reserves,
                     policy,
                 )
@@ -1199,7 +1202,7 @@ impl ReadGuard<'_> {
         };
         let held = st.held().blocks();
         let promised_total = self.session.promised().total(held);
-        let taken = held + promised_total;
+        let taken = held.saturating_add(promised_total);
         let container_policy = apfuse_core::space_budget::VolumeSpace {
             quota: 0,
             ..policy

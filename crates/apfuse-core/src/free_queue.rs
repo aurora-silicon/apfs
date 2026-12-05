@@ -68,8 +68,9 @@ pub fn matches_summary(runs: impl Iterator<Item = (u64, u64)>, blocks: u64, olde
     total == blocks && first.unwrap_or(0) == oldest
 }
 
-/// Index queued runs by physical address. Different generations cannot both
-/// have freed the same block while the older release is still pending.
+/// Index queued runs by physical address. No physical block can appear twice
+/// while a release is still pending, whether in the same or different
+/// generations; adjacent runs from the same generation are coalesced.
 pub fn index_by_address(runs: &mut [FreeRun]) -> Option<usize> {
     crate::sort::heapsort_by_key(runs, |r| r.start);
     let mut used: usize = 0;
@@ -78,15 +79,15 @@ pub fn index_by_address(runs: &mut [FreeRun]) -> Option<usize> {
         if next.blocks == 0 {
             return None;
         }
-        let end = next.start.checked_add(next.blocks)?;
+        let _end = next.start.checked_add(next.blocks)?;
         if used > 0 {
             let last = &mut runs[used - 1];
             let last_end = last.start + last.blocks;
-            if next.start < last_end && last.xid != next.xid {
+            if next.start < last_end {
                 return None;
             }
-            if last.xid == next.xid && next.start <= last_end {
-                last.blocks = last_end.max(end) - last.start;
+            if last.xid == next.xid && next.start == last_end {
+                last.blocks = last.blocks.checked_add(next.blocks)?;
                 continue;
             }
         }
@@ -304,12 +305,15 @@ mod tests {
             run(5, 13, 2),
             run(4, 9, 1),
             run(5, 10, 3),
-            run(5, 12, 2),
+            run(5, 15, 1),
             run(5, 17, 1),
         ];
         let n = compact(&mut records).unwrap();
-        assert_eq!(&records[..n], &[run(4, 9, 1), run(5, 10, 5), run(5, 17, 1)]);
+        assert_eq!(&records[..n], &[run(4, 9, 1), run(5, 10, 6), run(5, 17, 1)]);
         assert!(compact(&mut [run(1, u64::MAX, 1)]).is_none());
         assert!(compact(&mut [run(1, 9, 5), run(2, 11, 1)]).is_none());
+        // Overlapping runs within the same generation must also be rejected.
+        assert!(compact(&mut [run(5, 10, 3), run(5, 12, 2)]).is_none());
+        assert!(index_by_address(&mut [run(5, 100, 10), run(5, 102, 4)]).is_none());
     }
 }
