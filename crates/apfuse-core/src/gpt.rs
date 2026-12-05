@@ -3,6 +3,11 @@
 //! LBA ranges in the header and entries have inclusive ends.
 pub const SIGNATURE: &[u8; 8] = b"EFI PART";
 
+/// Maximum accepted GPT partition entry array byte size (16 MiB).
+/// Standard GPT tables are 16 KiB (128 × 128 bytes); capping the entry array
+/// stops sparse disk images from forcing multi-gigabyte reads and hashes.
+pub const MAX_ENTRY_ARRAY_BYTES: u64 = 16 * 1024 * 1024;
+
 const fn crc_table() -> [u32; 256] {
     let mut table = [0; 256];
     let mut i = 0;
@@ -101,6 +106,9 @@ impl Header {
             || !layout.entry_size.is_power_of_two()
         {
             return Err("invalid GPT identity or entry geometry");
+        }
+        if layout.array_bytes() > MAX_ENTRY_ARRAY_BYTES {
+            return Err("GPT partition entry array too large");
         }
         let blocks = layout.array_bytes().div_ceil(bs);
         let reserved = layout.array_bytes().max(16384).div_ceil(bs);
@@ -220,5 +228,31 @@ mod tests {
     #[test]
     fn ieee_crc_is_independent_of_chunk_boundaries() {
         assert_eq!(crc32(crc32(0, b"1234"), b"56789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn oversized_entry_array_is_rejected() {
+        let mut block = [0u8; 512];
+        block[..8].copy_from_slice(SIGNATURE);
+        block[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
+        block[12..16].copy_from_slice(&92u32.to_le_bytes()); // header size
+        block[24..32].copy_from_slice(&1u64.to_le_bytes()); // my lba
+        let sectors = 1u64 << 28; // 128 GiB apparent sparse image
+        block[32..40].copy_from_slice(&(sectors - 1).to_le_bytes()); // alt lba
+        let entries: u32 = ((MAX_ENTRY_ARRAY_BYTES / 128) + 1) as u32;
+        let arr_blocks = (u64::from(entries) * 128).div_ceil(512);
+        block[40..48].copy_from_slice(&(2 + arr_blocks).to_le_bytes()); // first usable
+        block[48..56].copy_from_slice(&(sectors - 2 - arr_blocks).to_le_bytes()); // last usable
+        block[56..72].copy_from_slice(&[0x42; 16]); // disk guid
+        block[72..80].copy_from_slice(&2u64.to_le_bytes()); // array start lba
+        block[80..84].copy_from_slice(&entries.to_le_bytes());
+        block[84..88].copy_from_slice(&128u32.to_le_bytes());
+        let crc = crc32(0, &block[..92]);
+        block[16..20].copy_from_slice(&crc.to_le_bytes());
+
+        assert_eq!(
+            Header::parse(&block, sectors, true).unwrap_err(),
+            "GPT partition entry array too large"
+        );
     }
 }
