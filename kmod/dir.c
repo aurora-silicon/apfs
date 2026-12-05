@@ -584,7 +584,7 @@ static int apfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	if (replaced && victim && victim->i_ino == replaced) {
 		apfs_name_gone(victim, now, parked);
 		if (respelled && S_ISDIR(victim->i_mode))
-			victim->i_flags |= S_DEAD;
+			inode_set_flags(victim, S_DEAD, S_DEAD);
 	}
 	if (old_dir != new_dir) {
 		apfs_dir_changed(old_dir, now, -1);
