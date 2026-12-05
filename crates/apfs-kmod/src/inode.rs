@@ -284,12 +284,22 @@ impl Engine {
     }
 
     /// Names NUL-terminated one after another, as `listxattr` returns them,
-    /// leaving out those macOS keeps to itself. An empty `out` asks only how
-    /// much room they take.
-    fn listxattr(&self, ino: u64, hides_contents: bool, out: &mut [u8]) -> KResult<usize> {
+    /// leaving out those macOS keeps to itself (and `trusted.*` when the
+    /// caller lacks `CAP_SYS_ADMIN`). An empty `out` asks only how much room
+    /// they take.
+    fn listxattr(
+        &self,
+        ino: u64,
+        hides_contents: bool,
+        include_trusted: bool,
+        out: &mut [u8],
+    ) -> KResult<usize> {
         let mut used = 0;
         let mut fits = true;
         self.session.read().volume().xattr_list_known(ino, hides_contents, |name| {
+            if !include_trusted && name.starts_with(b"trusted.") {
+                return true;
+            }
             let end = used + name.len() + 1;
             match out.get_mut(used..end) {
                 Some(dst) => {
@@ -321,6 +331,9 @@ impl Engine {
             return Err(Errno::NODATA);
         }
         let len = vol.xattr(ino, name)?.ok_or(Errno::NODATA)?.len();
+        if len > xattr::XATTR_MAX_SIZE {
+            return Err(Errno::FSCORRUPTED);
+        }
         let len = usize::try_from(len).map_err(|_| Errno::FSCORRUPTED)?;
         if out.is_empty() {
             return Ok(len);
@@ -478,12 +491,13 @@ pub unsafe extern "C" fn apfs_engine_listxattr(
     engine: *const Engine,
     ino: u64,
     hides_contents: bool,
+    include_trusted: bool,
     buf: *mut c_void,
     len: usize,
 ) -> isize {
     // SAFETY: per the contract above.
     let (engine, out) = unsafe { (&*engine, buffer(buf, len)) };
-    count(engine.listxattr(ino, hides_contents, out))
+    count(engine.listxattr(ino, hides_contents, include_trusted, out))
 }
 
 /// # Safety
