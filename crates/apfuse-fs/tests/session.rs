@@ -3121,3 +3121,34 @@ fn quota_exceeded_does_not_publish_empty_checkpoints() {
         .xid();
     assert_eq!(xid_after_write, xid_after_create);
 }
+
+#[test]
+fn unreserve_zero_len_inside_reserved_range_does_not_split_run() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let bs = cx.block_size() as u64;
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ZeroUnreserve")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    let ino = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"f", FILE)
+        })
+        .expect("create");
+    session.reserve(ino, 0, 3 * bs).expect("reserve 3 blocks");
+    assert_eq!(session.promised_blocks(ino), 3);
+
+    // Zero-length unreserve inside [0, 3) must be a no-op and must not split the run.
+    session.unreserve(ino, bs, 0);
+    session.unreserve(ino, bs + 123, 0);
+    assert_eq!(session.promised_blocks(ino), 3);
+
+    // A writeback_target spanning [0, 3*bs) must still see one contiguous 3-block run.
+    let t = session
+        .writeback_target(ino, 0, bs, 3 * bs)
+        .expect("writeback_target");
+    assert_eq!((t.first, t.count), (0, 3));
+}

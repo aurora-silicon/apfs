@@ -402,6 +402,9 @@ impl Reservations {
     }
 
     fn remove(&mut self, ino: u64, first: u64, end: u64) {
+        if first >= end {
+            return;
+        }
         let Some(runs) = self.files.get_mut(&ino) else {
             return;
         };
@@ -1020,6 +1023,9 @@ impl Session {
     /// file `ino` touches, for data that will not be written after all.
     pub fn unreserve(&self, ino: u64, offset: u64, len: u64) {
         let (first, end) = self.blocks_of(offset, len);
+        if first >= end {
+            return;
+        }
         self.promised().remove(ino, first, end);
     }
 
@@ -1533,4 +1539,33 @@ fn stage_volume(
         *mapped = Some(paddr);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reservations;
+
+    #[test]
+    fn reservations_empty_remove_does_not_split_run() {
+        let mut r = Reservations::default();
+        r.add(1, 0, 3);
+        assert_eq!(r.blocks, 3);
+        assert_eq!(r.runs, 1);
+
+        r.remove(1, 1, 1);
+        assert_eq!(r.blocks, 3);
+        assert_eq!(r.runs, 1);
+        assert_eq!(
+            r.files
+                .get(&1)
+                .expect("entry")
+                .iter()
+                .collect::<alloc::vec::Vec<_>>(),
+            alloc::vec![(0, 3)]
+        );
+
+        r.remove(1, 2, 1);
+        assert_eq!(r.blocks, 3);
+        assert_eq!(r.runs, 1);
+    }
 }
