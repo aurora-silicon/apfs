@@ -31,7 +31,7 @@ void *apfs_rt_alloc(size_t size, size_t align, bool zero)
 	if (WARN_ON_ONCE(align > PAGE_SIZE))
 		return NULL;
 	size = max(size, align);
-	if (size <= KMALLOC_MAX_CACHE_SIZE)
+	if (size <= PAGE_SIZE)
 		return kmalloc(roundup_pow_of_two(size), gfp);
 	return __vmalloc(size, gfp);
 }

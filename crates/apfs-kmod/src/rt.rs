@@ -58,6 +58,9 @@ unsafe impl GlobalAlloc for Kernel {
         // SAFETY: the new layout has the old alignment and a non-zero size.
         unsafe {
             let new = self.alloc(Layout::from_size_align_unchecked(new_size, layout.align()));
+            if new.is_null() {
+                return new;
+            }
             core::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
             self.dealloc(ptr, layout);
             new
