@@ -125,16 +125,26 @@ impl Session {
 static MOUNTED: std::sync::Mutex<Option<std::ffi::CString>> = std::sync::Mutex::new(None);
 static MOUNTED_PTR: std::sync::atomic::AtomicPtr<libc::c_char> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+/// Set on the first termination signal so `apfuse-mount` detaches the mount
+/// and runs its clean shutdown path (flushing buffered writes, reaping orphans,
+/// and marking the container cleanly unmounted). A second signal bypasses the
+/// graceful drain and terminates immediately.
+static TERMINATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn detach_on_signal(sig: libc::c_int) {
-    let target = MOUNTED_PTR.load(std::sync::atomic::Ordering::Relaxed);
+    let target = MOUNTED_PTR.load(std::sync::atomic::Ordering::Acquire);
     if !target.is_null() {
-        // SAFETY: the pointer refers to a leaked NUL-terminated string that
-        // outlives the process, and `umount2` is safe to call from a handler.
+        // SAFETY: the pointer refers to a NUL-terminated string kept alive by
+        // `MOUNTED` for the rest of the process, and `umount2` is async-signal-safe.
         unsafe { libc::umount2(target, libc::MNT_DETACH) };
     }
-    // Restore the default action and re-raise, so the exit status is honest.
-    // SAFETY: both calls take integers only.
+    if !TERMINATING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        // Let `/dev/fuse` deliver `ENODEV` to the worker threads so `main` can
+        // flush any open read-write transaction and cleanly unmount the volume.
+        return;
+    }
+    // Second signal: restore default action and re-raise as an escape hatch.
+    // SAFETY: both calls take integers only and are async-signal-safe.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
@@ -146,7 +156,8 @@ fn detach_on_termination(target: &std::ffi::CStr) {
     let owned = target.to_owned();
     let ptr = owned.as_ptr().cast_mut();
     *MOUNTED.lock().expect("mount point lock") = Some(owned);
-    MOUNTED_PTR.store(ptr, std::sync::atomic::Ordering::Relaxed);
+    MOUNTED_PTR.store(ptr, std::sync::atomic::Ordering::Release);
+    TERMINATING.store(false, std::sync::atomic::Ordering::Release);
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: installing a handler that only calls async-signal-safe
         // functions on data that outlives the process.
@@ -223,18 +234,32 @@ pub fn send(dev: &File, unique: u64, error: i32, body: &[u8], tail: &[u8]) -> io
     }
     debug_assert_eq!(n, count);
 
-    // SAFETY: every iovec points at a live slice for the duration of the call.
-    let written = unsafe { libc::writev(dev.as_raw_fd(), compact.as_ptr(), n as i32) };
-    if written < 0 {
-        let err = io::Error::last_os_error();
-        // The kernel drops replies to interrupted requests; that is not a
-        // failure of the filesystem.
-        if matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENODEV)) {
-            return Ok(());
+    writev_retry(|| {
+        // SAFETY: every iovec points at a live slice for the duration of the call.
+        let written = unsafe { libc::writev(dev.as_raw_fd(), compact.as_ptr(), n as i32) };
+        if written < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
         }
-        return Err(err);
+    })
+}
+
+fn writev_retry(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err) => match err.raw_os_error() {
+                // Retry on signal interruption so the FUSE reply is never
+                // dropped and the waiting kernel task never hangs.
+                Some(libc::EINTR) => continue,
+                // The kernel drops replies to interrupted requests; that is not
+                // a failure of the filesystem.
+                Some(libc::ENOENT) | Some(libc::ENODEV) => return Ok(()),
+                _ => return Err(err),
+            },
+        }
     }
-    Ok(())
 }
 
 /// Reply with just an errno.
@@ -247,4 +272,34 @@ pub fn send_error(dev: &File, unique: u64, errno: i32) -> io::Result<()> {
 #[inline]
 pub fn header(buf: &[u8]) -> Option<InHeader> {
     crate::pod::read(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writev_retry_loops_past_eintr_and_swallows_enoent_enodev() {
+        let mut calls = 0usize;
+        let mut outcomes = [
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Err(io::Error::from_raw_os_error(libc::EINTR)),
+            Ok(()),
+        ]
+        .into_iter();
+        writev_retry(|| {
+            calls += 1;
+            outcomes.next().unwrap()
+        })
+        .expect("EINTR must retry until success");
+        assert_eq!(calls, 3);
+
+        for ok_err in [libc::ENOENT, libc::ENODEV] {
+            writev_retry(|| Err(io::Error::from_raw_os_error(ok_err)))
+                .expect("ENOENT/ENODEV are clean");
+        }
+        let err = writev_retry(|| Err(io::Error::from_raw_os_error(libc::EIO)))
+            .expect_err("other errors must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    }
 }
