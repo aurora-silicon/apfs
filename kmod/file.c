@@ -1283,6 +1283,11 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 					    &len, remap_flags);
 	if (ret < 0 || !len)
 		goto out;
+	if (src != dst) {
+		ret = filemap_write_and_wait(src->i_mapping);
+		if (ret)
+			goto out;
+	}
 	rounding = max_t(loff_t, i_blocksize(dst), PAGE_SIZE);
 	start = round_down(dst_pos, rounding);
 	end = round_up(dst_pos + len, rounding) - 1;
