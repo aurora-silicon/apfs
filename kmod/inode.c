@@ -25,6 +25,9 @@ static void apfs_inode_init_once(void *p)
 	inode_init_once(&ai->vfs_inode);
 	mutex_init(&ai->reader_lock);
 	mutex_init(&ai->wb_lock);
+	init_rwsem(&ai->resv_rwsem);
+	spin_lock_init(&ai->resv_lock);
+	INIT_LIST_HEAD(&ai->resv_list);
 	spin_lock_init(&ai->ioend_lock);
 	INIT_LIST_HEAD(&ai->ioends);
 	INIT_WORK(&ai->ioend_work, apfs_end_io);

@@ -78,6 +78,10 @@ struct apfs_inode_info {
 	struct apfs_reader *reader;
 	/* Serializes buffered writeback mappings with concurrent writepages/truncate. */
 	struct mutex wb_lock;
+	/* Serializes reservation cleanup against concurrent reserve-to-dirty paths. */
+	struct rw_semaphore resv_rwsem;
+	spinlock_t resv_lock;
+	struct list_head resv_list;
 	/* Writes that have landed, for apfs_end_io() to record. */
 	spinlock_t ioend_lock;
 	struct list_head ioends;
