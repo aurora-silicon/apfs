@@ -1587,18 +1587,6 @@ impl VolumeWriter {
     ) -> Result<()> {
         let bs = txn.block_size() as u64;
         for e in overlapping {
-            self.remove_extent(txn, stream, e.logical)?;
-            if e.logical < ns {
-                self.put_extent(
-                    txn,
-                    stream,
-                    &FileExtent {
-                        logical: e.logical,
-                        len: ns - e.logical,
-                        ..*e
-                    },
-                )?;
-            }
             if e.end() > ne {
                 let skipped = (ne - e.logical) / bs;
                 self.put_extent(
@@ -1616,6 +1604,19 @@ impl VolumeWriter {
                         ..*e
                     },
                 )?;
+            }
+            if e.logical < ns {
+                self.put_extent(
+                    txn,
+                    stream,
+                    &FileExtent {
+                        logical: e.logical,
+                        len: ns - e.logical,
+                        ..*e
+                    },
+                )?;
+            } else {
+                self.remove_extent(txn, stream, e.logical)?;
             }
             let from = e.logical.max(ns);
             let to = e.end().min(ne);
@@ -2603,18 +2604,6 @@ impl VolumeWriter {
         // Owned, so the walk is over before the tree is edited.
         let doomed = self.extents_in(txn, stream, from, to)?;
         for e in &doomed {
-            self.remove_extent(txn, stream, e.logical)?;
-            if e.logical < from {
-                self.put_extent(
-                    txn,
-                    stream,
-                    &FileExtent {
-                        logical: e.logical,
-                        len: from - e.logical,
-                        ..*e
-                    },
-                )?;
-            }
             if e.end() > to {
                 let skipped = (to - e.logical) / bs;
                 self.put_extent(
@@ -2628,6 +2617,19 @@ impl VolumeWriter {
                         ..*e
                     },
                 )?;
+            }
+            if e.logical < from {
+                self.put_extent(
+                    txn,
+                    stream,
+                    &FileExtent {
+                        logical: e.logical,
+                        len: from - e.logical,
+                        ..*e
+                    },
+                )?;
+            } else {
+                self.remove_extent(txn, stream, e.logical)?;
             }
             let (lo, hi) = (e.logical.max(from), e.end().min(to));
             st.alloced = st.alloced.saturating_sub(hi - lo);
@@ -3350,7 +3352,12 @@ impl VolumeWriter {
         let bs = txn.block_size() as u64;
         let ns = offset - offset % bs;
         let ne = end.next_multiple_of(bs);
-        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        // Quota-limited volumes may roll back the transaction after zero_range
+        // returns (e.g. post-stage quota enforcement against promised blocks),
+        // so direct in-place overwrites cannot be used there.
+        let exclusive = !self.retains_snapshots()
+            && self.stream_refcnt(txn, stream)? == 1
+            && self.sb.fs_quota_block_count.get() == 0;
         let existing = self.extents_in(txn, stream, ns, ne)?;
 
         let mut cow: Vec<(u64, u64)> = Vec::new();
@@ -3442,9 +3449,9 @@ impl VolumeWriter {
 
     #[cfg(feature = "rw")]
     #[allow(clippy::too_many_arguments)]
-    fn zero_partial_inplace(
+    fn prepare_partial_inplace(
         &self,
-        txn: &mut Transaction,
+        txn: &Transaction,
         e: &FileExtent,
         cipher: &DataCipher,
         blk: u64,
@@ -3452,7 +3459,7 @@ impl VolumeWriter {
         before: u64,
         from: u64,
         to: u64,
-    ) -> Result<()> {
+    ) -> Result<Block> {
         let bs = txn.block_size() as u64;
         let at = blk * bs;
         let mut block = Block::zeroed(bs as usize);
@@ -3471,7 +3478,7 @@ impl VolumeWriter {
             block[live..].fill(0);
         }
         block[(from - at) as usize..(to - at) as usize].fill(0);
-        cipher.write(txn, phys, blk, &block)
+        Ok(block)
     }
 
     /// Large FUSE requests publish in batches. Check all missing and stale
@@ -3645,20 +3652,19 @@ impl VolumeWriter {
         let stream = inode.private_id;
         let plan = self.zero_range_plan(txn, stream, before, offset, end, keep_size)?;
 
-        if !keep_size {
-            if ns > before.next_multiple_of(bs)
-                && self.zero_stale_gap(txn, id, stream, before.next_multiple_of(bs), ns)?
-            {
-                txn.settle();
-            }
-            if offset >= before.next_multiple_of(bs) && !before.is_multiple_of(bs) {
-                self.pad_tail(txn, id, offset)?;
-                txn.settle();
-            }
+        // Pre-read all partial edge blocks and resolve ciphers before any
+        // metadata or COW mutation so a read EIO leaves the transaction clean
+        // and the session healthy.
+        struct PreparedInplace {
+            cipher: DataCipher,
+            ext_base: u64,
+            ext_phys: u64,
+            head: Option<(u64, u64, Block)>,
+            mid_start: u64,
+            mid_end: u64,
+            tail: Option<(u64, u64, Block)>,
         }
-
-        const ZERO_CHUNK: u64 = 1 << 20;
-        let mut zeros: Vec<u8> = Vec::new();
+        let mut prepared_inplace = Vec::with_capacity(plan.inplace.len());
         for &(run_from, run_to, ext) in &plan.inplace {
             let z_from = run_from.max(offset);
             let z_to = run_to.min(end);
@@ -3670,36 +3676,51 @@ impl VolumeWriter {
             let mut blk = run_from / bs;
             let mut end_blk = run_to / bs;
 
-            if z_from > blk * bs {
+            let head = if z_from > blk * bs {
                 let at = blk * bs;
                 let phys = ext.phys + (blk - ext_base);
                 let blk_end = z_to.min(at + bs);
-                self.zero_partial_inplace(txn, &ext, &cipher, blk, phys, before, z_from, blk_end)?;
+                let block = self.prepare_partial_inplace(
+                    txn, &ext, &cipher, blk, phys, before, z_from, blk_end,
+                )?;
+                let item = (blk, phys, block);
                 blk += 1;
-            }
-            let tail_blk = if blk < end_blk && z_to < end_blk * bs {
-                end_blk -= 1;
-                Some(end_blk)
+                Some(item)
             } else {
                 None
             };
-            while blk < end_blk {
-                let chunk_blks = (end_blk - blk).min(ZERO_CHUNK / bs);
-                let chunk_bytes = (chunk_blks * bs) as usize;
-                if zeros.len() < chunk_bytes {
-                    zeros.resize(chunk_bytes, 0);
-                }
-                let phys = ext.phys + (blk - ext_base);
-                cipher.write(txn, phys, blk, &zeros[..chunk_bytes])?;
-                blk += chunk_blks;
+            let tail = if blk < end_blk && z_to < end_blk * bs {
+                end_blk -= 1;
+                let at = end_blk * bs;
+                let phys = ext.phys + (end_blk - ext_base);
+                let block = self.prepare_partial_inplace(
+                    txn, &ext, &cipher, end_blk, phys, before, at, z_to,
+                )?;
+                Some((end_blk, phys, block))
+            } else {
+                None
+            };
+            prepared_inplace.push(PreparedInplace {
+                cipher,
+                ext_base,
+                ext_phys: ext.phys,
+                head,
+                mid_start: blk,
+                mid_end: end_blk,
+                tail,
+            });
+        }
+
+        if !keep_size {
+            if ns > before.next_multiple_of(bs)
+                && self.zero_stale_gap(txn, id, stream, before.next_multiple_of(bs), ns)?
+            {
                 txn.settle();
             }
-            if let Some(t_blk) = tail_blk {
-                let at = t_blk * bs;
-                let phys = ext.phys + (t_blk - ext_base);
-                self.zero_partial_inplace(txn, &ext, &cipher, t_blk, phys, before, at, z_to)?;
+            if offset >= before.next_multiple_of(bs) && !before.is_multiple_of(bs) {
+                self.pad_tail(txn, id, offset)?;
+                txn.settle();
             }
-            txn.settle();
         }
 
         for &(from, to) in &plan.cow {
@@ -3728,6 +3749,32 @@ impl VolumeWriter {
         self.store_stream(txn, id, &mut inode, &mut fields, &st)?;
         if !had_stream {
             self.put_dstream_id(txn, inode.private_id, 1)?;
+        }
+
+        // Run direct in-place zeroing only after every fallible COW allocation,
+        // edge read, and metadata edit in this operation has succeeded.
+        const ZERO_CHUNK: u64 = 1 << 20;
+        let mut zeros: Vec<u8> = Vec::new();
+        for op in prepared_inplace {
+            if let Some((blk, phys, block)) = op.head {
+                op.cipher.write(txn, phys, blk, &block)?;
+            }
+            let mut blk = op.mid_start;
+            while blk < op.mid_end {
+                let chunk_blks = (op.mid_end - blk).min(ZERO_CHUNK / bs);
+                let chunk_bytes = (chunk_blks * bs) as usize;
+                if zeros.len() < chunk_bytes {
+                    zeros.resize(chunk_bytes, 0);
+                }
+                let phys = op.ext_phys + (blk - op.ext_base);
+                op.cipher.write(txn, phys, blk, &zeros[..chunk_bytes])?;
+                blk += chunk_blks;
+                txn.settle();
+            }
+            if let Some((t_blk, phys, block)) = op.tail {
+                op.cipher.write(txn, phys, t_blk, &block)?;
+            }
+            txn.settle();
         }
         if keep_size {
             let start_blk = (offset / bs).max(st.size.div_ceil(bs));
@@ -4521,5 +4568,232 @@ mod crypto_rmw_tests {
         let cx_check = crate::Container::open(Arc::clone(&dev) as Arc<dyn Device>)
             .expect("reopen container");
         crate::allocator::Allocator::check_allocation(&cx_check).expect("check allocation");
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn pfk_sole_ref_extent_split_and_cut_preserve_crypto_state() {
+        use crate::device::{FileCrypto, NewFileKey};
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+        use apfuse_core::volume::fs_flag;
+
+        struct PfkEnclave(Arc<dyn Device>);
+
+        impl KeyedIo for PfkEnclave {
+            fn writes(&self) -> bool {
+                true
+            }
+            fn makes_file_keys(&self) -> bool {
+                true
+            }
+            fn new_file_key(&self, class: u32, crypto_id: u64) -> std::io::Result<NewFileKey> {
+                Ok(NewFileKey {
+                    wrapped_ekwk: crypto_id.to_le_bytes().repeat(5),
+                    wrapped_ek: vec![class as u8; 40],
+                })
+            }
+            fn read_block(&self, paddr: u64, block_size: usize, buf: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)
+            }
+            fn read_volume_block(
+                &self,
+                paddr: u64,
+                dun: u64,
+                block_size: usize,
+                buf: &mut [u8],
+            ) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)?;
+                xor_tweak(dun, buf);
+                Ok(())
+            }
+            fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut enc = buf.to_vec();
+                for (i, chunk) in enc.chunks_mut(BS).enumerate() {
+                    xor_tweak(tweak + i as u64, chunk);
+                }
+                self.0.write_at(paddr * BS as u64, &enc)
+            }
+            fn read_file_block(
+                &self,
+                crypto: FileCrypto<'_>,
+                paddr: u64,
+                dun: u64,
+                block_size: usize,
+                buf: &mut [u8],
+            ) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)?;
+                xor_tweak(crypto.crypto_id ^ dun, buf);
+                Ok(())
+            }
+            fn write_file_blocks(
+                &self,
+                crypto: FileCrypto<'_>,
+                paddr: u64,
+                dun: u64,
+                buf: &[u8],
+            ) -> std::io::Result<()> {
+                let mut enc = buf.to_vec();
+                for (i, chunk) in enc.chunks_mut(BS).enumerate() {
+                    xor_tweak(crypto.crypto_id ^ (dun + i as u64), chunk);
+                }
+                self.0.write_at(paddr * BS as u64, &enc)
+            }
+        }
+
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("PfkSplit")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        drop(cx);
+
+        // Mark the formatted volume encrypted + per-file-key (!ONEKEY).
+        {
+            let mut img = dev.0.lock().unwrap();
+            for block in img.chunks_exact_mut(BS) {
+                if &block[32..36] != b"APSB" || !apfuse_core::checksum::verify(block) {
+                    continue;
+                }
+                let sb = pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block).unwrap();
+                let flags = sb.fs_flags.get() & !(fs_flag::UNENCRYPTED | fs_flag::ONEKEY);
+                sb.fs_flags = U64::new(flags);
+                apfuse_core::checksum::seal(block);
+            }
+        }
+
+        let enclave = Arc::new(PfkEnclave(Arc::clone(&dev) as Arc<dyn Device>));
+        let mut cx = crate::Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open");
+        cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
+        let cx = Arc::new(cx);
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("session");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let src = session
+            .change(SessionEdit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"src", file))
+            .expect("create src");
+        let dst = session
+            .change(SessionEdit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"dst", file))
+            .expect("create dst");
+
+        // Seed a 5-block true per-file-key extent on `src`.
+        let orig: Vec<u8> = (0..(5 * BS)).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let cid = session
+            .change(SessionEdit::Write { offset: 0, len: orig.len() }, |w, txn| {
+                let (cid, state) = w.new_crypto_state(txn, 4)?;
+                let cipher = DataCipher::File { crypto_id: cid, state };
+                let (mut inode, blob) = w.read_inode(txn, src)?;
+                let mut fields = Fields::parse(&blob)?;
+                let paddr = txn.alloc_data(5)? as u64;
+                cipher.write(txn, paddr, 0, &orig)?;
+                w.note_blocks(5)?;
+                let (ext_crypto, ext_flags) = cipher.extent(paddr);
+                w.put_extent(
+                    txn,
+                    inode.private_id,
+                    &FileExtent {
+                        logical: 0,
+                        len: 5 * BS as u64,
+                        phys: paddr,
+                        crypto: ext_crypto,
+                        flags: ext_flags,
+                    },
+                )?;
+                w.put_pext(txn, paddr, 5, inode.private_id, 1)?;
+                w.put_dstream_id(txn, inode.private_id, 1)?;
+                let ds = JDstream {
+                    size: U64::new(5 * BS as u64),
+                    alloced_size: U64::new(5 * BS as u64),
+                    default_crypto_id: U64::new(cid),
+                    total_bytes_written: U64::new(5 * BS as u64),
+                    total_bytes_read: U64::new(0),
+                };
+                fields.set(
+                    ino_ext::DSTREAM,
+                    apfuse_core::xfield::xf_flag::SYSTEM_FIELD,
+                    pod::as_bytes(&ds),
+                );
+                inode.default_protection_class = 4;
+                w.put_inode(txn, src, &inode, &fields.encode()?)?;
+                Ok(cid)
+            })
+            .expect("seed PFK file");
+
+        // Clone [0, 5*BS) to `dst` (whose default_crypto_id is CRYPTO_SW_ID) and unlink `src`.
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.clone_range(txn, src, 0, dst, 0, 5 * BS as u64)
+            })
+            .expect("clone_range");
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"src"))
+            .expect("unlink src");
+        session.sync().expect("sync after unlink");
+
+        // Now `dst`'s extent is the SOLE reference (refcnt == 1) to `cid`.
+        assert_eq!(session.read().volume().crypto_state(cid).unwrap().refcnt, 1);
+
+        // 1. place_runs middle split: overwrite block 1 -> keeps head [0, BS) and tail [2*BS, 5*BS).
+        let mid = vec![0xA5u8; BS];
+        session
+            .change(SessionEdit::Write { offset: BS as u64, len: BS }, |w, txn| {
+                w.write_at(txn, dst, BS as u64, &mid)
+            })
+            .expect("middle overwrite on sole-ref PFK extent");
+        assert_eq!(session.read().volume().crypto_state(cid).unwrap().refcnt, 2);
+
+        // 2. place_runs head-cut / tail-only survival: overwrite [2*BS, 3*BS) inside [2*BS, 5*BS).
+        let head_cut = vec![0x5Au8; BS];
+        session
+            .change(
+                SessionEdit::Write {
+                    offset: 2 * BS as u64,
+                    len: BS,
+                },
+                |w, txn| w.write_at(txn, dst, 2 * BS as u64, &head_cut),
+            )
+            .expect("head-cut overwrite on PFK tail extent");
+        assert_eq!(session.read().volume().crypto_state(cid).unwrap().refcnt, 2);
+
+        // 3. cut_extents head-only survival: punch [0, BS) is complete removal;
+        //    first remove block 0 so [3*BS, 5*BS) is again the SOLE ref (refcnt == 1).
+        session
+            .change(SessionEdit::Write { offset: 0, len: BS }, |w, txn| {
+                w.punch_hole(txn, dst, 0, BS as u64)
+            })
+            .expect("punch block 0");
+        assert_eq!(session.read().volume().crypto_state(cid).unwrap().refcnt, 1);
+
+        // 4. cut_extents head-only survival via truncate(4*BS) on sole-ref [3*BS, 5*BS).
+        session
+            .change(
+                SessionEdit::SetSize {
+                    inode: dst,
+                    size: 4 * BS as u64,
+                },
+                |w, txn| w.truncate(txn, dst, 4 * BS as u64),
+            )
+            .expect("truncate shortening sole-ref PFK extent");
+        session.sync().expect("sync final");
+        assert_eq!(session.read().volume().crypto_state(cid).unwrap().refcnt, 1);
+
+        let held = session.read();
+        let vol = held.volume();
+        let inode = vol.inode(dst).unwrap().unwrap();
+        let mut got = vec![0u8; 4 * BS];
+        assert_eq!(vol.read(&inode, 0, &mut got).expect("read dst"), 4 * BS);
+        assert_eq!(&got[..BS], &vec![0u8; BS][..]);
+        assert_eq!(&got[BS..2 * BS], &mid[..]);
+        assert_eq!(&got[2 * BS..3 * BS], &head_cut[..]);
+        assert_eq!(&got[3 * BS..4 * BS], &orig[3 * BS..4 * BS]);
     }
 }
