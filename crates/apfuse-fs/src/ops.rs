@@ -604,11 +604,18 @@ impl VolumeWriter {
         // names and nothing will ever remove.
         loop {
             let mut leftovers: Vec<Vec<u8>> = Vec::new();
-            self.walk_object(txn, id, |key, _| {
-                let keep = stream_lives
-                    && apfuse_core::jrec::key_header(key).is_some_and(|h| {
-                        matches!(h.rec_type(), RecType::FILE_EXTENT | RecType::DSTREAM_ID)
-                    });
+            self.walk_object(txn, id, |key, value| {
+                let keep = apfuse_core::jrec::key_header(key).is_some_and(|h| match h.rec_type() {
+                    RecType::FILE_EXTENT | RecType::DSTREAM_ID => stream_lives,
+                    // On per-file-key volumes, macOS stores CRYPTO_STATE under
+                    // the original inode's id. `release_crypto_state` removes it
+                    // once refcnt reaches 0; keep it whenever any clone or
+                    // reflink extent still holds a reference.
+                    RecType::CRYPTO_STATE => value
+                        .get(..4)
+                        .is_some_and(|b| u32::from_le_bytes(b.try_into().expect("four bytes")) > 0),
+                    _ => false,
+                });
                 if !keep {
                     leftovers.push(key.to_vec());
                 }
@@ -884,6 +891,9 @@ impl VolumeWriter {
         if val.mode & 0xF000 == 0x4000 {
             return Err(Error::NotPermitted);
         }
+        if val.nchildren_or_nlink <= 0 {
+            return Err(Error::NotFound);
+        }
 
         // The first extra name is what makes the inode's original name a
         // sibling as well, so both are recorded together — unless it already
@@ -892,11 +902,20 @@ impl VolumeWriter {
             .get(ino_ext::NAME)
             .and_then(|n| n.strip_suffix(&[0]))
             .map(<[u8]>::to_vec);
-        // The entry that name resolves to, if it is still there. Promoting
-        // works from the entry rather than from the recorded name: writing the
-        // name back out would put a directory entry where the volume has none.
+        // The entry that name resolves to, if it is still there and still
+        // points to `id`. Promoting works from the entry rather than from the
+        // recorded name: writing the name back out would put a directory entry
+        // where the volume has none, and promoting a name now owned by another
+        // inode would corrupt that other inode's sibling map.
         let existing = match &primary {
-            Some(name) => self.stored_drec(txn, val.parent_id, name)?,
+            Some(name) => match self.stored_drec(txn, val.parent_id, name)? {
+                Some((k, record)) => {
+                    let drec = DrecVal::parse(&record)
+                        .ok_or(Error::Malformed("short directory entry"))?;
+                    (drec.file_id == id).then_some((k, record))
+                }
+                None => None,
+            },
             None => None,
         };
         let already = match &existing {
@@ -934,7 +953,10 @@ impl VolumeWriter {
         self.put_sibling(txn, id, sibling, parent, name)?;
         self.put_drec(txn, key, id, file_type_of(val.mode), stamp, Some(sibling))?;
 
-        val.nchildren_or_nlink += 1;
+        val.nchildren_or_nlink = val
+            .nchildren_or_nlink
+            .checked_add(1)
+            .ok_or(Error::Invalid("link count overflow"))?;
         val.change_time = stamp;
         self.put_inode(txn, id, &val, &xfields)?;
         self.touch_parent(txn, parent, 1)
@@ -2201,5 +2223,419 @@ mod xattr_crypto_tests {
         assert_eq!(vol.read(&dst_ino, 0, &mut got).unwrap(), 2 * BS);
         assert!(got[..BS].iter().all(|&b| b == 0));
         assert_eq!(&got[BS..], &orig[..]);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn unlink_preserves_inode_keyed_crypto_state_for_reflink_and_shared_clone() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+
+        fn xor_block(key: u64, dun: u64, buf: &mut [u8]) {
+            for (i, b) in buf.iter_mut().enumerate() {
+                let x = key.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ dun.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+                *b ^= (x >> ((i % 8) * 8)) as u8 ^ (i as u8);
+            }
+        }
+        struct InodeKeyPfkEnclave(Arc<dyn Device>);
+        impl KeyedIo for InodeKeyPfkEnclave {
+            fn read_block(&self, paddr: u64, block_size: usize, buf: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)
+            }
+            fn writes(&self) -> bool {
+                true
+            }
+            fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+                for (i, chunk) in buf.chunks(BS).enumerate() {
+                    let mut block = chunk.to_vec();
+                    xor_block(0x1111_2222, tweak + i as u64, &mut block);
+                    self.0.write_at((paddr + i as u64) * BS as u64, &block)?;
+                }
+                Ok(())
+            }
+            fn read_volume_block(
+                &self,
+                paddr: u64,
+                dun: u64,
+                block_size: usize,
+                buf: &mut [u8],
+            ) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)?;
+                xor_block(0x1111_2222, dun, buf);
+                Ok(())
+            }
+            fn read_file_block(
+                &self,
+                crypto: FileCrypto<'_>,
+                paddr: u64,
+                dun: u64,
+                block_size: usize,
+                buf: &mut [u8],
+            ) -> std::io::Result<()> {
+                self.0.read_at(paddr * block_size as u64, buf)?;
+                xor_block(crypto.crypto_id, dun, buf);
+                Ok(())
+            }
+            fn makes_file_keys(&self) -> bool {
+                true
+            }
+            fn new_file_key(&self, protection_class: u32, crypto_id: u64) -> std::io::Result<NewFileKey> {
+                Ok(NewFileKey {
+                    wrapped_ekwk: crypto_id.to_le_bytes().repeat(5),
+                    wrapped_ek: vec![protection_class as u8; 40],
+                })
+            }
+            fn write_file_blocks(
+                &self,
+                crypto: FileCrypto<'_>,
+                paddr: u64,
+                dun: u64,
+                buf: &[u8],
+            ) -> std::io::Result<()> {
+                for (i, chunk) in buf.chunks(BS).enumerate() {
+                    let mut block = chunk.to_vec();
+                    xor_block(crypto.crypto_id, dun + i as u64, &mut block);
+                    self.0.write_at((paddr + i as u64) * BS as u64, &block)?;
+                }
+                Ok(())
+            }
+        }
+
+        let backing = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let _ = format_container(
+            Arc::clone(&backing) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("PfkMacos")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        // Mark the volume superblock as per-file-key (neither UNENCRYPTED nor ONEKEY).
+        {
+            let mut img = backing.0.lock().unwrap();
+            for block in img.chunks_exact_mut(BS) {
+                if &block[32..36] != b"APSB" || !apfuse_core::checksum::verify(block) {
+                    continue;
+                }
+                let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block)
+                    .expect("volume superblock");
+                let flags = sb.fs_flags.get() & !(fs_flag::UNENCRYPTED | fs_flag::ONEKEY);
+                sb.fs_flags = apfuse_core::le::U64::new(flags);
+                apfuse_core::checksum::seal(block);
+            }
+        }
+        let dev = backing as Arc<dyn Device>;
+        let mut cx = Container::open(Arc::clone(&dev)).expect("open container");
+        cx.unlock_external(Arc::new(InodeKeyPfkEnclave(Arc::clone(&dev))) as Arc<dyn KeyedIo>);
+        let cx = Arc::new(cx);
+        let (_, vol_oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, vol_oid, None, false).expect("open session");
+        let file = super::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+
+        // Helper: install a macOS-layout per-file-key file whose CRYPTO_STATE
+        // record lives directly at obj_id == inode_id (default_crypto_id == src).
+        let seed_macos_pfk = |session: &Session, name: &[u8], payload: &[u8]| -> u64 {
+            let src = session
+                .change(SessionEdit::Namespace, |w, txn| {
+                    w.create(txn, ROOT_DIR, name, file)
+                })
+                .expect("create src");
+            session
+                .change(
+                    SessionEdit::Write {
+                        offset: 0,
+                        len: payload.len(),
+                    },
+                    |w, txn| {
+                        let (tmp_cid, state) = w.new_crypto_state(txn, 4)?;
+                        // Move the CRYPTO_STATE record onto obj_id == src (macOS layout).
+                        let record = apfuse_core::jrec::JCryptoStateVal {
+                            refcnt: 1,
+                            major_version: 6,
+                            minor_version: 0,
+                            cpflags: 0,
+                            persistent_class: 4,
+                            key_os_version: w.sb.meta_crypto.key_os_version.get(),
+                            key_revision: 1,
+                            wrapped_ekwk: &state.wrapped_ekwk,
+                            wrapped_ek: &state.wrapped_ek,
+                        }
+                        .encode()
+                        .expect("encode crypto state");
+                        let old_head = apfuse_core::jrec::JKey::new(tmp_cid, RecType::CRYPTO_STATE);
+                        w.edit_fs_tree(
+                            txn,
+                            apfuse_core::pod::as_bytes(&old_head),
+                            crate::btree_write::Edit::Remove,
+                            crate::keys::fs_head(tmp_cid, RecType::CRYPTO_STATE),
+                        )?;
+                        let src_head = apfuse_core::jrec::JKey::new(src, RecType::CRYPTO_STATE);
+                        w.edit_fs_tree(
+                            txn,
+                            apfuse_core::pod::as_bytes(&src_head),
+                            crate::btree_write::Edit::Put(&record),
+                            crate::keys::fs_head(src, RecType::CRYPTO_STATE),
+                        )?;
+
+                        let cipher = crate::data::DataCipher::File {
+                            crypto_id: src,
+                            state,
+                        };
+                        let (mut inode, blob) = w.read_inode(txn, src)?;
+                        let mut fields = super::Fields::parse(&blob)?;
+                        let paddr = txn.alloc_data(1)? as u64;
+                        cipher.write(txn, paddr, 0, payload)?;
+                        w.note_blocks(1)?;
+                        let (ext_crypto, ext_flags) = cipher.extent(paddr);
+                        w.put_extent(
+                            txn,
+                            inode.private_id,
+                            &apfuse_core::extent::FileExtent {
+                                logical: 0,
+                                len: BS as u64,
+                                phys: paddr,
+                                crypto: ext_crypto,
+                                flags: ext_flags,
+                            },
+                        )?;
+                        w.put_pext(txn, paddr, 1, inode.private_id, 1)?;
+                        w.put_dstream_id(txn, inode.private_id, 1)?;
+                        let ds = apfuse_core::jrec::JDstream {
+                            size: apfuse_core::le::U64::new(BS as u64),
+                            alloced_size: apfuse_core::le::U64::new(BS as u64),
+                            default_crypto_id: apfuse_core::le::U64::new(src),
+                            total_bytes_written: apfuse_core::le::U64::new(BS as u64),
+                            total_bytes_read: apfuse_core::le::U64::new(0),
+                        };
+                        fields.set(
+                            ino_ext::DSTREAM,
+                            apfuse_core::xfield::xf_flag::SYSTEM_FIELD,
+                            apfuse_core::pod::as_bytes(&ds),
+                        );
+                        inode.default_protection_class = 4;
+                        w.put_inode(txn, src, &inode, &fields.encode()?)?;
+                        Ok(())
+                    },
+                )
+                .expect("seed macos-layout PFK file");
+            session.sync().expect("sync seed");
+            src
+        };
+
+        // Case 1: clone_range (distinct private_id, shared CRYPTO_STATE at obj_id == src).
+        let payload1: Vec<u8> = (0..BS).map(|i| ((i * 19 + 7) % 251) as u8).collect();
+        let src1 = seed_macos_pfk(&session, b"src1", &payload1);
+        let dst1 = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"dst1", file)
+            })
+            .expect("create dst1");
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.clone_range(txn, src1, 0, dst1, 0, BS as u64)
+            })
+            .expect("clone_range");
+        session.sync().expect("sync clone_range");
+        assert_eq!(
+            session
+                .read()
+                .volume()
+                .crypto_state(src1)
+                .expect("crypto_state present")
+                .refcnt,
+            3
+        );
+
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"src1"))
+            .expect("unlink src1");
+        session.sync().expect("sync unlink src1");
+        {
+            let held = session.read();
+            let vol = held.volume();
+            let st = vol
+                .crypto_state(src1)
+                .expect("CRYPTO_STATE(src1) must survive unlink while dst1 references it");
+            assert_eq!(st.refcnt, 1);
+            let dst1_ino = vol.inode(dst1).unwrap().unwrap();
+            let mut got = vec![0u8; BS];
+            assert_eq!(vol.read(&dst1_ino, 0, &mut got).unwrap(), BS);
+            assert_eq!(got, payload1);
+        }
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"dst1"))
+            .expect("unlink dst1");
+        session.sync().expect("sync unlink dst1");
+        assert!(session.read().volume().crypto_state(src1).is_err());
+
+        // Case 2: macOS-style shared-stream clone (shared private_id == src2, shared CRYPTO_STATE == src2).
+        let payload2: Vec<u8> = (0..BS).map(|i| ((i * 31 + 11) % 251) as u8).collect();
+        let src2 = seed_macos_pfk(&session, b"src2", &payload2);
+        let dst2 = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                let dst2 = w.create(txn, ROOT_DIR, b"dst2", file)?;
+                let (src_ino, src_blob) = w.read_inode(txn, src2)?;
+                let src_fields = super::Fields::parse(&src_blob)?;
+                let ds_bytes = src_fields
+                    .get(ino_ext::DSTREAM)
+                    .expect("src2 dstream xfield")
+                    .to_vec();
+                let (mut dst_ino, dst_blob) = w.read_inode(txn, dst2)?;
+                let mut dst_fields = super::Fields::parse(&dst_blob)?;
+                dst_ino.private_id = src_ino.private_id;
+                dst_ino.default_protection_class = src_ino.default_protection_class;
+                dst_fields.set(
+                    ino_ext::DSTREAM,
+                    apfuse_core::xfield::xf_flag::SYSTEM_FIELD,
+                    &ds_bytes,
+                );
+                w.put_inode(txn, dst2, &dst_ino, &dst_fields.encode()?)?;
+                w.put_dstream_id(txn, src_ino.private_id, 2)?;
+                w.retain_crypto_state(txn, src2)?;
+                Ok(dst2)
+            })
+            .expect("seed macos shared-stream PFK clone");
+        session.sync().expect("sync shared-stream clone");
+        assert_eq!(
+            session
+                .read()
+                .volume()
+                .crypto_state(src2)
+                .expect("crypto_state present")
+                .refcnt,
+            3
+        );
+
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"src2"))
+            .expect("unlink src2");
+        session.sync().expect("sync unlink src2");
+        {
+            let held = session.read();
+            let vol = held.volume();
+            let st = vol
+                .crypto_state(src2)
+                .expect("CRYPTO_STATE(src2) must survive unlink while cloned file dst2 shares it");
+            assert_eq!(st.refcnt, 2);
+            let dst2_ino = vol.inode(dst2).unwrap().unwrap();
+            let mut got = vec![0u8; BS];
+            assert_eq!(vol.read(&dst2_ino, 0, &mut got).unwrap(), BS);
+            assert_eq!(got, payload2);
+        }
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"dst2"))
+            .expect("unlink dst2");
+        session.sync().expect("sync unlink dst2");
+        assert!(session.read().volume().crypto_state(src2).is_err());
+    }
+
+    #[test]
+    fn link_rejects_parked_orphan_and_mismatched_primary_drec() {
+        use apfuse_core::jrec::ino::ROOT_DIR;
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("LinkTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open session");
+        let file = super::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+
+        // 1. Linking a parked open-unlinked orphan (nlink == 0) must fail cleanly
+        // without corrupting nlink or preventing reap().
+        let orphan = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"orphan", file)
+            })
+            .expect("create orphan");
+        session
+            .change(SessionEdit::Unlink, |w, txn| {
+                w.unlink_keeping(txn, ROOT_DIR, b"orphan", true)
+            })
+            .expect("park orphan");
+        let err = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.link(txn, orphan, ROOT_DIR, b"revived")
+            })
+            .expect_err("link on parked orphan must fail");
+        assert_eq!(err, Error::NotFound);
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.reap(txn, orphan))
+            .expect("reap parked orphan cleanly");
+        session.sync().expect("sync orphan test");
+
+        // 2. If inode A has a stale INO_EXT_TYPE_NAME naming file B, linking A must
+        // NOT promote B's drec with a SIBLING_ID pointing to A.
+        let a = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"a", file)
+            })
+            .expect("create a");
+        let b = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"b", file)
+            })
+            .expect("create b");
+        // Corrupt A's INO_EXT_TYPE_NAME to b"b\0" while "b" belongs to inode B.
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let (val, blob) = w.read_inode(txn, a)?;
+                let mut fields = super::Fields::parse(&blob)?;
+                fields.set(
+                    ino_ext::NAME,
+                    apfuse_core::xfield::xf_flag::DO_NOT_COPY,
+                    b"b\0",
+                );
+                w.put_inode(txn, a, &val, &fields.encode()?)
+            })
+            .expect("set stale primary name on a");
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.link(txn, a, ROOT_DIR, b"a2")
+            })
+            .expect("link a -> a2");
+        // B must remain cleanly unlinked without hitting "inconsistent sibling map".
+        session
+            .change(SessionEdit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"b"))
+            .expect("unlink b must succeed");
+        session.sync().expect("sync link mismatch test");
+        assert!(session.read().volume().inode(b).unwrap().is_none());
     }
 }
