@@ -181,60 +181,68 @@ pub fn run(s: &Session) -> Result<()> {
     if stub.find(Role::Recovery, &format!("{dmg}.next"))?.is_some() {
         println!("  staged:          arm64eBaseSystem.dmg.next");
     }
-    boot_dirs(s, Role::Recovery, active.as_deref(), None)?;
+    boot_dirs(s, Role::Recovery, recovery.as_deref(), None)?;
 
     match &s.isc {
         Some(isc) => {
             println!("LocalPolicy ({}, read only):", isc.display());
-            let Some(p) = boot::policies_opt(isc, &vgid)? else {
+            let Some(gens) = boot::policy_generations_opt(isc, &vgid)? else {
                 println!("  none (no {vgid}/LocalPolicy yet; awaiting 1TR)");
                 return Ok(());
             };
-            for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
-                let Some((name, m)) = policy else {
-                    println!("  {label}: none");
-                    continue;
-                };
-                println!("  {label} policy {}…", short(name));
-                for (k, v) in &m.properties {
-                    if [
-                        "nsih", "coih", "smb0", "smb1", "smb2", "sip0", "sip1", "sip2", "love",
-                        "vuid",
-                    ]
-                    .contains(&k.as_str())
-                    {
-                        println!("    {k} {v}");
-                    }
+            if gens.is_empty() {
+                println!("  none");
+            }
+            for p in &gens {
+                if gens.len() > 1 {
+                    println!("  generation {}…:", short(&p.lpnh));
                 }
-                let nsih = boot::policy_hash(m, "nsih");
-                println!("    nsih is Preboot's boot/active: {}", yes(nsih == active));
-                if let Some(t) = &bundle_ticket {
-                    println!(
-                        "    nsih is the Restore bundle's ticket: {}{}",
-                        yes(nsih.as_deref() == Some(hex_upper(&sha384(t)).as_str())),
-                        if nsih.as_deref() != Some(hex_upper(&sha384(t)).as_str()) {
-                            " (staged firmware not yet authorized)"
-                        } else {
-                            ""
+                for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
+                    let Some((name, m)) = policy else {
+                        println!("  {label}: none");
+                        continue;
+                    };
+                    println!("  {label} policy {}…", short(name));
+                    for (k, v) in &m.properties {
+                        if [
+                            "nsih", "coih", "smb0", "smb1", "smb2", "sip0", "sip1", "sip2", "love",
+                            "vuid",
+                        ]
+                        .contains(&k.as_str())
+                        {
+                            println!("    {k} {v}");
                         }
-                    );
-                }
-                if let Some(coih) = boot::policy_hash(m, "coih") {
-                    let fuos = p
-                        .fuos
-                        .as_ref()
-                        .is_some_and(|(_, f)| hex_upper(&sha384(f)) == coih);
-                    println!("    coih is SHA-384 of the fuOS manifest: {}", yes(fuos));
-                    if let Some(e) = &enrolled {
+                    }
+                    let nsih = boot::policy_hash(m, "nsih");
+                    println!("    nsih is Preboot's boot/active: {}", yes(nsih == active));
+                    if let Some(t) = &bundle_ticket {
                         println!(
-                            "    coih names the enrolled object: {}",
-                            yes(e.coih == coih)
+                            "    nsih is the Restore bundle's ticket: {}{}",
+                            yes(nsih.as_deref() == Some(hex_upper(&sha384(t)).as_str())),
+                            if nsih.as_deref() != Some(hex_upper(&sha384(t)).as_str()) {
+                                " (staged firmware not yet authorized)"
+                            } else {
+                                ""
+                            }
                         );
-                        let same = p.fuos.as_ref().is_some_and(|(_, f)| *f == e.manifest);
-                        println!(
-                            "    the enrolled object carries that manifest: {}",
-                            yes(same)
-                        );
+                    }
+                    if let Some(coih) = boot::policy_hash(m, "coih") {
+                        let fuos = p
+                            .fuos
+                            .as_ref()
+                            .is_some_and(|(_, f)| hex_upper(&sha384(f)) == coih);
+                        println!("    coih is SHA-384 of the fuOS manifest: {}", yes(fuos));
+                        if let Some(e) = &enrolled {
+                            println!(
+                                "    coih names the enrolled object: {}",
+                                yes(e.coih == coih)
+                            );
+                            let same = p.fuos.as_ref().is_some_and(|(_, f)| *f == e.manifest);
+                            println!(
+                                "    the enrolled object carries that manifest: {}",
+                                yes(same)
+                            );
+                        }
                     }
                 }
             }

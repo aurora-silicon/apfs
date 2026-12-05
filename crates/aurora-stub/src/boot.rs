@@ -10,10 +10,11 @@
 //! wrapping `boot.bin`, and kmutil stores that pair as
 //! `kernelcache.custom.<coih>` in the boot directory.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use apfuse_fs::{Container, Volume};
+use apfuse_fs::{Container, Device, Volume};
 
 use crate::error::{Result, refuse};
 use crate::hash::{hex, hex_upper, sha256, sha384};
@@ -207,19 +208,47 @@ pub(crate) fn check_dir_with_layout(
     Ok(check)
 }
 
-/// The stub's LocalPolicy files in iSCPreboot.
+/// One generation of the stub's LocalPolicy files in iSCPreboot, grouped by
+/// `<lpnh>` prefix.
 pub struct Policies {
+    pub lpnh: String,
     pub boot: Option<(String, Manifest)>,
     pub recovery: Option<(String, Manifest)>,
     /// The `.fuos.im4m` the policy's `coih` hashes.
     pub fuos: Option<(String, Vec<u8>)>,
 }
 
-/// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, which is opened read only. Returns `Ok(None)` if `vgid/LocalPolicy`
-/// does not exist yet (e.g., on a newly created stub awaiting 1TR).
-pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
-    let dev = stub::open_device(path, false)?;
+fn split_policy_name(name: &str) -> Option<(String, PolicyKind)> {
+    if let Some(stem) = name.strip_suffix(".fuos.im4m")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Fuos));
+    }
+    if let Some(stem) = name.strip_suffix(".recovery.img4")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Recovery));
+    }
+    if let Some(stem) = name.strip_suffix(".img4")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Boot));
+    }
+    None
+}
+
+enum PolicyKind {
+    Boot,
+    Recovery,
+    Fuos,
+}
+
+/// Read every LocalPolicy generation for volume group `vgid` from an already
+/// opened iSCPreboot container device.
+pub fn policy_generations_in_device(
+    dev: Arc<dyn Device>,
+    vgid: &str,
+) -> Result<Option<Vec<Policies>>> {
     let cx = Arc::new(Container::open(dev)?);
     let dir = format!("{vgid}/LocalPolicy");
     for (_, oid) in cx.volume_slots() {
@@ -229,33 +258,49 @@ pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
         let Some(node) = stub::find(&vol, &dir)? else {
             continue;
         };
-        let mut out = Policies {
-            boot: None,
-            recovery: None,
-            fuos: None,
-        };
+        let mut by_gen: BTreeMap<String, Policies> = BTreeMap::new();
         for (name, file) in stub::list(&vol, &node)? {
             if file.kind != Kind::File {
                 continue;
             }
+            let Some((lpnh, kind)) = split_policy_name(&name) else {
+                continue;
+            };
             let bytes = stub::read(&vol, &file, 1 << 20)?;
-            if name.ends_with(".fuos.im4m") {
-                out.fuos = Some((name, bytes));
-            } else if name.ends_with(".recovery.img4") {
-                out.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
-            } else if name.ends_with(".img4") {
-                out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            let entry = by_gen.entry(lpnh.clone()).or_insert_with(|| Policies {
+                lpnh,
+                boot: None,
+                recovery: None,
+                fuos: None,
+            });
+            match kind {
+                PolicyKind::Fuos => entry.fuos = Some((name, bytes)),
+                PolicyKind::Recovery => {
+                    entry.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+                }
+                PolicyKind::Boot => {
+                    entry.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+                }
             }
         }
-        return Ok(Some(out));
+        return Ok(Some(by_gen.into_values().collect()));
     }
     Ok(None)
 }
 
-/// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, refusing if `vgid/LocalPolicy` does not exist.
-pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
-    policies_opt(path, vgid)?
+/// Read all LocalPolicy generations for volume group `vgid` from the iSCPreboot
+/// container at `path`, which is opened read only. Returns `Ok(None)` if
+/// `vgid/LocalPolicy` does not exist yet (e.g., on a newly created stub
+/// awaiting 1TR).
+pub fn policy_generations_opt(path: &Path, vgid: &str) -> Result<Option<Vec<Policies>>> {
+    let dev = stub::open_device(path, false)?;
+    policy_generations_in_device(dev, vgid)
+}
+
+/// Read all LocalPolicy generations for volume group `vgid` from the iSCPreboot
+/// container at `path`, refusing if `vgid/LocalPolicy` does not exist.
+pub fn policy_generations(path: &Path, vgid: &str) -> Result<Vec<Policies>> {
+    policy_generations_opt(path, vgid)?
         .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))
 }
 
@@ -293,9 +338,172 @@ pub fn chosen(vgid: &str) -> Option<Vec<(&'static str, String)>> {
 }
 
 pub fn short(h: &str) -> &str {
-    &h[..h.len().min(16)]
+    let mut end = h.len().min(16);
+    while !h.is_char_boundary(end) {
+        end -= 1;
+    }
+    &h[..end]
 }
 
 pub fn sha8(bytes: &[u8]) -> String {
     hex(&sha256(bytes))[..8].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+    use std::io;
+    use std::sync::Mutex;
+
+    struct Mem(Mutex<Vec<u8>>);
+    impl Device for Mem {
+        fn size(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let g = self.0.lock().unwrap();
+            buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() < 0x100 {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn fake_policy_img4(nsih: &[u8], coih: &[u8]) -> Vec<u8> {
+        let prop = |name: &str, val: &[u8]| {
+            let mut seq = Vec::new();
+            seq.extend_from_slice(&der(0x16, name.as_bytes()));
+            seq.extend_from_slice(&der(0x04, val));
+            der(0xe0, &der(0x30, &seq))
+        };
+        let mut manp_body = Vec::new();
+        manp_body.extend_from_slice(&prop("nsih", nsih));
+        manp_body.extend_from_slice(&prop("coih", coih));
+        let mut manp_seq = Vec::new();
+        manp_seq.extend_from_slice(&der(0x16, b"MANP"));
+        manp_seq.extend_from_slice(&der(0x31, &manp_body));
+        let manp_entry = der(0xe0, &der(0x30, &manp_seq));
+
+        let mut manb_seq = Vec::new();
+        manb_seq.extend_from_slice(&der(0x16, b"MANB"));
+        manb_seq.extend_from_slice(&der(0x31, &manp_entry));
+        let manb = der(0x31, &der(0xe0, &der(0x30, &manb_seq)));
+
+        let mut im4m_body = Vec::new();
+        im4m_body.extend_from_slice(&der(0x16, b"IM4M"));
+        im4m_body.extend_from_slice(&der(0x02, &[0]));
+        im4m_body.extend_from_slice(&manb);
+        let im4m = der(0x30, &im4m_body);
+
+        let mut im4p_body = Vec::new();
+        im4p_body.extend_from_slice(&der(0x16, b"IM4P"));
+        im4p_body.extend_from_slice(&der(0x16, b"lpol"));
+        im4p_body.extend_from_slice(&der(0x16, b"desc"));
+        im4p_body.extend_from_slice(&der(0x04, b"payload"));
+        let im4p = der(0x30, &im4p_body);
+
+        let mut img4_body = Vec::new();
+        img4_body.extend_from_slice(&der(0x16, b"IMG4"));
+        img4_body.extend_from_slice(&im4p);
+        img4_body.extend_from_slice(&der(0xa0, &im4m));
+        der(0x30, &img4_body)
+    }
+
+    #[test]
+    fn short_never_panics_on_multibyte_utf8_at_byte_16() {
+        let s = "\u{FFFD}".repeat(6); // 18 bytes, byte 16 is mid-char
+        let out = short(&s);
+        assert_eq!(out.len(), 15);
+        assert_eq!(out, "\u{FFFD}".repeat(5));
+        assert_eq!(short("0123456789ABCDEF0123"), "0123456789ABCDEF");
+    }
+
+    #[test]
+    fn policy_generations_keep_each_lpnh_distinct_and_unmixed() {
+        let dev: Arc<dyn Device> = Arc::new(Mem(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = Arc::new(
+            format_container(
+                Arc::clone(&dev),
+                FormatOptions {
+                    initial_volume: Some(VolumeOptions::new("iSCPreboot")),
+                    ..FormatOptions::default()
+                },
+            )
+            .expect("format"),
+        );
+        let oid = cx.volume_slots()[0].1;
+        let vgid = "11111111-2222-3333-4444-555555555555";
+        let gen_new = "0".repeat(96);
+        let gen_old = "F".repeat(96);
+        let fuos_new = b"new-fuos-manifest".to_vec();
+        let coih_new = sha384(&fuos_new);
+        let img_new = fake_policy_img4(&[0x11; 48], &coih_new);
+        let img_old = fake_policy_img4(&[0xFF; 48], &[0xEE; 48]);
+
+        let ops = vec![
+            crate::edit::Op::Mkdir {
+                path: vgid.to_string(),
+            },
+            crate::edit::Op::Mkdir {
+                path: format!("{vgid}/LocalPolicy"),
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_new}.img4"),
+                content: crate::edit::Content::Bytes(img_new),
+                mode: 0o644,
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_new}.fuos.im4m"),
+                content: crate::edit::Content::Bytes(fuos_new.clone()),
+                mode: 0o644,
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_old}.img4"),
+                content: crate::edit::Content::Bytes(img_old),
+                mode: 0o644,
+            },
+        ];
+        crate::edit::apply_volume(&dev, &cx, Role::Preboot, oid, &ops).expect("seed policies");
+
+        let gens = policy_generations_in_device(dev, vgid)
+            .expect("read policies")
+            .expect("LocalPolicy dir present");
+        assert_eq!(gens.len(), 2);
+        assert_eq!(gens[0].lpnh, gen_new);
+        assert_eq!(
+            policy_hash(&gens[0].boot.as_ref().unwrap().1, "nsih").as_deref(),
+            Some(hex_upper(&[0x11; 48]).as_str())
+        );
+        assert_eq!(gens[0].fuos.as_ref().unwrap().1, fuos_new);
+
+        // Old generation stays separate and does not inherit gen_new's fuos.
+        assert_eq!(gens[1].lpnh, gen_old);
+        assert_eq!(
+            policy_hash(&gens[1].boot.as_ref().unwrap().1, "nsih").as_deref(),
+            Some(hex_upper(&[0xFF; 48]).as_str())
+        );
+        assert!(gens[1].fuos.is_none());
+    }
 }
