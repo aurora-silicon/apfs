@@ -388,7 +388,6 @@ static int read_passphrase_fd(int fd, char password[PASSWORD_MAX + 1],
 			      size_t *length)
 {
 	size_t total = 0;
-	bool overflow = false;
 	int saved;
 
 	if (mlock(password, PASSWORD_MAX + 1) < 0)
@@ -399,13 +398,8 @@ static int read_passphrase_fd(int fd, char password[PASSWORD_MAX + 1],
 		goto unlock;
 	}
 	for (;;) {
-		char discard[64];
-		ssize_t n;
-
-		if (total < PASSWORD_MAX)
-			n = read(fd, password + total, PASSWORD_MAX - total);
-		else
-			n = read(fd, discard, sizeof(discard));
+		ssize_t n = read(fd, password + total,
+				 (PASSWORD_MAX + 1) - total);
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
@@ -414,14 +408,13 @@ static int read_passphrase_fd(int fd, char password[PASSWORD_MAX + 1],
 		}
 		if (n == 0)
 			break;
-		if (total < PASSWORD_MAX)
-			total += (size_t)n;
-		else {
-			explicit_bzero(discard, sizeof(discard));
-			overflow = true;
+		total += (size_t)n;
+		if (total > PASSWORD_MAX) {
+			saved = EINVAL;
+			goto unlock;
 		}
 	}
-	if (overflow || !total) {
+	if (!total) {
 		saved = EINVAL;
 		goto unlock;
 	}
