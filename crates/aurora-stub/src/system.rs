@@ -25,6 +25,16 @@ pub const NEXT: &str = ".next";
 /// Apps a stub's recovery marker may launch.
 pub const APPS: [&str; 2] = ["Finish Installation.app", "Aurora Installer.app"];
 
+/// Path to `boot.bin` inside a stub app bundle (`app_name`).
+pub fn boot_bin_path(app_name: &str) -> String {
+    format!("{app_name}/Contents/Resources/boot.bin")
+}
+
+/// Path to `step2.sh` inside a stub app bundle (`app_name`).
+pub fn step2_path(app_name: &str) -> String {
+    format!("{app_name}/Contents/Resources/step2.sh")
+}
+
 /// Which of a marker pair is present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pair {
@@ -131,6 +141,16 @@ impl SystemState {
                 staged.push(f);
             }
         }
+        let boot_bin_rel = app
+            .as_deref()
+            .filter(|a| APPS.contains(a))
+            .map(boot_bin_path)
+            .unwrap_or_else(|| BOOT_BIN.to_string());
+        let step2_rel = app
+            .as_deref()
+            .filter(|a| APPS.contains(a))
+            .map(step2_path)
+            .unwrap_or_else(|| STEP2.to_string());
         Ok(Self {
             iapm,
             sv,
@@ -138,17 +158,33 @@ impl SystemState {
             app_exists,
             // Execute-window padded Mach-O objects can exceed the metadata
             // limit. Read them without trimming their padding or variables.
-            boot_bin: stub.read_optional(Role::System, BOOT_BIN, crate::boot::OBJECT_LIMIT)?,
+            boot_bin: stub.read_optional(Role::System, &boot_bin_rel, crate::boot::OBJECT_LIMIT)?,
             boot_bin_next: stub.read_optional(
                 Role::System,
-                &format!("{BOOT_BIN}{NEXT}"),
+                &format!("{boot_bin_rel}{NEXT}"),
                 crate::boot::OBJECT_LIMIT,
             )?,
-            step2: text(read(STEP2)?),
-            step2_next: text(read(&format!("{STEP2}{NEXT}"))?),
+            step2: text(read(&step2_rel)?),
+            step2_next: text(read(&format!("{step2_rel}{NEXT}"))?),
             version,
             staged,
         })
+    }
+
+    pub fn boot_bin_path(&self) -> String {
+        self.app
+            .as_deref()
+            .filter(|a| APPS.contains(a))
+            .map(boot_bin_path)
+            .unwrap_or_else(|| BOOT_BIN.to_string())
+    }
+
+    pub fn step2_path(&self) -> String {
+        self.app
+            .as_deref()
+            .filter(|a| APPS.contains(a))
+            .map(step2_path)
+            .unwrap_or_else(|| STEP2.to_string())
     }
 
     pub fn markers(&self) -> Markers {
@@ -167,7 +203,7 @@ impl SystemState {
             None => refuse!("no readable recovery marker (.IAPhysicalMedia)"),
         }
         let Some(step2) = &self.step2 else {
-            refuse!("{STEP2} is missing");
+            refuse!("{} is missing", self.step2_path());
         };
         if let Some(vgid) = step2_value(step2, "VGID")
             && !vgid.eq_ignore_ascii_case(&stub.vgid_text())
@@ -241,5 +277,19 @@ mod tests {
         assert!(e.contains("arm-finish"), "{e}");
         assert!(check_bootable(Markers::Inconsistent, true).is_err());
         assert!(check_bootable(Markers::Inconsistent, false).is_err());
+    }
+
+    #[test]
+    fn app_paths_follow_configured_stub_app_name() {
+        assert_eq!(boot_bin_path("Finish Installation.app"), BOOT_BIN);
+        assert_eq!(step2_path("Finish Installation.app"), STEP2);
+        assert_eq!(
+            boot_bin_path("Aurora Installer.app"),
+            "Aurora Installer.app/Contents/Resources/boot.bin"
+        );
+        assert_eq!(
+            step2_path("Aurora Installer.app"),
+            "Aurora Installer.app/Contents/Resources/step2.sh"
+        );
     }
 }
