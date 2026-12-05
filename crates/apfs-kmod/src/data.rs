@@ -256,7 +256,8 @@ pub unsafe extern "C" fn apfs_engine_promised(engine: *const Engine, ino: u64) -
                 Ok(pair) => pair,
                 Err(err) => {
                     if t.held {
-                        self.session.release(t.paddr, t.count);
+                        self.session
+                            .release_unused(ino, t.first, t.paddr, t.count, true);
                     }
                     return Err(err);
                 }
