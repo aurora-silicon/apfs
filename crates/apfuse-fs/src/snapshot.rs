@@ -304,7 +304,7 @@ impl VolumeWriter {
         // handed over is not deducted either — macOS keeps counting it.
 
         let now = crate::ops::now();
-        let value = metadata_value(kept_extentref, sblock_oid, now, now, inum, name);
+        let value = metadata_value(kept_extentref, sblock_oid, now, now, inum, 0, name);
         let root = match self.sb.snap_meta_tree_oid.get() {
             0 => self.create_physical_tree(
                 txn,
@@ -419,6 +419,7 @@ fn metadata_value(
     created: u64,
     changed: u64,
     inum: u64,
+    flags: u32,
     name: &[u8],
 ) -> Vec<u8> {
     let mut v = Vec::with_capacity(J_SNAP_METADATA_VAL_HEAD_LEN + name.len() + 1);
@@ -430,7 +431,7 @@ fn metadata_value(
     v.extend_from_slice(pod::as_bytes(&U32::new(
         Storage::PHYSICAL | ObjType::BTREE.0,
     )));
-    v.extend_from_slice(pod::as_bytes(&U32::new(0)));
+    v.extend_from_slice(pod::as_bytes(&U32::new(flags)));
     v.extend_from_slice(pod::as_bytes(&U16::new(name.len() as u16 + 1)));
     v.extend_from_slice(name);
     v.push(0);
@@ -611,14 +612,16 @@ impl VolumeWriter {
         snap: &Snapshot,
         root: u64,
     ) -> Result<()> {
-        // Only where its extents are kept changes; when it was taken, and
-        // when it last changed, are the snapshot's own and stay as they were.
+        // Only where its extents are kept changes; when it was taken, when it
+        // last changed, and its flags are the snapshot's own and stay as they
+        // were.
         let value = metadata_value(
             root,
             snap.sblock_oid,
             snap.create_time,
             snap.change_time,
             snap.inum,
+            snap.flags,
             &snap.name,
         );
         let (root, owned) = edit_physical_tree(
@@ -880,7 +883,7 @@ mod tests {
     }
 
     fn record(xid: Xid) -> (Vec<u8>, Vec<u8>) {
-        let value = metadata_value(0, 100 + xid, 0, 0, 0, b"s");
+        let value = metadata_value(0, 100 + xid, 0, 0, 0, 0, b"s");
         (metadata_key(xid).to_vec(), value)
     }
 
@@ -911,5 +914,100 @@ mod tests {
             .map(|s| s.xid)
             .collect();
         assert_eq!(xids, [1, 2]);
+    }
+
+    #[test]
+    fn delete_snapshot_preserves_successor_flags() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("SnapFlags")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+
+        session
+            .create_snapshot(b"s1")
+            .expect("create s1");
+        session
+            .create_snapshot(b"s2")
+            .expect("create s2");
+
+        // Stamp non-zero flags (e.g. PENDING_DATALESS = 0x1 | custom bit) onto s2's metadata.
+        let want_flags: u32 = 0x0000_0003;
+        let find_s2 = || {
+            session
+                .snapshots()
+                .expect("list snapshots")
+                .into_iter()
+                .find(|s| s.name == b"s2")
+                .expect("s2 present")
+        };
+        let s2 = find_s2();
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                let value = metadata_value(
+                    s2.extentref_tree_oid,
+                    s2.sblock_oid,
+                    s2.create_time,
+                    s2.change_time,
+                    s2.inum,
+                    want_flags,
+                    &s2.name,
+                );
+                let (root, owned) = crate::write::edit_physical_tree(
+                    txn,
+                    w.volume_oid,
+                    w.sb.snap_meta_tree_oid.get(),
+                    ObjType::SNAPMETATREE,
+                    &metadata_key(s2.xid),
+                    crate::btree_write::Edit::Put(&value),
+                    snap_cmp(s2.xid, RecType::SNAP_METADATA, &[]),
+                )?;
+                w.note_owned_blocks(owned)?;
+                w.sb.snap_meta_tree_oid = U64::new(root);
+                Ok(())
+            })
+            .expect("stamp flags on s2");
+        session.sync().expect("sync flags");
+        assert_eq!(find_s2().flags, want_flags);
+
+        // Deleting s1 rewrites s2's metadata record to adopt the merged extentref tree;
+        // s2's flags must survive untouched.
+        session
+            .delete_snapshot(b"s1")
+            .expect("delete s1");
+        let after = find_s2();
+        assert_eq!(
+            after.flags, want_flags,
+            "deleting older snapshot must preserve successor snapshot flags"
+        );
     }
 }
