@@ -292,6 +292,12 @@ impl Ring {
         // move by itself. The one exception is when it has parked, and the
         // ring says so.
         if self.polled {
+            // Full StoreLoad barrier matching liburing's `io_uring_smp_mb()`:
+            // a Release store followed by an Acquire load still permits
+            // StoreLoad reordering, which would let userspace miss
+            // SQ_NEED_WAKEUP while the kernel SQPOLL thread parks on the old
+            // `sq_tail`.
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             let need_wakeup = self
                 .cq(self.sq_flags)
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -311,32 +317,23 @@ impl Ring {
                 }
                 std::hint::spin_loop();
             }
-            return self.enter(0, want, ENTER_GETEVENTS).map(|_| ());
-        }
-        let flags = if want > 0 { ENTER_GETEVENTS } else { 0 };
-        loop {
-            // SAFETY: the ring belongs to this thread and the arguments are
-            // counts the kernel checks for itself.
-            let n = unsafe {
-                libc::syscall(
-                    SYS_IO_URING_ENTER,
-                    self.fd.as_raw_fd(),
-                    to_submit as libc::c_uint,
-                    want as libc::c_uint,
-                    flags as libc::c_uint,
-                    std::ptr::null::<libc::c_void>(),
-                    0usize,
-                )
+            let flags = if self
+                .cq(self.sq_flags)
+                .load(std::sync::atomic::Ordering::Acquire)
+                & SQ_NEED_WAKEUP
+                != 0
+            {
+                ENTER_GETEVENTS | ENTER_SQ_WAKEUP
+            } else {
+                ENTER_GETEVENTS
             };
-            if n >= 0 {
-                return Ok(());
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
+            return self.enter(0, want, flags).map(|_| ());
         }
+        let (left, res) = submit_non_polled(to_submit, want, |sub, min_c, flags| {
+            self.enter(sub, min_c, flags)
+        });
+        self.pending = left;
+        res
     }
 
     /// Whether a completion is waiting, without asking the kernel.
@@ -407,5 +404,76 @@ impl Ring {
 impl Drop for Ring {
     fn drop(&mut self) {
         let _ = (&self.sq, &self.cq, &self.sqes);
+    }
+}
+
+/// Submit every pending SQE on a non-polled ring and wait for `want`
+/// completions, looping across partial `io_uring_enter` returns so no queued
+/// SQEs are left stranded. Returns the remaining unsubmitted count alongside
+/// the result so the caller can restore `self.pending` on hard failure.
+fn submit_non_polled(
+    to_submit: u32,
+    want: u32,
+    mut enter: impl FnMut(u32, u32, u32) -> io::Result<i64>,
+) -> (u32, io::Result<()>) {
+    let mut left = to_submit;
+    let mut waited = want == 0;
+    while left > 0 || !waited {
+        let req_want = if waited { 0 } else { want };
+        let flags = if req_want > 0 { ENTER_GETEVENTS } else { 0 };
+        match enter(left, req_want, flags) {
+            Ok(n) => {
+                let submitted = u32::try_from(n).unwrap_or(u32::MAX).min(left);
+                if left > 0 && submitted == 0 {
+                    return (left, Err(io::Error::from_raw_os_error(libc::EAGAIN)));
+                }
+                left -= submitted;
+                if left == 0 {
+                    waited = true;
+                }
+            }
+            Err(e) => return (left, Err(e)),
+        }
+    }
+    (0, Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_non_polled_drains_partial_submissions() {
+        let mut calls = Vec::new();
+        let mut replies = [Ok(1), Ok(2), Ok(1)].into_iter();
+        let (left, res) = submit_non_polled(4, 1, |sub, min_c, flags| {
+            calls.push((sub, min_c, flags));
+            replies.next().unwrap()
+        });
+        assert!(res.is_ok());
+        assert_eq!(left, 0);
+        assert_eq!(
+            calls,
+            vec![
+                (4, 1, ENTER_GETEVENTS),
+                (3, 1, ENTER_GETEVENTS),
+                (1, 1, ENTER_GETEVENTS),
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_non_polled_restores_remaining_pending_on_error() {
+        let mut replies = [Ok(1), Err(io::Error::from_raw_os_error(libc::ENOMEM))].into_iter();
+        let (left, res) = submit_non_polled(4, 1, |_, _, _| replies.next().unwrap());
+        assert_eq!(left, 3);
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ENOMEM));
+    }
+
+    #[test]
+    fn submit_non_polled_errors_instead_of_spinning_on_zero_progress() {
+        let (left, res) = submit_non_polled(2, 0, |_, _, _| Ok(0));
+        assert_eq!(left, 2);
+        assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
     }
 }
