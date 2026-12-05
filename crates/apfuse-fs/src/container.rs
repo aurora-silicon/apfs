@@ -1191,6 +1191,15 @@ impl Container {
     /// writing it is the last thing an unmount does.
     #[cfg(feature = "rw")]
     pub fn record_clean_unmount(&self) -> Result<()> {
+        if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if self.superblock().is_fusion() {
+            return Err(Error::Unsupported {
+                feature: "writing a Fusion container",
+                bits: self.superblock().incompatible_features.get(),
+            });
+        }
         let sb = &self.nxsb;
         let slot = (sb.xp_desc_index.get() + sb.xp_desc_len.get() - 1) % sb.xp_desc_blocks.get();
         let block = self.read_checked(

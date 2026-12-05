@@ -438,8 +438,30 @@ impl Session {
                 true,
             ),
         };
-        if vol.superblock().is_sealed() && !read_only {
-            return Err(Error::ReadOnly);
+        if !read_only {
+            if vol.superblock().is_sealed() {
+                return Err(Error::ReadOnly);
+            }
+            let nx_rocompat = cx.superblock().unsupported_rocompat();
+            if nx_rocompat != 0 {
+                return Err(Error::Unsupported {
+                    feature: "container read-only compatible",
+                    bits: nx_rocompat,
+                });
+            }
+            if cx.superblock().is_fusion() {
+                return Err(Error::Unsupported {
+                    feature: "writing a Fusion container",
+                    bits: cx.superblock().incompatible_features.get(),
+                });
+            }
+            let vol_rocompat = vol.superblock().unsupported_rocompat();
+            if vol_rocompat != 0 {
+                return Err(Error::Unsupported {
+                    feature: "volume read-only compatible",
+                    bits: vol_rocompat,
+                });
+            }
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {

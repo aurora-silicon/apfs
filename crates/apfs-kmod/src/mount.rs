@@ -121,12 +121,21 @@ impl Engine {
             let sb = Volume::superblock_in_slot(&cx, slot)?;
             let why = if snapshot.is_some() {
                 Some("a snapshot cannot be written")
+            } else if sb.unsupported_incompat() & !apfuse_core::volume::incompat::RESERVED_40 != 0 {
+                // Unreadable even read-only; let open_session return EOPNOTSUPP.
+                None
             } else if sb.is_sealed() {
                 Some("a sealed system volume cannot be written")
             } else if cipher.is_some() && !args.experiment {
                 Some("writing an encrypted volume is experimental (-o experiment)")
             } else if cipher.as_ref().is_some_and(|c| !c.writes()) {
                 Some("this machine cannot write with the volume's keys")
+            } else if cx.superblock().unsupported_rocompat() != 0 {
+                Some("the container carries an unsupported read-only-compatible feature")
+            } else if cx.superblock().is_fusion() {
+                Some("a Fusion container cannot be written")
+            } else if sb.unsupported_rocompat() != 0 {
+                Some("the volume carries an unsupported read-only-compatible feature")
             } else if sb.unsupported_incompat() == apfuse_core::volume::incompat::RESERVED_40 {
                 Some("it carries macOS 27's incompatible feature 0x40, which is not understood for writing")
             } else {
