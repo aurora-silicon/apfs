@@ -2568,3 +2568,249 @@ fn release_unused_without_restore_drops_clean_blocks() {
     session.release_unused(id, t.first, t.paddr, t.count, false);
     assert_eq!(session.promised_blocks(id), 0);
 }
+
+#[test]
+fn compressed_file_enospc_reverts_cleanly_across_setsize_punch_fallocate_and_write() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("CmpEnospc")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    // Create a UF_COMPRESSED file whose inline zlib stream expands to 256 KiB (64 blocks).
+    let cmp_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"cmp", FILE)
+        })
+        .expect("create cmp");
+    let mut attr = Vec::with_capacity(16 + 278);
+    attr.extend_from_slice(&0x636d7066u32.to_le_bytes()); // "fpmc"
+    attr.extend_from_slice(&3u32.to_le_bytes()); // inline zlib
+    attr.extend_from_slice(&(256 * 1024u64).to_le_bytes());
+    attr.extend_from_slice(&[
+        0x78, 0xda, 0xed, 0xc1, 0x31, 0x01, 0x00, 0x00, 0x00, 0xc2, 0xa0, 0x6c, 0xeb, 0x5f, 0xca,
+        0xdb, 0x0e, 0x40, 0x01,
+    ]);
+    attr.resize(attr.len() + 253, 0);
+    attr.extend_from_slice(&[0xbc, 0x01, 0xd0, 0xf1, 0x0f, 0x3d]);
+    session
+        .change(
+            Edit::SetXattr {
+                inode: cmp_id,
+                len: attr.len() as u64,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| {
+                w.set_xattr(txn, cmp_id, b"com.apple.decmpfs", &attr, 0)?;
+                w.setattr(
+                    txn,
+                    cmp_id,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(0x20), // UF_COMPRESSED
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("mark compressed");
+
+    // Sanity check: reading sees the expanded 256 KiB of 'A'.
+    {
+        let held = session.read();
+        let ino = held.volume().inode(cmp_id).unwrap().unwrap();
+        assert_eq!(held.volume().stat_size(&ino).unwrap(), 256 * 1024);
+        let mut head = [0u8; 16];
+        assert_eq!(held.volume().read(&ino, 0, &mut head).unwrap(), 16);
+        assert_eq!(&head, &[b'A'; 16]);
+    }
+
+    // Fill the container so fewer than 64 data blocks remain (e.g. ~8 blocks free),
+    // causing `convert_compressed()` to allocate part of the 64-block stream and fail
+    // with `Error::NoSpace` mid-way.
+    let filler = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create filler");
+    let mut off = 0u64;
+    let chunk = vec![0x55u8; (16 * bs) as usize];
+    while session.read().statfs().unwrap().available > 24 {
+        if session
+            .change(
+                Edit::Write {
+                    offset: off,
+                    len: chunk.len(),
+                },
+                |w, txn| w.write_at(txn, filler, off, &chunk),
+            )
+            .is_err()
+        {
+            break;
+        }
+        off += chunk.len() as u64;
+    }
+    let one = vec![0x55u8; bs as usize];
+    while session.read().statfs().unwrap().available > 8 {
+        if session
+            .change(
+                Edit::Write {
+                    offset: off,
+                    len: one.len(),
+                },
+                |w, txn| w.write_at(txn, filler, off, &one),
+            )
+            .is_err()
+        {
+            break;
+        }
+        off += bs;
+    }
+    session.sync().expect("sync filled");
+    assert!(session.read().statfs().unwrap().available < 32);
+
+    // Every edit that triggers compressed-file expansion must fail with NoSpace
+    // and revert cleanly without breaking the session.
+    assert!(matches!(
+        session.change(
+            Edit::SetSize {
+                inode: cmp_id,
+                size: bs,
+            },
+            |w, txn| w.set_length(txn, cmp_id, bs),
+        ),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+    assert!(matches!(
+        session.change(Edit::Punch { inode: cmp_id }, |w, txn| {
+            w.punch_hole_batch(txn, cmp_id, 0, bs)
+        }),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+    assert!(matches!(
+        session.change(
+            Edit::Fallocate {
+                inode: cmp_id,
+                offset: 0,
+                len: bs,
+                keep_size: true,
+                zero: false,
+            },
+            |w, txn| w.allocate(txn, cmp_id, 0, bs, true),
+        ),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+    assert!(matches!(
+        session.change(
+            Edit::WriteInode {
+                inode: cmp_id,
+                offset: 0,
+                len: 4,
+            },
+            |w, txn| w.write_at(txn, cmp_id, 0, b"test"),
+        ),
+        Err(apfuse_core::Error::NoSpace)
+    ));
+
+    // The session must remain completely healthy and the compressed file intact.
+    session
+        .change(Edit::Metadata, |w, txn| {
+            w.setattr(
+                txn,
+                filler,
+                &apfuse_fs::ops::SetAttr {
+                    mode: Some(0o100600),
+                    ..Default::default()
+                },
+            )
+        })
+        .expect("session must not be broken after compressed ENOSPC");
+    session.sync().expect("sync after compressed ENOSPC");
+    let held = session.read();
+    let ino = held.volume().inode(cmp_id).unwrap().unwrap();
+    assert_eq!(held.volume().stat_size(&ino).unwrap(), 256 * 1024);
+}
+
+#[test]
+fn full_volume_unlink_batch_flushes_metadata_before_headroom_exhaustion() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("FullUnlink")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    // Create 120 files spread across multiple catalog B-tree leaves, then fill the
+    // volume completely (`available_data() == 0`).
+    for i in 0..120u32 {
+        let name = format!("f-{i:03}");
+        session
+            .change(Edit::Create { attributes: 0 }, |w, txn| {
+                w.create(txn, ROOT_DIR, name.as_bytes(), FILE)
+            })
+            .expect("create file");
+    }
+    let filler = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create filler");
+    let mut off = 0u64;
+    let chunk = vec![0x66u8; (16 * bs) as usize];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: chunk.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &chunk),
+        )
+        .is_ok()
+    {
+        off += chunk.len() as u64;
+    }
+    // Fill the remaining blocks right down to `available_data() == 0` via the
+    // page-cache writeback path (`writeback_target` + `written`).
+    let mut blk = off / bs;
+    while session.read().statfs().unwrap().available > 0 {
+        let t = session
+            .writeback_target(filler, blk * bs, bs, (blk + 1) * bs)
+            .expect("writeback_target fill");
+        dev.write_at(t.paddr * bs, &vec![0x66u8; (t.count * bs) as usize])
+            .expect("dev write");
+        session
+            .written(filler, t.first, t.count, t.paddr, (blk + t.count) * bs)
+            .expect("written fill");
+        blk += t.count;
+    }
+    assert_eq!(session.read().statfs().unwrap().available, 0);
+
+    let xid_before = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    // Unlink all 120 files in a tight loop without explicit syncs. Without flushing
+    // staged metadata blocks at `available_data() == 0`, COW B-tree updates would
+    // exhaust checkpoint headroom and break the session.
+    for i in 0..120u32 {
+        let name = format!("f-{i:03}");
+        session
+            .change(Edit::Unlink, |w, txn| {
+                w.unlink(txn, ROOT_DIR, name.as_bytes())
+            })
+            .expect("unlink on full volume must not exhaust checkpoint headroom");
+    }
+    let xid_after = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert!(
+        xid_after > xid_before,
+        "expected full-volume unlinks to flush checkpoints (xid {xid_before} -> {xid_after})"
+    );
+    session.sync().expect("final sync");
+}
