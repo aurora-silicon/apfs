@@ -349,6 +349,12 @@ impl VolumeWriter {
                 bits: sb.integrity_meta_oid.get(),
             });
         }
+        if sb.er_state_oid.get() != 0 {
+            return Err(Error::Unsupported {
+                feature: "encryption rolling in progress",
+                bits: sb.er_state_oid.get(),
+            });
+        }
         let omap_header = sb.omap_oid.get() as Paddr;
         let omap = cx.load_omap(omap_header)?;
         // Catalog keys sort by object ID first. One descent to the rightmost
@@ -783,7 +789,7 @@ impl VolumeWriter {
                         .ok_or(Error::Malformed("invalid object map separator"))?;
                     let child = node
                         .child(i)
-                        .filter(|&a| a > 0 && a < txn.container().block_count())
+                        .filter(|&a| a > 0 && a < txn.superblock().block_count.get())
                         .ok_or(Error::Malformed("invalid physical object map child"))?;
                     pending.push((child as Paddr, Some(node.level() - 1), Some(key)));
                 }
@@ -803,7 +809,7 @@ impl VolumeWriter {
                     oid,
                     txn.xid(),
                     txn.block_size() as u32,
-                    txn.container().block_count(),
+                    txn.superblock().block_count.get(),
                 )
                 .map_err(Error::Malformed)?
                 .ok_or(Error::Malformed("missing object map record"))?;
@@ -1503,5 +1509,68 @@ pub(crate) mod tests {
             let walk = physical_tree_nodes(10, |at| reader(&tree)(at as u64));
             assert!(matches!(walk, Err(Error::Malformed(_))));
         }
+    }
+
+    #[test]
+    fn volume_writer_open_rejects_encryption_rolling() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            crate::sync::Arc::clone(&dev) as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("ErState")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let bs = cx.block_size();
+        drop(cx);
+
+        // Set er_state_oid = 1 on the volume superblock and reseal its checksum.
+        {
+            let mut img = dev.0.lock().unwrap();
+            let mut patched = false;
+            for block in img.chunks_exact_mut(bs) {
+                if &block[32..36] == b"APSB" && apfuse_core::checksum::verify(block) {
+                    let sb = pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block)
+                        .expect("apsb");
+                    sb.er_state_oid = U64::new(1);
+                    apfuse_core::checksum::seal(block);
+                    patched = true;
+                }
+            }
+            assert!(patched, "expected to patch APSB");
+        }
+
+        let cx = Container::open(dev as crate::sync::Arc<dyn crate::device::Device>).expect("open");
+        assert!(matches!(
+            VolumeWriter::open(&cx, oid),
+            Err(Error::Unsupported {
+                feature: "encryption rolling in progress",
+                bits: 1,
+            })
+        ));
     }
 }

@@ -850,13 +850,13 @@ impl Container {
         if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.block_count {
             return Err(Error::OutOfBounds { paddr });
         }
-        keyed
+        let res = keyed
             .write_volume_blocks(paddr as u64, paddr as u64, buf)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| Error::Io);
         for i in 0..blocks {
             self.invalidate(paddr + i as Paddr);
         }
-        Ok(())
+        res
     }
 
     /// Whether keys for new files can be made, which writing a volume with a
@@ -904,13 +904,13 @@ impl Container {
         if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.block_count {
             return Err(Error::OutOfBounds { paddr });
         }
-        maker
+        let res = maker
             .write_file_blocks(crypto, paddr as u64, tweak, buf)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| Error::Io);
         for i in 0..blocks {
             self.invalidate(paddr + i as Paddr);
         }
-        Ok(())
+        res
     }
 
     /// Where a block sits, counted the way the cipher numbers things.
