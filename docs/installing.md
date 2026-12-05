@@ -156,14 +156,19 @@ an already-open descriptor instead:
 
 The descriptor must contain only the password bytes. The mount helper reads its password from the descriptor.
 
-Writing needs two things said at once — that you want a writable mount, and
-that you know what this is:
+A volume without encryption mounts for writing unless you say `ro`:
+
+    sudo mount -t apfs -o loop scratch.img /mnt/apfs
+
+Writing an encrypted volume is newer, and takes `experiment` as well:
 
     sudo mount -t apfs -o loop,rw,experiment scratch.img /mnt/apfs
 
-A plain `-o rw` will not write. That is deliberate: the ordinary spelling of a
-writable mount should not be enough to let a new filesystem driver near a
-volume that has anything on it.
+A volume the driver will not write mounts read-only instead of failing, and
+the kernel log (`dmesg`) says why: an encrypted volume without `experiment`,
+a sealed System volume, a snapshot, or a volume made by macOS 27 (it carries
+incompatible feature 0x40, which is not understood for writing yet). Back
+up first, and mount with `ro` anything you only mean to read.
 
 In `/etc/fstab`, if you have decided:
 
