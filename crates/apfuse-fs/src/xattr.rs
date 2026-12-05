@@ -217,11 +217,13 @@ impl<V: View> Reader<V> {
         let Some(mut cur) = tree.seek_ge(keys::fs_head(ino, RecType::XATTR))? else {
             return Ok(());
         };
+        let mut order = crate::data::Ascending::new(false);
         loop {
             let Some((k, _)) = cur.entry()? else {
                 return Ok(());
             };
             let hdr = jrec::key_header(k).ok_or(Error::Malformed("short xattr key"))?;
+            order.check(k)?;
             if hdr.obj_id() != ino || hdr.rec_type() != RecType::XATTR {
                 return Ok(());
             }
@@ -484,5 +486,155 @@ mod symlink_tests {
                 .is_err()
             );
         }
+    }
+
+    #[cfg(feature = "rw")]
+    #[test]
+    fn xattr_list_raw_and_open_file_reject_dag_duplicate_leaf() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::btree::{BtreeInfo, tree_flag};
+        use apfuse_core::btree_build::{Layout, NodeSpec, build};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+        use apfuse_core::le::{U32, U64};
+        use apfuse_core::object::{ObjType, Storage};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            crate::sync::Arc::clone(&dev) as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("DagTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let ino = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                let id = w.create(txn, ROOT_DIR, b"f", file)?;
+                w.set_xattr(txn, id, b"user.a", b"1", 0)?;
+                w.set_xattr(txn, id, b"user.b", b"2", 0)?;
+                Ok(id)
+            })
+            .expect("create file with xattrs");
+        session.sync().expect("sync");
+
+        // Replace the volume's fs_tree root with a 2-level DAG where two index
+        // entries point to the same child leaf containing `ino`'s records.
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                // Collect existing fs_tree records and build a 2-level DAG:
+                // root (level 1) with two index entries both naming the same
+                // newly-mapped leaf oid (level 0).
+                let vol_xid = txn.xid();
+                let recs = {
+                    let reader = w.reader(txn);
+                    let tree = reader.fs_tree()?;
+                    let mut recs = Vec::new();
+                    let mut iter = tree.iter()?;
+                    while let Some((k, v)) = iter.next_with(|k, v| (k.to_vec(), v.to_vec()))? {
+                        recs.push((k, v));
+                    }
+                    recs
+                };
+                let leaf_oid = txn.next_oid()?;
+                let leaf_paddr = txn.alloc(1)?;
+                let mut leaf = txn.take_block();
+                let leaf_spec = NodeSpec {
+                    oid: leaf_oid,
+                    xid: vol_xid,
+                    storage: Storage::VIRTUAL,
+                    subtype: ObjType::FSTREE,
+                    level: 0,
+                    is_root: false,
+                    is_leaf: true,
+                    hashed: false,
+                    noheader: false,
+                    layout: Layout::Variable,
+                };
+                build(
+                    &mut leaf,
+                    &leaf_spec,
+                    recs.iter().map(|(k, v)| (&k[..], &v[..])),
+                    None,
+                )
+                .expect("build leaf");
+                txn.stage(leaf_paddr, leaf)?;
+
+                let root_oid = w.sb.root_tree_oid.get();
+                let root_paddr = txn.alloc(1)?;
+                let mut root = txn.take_block();
+                let mut info = BtreeInfo::default();
+                info.fixed.flags = U32::new(tree_flag::KV_NONALIGNED);
+                info.fixed.node_size = U32::new(4096);
+                let leaf_ref = U64::new(leaf_oid).raw().to_ne_bytes().to_vec();
+                let sep1 = recs[0].0.clone();
+                let sep2 = recs.last().unwrap().0.clone();
+                let idx = [(sep1, leaf_ref.clone()), (sep2, leaf_ref)];
+                let root_spec = NodeSpec {
+                    oid: root_oid,
+                    xid: vol_xid,
+                    storage: Storage::VIRTUAL,
+                    subtype: ObjType::FSTREE,
+                    level: 1,
+                    is_root: true,
+                    is_leaf: false,
+                    hashed: false,
+                    noheader: false,
+                    layout: Layout::Variable,
+                };
+                build(
+                    &mut root,
+                    &root_spec,
+                    idx.iter().map(|(k, v)| (&k[..], &v[..])),
+                    Some(&info),
+                )
+                .expect("build dag root");
+                txn.stage(root_paddr, root)?;
+
+                w.omap_put(txn, leaf_oid, leaf_paddr)?;
+                w.omap_put(txn, root_oid, root_paddr)?;
+                Ok(())
+            })
+            .expect("install dag fs_tree");
+        session.sync().expect("sync dag");
+
+        let held = session.read();
+        let vol = held.volume();
+        let err = vol
+            .xattr_list_raw(ino, |_| true)
+            .expect_err("xattr_list_raw must reject DAG duplicate leaf");
+        assert!(matches!(err, Error::Malformed("tree keys out of order")));
+        let err = vol
+            .open_file(ino)
+            .expect_err("open_file must reject DAG duplicate leaf");
+        assert!(matches!(err, Error::Malformed("tree keys out of order")));
     }
 }

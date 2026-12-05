@@ -280,14 +280,22 @@ impl Transaction {
 
     /// Change a node this transaction wrote, where it lies, when nothing
     /// else holds it; `None` when it cannot be, and the caller stages a copy.
-    /// The node is sealed again at the commit.
-    pub fn patch_staged<R>(&mut self, paddr: Paddr, f: impl FnOnce(&mut Block) -> R) -> Option<R> {
+    /// `f` returns `Ok(true)` only when it actually modified the block; a
+    /// declined (`Ok(false)`) or failed (`Err`) patch leaves the block sealed,
+    /// `edits` untouched, and any opaque-block marker intact.
+    pub fn patch_staged(
+        &mut self,
+        paddr: Paddr,
+        f: impl FnOnce(&mut Block) -> Result<bool>,
+    ) -> Option<Result<bool>> {
         if !self.is_fresh(paddr) {
             return None;
         }
         let out = self.staged.patch(paddr, f)?;
-        self.edits += 1;
-        self.opaque.remove(&paddr);
+        if matches!(out, Ok(true)) {
+            self.edits += 1;
+            self.opaque.remove(&paddr);
+        }
         Some(out)
     }
 
@@ -1492,5 +1500,64 @@ mod queue_tests {
             panic!("refuse an over-limit queue before allocating a child")
         });
         assert!(matches!(result, Err(Error::NoSpace)));
+    }
+
+    #[test]
+    fn patch_staged_declined_or_failed_preserves_edits_and_opaque() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            dev as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("PatchTest")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let mut txn = cx.begin().expect("begin");
+        let paddr = txn.alloc(1).expect("alloc");
+        let block = txn.take_block();
+        txn.stage(paddr, block).expect("stage");
+        let before = txn.edits();
+
+        assert_eq!(txn.patch_staged(paddr, |_| Ok(false)), Some(Ok(false)));
+        assert_eq!(
+            txn.edits(),
+            before,
+            "declined patch must not bump txn.edits"
+        );
+        assert_eq!(
+            txn.patch_staged(paddr, |_| Err(Error::NoSpace)),
+            Some(Err(Error::NoSpace))
+        );
+        assert_eq!(txn.edits(), before, "failed patch must not bump txn.edits");
+
+        assert_eq!(txn.patch_staged(paddr, |_| Ok(true)), Some(Ok(true)));
+        assert_eq!(
+            txn.edits(),
+            before + 1,
+            "applied patch must bump txn.edits once"
+        );
     }
 }

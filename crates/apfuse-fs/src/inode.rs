@@ -253,8 +253,10 @@ impl<V: View> Reader<V> {
         let mut compressed = None;
         let mut extents = Vec::new();
         let mut stream = id;
+        let mut order = crate::data::Ascending::new(false);
         while let Some((k, v)) = cur.entry()? {
             let hdr = jrec::key_header(k).ok_or(Error::Malformed("short catalog key"))?;
+            order.check(k)?;
             if hdr.obj_id() != id {
                 break;
             }

@@ -191,8 +191,17 @@ pub fn edit<S: NodeStore>(
             if node.is_leaf() != (level == 0) {
                 return Err(Error::Malformed("btree leaf flag disagrees with level"));
             }
-            if let Some(parent_level) = prev_level && level >= parent_level {
-                return Err(Error::Malformed("btree child level not below parent"));
+            match prev_level {
+                None => {
+                    if usize::from(level) >= crate::tree::MAX_DEPTH {
+                        return Err(Error::Malformed("btree deeper than 16 levels"));
+                    }
+                }
+                Some(parent_level) => {
+                    if level.checked_add(1) != Some(parent_level) {
+                        return Err(Error::Malformed("btree child level not one below parent"));
+                    }
+                }
             }
             prev_level = Some(level);
             if node.is_leaf() {
@@ -429,14 +438,9 @@ pub fn edit<S: NodeStore>(
 
         // The level no longer fits in one node. Its records become several,
         // and the level above splices them in where the one used to be.
-        if !is_root {
-            store.destroy(ids[level])?;
-            node_delta += groups.len() as i64 - 1;
-        } else {
-            // The root keeps its identity and becomes an index over the new
-            // nodes, so every one of them is an addition.
-            node_delta += groups.len() as i64;
-        }
+        // Allocate every replacement node before releasing the old one so a
+        // mid-split failure (such as ENOSPC) does not destroy the old child
+        // before its replacements exist.
         let mut splice: Splice = Vec::with_capacity(groups.len());
         for group in &groups {
             let group = &records[group.clone()];
@@ -450,9 +454,14 @@ pub fn edit<S: NodeStore>(
         }
 
         if !is_root {
+            store.destroy(ids[level])?;
+            node_delta += groups.len() as i64 - 1;
             below = Some(splice);
             continue;
         }
+        // The root keeps its identity and becomes an index over the new
+        // nodes, so every one of them is an addition.
+        node_delta += groups.len() as i64;
 
         // The tree gains a level. The root keeps its identity — whatever names
         // the tree still names it — and becomes an index over the nodes its
@@ -516,8 +525,17 @@ pub fn update<S: NodeStore>(
             if node.is_leaf() != (level == 0) {
                 return Err(Error::Malformed("btree leaf flag disagrees with level"));
             }
-            if let Some(parent_level) = prev_level && level >= parent_level {
-                return Err(Error::Malformed("btree child level not below parent"));
+            match prev_level {
+                None => {
+                    if usize::from(level) >= crate::tree::MAX_DEPTH {
+                        return Err(Error::Malformed("btree deeper than 16 levels"));
+                    }
+                }
+                Some(parent_level) => {
+                    if level.checked_add(1) != Some(parent_level) {
+                        return Err(Error::Malformed("btree child level not one below parent"));
+                    }
+                }
             }
             prev_level = Some(level);
             if node.is_leaf() {
@@ -942,5 +960,119 @@ mod tests {
         let err = update(&mut store, 1, 2, |k| k.cmp(&key), &mut |_| Ok(()))
             .expect_err("update must reject child level >= parent level");
         assert!(matches!(err, Error::Malformed(_)));
+
+        // Case 3: parent at level 3 skipping straight to leaf at level 0.
+        let root = make_node(1, 3, true, false, &[(&key, &child_id)]);
+        let leaf = make_node(2, 0, false, true, &[(&key, &child_id)]);
+        let mut store = MemStore(BTreeMap::from([(1, Arc::new(root)), (2, Arc::new(leaf))]));
+        let err = edit(
+            &mut store,
+            1,
+            ObjType::OMAP_SNAPSHOT,
+            2,
+            &key,
+            Edit::Put(&child_id),
+            |k| k.cmp(&key),
+        )
+        .expect_err("edit must reject skipped child level");
+        assert!(matches!(err, Error::Malformed(_)));
+        let err = update(&mut store, 1, 2, |k| k.cmp(&key), &mut |_| Ok(()))
+            .expect_err("update must reject skipped child level");
+        assert!(matches!(err, Error::Malformed(_)));
+
+        // Case 4: root at level >= MAX_DEPTH.
+        let root = make_node(1, crate::tree::MAX_DEPTH as u16, true, false, &[(&key, &child_id)]);
+        let mut store = MemStore(BTreeMap::from([(1, Arc::new(root))]));
+        let err = edit(
+            &mut store,
+            1,
+            ObjType::OMAP_SNAPSHOT,
+            2,
+            &key,
+            Edit::Put(&child_id),
+            |k| k.cmp(&key),
+        )
+        .expect_err("edit must reject root level >= MAX_DEPTH");
+        assert!(matches!(err, Error::Malformed(_)));
+        let err = update(&mut store, 1, 2, |k| k.cmp(&key), &mut |_| Ok(()))
+            .expect_err("update must reject root level >= MAX_DEPTH");
+        assert!(matches!(err, Error::Malformed(_)));
+    }
+
+    #[test]
+    fn non_root_split_enospc_does_not_destroy_old_child() {
+        struct FailSecondCreate {
+            inner: MemStore,
+            creates_left: usize,
+            destroyed: Vec<u64>,
+        }
+        impl NodeStore for FailSecondCreate {
+            fn fetch(&mut self, id: u64) -> Result<Arc<Block>> {
+                self.inner.fetch(id)
+            }
+            fn replace(
+                &mut self,
+                previous: u64,
+                build: &mut dyn FnMut(Oid, &mut Block) -> Result<()>,
+            ) -> Result<u64> {
+                self.inner.replace(previous, build)
+            }
+            fn patch(
+                &mut self,
+                id: u64,
+                change: &mut dyn FnMut(&mut Block) -> Result<bool>,
+            ) -> Result<Option<u64>> {
+                self.inner.patch(id, change)
+            }
+            fn create(
+                &mut self,
+                build: &mut dyn FnMut(Oid, &mut Block) -> Result<()>,
+            ) -> Result<u64> {
+                if self.creates_left == 0 {
+                    return Err(Error::NoSpace);
+                }
+                self.creates_left -= 1;
+                self.inner.create(build)
+            }
+            fn destroy(&mut self, id: u64) -> Result<()> {
+                self.destroyed.push(id);
+                self.inner.destroy(id)
+            }
+            fn keeps_identity(&self, id: u64) -> bool {
+                self.inner.keeps_identity(id)
+            }
+        }
+
+        // Fill a non-root fixed 8+8 leaf until one more record forces a split
+        // (4096 bytes minus 56-byte header holds 202 entries of 4+8+8 = 20 bytes).
+        let pairs: Vec<([u8; 8], [u8; 8])> = (1u64..=202)
+            .map(|i| (i.to_le_bytes(), i.to_le_bytes()))
+            .collect();
+        let refs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(k, v)| (&k[..], &v[..])).collect();
+        let leaf = make_node(2, 0, false, true, &refs);
+        let first_key = 1u64.to_le_bytes();
+        let child_id = 2u64.to_le_bytes();
+        let root = make_node(1, 1, true, false, &[(&first_key, &child_id)]);
+        let mut store = FailSecondCreate {
+            inner: MemStore(BTreeMap::from([(1, Arc::new(root)), (2, Arc::new(leaf))])),
+            creates_left: 1,
+            destroyed: Vec::new(),
+        };
+        let extra = 203u64.to_le_bytes();
+        let err = edit(
+            &mut store,
+            1,
+            ObjType::OMAP_SNAPSHOT,
+            2,
+            &extra,
+            Edit::Put(&extra),
+            |k| k.cmp(&extra),
+        )
+        .expect_err("split must fail on second create ENOSPC");
+        assert_eq!(err, Error::NoSpace);
+        assert!(
+            store.destroyed.is_empty() && store.inner.0.contains_key(&2),
+            "old child node must not be destroyed before replacement nodes are created"
+        );
     }
 }

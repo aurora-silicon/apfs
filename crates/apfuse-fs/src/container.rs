@@ -130,17 +130,25 @@ impl Staged {
             .map(|s| s.block)
     }
 
-    /// Change a staged block where it lies, when nothing else holds it: the
-    /// node is then marked to be sealed again at the commit. A block someone
-    /// still reads — a reader mid-lookup, a branch of the transaction — is
-    /// left alone, and `None` says to stage a changed copy instead.
+    /// Change a staged block where it lies, when nothing else holds it: when
+    /// `f` reports a write (`Ok(true)`), the node is marked to be sealed again
+    /// at the commit. A block someone still reads — a reader mid-lookup, a
+    /// branch of the transaction — is left alone, and `None` says to stage a
+    /// changed copy instead.
     #[cfg(feature = "rw")]
-    pub(crate) fn patch<R>(&self, paddr: Paddr, f: impl FnOnce(&mut Block) -> R) -> Option<R> {
+    pub(crate) fn patch(
+        &self,
+        paddr: Paddr,
+        f: impl FnOnce(&mut Block) -> Result<bool>,
+    ) -> Option<Result<bool>> {
         let mut map = self.0.write().unwrap_or_else(|e| e.into_inner());
         let staged = map.get_mut(&paddr)?;
         let block = Arc::get_mut(&mut staged.block)?;
-        staged.unsealed = true;
-        Some(f(block))
+        let out = f(block);
+        if matches!(out, Ok(true)) {
+            staged.unsealed = true;
+        }
+        Some(out)
     }
 
     fn insert(
