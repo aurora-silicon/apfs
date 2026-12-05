@@ -37,7 +37,7 @@ impl Xts {
 
     /// Decrypt in place. `first` is the tweak of the first unit in `buf`.
     pub fn decrypt(&self, buf: &mut [u8], first: u64) {
-        debug_assert_eq!(buf.len() % 16, 0, "XTS has no ciphertext stealing here");
+        assert_eq!(buf.len() % 16, 0, "XTS has no ciphertext stealing here");
         for (i, unit) in buf.chunks_mut(UNIT).enumerate() {
             self.unit(unit, first.wrapping_add(i as u64), false);
         }
@@ -45,7 +45,7 @@ impl Xts {
 
     /// Encrypt in place, the same way round.
     pub fn encrypt(&self, buf: &mut [u8], first: u64) {
-        debug_assert_eq!(buf.len() % 16, 0, "XTS has no ciphertext stealing here");
+        assert_eq!(buf.len() % 16, 0, "XTS has no ciphertext stealing here");
         for (i, unit) in buf.chunks_mut(UNIT).enumerate() {
             self.unit(unit, first.wrapping_add(i as u64), true);
         }
@@ -144,5 +144,14 @@ mod tests {
         let mut data: Vec<u8> = (0..512).map(|i| i as u8).collect();
         xts.encrypt(&mut data, 0x1122_3344);
         assert_eq!(data[..16].to_vec(), hex("ded35e0bfe8d6c5a4927a46ade7ce9f7"));
+    }
+
+    #[test]
+    #[should_panic(expected = "XTS has no ciphertext stealing here")]
+    fn rejects_non_16_byte_aligned_buffer() {
+        let key = [0x42u8; 32];
+        let xts = Xts::new(&key).expect("key size");
+        let mut buf = [0u8; 24];
+        xts.encrypt(&mut buf, 0);
     }
 }
