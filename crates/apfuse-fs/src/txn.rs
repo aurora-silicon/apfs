@@ -383,10 +383,13 @@ impl Transaction {
             // A key held elsewhere writes the data straight to the device; what is
             // there is only ever read back through the key.
             if self.cx.keyed_writer().is_some() {
-                self.cx.write_keyed(paddr, bytes)?;
-                self.clear_staged_data(paddr, blocks);
+                if (paddr as u64).saturating_add(blocks) > self.cx.block_count() {
+                    return Err(Error::OutOfBounds { paddr });
+                }
                 self.edits += 1;
-                return Ok(());
+                let res = self.cx.write_keyed(paddr, bytes);
+                self.clear_staged_data(paddr, blocks);
+                return res;
             }
             return Err(Error::NeedsKey);
         }
@@ -406,13 +409,19 @@ impl Transaction {
     ) -> Result<()> {
         let bs = self.cx.block_size() as u64;
         let blocks = (bytes.len() as u64).div_ceil(bs);
-        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get() {
+        if paddr < 0
+            || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get()
+            || (paddr as u64).saturating_add(blocks) > self.cx.block_count()
+        {
             return Err(Error::OutOfBounds { paddr });
         }
-        self.cx.write_file_keyed(crypto, paddr, tweak, bytes)?;
-        self.clear_staged_data(paddr, blocks);
+        if !self.cx.makes_file_keys() {
+            return Err(Error::NeedsKey);
+        }
         self.edits += 1;
-        Ok(())
+        let res = self.cx.write_file_keyed(crypto, paddr, tweak, bytes);
+        self.clear_staged_data(paddr, blocks);
+        res
     }
 
     /// Read one block of file data through the file's own key.
@@ -485,16 +494,21 @@ impl Transaction {
         let offset = (paddr as u64)
             .checked_mul(bs)
             .ok_or(Error::OutOfBounds { paddr })?;
-        self.cx
+        // Mark the transaction edited before handing off the direct device
+        // write: `Device::write_at` may write a prefix before returning an I/O
+        // error, so `Session::change` must not treat the failure as a clean
+        // zero-mutation refusal.
+        self.edits += 1;
+        let res = self
+            .cx
             .device()
             .write_at(offset, bytes)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| Error::Io);
         self.clear_staged_data(paddr, blocks);
         for i in 0..blocks {
             self.cx.invalidate(paddr + i as Paddr);
         }
-        self.edits += 1;
-        Ok(())
+        res
     }
 
     fn clear_staged_data(&mut self, paddr: Paddr, blocks: u64) {
@@ -1718,5 +1732,98 @@ mod queue_tests {
         session.sync().expect("sync preserves earlier edit");
         let held = session.read();
         assert!(held.volume().inode(created).expect("inode").is_some());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn partial_direct_write_eio_marks_txn_edited_and_poisons_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+
+        struct PartialFailDev {
+            buf: std::sync::Mutex<Vec<u8>>,
+            fail_partial: AtomicBool,
+        }
+        impl crate::device::Device for PartialFailDev {
+            fn size(&self) -> Option<u64> {
+                Some(self.buf.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+                let s = self.buf.lock().unwrap();
+                let o = offset as usize;
+                dst.copy_from_slice(&s[o..o + dst.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+                let mut s = self.buf.lock().unwrap();
+                let o = offset as usize;
+                if self.fail_partial.load(Ordering::Acquire) {
+                    let prefix = src.len().min(4096);
+                    s[o..o + prefix].copy_from_slice(&src[..prefix]);
+                    return Err(std::io::Error::other("injected partial write EIO"));
+                }
+                s[o..o + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(PartialFailDev {
+            buf: std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024]),
+            fail_partial: AtomicBool::new(false),
+        });
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("PartialEio")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        // Direct Transaction check: a partial write_data that fails with EIO
+        // must still bump txn.edits() because device bytes were modified.
+        let mut txn = cx.begin().expect("begin");
+        let target_paddr = txn.alloc_data(16).expect("alloc 64 KiB");
+        let direct_payload = vec![0x5Au8; DIRECT_WRITE_MIN];
+        let before = txn.edits();
+        dev.fail_partial.store(true, Ordering::Release);
+        let err = txn.write_data(target_paddr, &direct_payload, false);
+        assert!(matches!(err, Err(Error::Io)));
+        assert!(
+            txn.edits() > before,
+            "partial direct write failure must advance txn.edits()"
+        );
+        let target_off = target_paddr as usize * txn.block_size();
+        assert_eq!(
+            &dev.buf.lock().unwrap()[target_off..target_off + 4096],
+            &direct_payload[..4096],
+            "injected fault wrote prefix to device"
+        );
+        dev.fail_partial.store(false, Ordering::Release);
+        drop(txn);
+
+        // Session::change check: when a direct write_data is the FIRST
+        // operation in a change and fails mid-write with EIO, Session must
+        // treat it as a dirty failure rather than a clean no-op.
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("session");
+        dev.fail_partial.store(true, Ordering::Release);
+        let err = session.change(
+            SessionEdit::Write {
+                offset: 0,
+                len: direct_payload.len(),
+            },
+            |_w, txn| txn.write_data(target_paddr, &direct_payload, false),
+        );
+        assert!(matches!(err, Err(Error::Io)));
+        assert!(
+            session.is_broken(),
+            "Session must be poisoned after a direct in-place write fails with EIO"
+        );
     }
 }
