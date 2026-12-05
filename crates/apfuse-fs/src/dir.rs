@@ -193,7 +193,9 @@ pub(crate) fn find_entry<'s, S: NodeSource + ?Sized>(
     let Some(mut cur) = tree.seek_ge(keys::dir_rec_word(parent, floor))? else {
         return Ok(None);
     };
+    let mut order = crate::data::Ascending::new(true);
     while let Some((key, _)) = cur.entry()? {
+        order.check(key)?;
         let hdr = jrec::key_header(key).ok_or(Error::Malformed("short directory key"))?;
         if hdr.obj_id() != parent || hdr.rec_type() != RecType::DIR_REC {
             break;
@@ -238,6 +240,11 @@ impl<V: View> Reader<V> {
         let hashed = self.superblock().has_hashed_drec();
         let tree = self.fs_tree()?;
         let (resume_group, resume_dup) = from.decode(hashed).unwrap_or((0, 0));
+        if hashed
+            && resume_group > u64::from(jrec::J_DREC_HASH_MASK >> jrec::J_DREC_HASH_SHIFT)
+        {
+            return Ok(());
+        }
 
         let seek = if hashed {
             // Searching with a zero length field makes the packed-word
@@ -261,10 +268,12 @@ impl<V: View> Reader<V> {
         let mut group_seen: Option<u64> = None;
         let mut dup = 0u64;
         let mut skipping = from != Cookie::START;
+        let mut order = crate::data::Ascending::new(hashed);
         loop {
             let Some((k, v)) = cur.entry()? else {
                 return Ok(());
             };
+            order.check(k)?;
             let hdr = jrec::key_header(k).ok_or(Error::Malformed("short directory key"))?;
             if hdr.obj_id() != dir || hdr.rec_type() != RecType::DIR_REC {
                 return Ok(());
@@ -308,11 +317,14 @@ impl<V: View> Reader<V> {
         let mut ids = alloc::collections::BTreeMap::new();
         let bad = Error::Malformed("invalid private directory orphan");
         let tree = self.fs_tree()?;
+        let hashed = self.superblock().has_hashed_drec();
         let mut remaining = None;
         let mut cur = tree
             .seek_ge(keys::fs_head(PRIVATE_DIR, RecType::INODE))?
             .ok_or(bad)?;
+        let mut order = crate::data::Ascending::new(hashed);
         while let Some((k, v)) = cur.entry()? {
+            order.check(k)?;
             let h = jrec::key_header(k).ok_or(bad)?;
             if h.obj_id() != PRIVATE_DIR {
                 break;
@@ -351,7 +363,9 @@ impl<V: View> Reader<V> {
         }
         if !ids.is_empty() {
             let mut iter = tree.iter()?;
+            let mut scan_order = crate::data::Ascending::new(hashed);
             while let Some(result) = iter.next_with(|k, v| -> Result<()> {
+                scan_order.check(k)?;
                 let h = jrec::key_header(k).ok_or(bad)?;
                 match h.rec_type() {
                     RecType::DIR_REC => {
@@ -387,5 +401,208 @@ impl<V: View> Reader<V> {
     /// Count of entries in a directory, from its inode rather than a scan.
     pub fn dir_entry_count(&self, dir: u64) -> Result<u32> {
         Ok(self.inode_required(dir)?.val().nchildren())
+    }
+}
+
+#[cfg(all(test, feature = "rw"))]
+mod tests {
+    use super::*;
+    use crate::manage::{FormatOptions, VolumeOptions, format_container};
+    use crate::session::{Edit as SessionEdit, Session};
+    use apfuse_core::btree::{BtreeInfo, tree_flag};
+    use apfuse_core::btree_build::{Layout, NodeSpec, build};
+    use apfuse_core::jrec::ino::ROOT_DIR;
+    use apfuse_core::le::{U32, U64};
+    use apfuse_core::object::{ObjType, Storage};
+
+    struct Mem(std::sync::Mutex<Vec<u8>>);
+    impl crate::device::Device for Mem {
+        fn size(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let g = self.0.lock().unwrap();
+            buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn readdir_overflow_cookie_and_dag_walks_rejected() {
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let cx = format_container(
+            crate::sync::Arc::clone(&dev) as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("DirDag")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"alpha", file)?;
+                w.create(txn, ROOT_DIR, b"beta", file)?;
+                Ok(())
+            })
+            .expect("create files");
+        session.sync().expect("sync");
+
+        // 1. A cookie with resume_group >= (1 << 22) must return empty rather than wrap to 0.
+        {
+            let held = session.read();
+            let mut seen = 0usize;
+            held.volume()
+                .readdir(ROOT_DIR, Cookie(1u64 << 62), |_, _, _| {
+                    seen += 1;
+                    true
+                })
+                .expect("readdir overflow cookie");
+            assert_eq!(seen, 0);
+        }
+
+        // 2. Replace fs_tree with a 2-level DAG duplicating both a ROOT_DIR leaf
+        // and a PRIVATE_DIR leaf so readdir, lookup (hash-colliding miss), and
+        // recovery_candidates each step across duplicate leaves.
+        session
+            .change(SessionEdit::Metadata, |w, txn| {
+                use apfuse_core::orphan::PRIVATE_DIR;
+
+                let fold = w.sb.is_case_insensitive();
+                let miss_hash = unicode::name_hash(b"miss", fold).expect("hash");
+                let mut root_recs = Vec::new();
+                let mut priv_recs = Vec::new();
+                {
+                    let reader = w.reader(txn);
+                    let tree = reader.fs_tree()?;
+                    let mut iter = tree.iter()?;
+                    while let Some((k, v)) = iter.next_with(|k, v| (k.to_vec(), v.to_vec()))? {
+                        let h = jrec::key_header(&k).unwrap();
+                        if h.obj_id() == ROOT_DIR && h.rec_type() == RecType::INODE {
+                            root_recs.push((k, v));
+                        } else if h.obj_id() == PRIVATE_DIR {
+                            priv_recs.push((k, v));
+                        }
+                    }
+                }
+                // Put one colliding DREC in ROOT_DIR with hash(b"miss") and name b"other"
+                // as the last entry in root_recs, so both readdir and lookup(b"miss")
+                // cross from slot 0 into the duplicated slot 1 leaf.
+                let word = (miss_hash << jrec::J_DREC_HASH_SHIFT) | (b"other".len() as u32 + 1);
+                let col_k = DrecKey::encode(ROOT_DIR, b"other", Some(word));
+                let mut col_v = alloc::vec::Vec::new();
+                col_v.extend_from_slice(&999u64.to_le_bytes());
+                col_v.extend_from_slice(&0u64.to_le_bytes());
+                col_v.extend_from_slice(&8u16.to_le_bytes());
+                root_recs.push((col_k, col_v));
+                root_recs.sort_by(|(a, _), (b, _)| crate::keys::fs_key_cmp_with(a, b, true));
+
+                let vol_xid = txn.xid();
+                let make_leaf = |txn: &mut crate::txn::Transaction,
+                                 recs: &[(Vec<u8>, Vec<u8>)]|
+                 -> Result<(u64, apfuse_core::Paddr)> {
+                    let oid = txn.next_oid()?;
+                    let paddr = txn.alloc(1)?;
+                    let mut leaf = txn.take_block();
+                    let spec = NodeSpec {
+                        oid,
+                        xid: vol_xid,
+                        storage: Storage::VIRTUAL,
+                        subtype: ObjType::FSTREE,
+                        level: 0,
+                        is_root: false,
+                        is_leaf: true,
+                        hashed: false,
+                        noheader: false,
+                        layout: Layout::Variable,
+                    };
+                    build(
+                        &mut leaf,
+                        &spec,
+                        recs.iter().map(|(k, v)| (&k[..], &v[..])),
+                        None,
+                    )
+                    .expect("build leaf");
+                    txn.stage(paddr, leaf)?;
+                    Ok((oid, paddr))
+                };
+
+                let (root_leaf_oid, root_leaf_paddr) = make_leaf(txn, &root_recs)?;
+                let (priv_leaf_oid, priv_leaf_paddr) = make_leaf(txn, &priv_recs)?;
+
+                let root_oid = w.sb.root_tree_oid.get();
+                let root_paddr = txn.alloc(1)?;
+                let mut root = txn.take_block();
+                let mut info = BtreeInfo::default();
+                info.fixed.flags = U32::new(tree_flag::KV_NONALIGNED);
+                info.fixed.node_size = U32::new(4096);
+                let root_leaf_ref = U64::new(root_leaf_oid).raw().to_ne_bytes().to_vec();
+                let priv_leaf_ref = U64::new(priv_leaf_oid).raw().to_ne_bytes().to_vec();
+                let sep_priv_hi =
+                    apfuse_core::pod::as_bytes(&apfuse_core::jrec::JKey::new(PRIVATE_DIR, RecType::DIR_REC))
+                        .to_vec();
+                let idx = [
+                    (root_recs[0].0.clone(), root_leaf_ref.clone()),
+                    (root_recs.last().unwrap().0.clone(), root_leaf_ref),
+                    (priv_recs[0].0.clone(), priv_leaf_ref.clone()),
+                    (sep_priv_hi, priv_leaf_ref),
+                ];
+                let root_spec = NodeSpec {
+                    oid: root_oid,
+                    xid: vol_xid,
+                    storage: Storage::VIRTUAL,
+                    subtype: ObjType::FSTREE,
+                    level: 1,
+                    is_root: true,
+                    is_leaf: false,
+                    hashed: false,
+                    noheader: false,
+                    layout: Layout::Variable,
+                };
+                build(
+                    &mut root,
+                    &root_spec,
+                    idx.iter().map(|(k, v)| (&k[..], &v[..])),
+                    Some(&info),
+                )
+                .expect("build dag root");
+                txn.stage(root_paddr, root)?;
+                w.omap_put(txn, root_leaf_oid, root_leaf_paddr)?;
+                w.omap_put(txn, priv_leaf_oid, priv_leaf_paddr)?;
+                w.omap_put(txn, root_oid, root_paddr)?;
+                Ok(())
+            })
+            .expect("install dag");
+        session.sync().expect("sync dag");
+
+        let held = session.read();
+        let vol = held.volume();
+        assert!(matches!(
+            vol.readdir(ROOT_DIR, Cookie::START, |_, _, _| true),
+            Err(Error::Malformed("tree keys out of order"))
+        ));
+        assert!(matches!(
+            vol.lookup(ROOT_DIR, b"miss"),
+            Err(Error::Malformed("tree keys out of order"))
+        ));
+        assert!(matches!(
+            vol.recovery_candidates(),
+            Err(Error::Malformed("tree keys out of order"))
+        ));
     }
 }

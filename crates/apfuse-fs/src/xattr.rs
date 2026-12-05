@@ -243,7 +243,9 @@ impl<V: View> Reader<V> {
         let Some((block, kv)) = tree.lookup(keys::xattr(ino, name))? else {
             return Ok(None);
         };
-        if XattrVal::parse_for(ino, slice_of(&block, kv.val)).is_none() {
+        if XattrKey::parse(slice_of(&block, kv.key)).is_none()
+            || XattrVal::parse_for(ino, slice_of(&block, kv.val)).is_none()
+        {
             return Err(Error::Malformed("invalid xattr record"));
         }
         Ok(Some(Xattr { block, val: kv.val }))
