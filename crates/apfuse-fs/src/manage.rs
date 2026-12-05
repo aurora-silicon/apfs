@@ -1231,7 +1231,8 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         }
     }
 
-    // Snapshot metadata tree and optional extension block.
+    // Snapshot metadata tree (physical). `snap_meta_ext_oid` is a virtual OID
+    // mapped in the volume omap, so its backing block is already collected above.
     let snapmeta_root = sb.snap_meta_tree_oid.get() as Paddr;
     if snapmeta_root != 0 {
         for node_paddr in crate::write::physical_tree_nodes(snapmeta_root, |at| {
@@ -1239,9 +1240,6 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         })? {
             add_run(node_paddr as u64, 1)?;
         }
-    }
-    if sb.snap_meta_ext_oid.get() != 0 {
-        add_run(sb.snap_meta_ext_oid.get(), 1)?;
     }
 
     // Sealed/fext physical tree if present.
@@ -2269,5 +2267,169 @@ mod tests {
                 assert_eq!(info.key_count.get(), 0, "{label} bs={bs} key_count");
             }
         }
+    }
+
+    fn is_block_allocated(cx: &Container, paddr: u64) -> bool {
+        let map = SpaceMap::open(cx, SD_MAIN).expect("open SpaceMap");
+        let mut found = None;
+        map.chunks(|c| {
+            if paddr >= c.addr && paddr < c.addr + u64::from(c.block_count) {
+                let rel = (paddr - c.addr) as usize;
+                let alloc = match map.bitmap(&c).expect("read chunk bitmap") {
+                    None => false,
+                    Some(bm) => (bm[rel / 8] >> (rel % 8)) & 1 != 0,
+                };
+                found = Some(alloc);
+                false
+            } else {
+                true
+            }
+        })
+        .expect("walk chunks");
+        found.expect("paddr covered by chunk")
+    }
+
+    fn attach_snap_meta_ext(
+        cx: &Arc<Container>,
+        slot: usize,
+        snap_ext_oid: Oid,
+    ) -> (u64, Arc<Container>) {
+        let vol_oid = cx.volume_oid(slot).expect("volume oid");
+        let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("resolve vol sb");
+        let mut sb = Volume::superblock_in_slot(cx, slot).expect("load vol sb");
+        let old_omap_hdr_paddr = sb.omap_oid.get() as Paddr;
+        let old_omap = cx.load_omap(old_omap_hdr_paddr).expect("load vol omap");
+
+        let mut txn = cx.begin().expect("begin txn");
+        let bs = txn.block_size();
+        let xid = txn.xid();
+
+        let sme_paddr = txn.alloc(1).expect("alloc snap_meta_ext block");
+        let mut sme_blk = txn.take_block();
+        {
+            let hdr = pod::read_mut::<ObjPhys>(&mut sme_blk).expect("ObjPhys");
+            *hdr = ObjPhys {
+                cksum: U64::new(0),
+                oid: U64::new(snap_ext_oid),
+                xid: U64::new(xid),
+                ty: U32::new(Storage::VIRTUAL | ObjType::SNAP_META_EXT.0),
+                subtype: U32::new(0),
+            };
+            checksum::seal(&mut sme_blk);
+        }
+        txn.stage(sme_paddr, sme_blk).expect("stage snap_meta_ext");
+
+        let omap_key = OmapKey::new(snap_ext_oid, xid);
+        let omap_val = OmapVal {
+            flags: U32::new(0),
+            size: U32::new(bs as u32),
+            paddr: I64::new(sme_paddr),
+        };
+        let (new_omap_tree_root, _) = crate::write::edit_physical_tree(
+            &mut txn,
+            vol_oid,
+            old_omap.root_addr() as u64,
+            ObjType::OMAP,
+            pod::as_bytes(&omap_key),
+            crate::btree_write::Edit::Put(pod::as_bytes(&omap_val)),
+            crate::keys::omap(snap_ext_oid, xid),
+        )
+        .expect("insert snap_meta_ext into volume omap");
+
+        let new_omap_hdr_paddr = txn.alloc(1).expect("alloc omap hdr");
+        let mut omap_hdr_blk = (*txn.read(old_omap_hdr_paddr).expect("read omap hdr")).clone();
+        {
+            let hdr = pod::read_mut::<OmapPhys>(&mut omap_hdr_blk).expect("OmapPhys");
+            hdr.o.oid = U64::new(new_omap_hdr_paddr as u64);
+            hdr.o.xid = U64::new(xid);
+            hdr.tree_oid = U64::new(new_omap_tree_root);
+            checksum::seal(&mut omap_hdr_blk);
+        }
+        txn.stage(new_omap_hdr_paddr, omap_hdr_blk)
+            .expect("stage omap hdr");
+        txn.free(old_omap_hdr_paddr, 1).expect("free old omap hdr");
+
+        let new_sb_paddr = txn.alloc(1).expect("alloc vol sb");
+        let mut sb_blk = (*txn.read(old_sb_paddr).expect("read vol sb")).clone();
+        sb.o.xid = U64::new(xid);
+        sb.omap_oid = U64::new(new_omap_hdr_paddr as u64);
+        sb.snap_meta_ext_oid = U64::new(snap_ext_oid);
+        sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 1);
+        sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+        checksum::seal(&mut sb_blk);
+        txn.stage(new_sb_paddr, sb_blk).expect("stage vol sb");
+        txn.container_omap_put(vol_oid, new_sb_paddr)
+            .expect("update container omap");
+        txn.free(old_sb_paddr, 1).expect("free old vol sb");
+
+        let (_, next_cx) = txn.commit().expect("commit snap_meta_ext");
+        next_cx.record_clean_unmount().expect("clean unmount");
+        (sme_paddr as u64, next_cx)
+    }
+
+    #[test]
+    fn delete_volume_treats_snap_meta_ext_oid_as_virtual() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let keep_oid = cx.volume_slots()[0].1;
+        let keep_data = vec![0x5Au8; 64 * 1024];
+        let (keep_ino, cx) = write_file(&cx, keep_oid, ino::ROOT_DIR, b"keep.bin", &keep_data);
+
+        // Find a live physical data block belonging to Keep.
+        let keep_vol = Volume::open(&cx, keep_oid).expect("open Keep");
+        let keep_inode = keep_vol.inode_required(keep_ino).expect("Keep inode");
+        let mut keep_paddr = None;
+        keep_vol
+            .extents(keep_inode.val().private_id, 0, |ext| {
+                keep_paddr = Some(ext.phys);
+                false
+            })
+            .expect("read Keep extents");
+        let keep_paddr = keep_paddr.expect("Keep file has an extent");
+        assert!(is_block_allocated(&cx, keep_paddr));
+
+        // Case 1: Drop's virtual snap_meta_ext_oid happens to numerically match Keep's live paddr.
+        // delete_volume must reclaim Drop's mapped physical block via the volume omap and must
+        // NOT free keep_paddr as if snap_meta_ext_oid were a physical block number.
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("DropCollide")).expect("create Drop1");
+        let (sme_paddr1, cx) = attach_snap_meta_ext(&cx, 1, keep_paddr);
+        assert_ne!(sme_paddr1, keep_paddr);
+        assert!(is_block_allocated(&cx, sme_paddr1));
+
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete DropCollide");
+        let cx = push_commits(cx, 6);
+        assert!(
+            is_block_allocated(&cx, keep_paddr),
+            "sibling live block {keep_paddr} was erroneously freed via snap_meta_ext_oid"
+        );
+        assert!(
+            !is_block_allocated(&cx, sme_paddr1),
+            "virtual snap_meta_ext backing block {sme_paddr1} must be reclaimed via volume omap"
+        );
+        assert_eq!(read_file(&cx, keep_oid, ino::ROOT_DIR, b"keep.bin"), keep_data);
+        check_invariants(&cx);
+
+        // Case 2: Drop's virtual snap_meta_ext_oid exceeds container block_count.
+        // delete_volume must succeed rather than failing with Error::OutOfBounds.
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("DropHighOid")).expect("create Drop2");
+        let high_oid = cx.block_count() + 42;
+        let (sme_paddr2, cx) = attach_snap_meta_ext(&cx, 1, high_oid);
+        assert!(is_block_allocated(&cx, sme_paddr2));
+
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete DropHighOid");
+        let cx = push_commits(cx, 6);
+        assert!(
+            !is_block_allocated(&cx, sme_paddr2),
+            "virtual snap_meta_ext backing block {sme_paddr2} must be reclaimed via volume omap"
+        );
+        assert_eq!(read_file(&cx, keep_oid, ino::ROOT_DIR, b"keep.bin"), keep_data);
+        check_invariants(&cx);
     }
 }
