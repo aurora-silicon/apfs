@@ -25,7 +25,7 @@ use core::ptr::{self, NonNull};
 use apfuse_core::Error;
 use apfuse_core::nx::PRange;
 use apfuse_core::volume::fs_flag;
-use apfuse_crypto::xts;
+use apfuse_crypto::{Zeroize, xts};
 use apfuse_fs::block::Block;
 use apfuse_fs::device::{FileCrypto, KeyedIo};
 use apfuse_fs::file::{Extent, ExtentCipher};
@@ -153,9 +153,12 @@ impl Drop for Key {
     }
 }
 
-/// A pointer and length for C, null for an absent buffer.
+/// A pointer and length for C, null for an absent or empty buffer.
 fn raw(bytes: Option<&[u8]>) -> (*const u8, usize) {
-    bytes.map_or((ptr::null(), 0), |b| (b.as_ptr(), b.len()))
+    match bytes {
+        Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
+        _ => (ptr::null(), 0),
+    }
 }
 
 /// The container's block device, as the keys read it.
@@ -291,7 +294,7 @@ impl Drop for Cipher {
     /// The class keys go first, and the keys themselves after, with the
     /// fields.
     fn drop(&mut self) {
-        let Some(wrapped) = &self.class_keys else {
+        let Some(wrapped) = &mut self.class_keys else {
             return;
         };
         // SAFETY: both buffers are valid for the call.
@@ -301,6 +304,7 @@ impl Drop for Cipher {
         if rc != 0 {
             crate::kwarn!("apfs: the Secure Enclave did not unload the volume's class keys: {rc}");
         }
+        wrapped.zeroize();
     }
 }
 
