@@ -191,7 +191,8 @@ int apfs_engine_inode(const struct apfs_engine *engine, u64 ino,
 ssize_t apfs_engine_readlink(const struct apfs_engine *engine, u64 ino,
 			     char *buf, size_t len);
 ssize_t apfs_engine_listxattr(const struct apfs_engine *engine, u64 ino,
-			      bool hides_contents, char *buf, size_t len);
+			      bool hides_contents, bool include_trusted,
+			      char *buf, size_t len);
 ssize_t apfs_engine_getxattr(const struct apfs_engine *engine, u64 ino,
 			     const char *name, size_t name_len,
 			     void *buf, size_t len);

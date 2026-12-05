@@ -12,29 +12,65 @@
  * model with a different meaning, and sees this as an attribute it does not
  * recognise and leaves alone.
  */
+#include <linux/capability.h>
 #include <linux/fs.h>
+#include <linux/limits.h>
 #include <linux/posix_acl_xattr.h>
 #include <linux/slab.h>
 #include <linux/xattr.h>
 
 #include "apfs.h"
 
-static ssize_t apfs_getxattr(struct inode *inode, const char *name, void *buf,
-			     size_t size)
+static ssize_t apfs_getxattr(struct inode *inode, const char *name,
+			     size_t name_len, void *buf, size_t size)
 {
 	/* An inode read with no attributes has none until one is set here. */
 	if (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_NO_XATTRS)
 		return -ENODATA;
 	guard(apfs_nofs)();
 	return apfs_engine_getxattr(APFS_ENGINE(inode), inode->i_ino, name,
-				    strlen(name), buf, size);
+				    name_len, buf, size);
+}
+
+static int apfs_xattr_full_name(const struct xattr_handler *handler,
+				const char *name, char *buf, size_t buf_len,
+				const char **out, size_t *out_len)
+{
+	size_t plen = strlen(handler->prefix);
+	size_t nlen = strlen(name);
+
+	if (!plen) {
+		*out = name;
+		*out_len = nlen;
+		return 0;
+	}
+	if (plen + nlen >= buf_len)
+		return -ERANGE;
+	memcpy(buf, handler->prefix, plen);
+	memcpy(buf + plen, name, nlen + 1);
+	*out = buf;
+	*out_len = plen + nlen;
+	return 0;
 }
 
 static int apfs_xattr_get(const struct xattr_handler *handler,
 			  struct dentry *unused, struct inode *inode,
 			  const char *name, void *buf, size_t size)
 {
-	return apfs_getxattr(inode, name, buf, size);
+	char full_buf[XATTR_NAME_MAX + 1];
+	const char *full;
+	size_t full_len;
+	ssize_t ret;
+	int err;
+
+	err = apfs_xattr_full_name(handler, name, full_buf, sizeof(full_buf),
+				   &full, &full_len);
+	if (err)
+		return err;
+	ret = apfs_getxattr(inode, full, full_len, buf, size);
+	if (ret > INT_MAX)
+		return -EFSCORRUPTED;
+	return ret;
 }
 
 /*
@@ -48,10 +84,17 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
 			  const void *value, size_t size, int flags)
 {
 	bool compressed = READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED;
+	char full_buf[XATTR_NAME_MAX + 1];
+	const char *full;
+	size_t full_len;
 	struct timespec64 now = current_time(inode);
 	struct apfs_inode_attr attr;
 	int err;
 
+	err = apfs_xattr_full_name(handler, name, full_buf, sizeof(full_buf),
+				   &full, &full_len);
+	if (err)
+		return err;
 	if (compressed)
 		apfs_hold_readers(inode);
 	/*
@@ -64,15 +107,15 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
 	if (value)
 		err = apfs_retry_nospc(inode->i_sb,
 				       apfs_engine_setxattr(APFS_ENGINE(inode),
-							    inode->i_ino, name,
-							    strlen(name), value,
+							    inode->i_ino, full,
+							    full_len, value,
 							    size, flags,
 							    apfs_time(now), &attr));
 	else
 		scoped_guard(apfs_nofs)
 			err = apfs_engine_removexattr(APFS_ENGINE(inode),
-						      inode->i_ino, name,
-						      strlen(name), apfs_time(now),
+						      inode->i_ino, full,
+						      full_len, apfs_time(now),
 						      &attr);
 	if (!err) {
 		apfs_changed(inode->i_sb);
@@ -86,14 +129,65 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
 	return err;
 }
 
-static const struct xattr_handler apfs_xattr_handler = {
-	.prefix	= "",
+/*
+ * VFS xattr_permission() only enforces sticky-directory and non-regular/dir
+ * restrictions for user.*; apply the same owner or capability check before
+ * modifying arbitrary APFS attribute names (such as com.apple.*) on sticky
+ * directories, symlinks, or special files.
+ */
+static int apfs_xattr_other_set(const struct xattr_handler *handler,
+				struct mnt_idmap *idmap, struct dentry *dentry,
+				struct inode *inode, const char *name,
+				const void *value, size_t size, int flags)
+{
+	if ((S_ISDIR(inode->i_mode) && (inode->i_mode & S_ISVTX)) ||
+	    (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))) {
+		if (!inode_owner_or_capable(idmap, inode))
+			return -EPERM;
+	}
+	return apfs_xattr_set(handler, idmap, dentry, inode, name, value, size,
+			      flags);
+}
+
+static const struct xattr_handler apfs_xattr_user_handler = {
+	.prefix	= XATTR_USER_PREFIX,
 	.get	= apfs_xattr_get,
 	.set	= apfs_xattr_set,
 };
 
+static const struct xattr_handler apfs_xattr_trusted_handler = {
+	.prefix	= XATTR_TRUSTED_PREFIX,
+	.get	= apfs_xattr_get,
+	.set	= apfs_xattr_set,
+};
+
+static const struct xattr_handler apfs_xattr_security_handler = {
+	.prefix	= XATTR_SECURITY_PREFIX,
+	.get	= apfs_xattr_get,
+	.set	= apfs_xattr_set,
+};
+
+/*
+ * POSIX ACLs (system.posix_acl_{access,default}) bypass s_xattr via
+ * get_inode_acl/set_acl. Reject all other system.* names rather than letting
+ * the catch-all handler accept them after xattr_permission() returned 0.
+ */
+static const struct xattr_handler apfs_xattr_system_handler = {
+	.prefix	= XATTR_SYSTEM_PREFIX,
+};
+
+static const struct xattr_handler apfs_xattr_other_handler = {
+	.prefix	= "",
+	.get	= apfs_xattr_get,
+	.set	= apfs_xattr_other_set,
+};
+
 const struct xattr_handler * const apfs_xattr_handlers[] = {
-	&apfs_xattr_handler,
+	&apfs_xattr_user_handler,
+	&apfs_xattr_trusted_handler,
+	&apfs_xattr_security_handler,
+	&apfs_xattr_system_handler,
+	&apfs_xattr_other_handler,
 	NULL
 };
 
@@ -108,12 +202,13 @@ ssize_t apfs_listxattr(struct dentry *dentry, char *buf, size_t size)
 		return 0;
 	guard(apfs_nofs)();
 	return apfs_engine_listxattr(APFS_ENGINE(inode), inode->i_ino, hides,
-				     buf, size);
+				     capable(CAP_SYS_ADMIN), buf, size);
 }
 
 struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu)
 {
 	const char *name = posix_acl_xattr_name(type);
+	size_t name_len = strlen(name);
 	struct posix_acl *acl;
 	ssize_t len;
 	void *value;
@@ -122,7 +217,7 @@ struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu)
 	if (rcu)
 		return ERR_PTR(-ECHILD);
 	for (retries = 0; retries < 4; retries++) {
-		len = apfs_getxattr(inode, name, NULL, 0);
+		len = apfs_getxattr(inode, name, name_len, NULL, 0);
 		if (len == -ENODATA || len == 0)
 			return NULL;
 		if (len < 0)
@@ -132,7 +227,7 @@ struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu)
 		value = kmalloc(len, GFP_KERNEL);
 		if (!value)
 			return ERR_PTR(-ENOMEM);
-		len = apfs_getxattr(inode, name, value, len);
+		len = apfs_getxattr(inode, name, name_len, value, len);
 		if (len == -ERANGE) {
 			kfree(value);
 			continue;
