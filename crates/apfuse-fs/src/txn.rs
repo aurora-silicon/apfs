@@ -1260,6 +1260,7 @@ impl Transaction {
             if done.ip_relocated {
                 phys.ip_block_count = U64::new(done.ip_block_count);
                 phys.ip_bm_size_in_blocks = U32::new(done.ip_bm_size_in_blocks);
+                phys.ip_bm_tx_multiplier = U32::new(done.ip_bm_tx_multiplier);
                 phys.ip_bm_block_count = U32::new(done.ip_bm_block_count);
                 phys.ip_bm_base = apfuse_core::le::I64::new(done.ip_bm_base);
                 phys.ip_base = apfuse_core::le::I64::new(done.ip_base);
