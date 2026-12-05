@@ -1374,6 +1374,16 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
 /// device size. Shrinking refuses cleanly without modifying the container if
 /// any allocated block, queued free run, container reservation, or volume
 /// space reserve would be violated.
+///
+/// When `nx_max_file_systems` matches `default_max_file_systems(old_bytes)`,
+/// resizing updates it to `default_max_file_systems(new_bytes)` clamped up to
+/// the highest occupied volume slot so active volumes are never hidden. When
+/// `nx_max_file_systems` differs from the old size-derived default, it is
+/// preserved unchanged. Because the APFS superblock stores only the integer
+/// limit without a separate explicit-override flag, an explicit limit that
+/// happens to equal `default_max_file_systems(old_bytes)` is indistinguishable
+/// on disk from a default-formatted container and will scale with size on
+/// resize.
 pub fn resize_container(cx: &Arc<Container>, new_block_count: u64) -> Result<Arc<Container>> {
     let bs = cx.block_size() as u64;
     let new_bytes = new_block_count
