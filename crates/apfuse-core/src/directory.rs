@@ -51,13 +51,17 @@ pub fn encode_key(head: u64, name: &[u8], word: Option<u32>, mut append: impl Fn
 
 /// Decode the name and its optional packed hash/length word from a directory key.
 pub fn name_fields(key: &[u8], hashed: bool) -> Option<(Option<u32>, &[u8])> {
-    let (word, offset, length) = if hashed {
+    let (word, offset, length): (Option<u32>, usize, usize) = if hashed {
         let word = pod::get_at::<U32>(key, 8)?.get();
         (Some(word), 12, (word & J_DREC_LEN_MASK) as usize)
     } else {
         (None, 10, pod::get_at::<U16>(key, 8)?.get() as usize)
     };
-    let name = key.get(offset..offset + length)?.strip_suffix(&[0])?;
+    let end = offset.checked_add(length)?;
+    if end != key.len() {
+        return None;
+    }
+    let name = key.get(offset..end)?.strip_suffix(&[0])?;
     if name.is_empty()
         || name.len() > MAX_NAME_BYTES
         || matches!(name, b"." | b"..")
@@ -212,6 +216,9 @@ mod tests {
             assert_eq!(name_fields(&embedded_nul, hashed), None);
             let empty = DrecKey::encode(16, b"", word.map(|w| (w & !J_DREC_LEN_MASK) | 1));
             assert_eq!(name_fields(&empty, hashed), None);
+            let mut trailing = DrecKey::encode(16, b"abc", word);
+            trailing.push(0x55);
+            assert_eq!(name_fields(&trailing, hashed), None);
         }
     }
 
