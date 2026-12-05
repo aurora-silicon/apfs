@@ -141,33 +141,33 @@ pub fn decompress_with(src: &[u8], out: &mut [u8], ws: &mut Workspace) -> Result
         match magic {
             MAGIC_EOS => return Ok(at),
             MAGIC_RAW => {
-                let n_raw = read_u32(src, pos + 4)? as usize;
-                let data = src
-                    .get(pos + 8..pos + 8 + n_raw)
-                    .ok_or(Error::Truncated)?;
+                let n_raw = read_u32(src, pos.checked_add(4).ok_or(Error::Truncated)?)? as usize;
+                let data_start = pos.checked_add(8).ok_or(Error::Truncated)?;
+                let data_end = data_start.checked_add(n_raw).ok_or(Error::Truncated)?;
+                let data = src.get(data_start..data_end).ok_or(Error::Truncated)?;
                 let dst = out
                     .get_mut(at..at.checked_add(n_raw).ok_or(Error::TooLong)?)
                     .ok_or(Error::TooLong)?;
                 dst.copy_from_slice(data);
                 at += n_raw;
-                pos += 8 + n_raw;
+                pos = data_end;
             }
             MAGIC_LZVN => {
-                let n_raw = read_u32(src, pos + 4)? as usize;
-                let n_pay = read_u32(src, pos + 8)? as usize;
+                let n_raw = read_u32(src, pos.checked_add(4).ok_or(Error::Truncated)?)? as usize;
+                let n_pay = read_u32(src, pos.checked_add(8).ok_or(Error::Truncated)?)? as usize;
                 let end = at.checked_add(n_raw).ok_or(Error::TooLong)?;
                 if end > out.len() {
                     return Err(Error::TooLong);
                 }
-                let payload = src
-                    .get(pos + 12..pos + 12 + n_pay)
-                    .ok_or(Error::Truncated)?;
+                let pay_start = pos.checked_add(12).ok_or(Error::Truncated)?;
+                let pay_end = pay_start.checked_add(n_pay).ok_or(Error::Truncated)?;
+                let payload = src.get(pay_start..pay_end).ok_or(Error::Truncated)?;
                 let start = at;
                 lzvn::decompress_into(payload, &mut out[..end], &mut at)?;
                 if at - start != n_raw {
                     return Err(Error::Malformed("LZFSE LZVN block size mismatch"));
                 }
-                pos += 12 + n_pay;
+                pos = pay_end;
             }
             MAGIC_V1 => {
                 let (hdr, freqs) = parse_v1_header(src, pos)?;
@@ -645,13 +645,15 @@ fn field(word: u64, offset: u32, width: u32) -> u64 {
 
 #[inline]
 fn read_u32(src: &[u8], at: usize) -> Result<u32> {
-    let bytes = src.get(at..at + 4).ok_or(Error::Truncated)?;
+    let end = at.checked_add(4).ok_or(Error::Truncated)?;
+    let bytes = src.get(at..end).ok_or(Error::Truncated)?;
     Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
 #[inline]
 fn read_u16(src: &[u8], at: usize) -> Result<u16> {
-    let bytes = src.get(at..at + 2).ok_or(Error::Truncated)?;
+    let end = at.checked_add(2).ok_or(Error::Truncated)?;
+    let bytes = src.get(at..end).ok_or(Error::Truncated)?;
     Ok(u16::from_le_bytes(bytes.try_into().unwrap()))
 }
 
@@ -852,6 +854,15 @@ mod tests {
         let mut bad = VECTOR_BVX2.to_vec();
         bad[32] ^= 0xff;
         assert!(decompress(&bad, &mut out).is_err());
+        // Maximum 32-bit block lengths must not overflow slice-end arithmetic.
+        assert_eq!(
+            decompress(b"bvx-\xff\xff\xff\xff", &mut out),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            decompress(b"bvxn\x00\x00\x00\x00\xff\xff\xff\xff", &mut out),
+            Err(Error::Truncated)
+        );
     }
 
     #[test]

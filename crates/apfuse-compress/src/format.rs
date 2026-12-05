@@ -26,10 +26,17 @@ pub struct Workspace {
 /// holds is corrupt whatever the codec.
 const MAX_RATIO: u64 = 1032;
 
+/// The most raw bytes an inline `com.apple.decmpfs` payload may hold.
+/// APFS embeds at most 3804 bytes in an inline xattr record (and macOS
+/// switches to a resource fork beyond 3802 bytes); refusing larger
+/// streamed inline payloads prevents hostile sparse xattrs from pinning
+/// up to 64 MiB per open file.
+pub const MAX_INLINE_STORED: usize = 3804;
+
 /// The most an inline payload can expand to. It is the attribute APFS embeds
 /// in its record, at most 3804 bytes, and it is expanded whole into one
 /// buffer sized from the header.
-const MAX_INLINE_SIZE: u64 = 3804 * MAX_RATIO;
+const MAX_INLINE_SIZE: u64 = MAX_INLINE_STORED as u64 * MAX_RATIO;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +66,9 @@ impl Compressed {
         matches!(self.kind, 4 | 8 | 10 | 12 | 14)
     }
     pub fn plausible(&self, stored: usize) -> bool {
-        self.size <= MAX_INLINE_SIZE && self.size <= (stored as u64).saturating_mul(MAX_RATIO)
+        stored <= MAX_INLINE_STORED
+            && self.size <= MAX_INLINE_SIZE
+            && self.size <= (stored as u64).saturating_mul(MAX_RATIO)
     }
     pub fn piece_size(&self, index: u64) -> Option<usize> {
         let remaining = self.size.checked_sub(index.checked_mul(CHUNK as u64)?)?;
@@ -365,6 +374,8 @@ mod tests {
     fn an_inline_payload_expands_no_further_than_an_embedded_one_can() {
         let claim = |size| Compressed { kind: 3, size };
         assert!(claim(3804 * 1032).plausible(3804));
+        assert!(!claim(1).plausible(MAX_INLINE_STORED + 1));
+        assert!(!claim(1).plausible(64 << 20));
         assert!(!claim(3804 * 1032 + 1).plausible(64 << 20));
         assert!(!claim(1 << 30).plausible(64 << 20));
     }
