@@ -1090,8 +1090,10 @@ static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	    IS_ALIGNED(start_pos, i_blocksize(inode)) &&
 	    IS_ALIGNED(iov_iter_count(from), i_blocksize(inode))) {
 		ret = apfs_direct_write(iocb, from);
-		dio_done = true;
-		goto out;
+		if (ret != -ENOTBLK) {
+			dio_done = true;
+			goto out;
+		}
 	}
 
 	ret = apfs_buffered_write(iocb, from);
