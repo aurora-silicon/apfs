@@ -175,6 +175,147 @@ static int apfs_reserve(struct inode *inode, loff_t pos, u64 len)
 						    inode->i_ino, pos, len));
 }
 
+struct apfs_resv_hold {
+	struct list_head list;
+	loff_t first;
+	loff_t end;
+};
+
+static int apfs_reserve_hold(struct inode *inode, struct apfs_resv_hold *hold,
+			     loff_t pos, u64 len)
+{
+	struct apfs_inode_info *ai = APFS_I(inode);
+	loff_t bs = i_blocksize(inode);
+	int err;
+
+	hold->first = round_down(pos, bs);
+	hold->end = round_up(pos + len, bs);
+	down_read(&ai->resv_rwsem);
+	spin_lock(&ai->resv_lock);
+	list_add(&hold->list, &ai->resv_list);
+	spin_unlock(&ai->resv_lock);
+	err = apfs_reserve(inode, pos, len);
+	if (err) {
+		spin_lock(&ai->resv_lock);
+		list_del(&hold->list);
+		spin_unlock(&ai->resv_lock);
+	}
+	up_read(&ai->resv_rwsem);
+	return err;
+}
+
+static void apfs_unreserve_clean(struct inode *inode, loff_t from, loff_t end)
+{
+	struct address_space *mapping = inode->i_mapping;
+	loff_t bs = i_blocksize(inode);
+	loff_t eof_end = round_up(i_size_read(inode), bs);
+	loff_t in_end, cur;
+	pgoff_t index, last;
+	struct folio_batch fbatch;
+
+	if (end <= from)
+		return;
+	if (end > eof_end) {
+		loff_t past = max(from, eof_end);
+
+		scoped_guard(apfs_nofs)
+			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
+					      past, end - past);
+	}
+	in_end = min(end, eof_end);
+	if (in_end <= from)
+		return;
+	if (!filemap_range_needs_writeback(mapping, from, in_end - 1)) {
+		scoped_guard(apfs_nofs)
+			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
+					      from, in_end - from);
+		return;
+	}
+	cur = from;
+	index = from >> PAGE_SHIFT;
+	last = (in_end - 1) >> PAGE_SHIFT;
+	folio_batch_init(&fbatch);
+	while (cur < in_end && index <= last) {
+		unsigned int i, nr = filemap_get_folios_tag(mapping, &index, last,
+							    PAGECACHE_TAG_DIRTY,
+							    &fbatch);
+		if (!nr)
+			break;
+		for (i = 0; i < nr && cur < in_end; i++) {
+			struct folio *folio = fbatch.folios[i];
+			loff_t fstart = folio_pos(folio);
+			loff_t fend = fstart + folio_size(folio);
+
+			if (fstart > cur) {
+				loff_t gap_end = min(fstart, in_end);
+
+				scoped_guard(apfs_nofs)
+					apfs_engine_unreserve(APFS_ENGINE(inode),
+							      inode->i_ino, cur,
+							      gap_end - cur);
+			}
+			if (fend > cur)
+				cur = fend;
+		}
+		folio_batch_release(&fbatch);
+	}
+	if (cur < in_end) {
+		scoped_guard(apfs_nofs)
+			apfs_engine_unreserve(APFS_ENGINE(inode), inode->i_ino,
+					      cur, in_end - cur);
+	}
+}
+
+/*
+ * Release this caller's reservation hold and, when [unres_from, unres_end) is
+ * non-empty, return any blocks in that range that are neither covered by
+ * another active reservation holder nor dirty in the page cache.
+ *
+ * Lock order: wb_lock -> resv_rwsem -> resv_lock. Holding wb_lock prevents
+ * racing with apfs_writepages() between folio_clear_dirty_for_io() and
+ * writeback_target(); holding resv_rwsem exclusively prevents racing with a
+ * concurrent apfs_reserve_hold() that has not yet registered its hold.
+ */
+static void apfs_unreserve_release(struct inode *inode,
+				   struct apfs_resv_hold *hold,
+				   loff_t unres_from, loff_t unres_end)
+{
+	struct apfs_inode_info *ai = APFS_I(inode);
+	loff_t cur = unres_from;
+
+	spin_lock(&ai->resv_lock);
+	list_del(&hold->list);
+	spin_unlock(&ai->resv_lock);
+	if (unres_end <= unres_from)
+		return;
+
+	mutex_lock(&ai->wb_lock);
+	down_write(&ai->resv_rwsem);
+	while (cur < unres_end) {
+		loff_t stop = unres_end;
+		struct apfs_resv_hold *other;
+
+		spin_lock(&ai->resv_lock);
+		list_for_each_entry(other, &ai->resv_list, list) {
+			if (other->end <= cur || other->first >= stop)
+				continue;
+			if (other->first <= cur) {
+				cur = other->end;
+				stop = cur;
+				break;
+			}
+			stop = other->first;
+		}
+		spin_unlock(&ai->resv_lock);
+		if (cur < stop) {
+			apfs_unreserve_clean(inode, cur, stop);
+			cur = stop;
+		}
+	}
+	up_write(&ai->resv_rwsem);
+	mutex_unlock(&ai->wb_lock);
+}
+
 /*
  * Clear [from, to) through the page cache, as far as the block holding
  * `from` reaches: what lies there past the end of the file may be what a
@@ -185,17 +326,22 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to)
 {
 	loff_t bs = i_blocksize(inode);
 	loff_t end = min(to, round_up(from, bs));
+	struct apfs_resv_hold hold;
+	bool did_zero = false;
 	int err;
 
 	if (end <= from)
 		return 0;
-	err = apfs_reserve(inode, from, end - from);
+	err = apfs_reserve_hold(inode, &hold, from, end - from);
 	if (err)
 		return err;
-	err = iomap_zero_range(inode, from, end - from, NULL, &apfs_iomap_ops,
+	err = iomap_zero_range(inode, from, end - from, &did_zero, &apfs_iomap_ops,
 			       &apfs_write_ops, &(struct apfs_crypt_map){});
-	if (err)
+	if (err || !did_zero) {
+		apfs_unreserve_release(inode, &hold, round_down(from, bs), end);
 		return err;
+	}
+	apfs_unreserve_release(inode, &hold, 0, 0);
 	return filemap_write_and_wait_range(inode->i_mapping,
 					    round_down(from, bs), end - 1);
 }
@@ -758,13 +904,16 @@ int apfs_make_writable(struct inode *inode)
 static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	loff_t start = iocb->ki_pos;
+	loff_t bs = i_blocksize(inode);
 	size_t count = iov_iter_count(from), len = count;
+	struct apfs_resv_hold hold;
 	ssize_t ret;
 	int err;
 
-	while (((err = apfs_reserve(inode, iocb->ki_pos, len)) == -ENOSPC ||
+	while (((err = apfs_reserve_hold(inode, &hold, start, len)) == -ENOSPC ||
 		err == -EDQUOT) &&
-	       len > i_blocksize(inode))
+	       len > bs)
 		len /= 2;
 	if (err)
 		return err;
@@ -772,6 +921,16 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 	ret = iomap_file_buffered_write(iocb, from, &apfs_iomap_ops, &apfs_write_ops,
 					&(struct apfs_crypt_map){});
 	iov_iter_reexpand(from, iov_iter_count(from) + count - len);
+	if (ret < 0 || (size_t)ret < len) {
+		loff_t done = ret > 0 ? ret : 0;
+		loff_t unres_from = done ? round_up(start + done, bs) :
+					   round_down(start, bs);
+
+		apfs_unreserve_release(inode, &hold, unres_from,
+				       round_up(start + len, bs));
+	} else {
+		apfs_unreserve_release(inode, &hold, 0, 0);
+	}
 	return ret;
 }
 
@@ -1008,9 +1167,9 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
 	struct apfs_inode_info *ai = APFS_I(inode);
-	const struct apfs_engine *engine = APFS_ENGINE(inode);
 	loff_t start_pos = iocb->ki_pos;
 	size_t count = iov_iter_count(from), len = count;
+	struct apfs_resv_hold hold;
 	struct apfs_dio_ctx ctx = {
 		.start_pos	= start_pos,
 	};
@@ -1018,7 +1177,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 	int err;
 
 	INIT_LIST_HEAD(&ctx.extents);
-	while (((err = apfs_reserve(inode, start_pos, len)) == -ENOSPC ||
+	while (((err = apfs_reserve_hold(inode, &hold, start_pos, len)) == -ENOSPC ||
 		err == -EDQUOT) &&
 	       len > i_blocksize(inode))
 		len = round_down(len / 2, i_blocksize(inode));
@@ -1037,12 +1196,11 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 	if (!ctx.finished)
 		apfs_dio_release_all(inode, &ctx);
 	apfs_dio_finish_inflight(inode->i_sb, &ctx);
-	if (ctx.mapped < len) {
-		scoped_guard(apfs_nofs)
-			apfs_engine_unreserve(engine, inode->i_ino,
-					      start_pos + ctx.mapped,
-					      len - ctx.mapped);
-	}
+	if (ctx.mapped < len)
+		apfs_unreserve_release(inode, &hold, start_pos + ctx.mapped,
+				       start_pos + len);
+	else
+		apfs_unreserve_release(inode, &hold, 0, 0);
 	return ret;
 }
 
@@ -1147,9 +1305,11 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct folio *folio = page_folio(vmf->page);
+	struct apfs_resv_hold hold;
+	loff_t pos, size, rlen = 0;
 	bool excl = false;
 	vm_fault_t ret;
-	int err;
+	int err = 0;
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
@@ -1159,9 +1319,21 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 		filemap_invalidate_lock(inode->i_mapping);
 		excl = true;
 	}
-	err = apfs_reserve(inode, folio_pos(folio), folio_size(folio));
+	pos = folio_pos(folio);
+	size = i_size_read(inode);
+	if (pos < size) {
+		rlen = min_t(loff_t, folio_size(folio),
+			     round_up(size, i_blocksize(inode)) - pos);
+		err = apfs_reserve_hold(inode, &hold, pos, rlen);
+	}
 	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
 							    &(struct apfs_crypt_map){});
+	if (!err && rlen) {
+		if (ret != VM_FAULT_LOCKED)
+			apfs_unreserve_release(inode, &hold, pos, pos + rlen);
+		else
+			apfs_unreserve_release(inode, &hold, 0, 0);
+	}
 	if (excl)
 		filemap_invalidate_unlock(inode->i_mapping);
 	else
