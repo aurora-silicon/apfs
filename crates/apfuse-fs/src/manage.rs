@@ -97,6 +97,8 @@ pub struct VolumeOptions {
     pub group_with: Option<VolumeSelector>,
     /// Format as case-sensitive (`APFSX`); default is case-insensitive.
     pub case_sensitive: bool,
+    /// Mark a newly created System volume bootable in its APFS superblock.
+    pub bootable: bool,
     /// Reserved blocks guaranteed to this volume (default 0).
     pub reserve_blocks: u64,
     /// Maximum blocks this volume may allocate (0 = unlimited).
@@ -115,6 +117,7 @@ impl VolumeOptions {
             volume_group_id: None,
             group_with: None,
             case_sensitive: false,
+            bootable: false,
             reserve_blocks: 0,
             quota_blocks: 0,
             uuid: None,
@@ -176,6 +179,9 @@ fn validate_volume_options(opts: &VolumeOptions) -> Result<()> {
     }
     if !is_known_role(opts.role) {
         return Err(Error::Invalid("volume role"));
+    }
+    if opts.bootable && opts.role != VolumeRole::SYSTEM {
+        return Err(Error::Invalid("bootable flag requires a System volume"));
     }
     if opts.volume_group_id.is_some() && opts.group_with.is_some() {
         return Err(Error::Invalid("conflicting volume group options"));
@@ -1074,7 +1080,8 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         sb.next_obj_id = U64::new(next_obj_id);
         sb.vol_uuid = vol_uuid;
         sb.last_mod_time = U64::new(opts.now_ns);
-        sb.fs_flags = U64::new(fs_flag::UNENCRYPTED);
+        let boot_flag = if opts.bootable { fs_flag::BOOTABLE } else { 0 };
+        sb.fs_flags = U64::new(fs_flag::UNENCRYPTED | boot_flag);
         sb.formatted_by = make_modified_by(b"apfuse-rs", opts.now_ns, xid);
         sb.volname[..opts.name.len()].copy_from_slice(opts.name.as_bytes());
         sb.next_doc_id = U32::new(3);
