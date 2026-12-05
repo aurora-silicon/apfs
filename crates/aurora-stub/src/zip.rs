@@ -62,13 +62,19 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 impl Archive {
     pub fn open(src: Box<dyn Source>) -> Result<Self, Error> {
         let len = src.len();
+        if len < 22 {
+            return Err(bad("archive too short"));
+        }
         // The end record is 22 bytes plus a comment of up to 64 KiB.
         let tail_len = len.min(22 + 0xffff + 20);
         let mut tail = vec![0; tail_len as usize];
         src.read_at(len - tail_len, &mut tail)?;
-        let eocd = (0..=tail.len().saturating_sub(22))
+        let eocd = (0..=tail.len() - 22)
             .rev()
-            .find(|&i| u32_at(&tail, i) == 0x0605_4b50)
+            .find(|&i| {
+                u32_at(&tail, i) == 0x0605_4b50
+                    && usize::from(u16_at(&tail, i + 20)) == tail.len() - (i + 22)
+            })
             .ok_or_else(|| bad("no end of central directory"))?;
         let mut count = u64::from(u16_at(&tail, eocd + 10));
         let mut cd_len = u64::from(u32_at(&tail, eocd + 12));
@@ -188,10 +194,15 @@ impl Archive {
     pub fn read(&self, e: &Entry) -> Result<Vec<u8>, Error> {
         let mut out = Vec::new();
         match e.method {
-            0 => self.copy(e, |chunk| {
-                out.extend_from_slice(chunk);
-                Ok(())
-            })?,
+            0 => {
+                if e.size > INFLATE_LIMIT || e.compressed > INFLATE_LIMIT {
+                    return Err(bad("stored member too large to read in memory"));
+                }
+                self.copy(e, |chunk| {
+                    out.extend_from_slice(chunk);
+                    Ok(())
+                })?;
+            }
             8 => {
                 if e.size > INFLATE_LIMIT || e.compressed > INFLATE_LIMIT {
                     return Err(bad("deflated member too large to inflate in memory"));
@@ -238,7 +249,7 @@ impl Archive {
         }
         let start = self.data_at(e)?;
         let mut crc = Crc32::default();
-        let mut buf = vec![0; CHUNK.min(e.size as usize)];
+        let mut buf = vec![0; e.size.min(CHUNK as u64) as usize];
         let mut done = 0;
         while done < e.size {
             let n = (e.size - done).min(buf.len() as u64) as usize;
@@ -420,5 +431,39 @@ pub(crate) mod tests {
     #[test]
     fn crc32_matches_reference() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn short_archives_and_oversized_stored_members_return_err_without_panic() {
+        for short in [
+            Vec::new(),
+            vec![0u8; 3],
+            b"PK\x05\x06".to_vec(),
+            b"PK\x05\x060123456789abcdef".to_vec(),
+        ] {
+            assert!(Archive::open(Box::new(Memory(short))).is_err());
+        }
+
+        // EOCD signature inside a trailing comment must not fool EOCD lookup.
+        let mut with_comment = archive(&[("a", b"hello", 0o100644)]);
+        let comment = b"fake\x50\x4b\x05\x06tail";
+        let comment_len_at = with_comment.len() - 2;
+        with_comment[comment_len_at..comment_len_at + 2]
+            .copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        with_comment.extend_from_slice(comment);
+        let zip = Archive::open(Box::new(Memory(with_comment))).unwrap();
+        assert_eq!(zip.read(zip.entry("a").unwrap()).unwrap(), b"hello");
+
+        // Archive::read must refuse stored members exceeding INFLATE_LIMIT before allocating.
+        let fake_large = Entry {
+            name: "huge.bin".into(),
+            method: 0,
+            crc: 0,
+            compressed: INFLATE_LIMIT + 1,
+            size: INFLATE_LIMIT + 1,
+            header_at: 0,
+            mode: Some(0o100644),
+        };
+        assert!(zip.read(&fake_large).is_err());
     }
 }
