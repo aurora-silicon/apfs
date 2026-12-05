@@ -971,8 +971,8 @@ impl VolumeWriter {
         txn.select_volume_space(&self.sb)?;
         let bs = txn.block_size() as u64;
         let count = size.div_ceil(bs);
-        if self.sb.fs_quota_block_count.get() != 0 && count > self.sb.fs_quota_block_count.get() {
-            return Err(Error::QuotaExceeded);
+        if self.sb.fs_quota_block_count.get() != 0 {
+            self.check_quota_growth(count)?;
         }
         if !txn.can_afford(count + count / 64 + 1) {
             return Err(Error::NoSpace);
@@ -2488,9 +2488,11 @@ impl VolumeWriter {
                 false
             })?;
             let Some(mut e) = last else {
+                self.forget_prealloc(stream, target_end / bs, u64::MAX);
                 return Ok((false, 0));
             };
             if e.end() <= target_end {
+                self.forget_prealloc(stream, target_end / bs, u64::MAX);
                 return Ok((false, e.end()));
             }
             let floor = e.logical.max(target_end);
@@ -2552,6 +2554,7 @@ impl VolumeWriter {
             false
         })?;
         let remaining_end = last.map_or(0, |e| e.end());
+        self.forget_prealloc(stream, remaining_end.max(target_end) / bs, u64::MAX);
         Ok((remaining_end > target_end, remaining_end))
     }
 
@@ -2881,8 +2884,8 @@ impl VolumeWriter {
                     .take_while(|&k| txn.staged().get((phys + k) as Paddr).is_none())
                     .count() as u64
                     + 1;
-                let mine = self.unshared_run(txn, phys, unstaged)?;
-                if mine != 0 && at == first {
+                let (mine, step) = self.pext_unshared_step(txn, phys, unstaged)?;
+                if mine && at == first {
                     // Rewritten where they lie, the blocks keep the key and
                     // numbering their extent gave them: per-file keys tweak by
                     // logical block, `FEXT_CRYPTO_FLAG` extents tweak by
@@ -2904,18 +2907,18 @@ impl VolumeWriter {
                     };
                     return Ok(Target {
                         first,
-                        count: mine,
+                        count: step,
                         paddr: phys,
                         held: false,
                         crypto,
                         tweak,
                     });
                 }
-                if mine != 0 {
+                if mine {
                     copy = at - first;
                     break 'search;
                 }
-                at += run;
+                at += step;
             }
         }
         // New blocks keep an existing per-file key when the stream already has
@@ -3017,13 +3020,11 @@ impl VolumeWriter {
                     .take_while(|&k| txn.staged().get((phys + k) as Paddr).is_none())
                     .count() as u64
                     + 1;
-                let mine = self.unshared_run(txn, phys, unstaged)?;
-                if mine == 0 {
-                    push_range(&mut need, at, at + unstaged);
-                    at += unstaged;
-                } else {
-                    at += mine;
+                let (mine, step) = self.pext_unshared_step(txn, phys, unstaged)?;
+                if !mine {
+                    push_range(&mut need, at, at + step);
                 }
+                at += step;
             }
             cursor = hi;
         }
@@ -3032,13 +3033,16 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
-    /// How many of the `count` blocks from `paddr` one reference covers alone.
-    fn unshared_run(&self, txn: &Transaction, paddr: u64, count: u64) -> Result<u64> {
+    /// Classify the physical extent run starting at `paddr` (clamped to `count`):
+    /// returns `(exclusive, step)` where `exclusive` is true iff one reference
+    /// owns `[paddr, paddr + step)` alone.
+    fn pext_unshared_step(&self, txn: &Transaction, paddr: u64, count: u64) -> Result<(bool, u64)> {
         Ok(match self.pext_preceding(txn, paddr)? {
-            Some(p) if p.refcnt == 1 && p.kind == pext_kind::NEW && p.start + p.len > paddr => {
-                (p.start + p.len - paddr).min(count)
-            }
-            _ => 0,
+            Some(p) if p.start + p.len > paddr => (
+                p.refcnt == 1 && p.kind == pext_kind::NEW,
+                (p.start + p.len - paddr).min(count),
+            ),
+            _ => (false, 1),
         })
     }
 
@@ -3061,6 +3065,10 @@ impl VolumeWriter {
         size: u64,
     ) -> Result<()> {
         txn.select_volume_space(&self.sb)?;
+        if size > MAX_FILE_SIZE {
+            txn.release_held(paddr as Paddr, count);
+            return Err(Error::Invalid("written length"));
+        }
         let bs = txn.block_size() as u64;
         // A concurrent truncate can lower the page cache's `size` while
         // writeback is in flight. Release any held blocks past the new end
@@ -3073,8 +3081,15 @@ impl VolumeWriter {
         if keep == 0 {
             return Ok(());
         }
+        let (inode, _) = self.read_inode(txn, id)?;
+        let stream = match self.unshare_stream(txn, id, inode.private_id) {
+            Ok(s) => s,
+            Err(e) => {
+                txn.release_held(paddr as Paddr, keep);
+                return Err(e);
+            }
+        };
         let (mut inode, blob) = self.read_inode(txn, id)?;
-        let stream = inode.private_id;
         let mut fields = Fields::parse(&blob)?;
         let had_stream = fields.get(ino_ext::DSTREAM).is_some();
         let mut st = checked_stream(&fields)?;
@@ -3097,6 +3112,7 @@ impl VolumeWriter {
             let (held, run) = txn.held_span((paddr + at) as Paddr, keep - at);
             if held {
                 txn.claim((paddr + at) as Paddr, run)?;
+                self.note_blocks(run as i64)?;
                 let (ns, ne) = ((first + at) * bs, (first + at + run) * bs);
                 let touched = self.extents_in(txn, stream, ns.saturating_sub(bs), ne)?;
                 let previous = touched.iter().find(|e| e.end() == ns).copied();
@@ -3108,7 +3124,6 @@ impl VolumeWriter {
             }
             at += run;
         }
-        self.note_blocks(claimed as i64)?;
 
         let (ns, ne) = (first * bs, (first + keep) * bs);
         let grown = st.size.max(size.min(ne));
@@ -3288,8 +3303,11 @@ impl VolumeWriter {
         keep_size: bool,
         reuse_decoded: bool,
     ) -> Result<()> {
-        let (budget, _) =
+        let (budget, required) =
             self.expansion_space_budget(txn, id, offset, end, keep_size, reuse_decoded)?;
+        if self.sb.fs_quota_block_count.get() != 0 {
+            self.check_quota_growth(required)?;
+        }
         if !txn.can_afford(budget) {
             return Err(Error::NoSpace);
         }
@@ -4007,6 +4025,10 @@ impl VolumeWriter {
         // makes the kernel copy the bytes itself instead, and the destination
         // becomes an ordinary file first.
         let (mut source, src_fields) = self.read_inode(txn, src)?;
+        let (dst_inode, _) = self.read_inode(txn, dst)?;
+        if !source.is_reg() || !dst_inode.is_reg() {
+            return Err(Error::NotPermitted);
+        }
         if source.bsd_flags & UF_COMPRESSED != 0 {
             return Err(Error::Unsupported {
                 feature: "sharing the blocks of a compressed file",
@@ -4018,9 +4040,8 @@ impl VolumeWriter {
         if visible == 0 {
             return Ok(0);
         }
-        let dst_end = dst_off
-            .checked_add(visible)
-            .ok_or(Error::Invalid("clone range end"))?;
+        let _ = extent_end(src_off, visible, "clone range source")?;
+        let dst_end = extent_end(dst_off, visible, "clone range end")?;
         if src == dst && src_off < dst_end && dst_off < src_off + visible {
             return Err(Error::Invalid("overlapping clone ranges"));
         }
@@ -4055,9 +4076,6 @@ impl VolumeWriter {
 
         self.inflate_compressed(txn, dst)?;
         let (inode, blob) = self.read_inode(txn, dst)?;
-        if source.is_dir() || inode.is_dir() {
-            return Err(Error::NotPermitted);
-        }
         // A partial EOF block may only be shared as the last block of the
         // destination. Otherwise it would overwrite bytes beyond the count
         // returned to the caller. Let the ordinary copy handle that tail.
@@ -4152,6 +4170,8 @@ impl VolumeWriter {
         fields.set_stream(&st);
         if st.sparse > 0 {
             inode.internal_flags |= inode_flag::IS_SPARSE;
+        } else {
+            inode.internal_flags &= !inode_flag::IS_SPARSE;
         }
         inode.internal_flags |= inode_flag::WAS_EVER_CLONED;
         if src == dst {
@@ -4795,5 +4815,58 @@ mod crypto_rmw_tests {
         assert_eq!(&got[BS..2 * BS], &mid[..]);
         assert_eq!(&got[2 * BS..3 * BS], &head_cut[..]);
         assert_eq!(&got[3 * BS..4 * BS], &orig[3 * BS..4 * BS]);
+    }
+
+    #[test]
+    fn truncate_batch_clears_keep_size_prealloc_spans() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("TruncPrealloc")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("open");
+        let bs = session.block_size() as u64;
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let id = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"f", file)
+            })
+            .expect("create");
+        session
+            .change(
+                SessionEdit::Fallocate {
+                    inode: id,
+                    offset: 0,
+                    len: 4 * bs,
+                    keep_size: true,
+                    zero: false,
+                },
+                |w, txn| {
+                    w.allocate(txn, id, 0, 4 * bs, true)?;
+                    let (inode, _) = w.read_inode(txn, id)?;
+                    assert_eq!(w.prealloc_span(inode.private_id, 0, 4), (true, 4));
+                    while !w.truncate_batch(txn, id, 0)? {}
+                    assert_eq!(
+                        w.prealloc_span(inode.private_id, 0, 4),
+                        (false, 4),
+                        "truncate_batch must clear retired KEEP_SIZE prealloc spans"
+                    );
+                    Ok(())
+                },
+            )
+            .expect("allocate + truncate_batch");
     }
 }
