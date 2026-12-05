@@ -1242,19 +1242,40 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         }
     }
 
-    // Sealed/fext physical tree if present.
-    if sb.fext_tree_oid.get() != 0
-        && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL
-    {
+    // Sealed/fext physical tree and every non-hole file extent recorded inside.
+    let has_fext_tree = sb.fext_tree_oid.get() != 0
+        && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL;
+    if sb.is_sealed() && !has_fext_tree {
+        return Err(Error::Malformed("sealed volume missing physical fext tree"));
+    }
+    if has_fext_tree {
         for node_paddr in crate::write::physical_tree_nodes(sb.fext_tree_oid.get() as Paddr, |at| {
             cx.read_checked(at, ObjType::INVALID)
         })? {
             add_run(node_paddr as u64, 1)?;
+            let blk = cx.read_checked(node_paddr, ObjType::INVALID)?;
+            let node = Node::new(&blk, 16, 16)
+                .ok_or(Error::Malformed("malformed fext tree node"))?;
+            if !node.is_leaf() {
+                continue;
+            }
+            for i in 0..node.len() {
+                let (k, v) = node
+                    .entry(i)
+                    .ok_or(Error::Malformed("fext entry missing"))?;
+                let ext =
+                    apfuse_core::integrity::SealedExtent::parse(k, v, bs as u32, total_blocks)
+                        .ok_or(Error::Malformed("invalid fext extent record"))?;
+                if ext.phys != 0 {
+                    add_run(ext.phys, ext.len / bs)?;
+                }
+            }
         }
     }
 
-    // Also walk fs_tree FILE_EXTENT records when readable (unencrypted or unlocked)
-    // so any extent absent from extentref_tree is still reclaimed. Deduplicated by RunSet.
+    // Also walk fs_tree FILE_EXTENT records when extents are stored there
+    // (non-fext volumes) and readable (unencrypted or unlocked), so any extent
+    // absent from extentref_tree is still reclaimed. Deduplicated by RunSet.
     let can_walk_fs = !sb.is_encrypted() || {
         #[cfg(feature = "encryption")]
         {
@@ -1265,7 +1286,14 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
             false
         }
     };
-    if can_walk_fs {
+    if !has_fext_tree
+        && sb.is_encrypted()
+        && !can_walk_fs
+        && !(extref_root != 0 && (sb.fs_flags.get() & fs_flag::ALWAYS_CHECK_EXTENTREF) != 0)
+    {
+        return Err(Error::NeedsKey);
+    }
+    if !has_fext_tree && can_walk_fs {
         let vol = Volume::open(cx, vol_oid)?;
         let tree = vol.fs_tree()?;
         let mut iter = tree.iter()?;
@@ -1299,11 +1327,14 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         .checked_sub(vol_charged)
         .ok_or(Error::Malformed("volume reserve charge underflow"))?;
 
-    txn.container_omap_remove(vol_oid)?;
-    txn.nxsb_mut().fs_oid[slot] = U64::new(0);
+    // Release the deleted volume's unused reserve before container_omap_remove
+    // allocates CoW blocks, so deleting a reserved volume in a tight container
+    // does not deadlock with Error::NoSpace. If removal fails, txn is dropped.
     if policy.reserve != 0 {
         txn.set_reserves(new_reserved, new_charged);
     }
+    txn.container_omap_remove(vol_oid)?;
+    txn.nxsb_mut().fs_oid[slot] = U64::new(0);
     for (start, end) in owned.iter() {
         txn.free(start as Paddr, end - start)?;
     }
@@ -2528,5 +2559,215 @@ mod tests {
             sm.ip_base.get()
         );
         check_invariants(&grown);
+    }
+
+    #[test]
+    fn delete_volume_succeeds_for_reserved_volume_in_tight_container() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let mut opts = VolumeOptions::new("Reserved");
+        opts.reserve_blocks = 2000;
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                initial_volume: Some(opts),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        // Shrink container until unreserved free space is 0 (free_blocks == protected),
+        // which resize_container allows. Deleting the reserved volume must release
+        // its unused reserve before container_omap_remove allocates CoW blocks.
+        let (free_now, protected) = {
+            let sm_blk = cx.ephemeral(cx.superblock().spaceman_oid.get()).expect("spaceman");
+            let sm = pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys");
+            (
+                sm.dev[SD_MAIN].free_count.get(),
+                sm.fs_reserve_block_count
+                    .get()
+                    .saturating_sub(sm.fs_reserve_alloc_count.get()),
+            )
+        };
+        assert!(free_now > protected);
+        let target = cx.block_count() - (free_now - protected);
+        let tight = resize_container(&cx, target).expect("shrink to reserve floor");
+        let (free_after, prot_after) = {
+            let sm_blk = tight
+                .ephemeral(tight.superblock().spaceman_oid.get())
+                .expect("spaceman");
+            let sm = pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys");
+            (
+                sm.dev[SD_MAIN].free_count.get(),
+                sm.fs_reserve_block_count
+                    .get()
+                    .saturating_sub(sm.fs_reserve_alloc_count.get()),
+            )
+        };
+        assert!(
+            free_after - prot_after < 2,
+            "expected < 2 unreserved free blocks, got free={free_after} protected={prot_after}"
+        );
+
+        let after = delete_volume(&tight, slot_sel(0)).expect("delete reserved volume");
+        assert!(after.volume_slots().is_empty());
+        check_invariants(&after);
+    }
+
+    #[test]
+    fn delete_volume_reclaims_sealed_fext_tree_extents() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("Sealed")).expect("create Sealed");
+
+        // Attach a physical fext_tree leaf holding a 2-block SealedExtent whose
+        // physical blocks are absent from extentref_tree and fs_tree.
+        let vol_oid = cx.volume_oid(1).expect("vol oid");
+        let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+        let mut sb = Volume::superblock_in_slot(&cx, 1).expect("vol sb");
+        let (fext_root, data_paddr, cx) = {
+            let mut txn = cx.begin().expect("begin");
+            let bs = txn.block_size();
+            let xid = txn.xid();
+            let data_paddr = txn.alloc(2).expect("alloc sealed data");
+            let fext_root = txn.alloc(1).expect("alloc fext root");
+
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&42u64.to_le_bytes());
+            let mut v = [0u8; 16];
+            v[..8].copy_from_slice(&((2 * bs) as u64).to_le_bytes());
+            v[8..].copy_from_slice(&(data_paddr as u64).to_le_bytes());
+
+            let entries = [(k.as_slice(), v.as_slice())];
+            let mut fext_blk = txn.take_block();
+            let info = BtreeInfo {
+                fixed: BtreeInfoFixed {
+                    flags: U32::new(tree_flag::PHYSICAL),
+                    node_size: U32::new(bs as u32),
+                    key_size: U32::new(16),
+                    val_size: U32::new(16),
+                },
+                longest_key: U32::new(16),
+                longest_val: U32::new(16),
+                key_count: U64::new(1),
+                node_count: U64::new(1),
+            };
+            let spec = NodeSpec {
+                oid: fext_root as u64,
+                xid,
+                storage: Storage::PHYSICAL,
+                subtype: ObjType::FEXT_TREE,
+                level: 0,
+                is_root: true,
+                is_leaf: true,
+                hashed: false,
+                noheader: false,
+                layout: Layout::Fixed {
+                    key_size: 16,
+                    val_size: 16,
+                },
+            };
+            build_btree_node(&mut fext_blk, &spec, entries.into_iter(), Some(&info))
+                .expect("build fext root");
+            checksum::seal(&mut fext_blk);
+            txn.stage(fext_root, fext_blk).expect("stage fext root");
+
+            let new_sb_paddr = txn.alloc(1).expect("alloc vol sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read vol sb")).clone();
+            sb.o.xid = U64::new(xid);
+            sb.fext_tree_oid = U64::new(fext_root as u64);
+            sb.fext_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+            sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 3);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage vol sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("update omap");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit fext");
+            next.record_clean_unmount().expect("clean unmount");
+            (fext_root as u64, data_paddr as u64, next)
+        };
+
+        assert!(is_block_allocated(&cx, fext_root));
+        assert!(is_block_allocated(&cx, data_paddr));
+        assert!(is_block_allocated(&cx, data_paddr + 1));
+
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete sealed volume");
+        let cx = push_commits(cx, 6);
+        assert!(!is_block_allocated(&cx, fext_root), "fext_tree root must be freed");
+        assert!(!is_block_allocated(&cx, data_paddr), "fext extent block 0 must be freed");
+        assert!(
+            !is_block_allocated(&cx, data_paddr + 1),
+            "fext extent block 1 must be freed"
+        );
+        check_invariants(&cx);
+    }
+
+    #[test]
+    fn delete_volume_refuses_locked_encrypted_volume_without_authoritative_extentref() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("Locked")).expect("create Locked");
+
+        let rewrite_flags = |cx: &Arc<Container>, encrypted: bool, always_extref: bool| {
+            let vol_oid = cx.volume_oid(1).expect("vol oid");
+            let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+            let mut sb = Volume::superblock_in_slot(cx, 1).expect("vol sb");
+            let mut txn = cx.begin().expect("begin");
+            let new_sb_paddr = txn.alloc(1).expect("alloc sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read sb")).clone();
+            sb.o.xid = U64::new(txn.xid());
+            let mut flags = sb.fs_flags.get();
+            if encrypted {
+                flags &= !fs_flag::UNENCRYPTED;
+            } else {
+                flags |= fs_flag::UNENCRYPTED;
+            }
+            if always_extref {
+                flags |= fs_flag::ALWAYS_CHECK_EXTENTREF;
+            } else {
+                flags &= !fs_flag::ALWAYS_CHECK_EXTENTREF;
+            }
+            sb.fs_flags = U64::new(flags);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("omap put");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit");
+            next.record_clean_unmount().expect("clean unmount");
+            next
+        };
+
+        // Locked encrypted volume without ALWAYS_CHECK_EXTENTREF must be refused.
+        let cx = rewrite_flags(&cx, true, false);
+        let before = dev.snapshot();
+        assert_eq!(delete_volume(&cx, slot_sel(1)).unwrap_err(), Error::NeedsKey);
+        assert_eq!(dev.snapshot(), before);
+
+        // With ALWAYS_CHECK_EXTENTREF set (and non-zero extentref_tree), extentref_tree
+        // is authoritative so locked deletion succeeds cleanly.
+        let cx = rewrite_flags(&cx, true, true);
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete locked volume with authoritative extentref");
+        assert_eq!(cx.volume_slots().len(), 1);
+        check_invariants(&cx);
     }
 }
