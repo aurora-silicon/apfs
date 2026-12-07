@@ -222,9 +222,15 @@ fn check_ticket_layout(stub: &Stub, inst: &Installed) -> Result<()> {
 }
 
 /// The ticket-layout problems of the stub's installed Restore bundle, for
-/// `inspect` (empty when the layout is right).
+/// `inspect` (empty when the layout is right). Unlike [`installed`], this
+/// does not need the global ticket, whose absence it reports.
 pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
-    let inst = installed(stub)?;
+    let (bundle, release) = installed_bundle(stub)?;
+    let inst = Installed {
+        bundle,
+        release,
+        ticket: Vec::new(),
+    };
     let tickets = restore_tickets(stub, &inst)?;
     Ok(ticket_layout_problems(&inst.release.device_class, &tickets))
 }
@@ -238,6 +244,8 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
     let mut problems = Vec::new();
     let mut have_global = false;
     for (name, bytes) in tickets {
+        // Problems are shown and reported: never with the Mac's ECID.
+        let shown = crate::edit::redact_ecid_in_path(name);
         let lower = name.to_ascii_lowercase();
         let ecid_in_name = if lower == global.to_ascii_lowercase() {
             have_global = true;
@@ -250,7 +258,7 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
             match u64::from_str_radix(mid, 16) {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    problems.push(format!("{name}: ECID in the name does not fit 64 bits"));
+                    problems.push(format!("{shown}: the ECID in its name does not fit 64 bits"));
                     continue;
                 }
             }
@@ -260,21 +268,19 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
         let ecid = match Manifest::parse(bytes) {
             Ok(m) => m.property("ECID").and_then(|v| v.int()),
             Err(e) => {
-                problems.push(format!("{name}: not an IM4M ({e})"));
+                problems.push(format!("{shown}: not an IM4M ({e})"));
                 continue;
             }
         };
         match (ecid_in_name, ecid) {
-            (None, Some(e)) => problems.push(format!(
-                "{name} is personalized (ECID {e:X}); it must be the global ticket, \
-                 and the personalized one belongs at apticket.{class}.{e:X}.im4m"
+            (None, Some(_)) => problems.push(format!(
+                "{shown} is personalized; it must be the global ticket, \
+                 and the personalized one belongs at apticket.{class}.<ECID>.im4m"
             )),
-            (Some(n), None) => {
-                problems.push(format!("{name} is a global ticket under an ECID name ({n:X})"))
-            }
-            (Some(n), Some(e)) if n != e => {
-                problems.push(format!("{name} is personalized to ECID {e:X}, not {n:X}"))
-            }
+            (Some(_), None) => problems.push(format!("{shown} is a global ticket under an ECID name")),
+            (Some(n), Some(e)) if n != e => problems.push(format!(
+                "{shown} is personalized to a different ECID than its name"
+            )),
             _ => {}
         }
     }
@@ -336,6 +342,25 @@ fn pick_ticket(
 }
 
 fn installed(stub: &Stub) -> Result<Installed> {
+    let (bundle, release) = installed_bundle(stub)?;
+    let ticket = stub.read(
+        Role::Preboot,
+        &format!(
+            "{}/{bundle}/apticket.{}.im4m",
+            stub.vgid_text(),
+            release.device_class
+        ),
+        1 << 20,
+    )?;
+    Ok(Installed {
+        bundle,
+        release,
+        ticket,
+    })
+}
+
+/// The installed Restore bundle's spelling in Preboot and its release.
+fn installed_bundle(stub: &Stub) -> Result<(String, Release)> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();
     let configured = configured_restore_path(stub)?;
@@ -375,16 +400,7 @@ fn installed(stub: &Stub) -> Result<Installed> {
     let Some(release) = identity_release(&manifest, identity) else {
         refuse!("the installed BuildManifest.plist lacks version or board fields");
     };
-    let ticket = stub.read(
-        Role::Preboot,
-        &format!("{vgid}/{bundle}/apticket.{}.im4m", release.device_class),
-        1 << 20,
-    )?;
-    Ok(Installed {
-        bundle: bundle.clone(),
-        release,
-        ticket,
-    })
+    Ok((bundle.clone(), release))
 }
 
 /// One file of the new bundle, relative to it.
@@ -1474,7 +1490,8 @@ mod ticket_board_chip_tests {
         ];
         let p = ticket_layout_problems("j616sap", &swapped);
         assert_eq!(p.len(), 1, "{p:?}");
-        assert!(p[0].contains("is personalized (ECID 1A2B3C)"), "{p:?}");
+        assert!(p[0].contains("apticket.j616sap.im4m is personalized"), "{p:?}");
+        assert!(!p[0].contains("1A2B3C"), "ECID leaked: {p:?}");
 
         // A global ticket under an ECID name, the wrong ECID, junk, no global.
         let bad = vec![
@@ -1487,10 +1504,15 @@ mod ticket_board_chip_tests {
         ];
         let p = ticket_layout_problems("j616sap", &bad);
         assert_eq!(p.len(), 4, "{p:?}");
-        assert!(p[0].contains("global ticket under an ECID name"));
-        assert!(p[1].contains("personalized to ECID 1A2B3C, not FFFF"));
+        assert!(p[0].contains("apticket.j616sap.<redacted>.im4m is a global ticket under an ECID name"));
+        assert!(p[1].contains("personalized to a different ECID than its name"));
         assert!(p[2].contains("not an IM4M"));
         assert!(p[3].contains("apticket.j616sap.im4m (the global ticket) is missing"));
+        for line in &p {
+            for ecid in ["1A2B3C", "FFFF", "ABCD"] {
+                assert!(!line.to_uppercase().contains(ecid), "ECID leaked: {line}");
+            }
+        }
     }
 
     #[test]
