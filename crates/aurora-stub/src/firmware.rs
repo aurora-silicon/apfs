@@ -165,7 +165,8 @@ struct Installed {
 /// Before `policy` creates the stub's first LocalPolicy: the stub's macOS
 /// must not be newer than the Mac's system firmware, read from the
 /// iSCPreboot container at `isc` (the gate `create` applies). Returns the
-/// stub's global ticket, which the enclave creates the policy against.
+/// ticket the stub boots, which the enclave creates the policy against (see
+/// [`booted_ticket`]).
 pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
     let inst = installed(stub)?;
     let Some(sfr) = system_firmware_from_isc_only(isc)? else {
@@ -179,10 +180,187 @@ pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
             inst.release.version
         );
     }
-    Ok(inst.ticket)
+    check_ticket_layout(stub, &inst)?;
+    booted_ticket(stub, &inst)
+}
+
+/// The tickets in the installed Restore bundle, by file name.
+fn restore_tickets(stub: &Stub, inst: &Installed) -> Result<Vec<(String, Vec<u8>)>> {
+    let vgid = stub.vgid_text();
+    let vol = stub.volume(Role::Preboot)?;
+    let dir_rel = format!("{vgid}/{}", inst.bundle);
+    let Some(dir) = crate::stub::find(&vol, &dir_rel)? else {
+        refuse!("Preboot has no {dir_rel}");
+    };
+    let mut tickets = Vec::new();
+    for (name, node) in crate::stub::list(&vol, &dir)? {
+        if node.is_dir() || !is_ticket_name(&name) {
+            continue;
+        }
+        let t = stub.read(Role::Preboot, &format!("{dir_rel}/{name}"), 1 << 20)?;
+        tickets.push((name, t));
+    }
+    Ok(tickets)
+}
+
+/// Refuse a Restore bundle whose tickets are filed under the wrong names.
+/// bputil verifies the Restore bundle against `apticket.<class>.im4m` and
+/// fails with "Manifest verification failed" (EAUTH) when a personalized
+/// ticket sits there; the ECID ticket belongs at `apticket.<class>.<ECID>.im4m`.
+fn check_ticket_layout(stub: &Stub, inst: &Installed) -> Result<()> {
+    let tickets = restore_tickets(stub, inst)?;
+    let problems = ticket_layout_problems(&inst.release.device_class, &tickets);
+    if !problems.is_empty() {
+        refuse!(
+            "Preboot/{}/{} has a ticket layout bputil refuses: {}",
+            stub.vgid_text(),
+            inst.bundle,
+            problems.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// The ticket-layout problems of the stub's installed Restore bundle, for
+/// `inspect` (empty when the layout is right). Unlike [`installed`], this
+/// does not need the global ticket, whose absence it reports.
+pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+    let (bundle, release) = installed_bundle(stub)?;
+    let inst = Installed {
+        bundle,
+        release,
+        ticket: Vec::new(),
+    };
+    let tickets = restore_tickets(stub, &inst)?;
+    Ok(ticket_layout_problems(&inst.release.device_class, &tickets))
+}
+
+/// What is wrong with a Restore bundle's ticket names: the global name must
+/// hold a ticket without an ECID, and `apticket.<class>.<hex>.im4m` must hold
+/// a ticket personalized to that ECID. Other names are left alone.
+pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)]) -> Vec<String> {
+    let global = format!("apticket.{class}.im4m");
+    let prefix = format!("apticket.{class}.").to_ascii_lowercase();
+    let mut problems = Vec::new();
+    let mut have_global = false;
+    for (name, bytes) in tickets {
+        // Problems are shown and reported: never with the Mac's ECID.
+        let shown = crate::edit::redact_ecid_in_path(name);
+        let lower = name.to_ascii_lowercase();
+        let ecid_in_name = if lower == global.to_ascii_lowercase() {
+            have_global = true;
+            None
+        } else if let Some(mid) = lower
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_suffix(".im4m"))
+            .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            match u64::from_str_radix(mid, 16) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    problems.push(format!("{shown}: the ECID in its name does not fit 64 bits"));
+                    continue;
+                }
+            }
+        } else {
+            continue;
+        };
+        let ecid = match Manifest::parse(bytes) {
+            Ok(m) => m.property("ECID").and_then(|v| v.int()),
+            Err(e) => {
+                problems.push(format!("{shown}: not an IM4M ({e})"));
+                continue;
+            }
+        };
+        match (ecid_in_name, ecid) {
+            (None, Some(_)) => problems.push(format!(
+                "{shown} is personalized; it must be the global ticket, \
+                 and the personalized one belongs at apticket.{class}.<ECID>.im4m"
+            )),
+            (Some(_), None) => problems.push(format!("{shown} is a global ticket under an ECID name")),
+            (Some(n), Some(e)) if n != e => problems.push(format!(
+                "{shown} is personalized to a different ECID than its name"
+            )),
+            _ => {}
+        }
+    }
+    if !have_global {
+        problems.push(format!("{global} (the global ticket) is missing"));
+    }
+    problems
+}
+
+/// The ticket the stub's group boots. Preboot's `boot/active` names the
+/// `nsih` (the SHA-384 of one ticket in the Restore bundle), and the policy
+/// must carry that same `nsih`, or iBoot finds no `boot/<nsih>` to load. A
+/// stub made by `create` boots the global `apticket.<class>.im4m`. A stub made
+/// by macOS (the installer's) boots the ECID-personalized
+/// `apticket.<class>.<ECID>.im4m` beside it. Without `boot/active` (an
+/// unpersonalized stub) the global ticket is used, as before.
+fn booted_ticket(stub: &Stub, inst: &Installed) -> Result<Vec<u8>> {
+    let Some(active) = boot::active(stub, Role::Preboot)? else {
+        return Ok(inst.ticket.clone());
+    };
+    let vgid = stub.vgid_text();
+    let dir_rel = format!("{vgid}/{}", inst.bundle);
+    let global = format!("apticket.{}.im4m", inst.release.device_class);
+    let mut tickets = vec![(global.clone(), inst.ticket.clone())];
+    tickets.extend(
+        restore_tickets(stub, inst)?
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case(&global)),
+    );
+    match pick_ticket(&active, tickets) {
+        Ok(t) => Ok(t),
+        Err(names) => refuse!(
+            "Preboot/{vgid}/boot/active names {} but no ticket in {dir_rel} has that SHA-384 \
+             (tried {}); the policy would point at a boot/ directory that does not exist",
+            short(&active),
+            names.join(", ")
+        ),
+    }
+}
+
+fn is_ticket_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("apticket.") && n.ends_with(".im4m")
+}
+
+/// The ticket whose SHA-384 is `active`, or the names that were tried.
+fn pick_ticket(
+    active: &str,
+    tickets: Vec<(String, Vec<u8>)>,
+) -> std::result::Result<Vec<u8>, Vec<String>> {
+    let mut names = Vec::new();
+    for (name, t) in tickets {
+        if hex_upper(&sha384(&t)).eq_ignore_ascii_case(active) {
+            return Ok(t);
+        }
+        names.push(name);
+    }
+    Err(names)
 }
 
 fn installed(stub: &Stub) -> Result<Installed> {
+    let (bundle, release) = installed_bundle(stub)?;
+    let ticket = stub.read(
+        Role::Preboot,
+        &format!(
+            "{}/{bundle}/apticket.{}.im4m",
+            stub.vgid_text(),
+            release.device_class
+        ),
+        1 << 20,
+    )?;
+    Ok(Installed {
+        bundle,
+        release,
+        ticket,
+    })
+}
+
+/// The installed Restore bundle's spelling in Preboot and its release.
+fn installed_bundle(stub: &Stub) -> Result<(String, Release)> {
     let vol = stub.volume(Role::Preboot)?;
     let vgid = stub.vgid_text();
     let configured = configured_restore_path(stub)?;
@@ -222,16 +400,7 @@ fn installed(stub: &Stub) -> Result<Installed> {
     let Some(release) = identity_release(&manifest, identity) else {
         refuse!("the installed BuildManifest.plist lacks version or board fields");
     };
-    let ticket = stub.read(
-        Role::Preboot,
-        &format!("{vgid}/{bundle}/apticket.{}.im4m", release.device_class),
-        1 << 20,
-    )?;
-    Ok(Installed {
-        bundle: bundle.clone(),
-        release,
-        ticket,
-    })
+    Ok((bundle.clone(), release))
 }
 
 /// One file of the new bundle, relative to it.
@@ -263,7 +432,7 @@ pub(crate) enum BaseSystem {
     File(PathBuf),
 }
 
-fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
+pub(crate) fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
     let trimmed = v.trim();
     if trimmed.is_empty() {
         return None;
@@ -297,7 +466,7 @@ fn version_slices_gt(a: &[u32], b: &[u32]) -> bool {
     false
 }
 
-fn version_gt(target: &str, current: &str) -> bool {
+pub(crate) fn version_gt(target: &str, current: &str) -> bool {
     let a = parse_version_parts(target)
         .unwrap_or_else(|| target.split('.').map(|p| p.parse().unwrap_or(0)).collect());
     let b = parse_version_parts(current)
@@ -387,6 +556,31 @@ pub(crate) struct PlanPolicy<'a> {
     pub require_system_firmware: bool,
     pub check_kernel_os_firmware: bool,
     pub strict_gates: bool,
+}
+
+fn parse_manifest_hex_u64(raw: &str, label: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    u64::from_str_radix(hex, 16)
+        .map_err(|_| crate::Error::Refused(format!("invalid {label} {raw:?}")))
+}
+
+fn verify_ticket_board_chip(
+    signed: &Manifest,
+    ticket_name: &str,
+    board: &str,
+    chip: &str,
+) -> Result<()> {
+    let want_board = parse_manifest_hex_u64(board, "ApBoardID")?;
+    let want_chip = parse_manifest_hex_u64(chip, "ApChipID")?;
+    let prop = |k: &str| signed.property(k).and_then(|v| v.int());
+    if prop("BORD") != Some(want_board) || prop("CHIP") != Some(want_chip) {
+        refuse!("{ticket_name} is not for board {board} chip {chip}");
+    }
+    Ok(())
 }
 
 /// Read, select and cryptographically verify a Restore bundle (and optional
@@ -524,15 +718,7 @@ pub(crate) fn plan_ipsw(
         "Firmware/Manifests/restore/{variant}/{ticket_name}"
     ))?;
     let signed = Manifest::parse(&ticket)?;
-    let prop = |k: &str| signed.property(k).and_then(|v| v.int());
-    let want = |hex: &str| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok();
-    if prop("BORD") != want(&release.board) || prop("CHIP") != want(&release.chip) {
-        refuse!(
-            "{ticket_name} is not for board {} chip {}",
-            release.board,
-            release.chip
-        );
-    }
+    verify_ticket_board_chip(&signed, &ticket_name, &release.board, &release.chip)?;
     if signed.property("ECID").is_some() {
         refuse!("{ticket_name} is personalized to one Mac; a stub needs the global ticket");
     }
@@ -882,7 +1068,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     let vgid = s.stub.vgid_text();
     let bundle = format!("{vgid}/{}", current.bundle);
     let old = current.release.build.clone();
-    if args.mode == Mode::Stage {
+    // A dry run must describe operations applicable to this image, including
+    // the same marker and journal preconditions as staging.
+    {
         s.check_open_update()?;
         if sys.markers() != Markers::Installed {
             refuse!(
@@ -891,6 +1079,12 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             );
         }
         sys.check_app(&s.stub)?;
+        if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
+            refuse!(
+                "Stage 1 files are already staged; finish or roll back that update first; \
+                 update-firmware preserves the current Stage 1"
+            );
+        }
         if !sys.staged.is_empty() {
             refuse!("version metadata is already staged; run `rollback` first");
         }
@@ -911,6 +1105,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             }
         }
     }
+    println!("{}", recipe_report(&s.stub, &sys)?);
     let plan = plan(s, &current, args)?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
@@ -982,8 +1177,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             ],
         )
     });
-    let stage1 = (sys.boot_bin_next.is_some(), sys.step2_next.is_some());
-    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], stage1)?;
+    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], (false, false))?;
 
     if args.mode == Mode::DryRun {
         crate::edit::print_plan(Role::Preboot, "write the new Restore bundle", &c);
@@ -996,6 +1190,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Recovery, "swap the BaseSystem", r2);
         }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
+        println!("{}", FIRMWARE_HANDOFF);
         return Ok(());
     }
     s.step(Role::Preboot, "firmware-bundle", c)?;
@@ -1020,15 +1215,71 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         "Staged macOS {} ({}); new nsih {}.",
         plan.release.version, plan.release.build, plan.nsih
     );
-    let name = &s.stub.vol(Role::System).name;
-    println!(
-        "\nNext, in macOS (this signs the new firmware for this Mac and needs the network):\n  \
-         sudo bless --setBoot --mount \"/Volumes/{name}\"\n\
-         then shut down and finish as below. Until bless runs, Linux still boots as before\n\
-         and `rollback` undoes all of this."
-    );
-    stage1::print_owner_steps(s);
+    println!("{}", FIRMWARE_HANDOFF);
     Ok(())
+}
+
+// No default-disk change is authorized by staging. Selecting the paired 1TR
+// and executing the enrol runner belong to the installer; never prescribe an
+// unconditional --setBoot here.
+const FIRMWARE_HANDOFF: &str = "\nRemaining steps (not performed by update-firmware):
+  Personalize the new firmware, then enter the stub's paired 1TR. Startup Options
+  ('Options') opens the paired 1TR of the DEFAULT startup volume only; a one-shot
+  (bless --nextonly) or a picker selection of a non-default stub opens the default
+  group's recovery, which reports this stub as Not Paired (J616s, 2026-12-07).
+  If this stub is the default, hold power and choose Options. If it is not, the
+  owner-run enrol runner makes it the temporary default (fallback armed: the old
+  default stays bootable), the owner holds power and chooses Options, and the
+  runner restores the previous default on success or failure.
+  Refresh owner files from the current macOS Preboot with owner-sync before enrolment.
+  In the stub's 1TR, run bputil -nc and kmutil together, with no reboot between them.
+  Verify the existing on-disk Stage 1 supports the target; preserve its padding.
+  Do not download repeated copies to the recoveryOS RAM disk.
+  After booting Linux, run update-firmware --finalize to verify before cleanup.
+  Linux-only firmware personalization is not implemented by this update command.";
+
+/// A non-secret audit of the seven upgrade invariants. Presence of an owner
+/// file is deliberately not a claim that it still names the current owner.
+pub(crate) fn recipe_report(stub: &Stub, sys: &SystemState) -> Result<String> {
+    let vgid = stub.vgid_text();
+    let mut missing = Vec::new();
+    for name in [
+        "AdminUserRecoveryInfo.plist",
+        "AllUsersInfo.plist",
+        "CryptoUserInfo.plist",
+    ] {
+        if !stub
+            .find(Role::Preboot, &format!("{vgid}/var/db/{name}"))?
+            .is_some_and(|n| n.kind == crate::stub::Kind::File)
+        {
+            missing.push(name);
+        }
+    }
+    let owners = if missing.is_empty() {
+        "present; freshness requires owner-sync against current macOS Preboot".into()
+    } else {
+        format!(
+            "missing {}; run owner-sync before enrolment",
+            missing.join(", ")
+        )
+    };
+    let object = match &sys.boot_bin {
+        Some(b) => format!(
+            "{} bytes, 16 KiB aligned: {}; preserved byte-for-byte (padding and variables included)",
+            b.len(),
+            b.len().is_multiple_of(crate::m1n1::PAGE)
+        ),
+        None => "MISSING; provide and verify Stage 1 before enrolment".into(),
+    };
+    Ok(format!(
+        "Upgrade recipe:\n  1. Keep existing group {vgid}, all volume UUIDs and Data encryption; Data is never written.\n  \
+         2. Arm awaiting-install: .IAPhysicalMedia present, SystemVersion.plist disabled.\n  \
+         3. Paired 1TR via Options on the default volume; a non-default stub becomes the temporary default only through the enrol runner, which restores the previous default.\n  \
+         4. Owner files: {owners}; existing var/db is preserved.\n  \
+         5. New Restore keeps the GLOBAL ticket; old global/ECID tickets stay in Restore.prev for rollback.\n  \
+         6. Stage 1: {object}; step2.sh and ESP/Stage 2 are preserved.\n  \
+         7. Address this container/group by UUID; no reboot between bputil and kmutil."
+    ))
 }
 
 /// The swapped-in bundle holds exactly what was planned.
@@ -1172,31 +1423,13 @@ fn finalize(s: &mut Session) -> Result<()> {
     let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
     if firmware {
         let current = installed(&s.stub)?;
-        if hex_upper(&sha384(&current.ticket)) != active {
-            return fail("Preboot does not boot the staged Restore bundle's ticket".into());
-        }
-        for role in [Role::Preboot, Role::Recovery] {
-            if boot::active(&s.stub, role)?.as_deref() != Some(&active) {
-                return fail(format!(
-                    "{}'s boot/active is not {}",
-                    role.name(),
-                    short(&active)
-                ));
-            }
-            let check = boot::check_dir(&s.stub, role, &active)?;
-            if !check.named_by_ticket
-                || check.ticket != current.ticket
-                || !check.mismatched.is_empty()
-            {
-                return fail(format!(
-                    "{} boot/{} does not match the staged ticket",
-                    role.name(),
-                    short(&active)
-                ));
-            }
-        }
-        if let Some((_, rec)) = &policies.recovery
-            && boot::policy_hash(rec, "nsih").as_deref() != Some(&active)
+        verify_staged_boot(&s.stub)?;
+        if policies
+            .recovery
+            .as_ref()
+            .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
+            .as_deref()
+            != Some(&active)
         {
             return fail("the recovery LocalPolicy does not name the new firmware".into());
         }
@@ -1241,4 +1474,161 @@ fn finalize(s: &mut Session) -> Result<()> {
         println!("Update complete; its journal is kept as {}", kept.display());
     }
     Ok(())
+}
+
+/// A macOS-personalized bundle keeps the global ticket at its global name;
+/// boot/active names the ECID ticket beside it. Check both roles against that
+/// selected ticket and its firmware digests against the staged global release,
+/// so an old personalized generation cannot satisfy finalization.
+pub(crate) fn verify_staged_boot(stub: &Stub) -> Result<()> {
+    let current = installed(stub)?;
+    let Some(active) = boot::active(stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    let ticket = booted_ticket(stub, &current)?;
+    let global = Manifest::parse(&current.ticket)?;
+    let selected = Manifest::parse(&ticket)?;
+    verify_ticket_board_chip(
+        &selected,
+        "active ticket",
+        &current.release.board,
+        &current.release.chip,
+    )?;
+    let mut digests = 0;
+    for tag in selected.objects.keys() {
+        if let Some(digest) = selected.digest(tag) {
+            if global.digest(tag) != Some(digest) {
+                refuse!("the active ticket's {tag} digest is not the staged release's");
+            }
+            digests += 1;
+        }
+    }
+    if digests == 0 {
+        refuse!("the active ticket signs no firmware objects");
+    }
+    for role in [Role::Preboot, Role::Recovery] {
+        if boot::active(stub, role)?.as_deref() != Some(&active) {
+            refuse!("{}'s boot/active does not match Preboot", role.name());
+        }
+        let check = boot::check_dir(stub, role, &active)?;
+        if !check.named_by_ticket || check.ticket != ticket || !check.mismatched.is_empty() {
+            refuse!(
+                "{} boot directory does not match the staged ticket",
+                role.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ticket_board_chip_tests {
+    use super::*;
+    use crate::image4::Value as Im4Value;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn pick_ticket_follows_boot_active() {
+        let global = b"global ticket".to_vec();
+        let ecid = b"ecid ticket".to_vec();
+        let both = || {
+            vec![
+                ("apticket.j616sap.im4m".to_string(), global.clone()),
+                ("apticket.j616sap.ABC.im4m".to_string(), ecid.clone()),
+            ]
+        };
+        // Made by aurora-stub: boot/active is the global ticket's hash.
+        assert_eq!(pick_ticket(&hex_upper(&sha384(&global)), both()).unwrap(), global);
+        // Made by macOS: boot/active is the ECID ticket's hash, in any case.
+        let lower = hex_upper(&sha384(&ecid)).to_lowercase();
+        assert_eq!(pick_ticket(&lower, both()).unwrap(), ecid);
+        // Neither: refused, with the names tried.
+        assert_eq!(
+            pick_ticket("00", both()).unwrap_err(),
+            vec!["apticket.j616sap.im4m", "apticket.j616sap.ABC.im4m"]
+        );
+    }
+
+    fn ticket(ecid: Option<u64>) -> Vec<u8> {
+        use crate::image4::tests::{im4m, int, int_u64};
+        let mut manp: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"BORD", int(0x0a)), (b"CHIP", int(0x60))];
+        if let Some(e) = ecid {
+            manp.push((b"ECID", int_u64(e)));
+        }
+        im4m(&manp, &[])
+    }
+
+    #[test]
+    fn ticket_layout_global_at_class_name_ecid_beside_it() {
+        let global = ticket(None);
+        let personal = ticket(Some(0x1A2B3C));
+        let ok = vec![
+            ("apticket.j616sap.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), personal.clone()),
+        ];
+        assert!(ticket_layout_problems("j616sap", &ok).is_empty());
+        // Lower-case hex, and a global-only bundle (made by create), are fine too.
+        let ok2 = vec![
+            ("apticket.j616sap.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.1a2b3c.im4m".to_string(), personal.clone()),
+        ];
+        assert!(ticket_layout_problems("j616sap", &ok2).is_empty());
+        assert!(ticket_layout_problems("j616sap", &ok[..1]).is_empty());
+
+        // The J616s 12-07 swap: the personalized ticket at the global name.
+        let swapped = vec![
+            ("apticket.j616sap.im4m".to_string(), personal.clone()),
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), personal.clone()),
+        ];
+        let p = ticket_layout_problems("j616sap", &swapped);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("apticket.j616sap.im4m is personalized"), "{p:?}");
+        assert!(!p[0].contains("1A2B3C"), "ECID leaked: {p:?}");
+
+        // A global ticket under an ECID name, the wrong ECID, junk, no global.
+        let bad = vec![
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.FFFF.im4m".to_string(), personal.clone()),
+            ("apticket.j616sap.ABCD.im4m".to_string(), b"junk".to_vec()),
+            // Backups and other names are not judged.
+            ("apticket.j616sap.im4m.ca18-orig".to_string(), personal.clone()),
+            ("apticket.j616sap.fef5-swap.im4m".to_string(), personal.clone()),
+        ];
+        let p = ticket_layout_problems("j616sap", &bad);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p[0].contains("apticket.j616sap.<redacted>.im4m is a global ticket under an ECID name"));
+        assert!(p[1].contains("personalized to a different ECID than its name"));
+        assert!(p[2].contains("not an IM4M"));
+        assert!(p[3].contains("apticket.j616sap.im4m (the global ticket) is missing"));
+        for line in &p {
+            for ecid in ["1A2B3C", "FFFF", "ABCD"] {
+                assert!(!line.to_uppercase().contains(ecid), "ECID leaked: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn ticket_names() {
+        assert!(is_ticket_name("apticket.j616sap.im4m"));
+        assert!(is_ticket_name("APTicket.j616sap.1A2B3C.im4m"));
+        assert!(!is_ticket_name("BuildManifest.plist"));
+        assert!(!is_ticket_name("apticket.der"));
+    }
+
+    #[test]
+    fn accepts_uppercase_0x_and_rejects_missing_bord_or_chip() {
+        let mut props = BTreeMap::new();
+        props.insert("BORD".into(), Im4Value::Int(0x0a));
+        props.insert("CHIP".into(), Im4Value::Int(0x8112));
+        let valid = Manifest {
+            properties: props,
+            objects: BTreeMap::new(),
+        };
+        verify_ticket_board_chip(&valid, "apticket.j413ap.im4m", "0X0A", "0X8112").unwrap();
+
+        // Missing BORD/CHIP in manifest must fail even if board/chip strings are malformed or uppercase.
+        let empty = Manifest::default();
+        assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "0X0A", "0X8112").is_err());
+        assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "not-hex", "0x8112").is_err());
+    }
 }

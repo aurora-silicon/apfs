@@ -13,6 +13,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use apfuse_fs::Device;
 use apfuse_fs::io::{self, Error, ErrorKind};
@@ -37,7 +38,9 @@ struct Segment {
 pub(crate) struct KernelDevice {
     ctx: *mut c_void,
     size: u64,
-    read_only: bool,
+    /// Set once, before the volume is opened, by a mount that falls back to
+    /// reading; never cleared.
+    read_only: AtomicBool,
 }
 
 // SAFETY: the C device serialises its own queue and is safe to call from any
@@ -53,13 +56,19 @@ impl KernelDevice {
         Self {
             ctx,
             size,
-            read_only,
+            read_only: AtomicBool::new(read_only),
         }
     }
 
     /// The `struct apfs_dev`, which an encrypted volume's keys read through.
     pub(crate) fn ctx(&self) -> *mut c_void {
         self.ctx
+    }
+
+    /// Refuse every write from now on: a writable mount that falls back to
+    /// reading does so before anything is written.
+    pub(crate) fn make_read_only(&self) {
+        self.read_only.store(true, Ordering::Release);
     }
 }
 
@@ -75,7 +84,7 @@ impl KernelDevice {
     }
 
     fn check_write(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
-        if self.read_only {
+        if self.is_read_only() {
             return Err(Error::new(ErrorKind::PermissionDenied, "read-only device"));
         }
         self.within("a write", offset, buf.len())
@@ -151,6 +160,6 @@ impl Device for KernelDevice {
     }
 
     fn is_read_only(&self) -> bool {
-        self.read_only
+        self.read_only.load(Ordering::Acquire)
     }
 }

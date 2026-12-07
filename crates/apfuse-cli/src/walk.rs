@@ -5,6 +5,7 @@
 //! `listxattr`, so a byte-identical listing means the two implementations agree
 //! on the whole visible filesystem.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -43,7 +44,15 @@ pub fn walk(dev: Arc<dyn Device>, opts: Options) -> Result<()> {
             };
             start = (entry.file_id(), format!("{}/{name}", start.1));
         }
+        let Some(target) = vol.inode(start.0)? else {
+            return Err(apfuse_core::Error::NotFound);
+        };
+        if !target.val().is_dir() {
+            return Err(apfuse_core::Error::NotDir);
+        }
     }
+    let mut visited = HashSet::new();
+    visited.insert(start.0);
     let mut stack = vec![start];
     let mut buf = vec![0u8; READ_CHUNK];
 
@@ -138,6 +147,9 @@ pub fn walk(dev: Arc<dyn Device>, opts: Options) -> Result<()> {
             out.push('\n');
 
             if kind == 'd' {
+                if !visited.insert(id) {
+                    return Err(apfuse_core::Error::Malformed("directory cycle"));
+                }
                 stack.push((id, path));
             }
             if out.len() > (1 << 20) {

@@ -58,10 +58,9 @@ struct Remote {
 
 impl Remote {
     fn open(url: &str) -> io::Result<Self> {
-        let out = curl(&["--head", url])?;
+        let out = curl(&["--head"], url)?;
         let headers = String::from_utf8_lossy(&out);
-        // Headers of every redirect hop are printed; the last response counts.
-        let last = headers.rsplit("HTTP/").next().unwrap_or_default();
+        let last = last_response_block(&headers);
         let field = |name: &str| {
             last.lines().find_map(|l| {
                 let (k, v) = l.split_once(':')?;
@@ -87,7 +86,7 @@ impl Remote {
 
     fn fetch(&self, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         let range = format!("{offset}-{}", offset + len - 1);
-        let data = curl(&["--range", &range, &self.url])?;
+        let data = curl(&["--range", &range], &self.url)?;
         if data.len() as u64 != len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -96,6 +95,30 @@ impl Remote {
         }
         Ok(data)
     }
+}
+
+/// Return the final HTTP response header block from `curl --head --location`
+/// output, splitting on blank lines rather than substring `"HTTP/"` so header
+/// values like `Via: 1.1 proxy (HTTP/1.1)` cannot truncate earlier headers.
+fn last_response_block(headers: &str) -> &str {
+    let mut current_start: Option<usize> = None;
+    let mut last = "";
+    let mut offset = 0usize;
+    for line in headers.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if let Some(start) = current_start.take() {
+                last = &headers[start..offset];
+            }
+        } else if current_start.is_none() && trimmed.starts_with("HTTP/") {
+            current_start = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(start) = current_start {
+        last = &headers[start..];
+    }
+    last
 }
 
 impl Source for Remote {
@@ -127,11 +150,16 @@ impl Source for Remote {
     }
 }
 
-fn curl(args: &[&str]) -> io::Result<Vec<u8>> {
+fn curl(args: &[&str], url: &str) -> io::Result<Vec<u8>> {
+    // `-q` must be the very first argument so `curl` ignores any ambient
+    // `~/.curlrc` (which could set `insecure` or alter TLS behavior).
     let out = Command::new("curl")
+        .arg("-q")
         .args(["--silent", "--show-error", "--fail", "--location"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
         .args(args)
+        .arg("--")
+        .arg(url)
         .output()?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
@@ -140,4 +168,25 @@ fn curl(args: &[&str]) -> io::Result<Vec<u8>> {
         )));
     }
     Ok(out.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_response_block_ignores_http_substring_in_header_values() {
+        let raw = "HTTP/1.1 302 Found\r\n\
+Location: https://example.com/final.ipsw\r\n\
+\r\n\
+HTTP/2 200\r\n\
+Accept-Ranges: bytes\r\n\
+Content-Length: 123456\r\n\
+Via: 1.1 cdn-proxy (HTTP/1.1)\r\n\
+\r\n";
+        let block = last_response_block(raw);
+        assert!(block.contains("Accept-Ranges: bytes"));
+        assert!(block.contains("Content-Length: 123456"));
+        assert!(!block.contains("302 Found"));
+    }
 }

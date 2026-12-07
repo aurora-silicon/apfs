@@ -65,21 +65,30 @@ impl RunSet {
 
     /// The first run sharing a block with `[start, end)`.
     pub fn overlap(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if start >= end {
+            return None;
+        }
         self.run_at_or_after(start).filter(|&(s, _)| s < end)
     }
 
     /// Whether the set holds `at`, and for how many blocks from it, up to
     /// `end`, that stays so.
     pub fn span(&self, at: u64, end: u64) -> (bool, u64) {
+        if at >= end {
+            return (false, 0);
+        }
         match self.overlap(at, end) {
             Some((s, e)) if s <= at => (true, e.min(end) - at),
             Some((s, _)) => (false, s - at),
-            None => (false, end.saturating_sub(at)),
+            None => (false, end - at),
         }
     }
 
     /// How many blocks of `[start, end)` the set holds.
     pub fn count(&self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
         let mut at = start;
         let mut held = 0;
         while let Some((s, e)) = self.overlap(at, end) {
@@ -113,6 +122,9 @@ impl RunSet {
 
     /// Take `[start, end)` out, returning how many blocks it held.
     pub fn remove(&mut self, start: u64, end: u64) -> u64 {
+        if start >= end {
+            return 0;
+        }
         let mut taken = 0;
         while let Some((s, e)) = self.overlap(start, end) {
             self.runs.remove(&s);
@@ -175,5 +187,20 @@ mod tests {
             let run = (at..64).take_while(|&b| model[b as usize] == inside).count() as u64;
             assert_eq!(set.span(at, 64), (inside, run));
         }
+    }
+
+    #[test]
+    fn inverted_and_empty_ranges_preserve_invariants() {
+        let mut set = RunSet::new();
+        assert_eq!(set.insert(0, 100), 100);
+        for (s, e) in [(50, 10), (50, 50), (100, 0), (120, 80)] {
+            assert_eq!(set.overlap(s, e), None);
+            assert_eq!(set.span(s, e), (false, 0));
+            assert_eq!(set.count(s, e), 0);
+            assert_eq!(set.remove(s, e), 0);
+        }
+        assert_eq!(set.blocks(), 100);
+        let runs: alloc::vec::Vec<_> = set.iter().collect();
+        assert_eq!(runs, alloc::vec![(0, 100)]);
     }
 }

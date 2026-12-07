@@ -329,6 +329,12 @@ impl Transaction {
     /// is held and what is on the device look the same and both need the
     /// cipher.
     pub fn read_data(&self, paddr: Paddr, encrypted: bool) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
+        if encrypted && self.cx.volume_key().is_none() && self.cx.keyed_writer().is_none() {
+            return Err(Error::NeedsKey);
+        }
         // Never through the object path: a block of file data may happen to
         // look like a sealed object — a disk image on the volume is full of
         // them — and would then be decrypted a second time.
@@ -338,7 +344,10 @@ impl Transaction {
                 // Written through the key, never staged: read the same way.
                 let bs = self.cx.block_size();
                 let mut block = Block::zeroed(bs);
-                self.cx.read_data(None, paddr as u64 * bs as u64, &mut block, true)?;
+                let offset = (paddr as u64)
+                    .checked_mul(bs as u64)
+                    .ok_or(Error::OutOfBounds { paddr })?;
+                self.cx.read_data(None, offset, &mut block, true)?;
                 return Ok(block);
             }
             None => self.cx.fetch(paddr)?,
@@ -357,26 +366,32 @@ impl Transaction {
     /// published afterwards, behind a flush. Keeping megabytes of it in memory
     /// until then would be the expensive way to do the same writes.
     pub fn write_data(&mut self, paddr: Paddr, bytes: &[u8], encrypted: bool) -> Result<()> {
-        self.edits += 1;
         let bs = self.cx.block_size() as u64;
         let blocks = (bytes.len() as u64).div_ceil(bs);
-        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.cx.block_count() {
+        if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get() {
             return Err(Error::OutOfBounds { paddr });
         }
         // On an encrypted volume the bytes go through the cipher before they
         // go anywhere, so that what is staged and what is on the device are
         // the same thing, and reading either decrypts.
-        if let Some(key) = self.cx.volume_key().filter(|_| encrypted) {
-            let mut sealed = bytes.to_vec();
-            key.encrypt(&mut sealed, self.cx.block_tweak(paddr));
-            return self.write_data_plain(paddr, &sealed);
-        }
-        // A key held elsewhere writes the data straight to the device; what is
-        // there is only ever read back through the key.
-        if encrypted && self.cx.keyed_writer().is_some() {
-            self.cx.write_keyed(paddr, bytes)?;
-            self.clear_staged_data(paddr, blocks);
-            return Ok(());
+        if encrypted {
+            if let Some(key) = self.cx.volume_key() {
+                let mut sealed = bytes.to_vec();
+                key.encrypt(&mut sealed, self.cx.block_tweak(paddr));
+                return self.write_data_plain(paddr, &sealed);
+            }
+            // A key held elsewhere writes the data straight to the device; what is
+            // there is only ever read back through the key.
+            if self.cx.keyed_writer().is_some() {
+                if (paddr as u64).saturating_add(blocks) > self.cx.block_count() {
+                    return Err(Error::OutOfBounds { paddr });
+                }
+                self.edits += 1;
+                let res = self.cx.write_keyed(paddr, bytes);
+                self.clear_staged_data(paddr, blocks);
+                return res;
+            }
+            return Err(Error::NeedsKey);
         }
         self.write_data_plain(paddr, bytes)
     }
@@ -392,12 +407,21 @@ impl Transaction {
         crypto: crate::device::FileCrypto<'_>,
         tweak: u64,
     ) -> Result<()> {
-        self.edits += 1;
         let bs = self.cx.block_size() as u64;
         let blocks = (bytes.len() as u64).div_ceil(bs);
-        self.cx.write_file_keyed(crypto, paddr, tweak, bytes)?;
+        if paddr < 0
+            || (paddr as u64).saturating_add(blocks) > self.nxsb.block_count.get()
+            || (paddr as u64).saturating_add(blocks) > self.cx.block_count()
+        {
+            return Err(Error::OutOfBounds { paddr });
+        }
+        if !self.cx.makes_file_keys() {
+            return Err(Error::NeedsKey);
+        }
+        self.edits += 1;
+        let res = self.cx.write_file_keyed(crypto, paddr, tweak, bytes);
         self.clear_staged_data(paddr, blocks);
-        Ok(())
+        res
     }
 
     /// Read one block of file data through the file's own key.
@@ -408,16 +432,30 @@ impl Transaction {
         crypto: crate::device::FileCrypto<'_>,
         tweak: u64,
     ) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
         let bs = self.cx.block_size() as u64;
         let mut block = Block::zeroed(bs as usize);
-        self.cx
-            .read_file_data(paddr as u64 * bs, tweak * bs, crypto, &mut block)?;
+        self.cx.read_file_data(
+            (paddr as u64)
+                .checked_mul(bs)
+                .ok_or(Error::OutOfBounds { paddr })?,
+            tweak
+                .checked_mul(bs)
+                .ok_or(Error::Malformed("file crypto offset"))?,
+            crypto,
+            &mut block,
+        )?;
         Ok(block)
     }
 
     /// Read one block of file data through the volume key under `tweak`.
     #[cfg(feature = "encryption")]
     pub fn read_volume_data(&self, paddr: Paddr, tweak: u64) -> Result<Block> {
+        if paddr < 0 {
+            return Err(Error::OutOfBounds { paddr });
+        }
         if tweak == paddr as u64 {
             return self.read_data(paddr, true);
         }
@@ -453,15 +491,24 @@ impl Transaction {
             }
             return Ok(());
         }
-        self.cx
+        let offset = (paddr as u64)
+            .checked_mul(bs)
+            .ok_or(Error::OutOfBounds { paddr })?;
+        // Mark the transaction edited before handing off the direct device
+        // write: `Device::write_at` may write a prefix before returning an I/O
+        // error, so `Session::change` must not treat the failure as a clean
+        // zero-mutation refusal.
+        self.edits += 1;
+        let res = self
+            .cx
             .device()
-            .write_at(paddr as u64 * bs, bytes)
-            .map_err(|_| Error::Io)?;
+            .write_at(offset, bytes)
+            .map_err(|_| Error::Io);
         self.clear_staged_data(paddr, blocks);
         for i in 0..blocks {
             self.cx.invalidate(paddr + i as Paddr);
         }
-        Ok(())
+        res
     }
 
     fn clear_staged_data(&mut self, paddr: Paddr, blocks: u64) {
@@ -494,13 +541,13 @@ impl Transaction {
 
     /// Allocate a run of blocks.
     pub fn alloc(&mut self, count: u64) -> Result<Paddr> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
         // The allocator reads through the container, which this transaction
         // only borrows immutably for the duration of the call.
         let alloc = Arc::make_mut(&mut self.alloc);
         let paddr = alloc.alloc(cx, count)?;
         self.fresh.extend(paddr..paddr + count as Paddr);
+        self.edits += 1;
         Ok(paddr)
     }
 
@@ -512,9 +559,10 @@ impl Transaction {
     /// mebibyte write would otherwise add two hundred and fifty six entries
     /// nothing ever asks about.
     pub fn alloc_data(&mut self, count: u64) -> Result<Paddr> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
-        Arc::make_mut(&mut self.alloc).alloc(cx, count)
+        let paddr = Arc::make_mut(&mut self.alloc).alloc(cx, count)?;
+        self.edits += 1;
+        Ok(paddr)
     }
 
     /// Whether this transaction allocated the block itself.
@@ -545,10 +593,10 @@ impl Transaction {
     /// Allocate held blocks whose data has landed, for this transaction to
     /// name.
     pub fn claim(&mut self, paddr: Paddr, count: u64) -> Result<()> {
-        self.edits += 1;
         let cx: &Container = &self.cx;
         Arc::make_mut(&mut self.alloc).claim(cx, paddr, count)?;
         self.claimed.insert(paddr as u64, paddr as u64 + count);
+        self.edits += 1;
         Ok(())
     }
 
@@ -587,14 +635,16 @@ impl Transaction {
 
     /// Release a run of blocks once no reachable checkpoint still needs them.
     pub fn free(&mut self, paddr: Paddr, count: u64) -> Result<()> {
+        Arc::make_mut(&mut self.alloc).free(paddr, count)?;
         self.edits += 1;
-        Arc::make_mut(&mut self.alloc).free(paddr, count)
+        Ok(())
     }
 
     /// As `free`, for blocks a volume counts as its own.
     pub fn free_owned(&mut self, paddr: Paddr, count: u64, volume: Oid) -> Result<()> {
+        Arc::make_mut(&mut self.alloc).free_owned(paddr, count, volume)?;
         self.edits += 1;
-        Arc::make_mut(&mut self.alloc).free_owned(paddr, count, volume)
+        Ok(())
     }
 
     pub fn reclaim_until(&self) -> Xid {
@@ -752,7 +802,6 @@ impl Transaction {
 
         let stale = self.omap_predecessor(self.nx_omap_root, oid, self.cx.xid())?
             .map(|(_, r)| r.xid);
-        self.edits += 1;
         let xid = self.xid;
         let key = OmapKey::new(oid, xid);
         let value = OmapVal {
@@ -829,7 +878,6 @@ impl Transaction {
                 oid,
                 xid: self.xid,
             })?;
-        self.edits += 1;
         let xid = self.xid;
         let key = OmapKey::new(oid, stale);
         let root = self.nx_omap_root as u64;
@@ -888,8 +936,31 @@ impl Transaction {
             .data
             .len();
 
+        let bs = u64::from(self.nxsb.block_size.get());
+        let old_bytes = self
+            .nxsb
+            .block_count
+            .get()
+            .checked_mul(bs)
+            .ok_or(Error::Invalid("container size overflow"))?;
+        let new_bytes = new_blocks
+            .checked_mul(bs)
+            .ok_or(Error::Invalid("container size overflow"))?;
+        let old_max_fs = self.nxsb.max_file_systems.get();
+        let new_max_fs = if old_max_fs == crate::manage::default_max_file_systems(old_bytes) {
+            let min_slots = self
+                .nxsb
+                .volumes()
+                .last()
+                .map_or(0, |(slot, _)| (slot + 1) as u32);
+            crate::manage::default_max_file_systems(new_bytes).max(min_slots)
+        } else {
+            old_max_fs
+        };
+
         let mut candidate_nxsb = *self.nxsb;
         candidate_nxsb.block_count = U64::new(new_blocks);
+        candidate_nxsb.max_file_systems = U32::new(new_max_fs);
         Arc::make_mut(&mut self.alloc).resize(
             &self.cx,
             &candidate_nxsb,
@@ -897,6 +968,7 @@ impl Transaction {
             sm_len,
         )?;
         self.nxsb.block_count = U64::new(new_blocks);
+        self.nxsb.max_file_systems = U32::new(new_max_fs);
         self.edits += 1;
         Ok(())
     }
@@ -913,7 +985,7 @@ impl Transaction {
             self.read(root)?,
             oid,
             upto,
-            self.cx.block_count(),
+            self.nxsb.block_count.get(),
             |addr| self.read(addr),
         )
     }
@@ -937,7 +1009,7 @@ impl Transaction {
             old,
             self.xid(),
             value,
-            self.cx.block_count(),
+            self.nxsb.block_count.get(),
         )
         .map_err(Error::Malformed)?
         {
@@ -1559,6 +1631,223 @@ mod queue_tests {
             txn.edits(),
             before + 1,
             "applied patch must bump txn.edits once"
+        );
+    }
+
+    #[test]
+    fn failed_mutations_preserve_edits_enforce_keys_and_resize_bounds() {
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+        use apfuse_core::jrec::ino::ROOT_DIR;
+
+        struct Mem(std::sync::Mutex<Vec<u8>>);
+        impl crate::device::Device for Mem {
+            fn size(&self) -> Option<u64> {
+                Some(self.0.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let g = self.0.lock().unwrap();
+                buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+                let mut g = self.0.lock().unwrap();
+                g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("TxnGuard")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let mut txn = cx.begin().expect("begin");
+        let before = txn.edits();
+        let page = vec![0xABu8; txn.block_size()];
+
+        // Failed allocations, bounds checks, missing keys, invalid frees/claims must not bump edits.
+        assert!(matches!(txn.alloc(100_000), Err(Error::NoSpace)));
+        assert!(matches!(txn.alloc_data(100_000), Err(Error::NoSpace)));
+        assert!(matches!(
+            txn.write_data(-1, &page, false),
+            Err(Error::OutOfBounds { paddr: -1 })
+        ));
+        assert!(matches!(
+            txn.write_data(10, &page, true),
+            Err(Error::NeedsKey)
+        ));
+        assert!(matches!(
+            txn.read_data(-1, false),
+            Err(Error::OutOfBounds { paddr: -1 })
+        ));
+        assert!(matches!(txn.read_data(10, true), Err(Error::NeedsKey)));
+        assert!(txn.claim(500, 1).is_err());
+        assert!(txn.free(-1, 1).is_err());
+        assert!(txn.free_owned(-1, 1, 1).is_err());
+        assert_eq!(
+            txn.edits(),
+            before,
+            "zero-mutation refusals must leave txn.edits unchanged"
+        );
+
+        #[cfg(feature = "encryption")]
+        {
+            let crypto = crate::device::FileCrypto {
+                crypto_id: 1,
+                protection_class: 0,
+                wrapped_ekwk: &[],
+                wrapped_ek: &[],
+            };
+            assert!(matches!(
+                txn.read_file_data(-1, crypto, 0),
+                Err(Error::OutOfBounds { paddr: -1 })
+            ));
+            assert!(matches!(
+                txn.read_file_data(0, crypto, u64::MAX),
+                Err(Error::Malformed("file crypto offset"))
+            ));
+            assert!(matches!(
+                txn.write_file_data(-1, &page, crypto, 0),
+                Err(Error::OutOfBounds { paddr: -1 })
+            ));
+            assert_eq!(txn.edits(), before);
+        }
+
+        // After shrinking via resize_space, write_data must enforce the shrunk block_count.
+        let orig_blocks = txn.superblock().block_count.get();
+        let shrunk = orig_blocks - 64;
+        txn.resize_space(shrunk).expect("shrink");
+        let after_resize = txn.edits();
+        assert!(matches!(
+            txn.write_data(shrunk as Paddr, &page, false),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert_eq!(txn.edits(), after_resize);
+        drop(txn);
+
+        // In a batched Session, a clean NoSpace refusal on a second edit must not break the session.
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("session");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        let created = session
+            .change(SessionEdit::Namespace, |w, txn| {
+                w.create(txn, ROOT_DIR, b"keep", file)
+            })
+            .expect("create keep");
+        let err = session.change(SessionEdit::Namespace, |_w, txn| txn.alloc(100_000));
+        assert!(matches!(err, Err(Error::NoSpace)));
+        assert!(
+            !session.is_broken(),
+            "clean zero-mutation NoSpace must not poison Session"
+        );
+        session.sync().expect("sync preserves earlier edit");
+        let held = session.read();
+        assert!(held.volume().inode(created).expect("inode").is_some());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn partial_direct_write_eio_marks_txn_edited_and_poisons_session() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::manage::{FormatOptions, VolumeOptions, format_container};
+        use crate::session::{Edit as SessionEdit, Session};
+
+        struct PartialFailDev {
+            buf: std::sync::Mutex<Vec<u8>>,
+            fail_partial: AtomicBool,
+        }
+        impl crate::device::Device for PartialFailDev {
+            fn size(&self) -> Option<u64> {
+                Some(self.buf.lock().unwrap().len() as u64)
+            }
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+                let s = self.buf.lock().unwrap();
+                let o = offset as usize;
+                dst.copy_from_slice(&s[o..o + dst.len()]);
+                Ok(())
+            }
+            fn write_at(&self, offset: u64, src: &[u8]) -> std::io::Result<()> {
+                let mut s = self.buf.lock().unwrap();
+                let o = offset as usize;
+                if self.fail_partial.load(Ordering::Acquire) {
+                    let prefix = src.len().min(4096);
+                    s[o..o + prefix].copy_from_slice(&src[..prefix]);
+                    return Err(std::io::Error::other("injected partial write EIO"));
+                }
+                s[o..o + src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn flush(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dev = Arc::new(PartialFailDev {
+            buf: std::sync::Mutex::new(vec![0u8; 8 * 1024 * 1024]),
+            fail_partial: AtomicBool::new(false),
+        });
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("PartialEio")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        // Direct Transaction check: a partial write_data that fails with EIO
+        // must still bump txn.edits() because device bytes were modified.
+        let mut txn = cx.begin().expect("begin");
+        let target_paddr = txn.alloc_data(16).expect("alloc 64 KiB");
+        let direct_payload = vec![0x5Au8; DIRECT_WRITE_MIN];
+        let before = txn.edits();
+        dev.fail_partial.store(true, Ordering::Release);
+        let err = txn.write_data(target_paddr, &direct_payload, false);
+        assert!(matches!(err, Err(Error::Io)));
+        assert!(
+            txn.edits() > before,
+            "partial direct write failure must advance txn.edits()"
+        );
+        let target_off = target_paddr as usize * txn.block_size();
+        assert_eq!(
+            &dev.buf.lock().unwrap()[target_off..target_off + 4096],
+            &direct_payload[..4096],
+            "injected fault wrote prefix to device"
+        );
+        dev.fail_partial.store(false, Ordering::Release);
+        drop(txn);
+
+        // Session::change check: when a direct write_data is the FIRST
+        // operation in a change and fails mid-write with EIO, Session must
+        // treat it as a dirty failure rather than a clean no-op.
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let session = Session::open(cx, oid, None, false).expect("session");
+        dev.fail_partial.store(true, Ordering::Release);
+        let err = session.change(
+            SessionEdit::Write {
+                offset: 0,
+                len: direct_payload.len(),
+            },
+            |_w, txn| txn.write_data(target_paddr, &direct_payload, false),
+        );
+        assert!(matches!(err, Err(Error::Io)));
+        assert!(
+            session.is_broken(),
+            "Session must be poisoned after a direct in-place write fails with EIO"
         );
     }
 }

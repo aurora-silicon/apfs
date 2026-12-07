@@ -30,6 +30,7 @@ fn usage() -> ExitCode {
         "usage: apfuse-mount <device> <mountpoint> [-o options]\n\n\
          options:\n  \
          ro                 mount read-only\n  \
+         experiment         allow writing an encrypted volume\n  \
          allow_other        let other users reach the mount\n  \
          partition=N        select GPT entry N in a regular disk image (1-based)\n  \
          volume_uuid=UUID   identify the APFS volume (may also pin a slot)\n  \
@@ -128,7 +129,7 @@ fn main() -> ExitCode {
                     return usage();
                 }
             }
-            "" | "foreground" | "ro" | "rw" | "allow_other" | "stats" | "uring" | "sqpoll"
+            "" | "foreground" | "ro" | "rw" | "experiment" | "allow_other" | "stats" | "uring" | "sqpoll"
                 if !option.contains('=') => {}
             "threads" | "password" | "password_file" | "seal_sha256" if option.contains('=') => {}
             _ => return usage(),
@@ -173,22 +174,33 @@ fn main() -> ExitCode {
             }
         }
     }
-    let read_only = has("ro") || snapshot.is_some() || pin.is_some();
-    let dev = match apfuse_fs::partition::open_target(Path::new(&device), read_only, partition) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("apfuse-mount: {device}: {e}");
-            return ExitCode::FAILURE;
-        }
+    let mut read_only = has("ro") || snapshot.is_some() || pin.is_some();
+    let open = |read_only: bool| -> Result<mount::Mount, (String, Option<&'static str>)> {
+        let dev = apfuse_fs::partition::open_target(Path::new(&device), read_only, partition)
+            .map_err(|e| (e.to_string(), None))?;
+        mount::Mount::open_at(
+            dev,
+            selector.clone(),
+            read_only,
+            has("experiment"),
+            snapshot.as_deref().map(str::as_bytes),
+        )
+        .map_err(|e| (e.to_string(), mount::read_only_reason(&e)))
     };
-    let mounted = match mount::Mount::open_at(
-        dev,
-        selector,
-        read_only,
-        snapshot.as_deref().map(str::as_bytes),
-    ) {
+    // A volume this frontend may not write is still worth reading: a mount
+    // that was not asked to be read-only falls back to it, and says why,
+    // rather than failing. The attempt wrote nothing.
+    let mounted = match open(read_only) {
+        Err((_, Some(why))) if !read_only => {
+            eprintln!("apfuse-mount: {device}: mounting read-only: {why}");
+            read_only = true;
+            open(true)
+        }
+        other => other,
+    };
+    let mounted = match mounted {
         Ok(m) => m,
-        Err(e) => {
+        Err((e, _)) => {
             eprintln!("apfuse-mount: {device}: {e}");
             return ExitCode::FAILURE;
         }
@@ -256,6 +268,10 @@ fn main() -> ExitCode {
                 Ok(d) => d,
                 Err(e) => {
                     mounted.stop();
+                    // Detach the FUSE mount before exiting the scope so any
+                    // already-spawned workers blocked in `read(/dev/fuse)`
+                    // observe `ENODEV` instead of deadlocking `thread::scope`.
+                    let _ = session.unmount();
                     return Err(e);
                 }
             };

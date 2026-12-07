@@ -14,6 +14,8 @@ pub enum Error {
     /// A commit landed but reading it back did not show what was planned.
     Verify(String),
     Usage(String),
+    /// Not a failure: a report finished and names its exit status.
+    Exit(u8),
 }
 
 impl fmt::Display for Error {
@@ -27,6 +29,7 @@ impl fmt::Display for Error {
             Error::Refused(why) => write!(f, "refusing: {why}"),
             Error::Verify(what) => write!(f, "verification after commit failed: {what}"),
             Error::Usage(what) => f.write_str(what),
+            Error::Exit(code) => write!(f, "exit status {code}"),
         }
     }
 }

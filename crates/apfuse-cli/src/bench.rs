@@ -2,6 +2,7 @@
 //! Workload timings, shaped so the same work can be measured through macOS's
 //! own mount and compared directly.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -74,6 +75,8 @@ fn survey(vol: &Volume<'_>) -> Result<Survey> {
         files: 0,
         dirs: 0,
     };
+    let mut visited = HashSet::new();
+    visited.insert(ino::ROOT_DIR);
     let mut stack = vec![(ino::ROOT_DIR, Vec::<Vec<u8>>::new())];
     while let Some((dir, path)) = stack.pop() {
         let mut n = 0usize;
@@ -92,6 +95,9 @@ fn survey(vol: &Volume<'_>) -> Result<Survey> {
             p.push(name);
             match ty {
                 dt::DIR => {
+                    if !visited.insert(id) {
+                        return Err(apfuse_core::Error::Malformed("directory cycle"));
+                    }
                     s.dirs += 1;
                     if p.len() > s.deep_path.len() {
                         s.deep_path = p.clone();
@@ -120,7 +126,10 @@ fn survey(vol: &Volume<'_>) -> Result<Survey> {
 
 pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Result<()> {
     let cx = apfuse_fs::keybag::open(dev)?;
-    let (_, oid) = cx.volume_slots()[0];
+    let &(_, oid) = cx
+        .volume_slots()
+        .first()
+        .ok_or(apfuse_core::Error::NotFound)?;
     let vol = Volume::open(&cx, oid)?;
     let plan = survey(&vol)?;
 
@@ -130,6 +139,8 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
             let mut n = 0u64;
             for _ in 0..iterations {
                 n = 0;
+                let mut visited = HashSet::new();
+                visited.insert(ino::ROOT_DIR);
                 let mut stack = vec![ino::ROOT_DIR];
                 while let Some(dir) = stack.pop() {
                     let mut kids = Vec::new();
@@ -142,6 +153,9 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
                         let _ = vol.inode(id)?;
                         n += 1;
                         if ty == dt::DIR {
+                            if !visited.insert(id) {
+                                return Err(apfuse_core::Error::Malformed("directory cycle"));
+                            }
                             stack.push(id);
                         }
                     }
@@ -177,7 +191,8 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
             let mut bytes = 0u64;
             let mut buf = vec![0u8; 1 << 20];
             for _ in 0..iterations {
-                bytes = 0;
+                let mut visited = HashSet::new();
+                visited.insert(ino::ROOT_DIR);
                 let mut stack = vec![ino::ROOT_DIR];
                 while let Some(dir) = stack.pop() {
                     let mut kids = Vec::new();
@@ -187,6 +202,9 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
                     })?;
                     for (id, ty) in kids {
                         if ty == dt::DIR {
+                            if !visited.insert(id) {
+                                return Err(apfuse_core::Error::Malformed("directory cycle"));
+                            }
                             stack.push(id);
                             continue;
                         }
@@ -212,6 +230,9 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
             bytes
         }
         Workload::ReadSeq => {
+            if plan.biggest_file == 0 {
+                return Err(apfuse_core::Error::NotFound);
+            }
             let inode = vol.inode_required(plan.biggest_file)?;
             let mut buf = vec![0u8; 1 << 20];
             let mut bytes = 0u64;
@@ -229,6 +250,9 @@ pub fn run(dev: Arc<dyn Device>, workload: Workload, iterations: usize) -> Resul
             bytes
         }
         Workload::ReadRandom => {
+            if plan.biggest_file == 0 {
+                return Err(apfuse_core::Error::NotFound);
+            }
             let inode = vol.inode_required(plan.biggest_file)?;
             let mut buf = [0u8; 4096];
             let mut bytes = 0u64;

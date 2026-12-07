@@ -54,6 +54,18 @@ const SYSTEM_INO_SPACE_BASE: u64 = 0x0fff_ffff_0000_0000;
 /// is container-level and excluded from `fs_alloc_count`).
 const INITIAL_VOL_OWNED_BLOCKS: u64 = 5;
 
+/// Default container size unit for `nx_max_file_systems` (512 MiB per volume slot).
+const MAX_FILE_SYSTEMS_STRIDE: u64 = 512 << 20;
+
+/// Compute the default `nx_max_file_systems` slot limit for a container of
+/// `container_bytes` bytes, matching Apple's `newfs_apfs` and `apfsck` rule:
+/// `ceil(container_bytes / 512 MiB)`, clamped to `1..=NX_MAX_FILE_SYSTEMS`.
+pub fn default_max_file_systems(container_bytes: u64) -> u32 {
+    container_bytes
+        .div_ceil(MAX_FILE_SYSTEMS_STRIDE)
+        .clamp(1, NX_MAX_FILE_SYSTEMS as u64) as u32
+}
+
 /// Options for formatting a new APFS container.
 #[derive(Clone, Debug)]
 pub struct FormatOptions {
@@ -63,7 +75,8 @@ pub struct FormatOptions {
     pub block_count: Option<u64>,
     /// Container UUID (generated if omitted).
     pub uuid: Option<[u8; 16]>,
-    /// Maximum volume slots (`1..=100`; defaults to `NX_MAX_FILE_SYSTEMS`).
+    /// Maximum volume slots (`1..=100`; defaults to
+    /// `default_max_file_systems(container_bytes)`).
     pub max_file_systems: Option<u32>,
     /// Optional initial volume created immediately after container creation.
     pub initial_volume: Option<VolumeOptions>,
@@ -225,7 +238,9 @@ pub fn format_container(dev: Arc<dyn Device>, opts: FormatOptions) -> Result<Arc
         return Err(Error::Invalid("container block count"));
     }
 
-    let max_fs = opts.max_file_systems.unwrap_or(NX_MAX_FILE_SYSTEMS as u32);
+    let max_fs = opts
+        .max_file_systems
+        .unwrap_or_else(|| default_max_file_systems(container_bytes));
     if max_fs == 0 || max_fs as usize > NX_MAX_FILE_SYSTEMS {
         return Err(Error::Invalid("max_file_systems"));
     }
@@ -734,6 +749,83 @@ pub fn format_container(dev: Arc<dyn Device>, opts: FormatOptions) -> Result<Arc
 /// Preserves all pre-existing volumes. If validation or allocation fails, no
 /// checkpoint is published and the on-disk container is left untouched.
 pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, Arc<Container>)> {
+    create_volume_with(cx, opts, None)
+}
+
+/// What makes a new volume encrypted the way Apple-silicon storage keeps a
+/// Data volume that no FileVault user protects: the nodes of its filesystem
+/// tree under its own key, and that key, wrapped, in the container's keybag
+/// (tag 2 under the volume's UUID), which is itself encrypted under the
+/// container's media key. The keys never reach the engine: `volume_io` and
+/// `media_io` cipher whole blocks under the block's own number.
+#[cfg(feature = "encryption")]
+pub struct VolumeEncryption<'a> {
+    /// The volume key record the Secure Enclave made for this volume's UUID
+    /// (`VolumeOptions::uuid` must be set).
+    pub volume_key: &'a [u8],
+    /// Writes through the new volume's key.
+    pub volume_io: &'a dyn crate::device::KeyedIo,
+    /// Reads and writes through the container's media key.
+    pub media_io: &'a dyn crate::device::KeyedIo,
+    /// The container's new media key, wrapped as its media keybag keeps it,
+    /// when it has no media keybag yet; `None` when it has one.
+    pub new_media_key: Option<&'a [u8]>,
+    /// The OS build the volume's keys are tied to (`key_os_version`).
+    pub key_os_version: u32,
+}
+
+/// Add an encrypted volume to `cx` in one transaction: a media keybag if the
+/// container has none, the volume's key in the container keybag, and the
+/// volume with its filesystem tree under that key.
+///
+/// The volume is laid out as a Data volume of an older macOS would be: none of
+/// the newer optional structures, which macOS adds when it next mounts it.
+#[cfg(feature = "encryption")]
+pub fn create_encrypted_volume(
+    cx: &Arc<Container>,
+    opts: VolumeOptions,
+    encryption: &VolumeEncryption<'_>,
+) -> Result<(Oid, Arc<Container>)> {
+    if opts.uuid.is_none() {
+        return Err(Error::Invalid("an encrypted volume needs its UUID before its key"));
+    }
+    if encryption.volume_key.is_empty() {
+        return Err(Error::Invalid("no volume key"));
+    }
+    if !encryption.volume_io.writes() || !encryption.media_io.writes() {
+        return Err(Error::NeedsKey);
+    }
+    match (cx.superblock().mkb_locker.len(), encryption.new_media_key) {
+        (0, None) => return Err(Error::Invalid("the container has no media key")),
+        (n, Some(_)) if n != 0 => {
+            return Err(Error::Invalid("the container already has a media key"));
+        }
+        _ => {}
+    }
+    let old = cx.superblock().keylocker;
+    let (oid, next) = create_volume_with(cx, opts, Some(encryption))?;
+    if old.is_empty() {
+        return Ok((oid, next));
+    }
+    // The superblock names the keybag it had until that transaction
+    // committed, and the space manager keeps what the superblock names, so
+    // the old copy is let go in the next one. Were that lost, one block would
+    // stay allocated and nothing else would be wrong.
+    let mut txn = next.begin()?;
+    txn.free(old.start(), old.len())?;
+    let (_, next) = txn.commit()?;
+    next.record_clean_unmount()?;
+    Ok((oid, next))
+}
+
+#[cfg(not(feature = "encryption"))]
+struct VolumeEncryption<'a>(core::marker::PhantomData<&'a ()>);
+
+fn create_volume_with(
+    cx: &Arc<Container>,
+    opts: VolumeOptions,
+    encryption: Option<&VolumeEncryption<'_>>,
+) -> Result<(Oid, Arc<Container>)> {
     validate_volume_options(&opts)?;
     let mut txn = cx.begin()?;
     let bs = txn.block_size();
@@ -813,7 +905,10 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         .charged
         .checked_add(initial_charged)
         .ok_or(Error::NoSpace)?;
-    let extra_blocks = 6u64 + u64::from(peer_update.is_some());
+    // An encrypted volume also needs the keybag rewritten and, for a
+    // container that has never had one, a media keybag.
+    let keybag_blocks = encryption.map_or(Ok(0), |e| keybag_room(cx, e))?;
+    let extra_blocks = 6u64 + u64::from(peer_update.is_some()) + keybag_blocks;
     let reserve_need = opts.reserve_blocks.saturating_sub(initial_charged);
     if !txn.can_afford(extra_blocks.saturating_add(reserve_need)) {
         return Err(Error::NoSpace);
@@ -920,16 +1015,35 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
             Some(&info),
         )
         .ok_or(Error::Malformed("initial fs tree does not fit"))?;
+        if encryption.is_some() {
+            // Said in the node's own header as well as in the map.
+            let o = pod::read_mut::<ObjPhys>(&mut fs_tree_block)
+                .ok_or(Error::Malformed("block too small for a node"))?;
+            o.ty = U32::new(o.ty.get() | Storage::ENCRYPTED);
+        }
         checksum::seal(&mut fs_tree_block);
     }
-    txn.stage(fs_tree_paddr, fs_tree_block)?;
+    match encryption {
+        // Under the volume's key, at the tweak of the block it lands in. The
+        // block is this transaction's and nothing names it until it commits.
+        #[cfg(feature = "encryption")]
+        Some(e) => e
+            .volume_io
+            .write_volume_blocks(fs_tree_paddr as u64, fs_tree_paddr as u64, &fs_tree_block)
+            .map_err(|_| Error::Io)?,
+        _ => txn.stage(fs_tree_paddr, fs_tree_block)?,
+    }
 
     // Volume object map B-tree with single mapping for root_tree_oid -> fs_tree_paddr.
     let mut vol_omap_tree = txn.take_block();
     {
         let k = OmapKey::new(root_tree_oid, xid);
         let v = OmapVal {
-            flags: U32::new(0),
+            flags: U32::new(if encryption.is_some() {
+                apfuse_core::omap::omap_val_flag::ENCRYPTED
+            } else {
+                0
+            }),
             size: U32::new(bs_u32),
             paddr: I64::new(fs_tree_paddr),
         };
@@ -1082,6 +1196,23 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         sb.last_mod_time = U64::new(opts.now_ns);
         let boot_flag = if opts.bootable { fs_flag::BOOTABLE } else { 0 };
         sb.fs_flags = U64::new(fs_flag::UNENCRYPTED | boot_flag);
+        #[cfg(feature = "encryption")]
+        if let Some(e) = encryption {
+            // A key for each file, as macOS keeps a Data volume: neither
+            // unencrypted nor one key for all.
+            sb.fs_flags = U64::new(boot_flag);
+            sb.meta_crypto = apfuse_core::volume::WrappedMetaCryptoState {
+                major_version: U16::new(META_CRYPTO_MAJOR),
+                minor_version: U16::new(0),
+                cpflags: U32::new(0),
+                persistent_class: U32::new(META_CRYPTO_CLASS),
+                key_os_version: U32::new(e.key_os_version),
+                key_revision: U16::new(1),
+                unused: U16::new(0),
+            };
+            sb.cloneinfo_id_epoch = U64::new(next_obj_id);
+            sb.cloneinfo_xid = U64::new(xid);
+        }
         sb.formatted_by = make_modified_by(b"apfuse-rs", opts.now_ns, xid);
         sb.volname[..opts.name.len()].copy_from_slice(opts.name.as_bytes());
         sb.next_doc_id = U32::new(3);
@@ -1113,9 +1244,121 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         txn.set_reserves(new_reserved, new_charged);
     }
 
+    #[cfg(feature = "encryption")]
+    if let Some(e) = encryption {
+        add_volume_key(&mut txn, cx, e, &vol_uuid)?;
+    }
+
     let (_, next_cx) = txn.commit()?;
     next_cx.record_clean_unmount()?;
     Ok((vol_oid, next_cx))
+}
+
+/// `wrapped_meta_crypto_state` of a Data volume as macOS writes it.
+#[cfg(feature = "encryption")]
+const META_CRYPTO_MAJOR: u16 = 5;
+#[cfg(feature = "encryption")]
+const META_CRYPTO_CLASS: u32 = 6;
+
+/// The container keybag as it is, or an empty one, read through the media key.
+#[cfg(feature = "encryption")]
+fn read_container_keybag(
+    cx: &Container,
+    encryption: &VolumeEncryption<'_>,
+) -> Result<crate::keybag::Keybag> {
+    let range = cx.superblock().keylocker;
+    if range.is_empty() {
+        return Ok(crate::keybag::Keybag::default());
+    }
+    let bs = cx.block_size();
+    let mut buf = alloc::vec![0u8; range.len() as usize * bs];
+    for (i, chunk) in buf.chunks_mut(bs).enumerate() {
+        encryption
+            .media_io
+            .read_block(range.start() as u64 + i as u64, bs, chunk)
+            .map_err(|_| Error::Io)?;
+    }
+    crate::keybag::Keybag::from_blocks(&buf, bs)
+}
+
+/// Blocks the keybag work of a new encrypted volume allocates.
+#[cfg(feature = "encryption")]
+fn keybag_room(cx: &Container, encryption: &VolumeEncryption<'_>) -> Result<u64> {
+    let bs = cx.block_size();
+    let mut bag = read_container_keybag(cx, encryption)?;
+    bag.entries.push(crate::keybag::Entry {
+        uuid: [0; 16],
+        tag: crate::keybag::tag::VOLUME_KEY,
+        data: encryption.volume_key.to_vec(),
+    });
+    let keys = bag.encode(crate::keybag::OBJECT_TYPE_KEYBAG, 0, 0, bs)?.len() / bs;
+    Ok(keys as u64 + u64::from(cx.superblock().mkb_locker.is_empty()))
+}
+
+#[cfg(not(feature = "encryption"))]
+fn keybag_room(_: &Container, _: &VolumeEncryption<'_>) -> Result<u64> {
+    Ok(0)
+}
+
+/// File the new volume's key in the container keybag, rewritten copy on write
+/// under the media key, making the media keybag first if there is none.
+#[cfg(feature = "encryption")]
+fn add_volume_key(
+    txn: &mut crate::txn::Transaction,
+    cx: &Container,
+    encryption: &VolumeEncryption<'_>,
+    vol_uuid: &[u8; 16],
+) -> Result<()> {
+    use crate::keybag::{Entry, Keybag, OBJECT_TYPE_KEYBAG, OBJECT_TYPE_MEDIA_KEYBAG, tag};
+    let bs = txn.block_size();
+    let xid = txn.xid();
+    let container_uuid = cx.superblock().uuid;
+
+    match (cx.superblock().mkb_locker.len(), encryption.new_media_key) {
+        (0, Some(wrapped)) => {
+            let media = Keybag {
+                entries: alloc::vec![Entry {
+                    uuid: container_uuid,
+                    tag: tag::MEDIA_KEY,
+                    data: wrapped.to_vec(),
+                }],
+            };
+            let bytes = media.encode(OBJECT_TYPE_MEDIA_KEYBAG, 0, xid, bs)?;
+            let at = txn.alloc(1)?;
+            let mut block = txn.take_block();
+            block.copy_from_slice(&bytes[..bs]);
+            txn.stage(at, block)?;
+            txn.nxsb_mut().mkb_locker = apfuse_core::nx::PRange {
+                start_paddr: I64::new(at),
+                block_count: U64::new(1),
+            };
+        }
+        (0, None) => return Err(Error::Invalid("the container has no media key")),
+        (_, Some(_)) => return Err(Error::Invalid("the container already has a media key")),
+        (_, None) => {}
+    }
+
+    let mut bag = read_container_keybag(cx, encryption)?;
+    if bag.find(vol_uuid, tag::VOLUME_KEY).is_some() {
+        return Err(Error::Exists);
+    }
+    bag.entries.push(Entry {
+        uuid: *vol_uuid,
+        tag: tag::VOLUME_KEY,
+        data: encryption.volume_key.to_vec(),
+    });
+    let bytes = bag.encode(OBJECT_TYPE_KEYBAG, 0, xid, bs)?;
+    let blocks = (bytes.len() / bs) as u64;
+    let at = txn.alloc(blocks)?;
+    encryption
+        .media_io
+        .write_volume_blocks(at as u64, at as u64, &bytes)
+        .map_err(|_| Error::Io)?;
+    txn.nxsb_mut().keylocker = apfuse_core::nx::PRange {
+        start_paddr: I64::new(at),
+        block_count: U64::new(blocks),
+    };
+    Ok(())
 }
 
 /// Delete a volume from `cx`, reclaiming all metadata and data blocks owned by
@@ -1249,19 +1492,48 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         }
     }
 
-    // Sealed/fext physical tree if present.
-    if sb.fext_tree_oid.get() != 0
-        && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL
-    {
-        for node_paddr in crate::write::physical_tree_nodes(sb.fext_tree_oid.get() as Paddr, |at| {
-            cx.read_checked(at, ObjType::INVALID)
+    // Sealed/fext physical tree and every non-hole file extent recorded inside.
+    let has_fext_tree = sb.fext_tree_oid.get() != 0
+        && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL;
+    if sb.is_sealed() && !has_fext_tree {
+        return Err(Error::Malformed("sealed volume missing physical fext tree"));
+    }
+    if has_fext_tree {
+        let fext_root = sb.fext_tree_oid.get() as Paddr;
+        for node_paddr in crate::write::physical_tree_nodes(fext_root, |at| {
+            let blk = cx.read_checked(at, ObjType::INVALID)?;
+            if !apfuse_core::integrity::valid_tree_node(&blk, false, at == fext_root) {
+                return Err(Error::Malformed("malformed fext tree node"));
+            }
+            Ok(blk)
         })? {
             add_run(node_paddr as u64, 1)?;
+            let blk = cx.read_checked(node_paddr, ObjType::INVALID)?;
+            if !apfuse_core::integrity::valid_tree_node(&blk, false, node_paddr == fext_root) {
+                return Err(Error::Malformed("malformed fext tree node"));
+            }
+            let node = Node::new(&blk, 16, 16)
+                .ok_or(Error::Malformed("malformed fext tree node"))?;
+            if !node.is_leaf() {
+                continue;
+            }
+            for i in 0..node.len() {
+                let (k, v) = node
+                    .entry(i)
+                    .ok_or(Error::Malformed("fext entry missing"))?;
+                let ext =
+                    apfuse_core::integrity::SealedExtent::parse(k, v, bs as u32, total_blocks)
+                        .ok_or(Error::Malformed("invalid fext extent record"))?;
+                if ext.phys != 0 {
+                    add_run(ext.phys, ext.len / bs)?;
+                }
+            }
         }
     }
 
-    // Also walk fs_tree FILE_EXTENT records when readable (unencrypted or unlocked)
-    // so any extent absent from extentref_tree is still reclaimed. Deduplicated by RunSet.
+    // Also walk fs_tree FILE_EXTENT records when extents are stored there
+    // (non-fext volumes) and readable (unencrypted or unlocked), so any extent
+    // absent from extentref_tree is still reclaimed. Deduplicated by RunSet.
     let can_walk_fs = !sb.is_encrypted() || {
         #[cfg(feature = "encryption")]
         {
@@ -1272,7 +1544,14 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
             false
         }
     };
-    if can_walk_fs {
+    if !has_fext_tree
+        && sb.is_encrypted()
+        && !can_walk_fs
+        && !(extref_root != 0 && (sb.fs_flags.get() & fs_flag::ALWAYS_CHECK_EXTENTREF) != 0)
+    {
+        return Err(Error::NeedsKey);
+    }
+    if !has_fext_tree && can_walk_fs {
         let vol = Volume::open(cx, vol_oid)?;
         let tree = vol.fs_tree()?;
         let mut iter = tree.iter()?;
@@ -1306,11 +1585,14 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         .checked_sub(vol_charged)
         .ok_or(Error::Malformed("volume reserve charge underflow"))?;
 
-    txn.container_omap_remove(vol_oid)?;
-    txn.nxsb_mut().fs_oid[slot] = U64::new(0);
+    // Release the deleted volume's unused reserve before container_omap_remove
+    // allocates CoW blocks, so deleting a reserved volume in a tight container
+    // does not deadlock with Error::NoSpace. If removal fails, txn is dropped.
     if policy.reserve != 0 {
         txn.set_reserves(new_reserved, new_charged);
     }
+    txn.container_omap_remove(vol_oid)?;
+    txn.nxsb_mut().fs_oid[slot] = U64::new(0);
     for (start, end) in owned.iter() {
         txn.free(start as Paddr, end - start)?;
     }
@@ -1327,6 +1609,16 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
 /// device size. Shrinking refuses cleanly without modifying the container if
 /// any allocated block, queued free run, container reservation, or volume
 /// space reserve would be violated.
+///
+/// When `nx_max_file_systems` matches `default_max_file_systems(old_bytes)`,
+/// resizing updates it to `default_max_file_systems(new_bytes)` clamped up to
+/// the highest occupied volume slot so active volumes are never hidden. When
+/// `nx_max_file_systems` differs from the old size-derived default, it is
+/// preserved unchanged. Because the APFS superblock stores only the integer
+/// limit without a separate explicit-override flag, an explicit limit that
+/// happens to equal `default_max_file_systems(old_bytes)` is indistinguishable
+/// on disk from a default-formatted container and will scale with size on
+/// resize.
 pub fn resize_container(cx: &Arc<Container>, new_block_count: u64) -> Result<Arc<Container>> {
     let bs = cx.block_size() as u64;
     let new_bytes = new_block_count
@@ -1635,6 +1927,176 @@ mod tests {
         cx
     }
 
+    /// Stands in for a key the enclave holds: XOR under a key byte and the
+    /// block's number, so a block under the wrong key or tweak reads as noise.
+    #[cfg(feature = "encryption")]
+    struct StandInKey {
+        dev: Arc<MemDev>,
+        key: u8,
+        bs: usize,
+    }
+
+    #[cfg(feature = "encryption")]
+    impl StandInKey {
+        fn cipher(&self, block: u64, buf: &mut [u8]) {
+            for (i, chunk) in buf.chunks_mut(self.bs).enumerate() {
+                let tweak = (block + i as u64).to_le_bytes();
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    *b ^= self.key ^ tweak[j % 8] ^ (j as u8);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    impl crate::device::KeyedIo for StandInKey {
+        fn read_block(&self, paddr: u64, bs: usize, buf: &mut [u8]) -> std::io::Result<()> {
+            self.dev.read_at(paddr * bs as u64, buf)?;
+            self.cipher(paddr, buf);
+            Ok(())
+        }
+        fn writes(&self) -> bool {
+            true
+        }
+        fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+            assert_eq!(paddr, tweak, "APFS ciphers a block under its own number");
+            let mut sealed = buf.to_vec();
+            self.cipher(tweak, &mut sealed);
+            self.dev.write_at(paddr * self.bs as u64, &sealed)
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_data_volume_from_nothing() {
+        use crate::keybag::{Keybag, OBJECT_TYPE_KEYBAG, tag};
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions { max_file_systems: Some(4), ..FormatOptions::default() },
+        )
+        .expect("format");
+        assert_eq!(cx.superblock().mkb_locker.len(), 0);
+        let media = StandInKey { dev: dev.clone(), key: 0x5a, bs: 4096 };
+        let data_key = StandInKey { dev: dev.clone(), key: 0xc3, bs: 4096 };
+        let record = vec![0x30u8; 346];
+        let wrapped = [0x77u8; 40];
+        let uuid = [0x11u8; 16];
+        let mut opts = VolumeOptions::new("Aurora - Data");
+        opts.role = VolumeRole::DATA;
+        opts.uuid = Some(uuid);
+        opts.volume_group_id = Some(uuid);
+        let enc = VolumeEncryption {
+            volume_key: &record,
+            volume_io: &data_key,
+            media_io: &media,
+            new_media_key: Some(&wrapped),
+            key_os_version: 0x1a42_007b,
+        };
+        let (_, cx) = create_encrypted_volume(&cx, opts.clone(), &enc).expect("encrypted Data");
+        check_invariants(&cx);
+
+        // The media keybag: plain, one class key under the container's UUID,
+        // its byte count including the locker header, as macOS writes it.
+        let nx = cx.superblock();
+        assert_eq!(nx.mkb_locker.len(), 1);
+        let mut raw = vec![0u8; 4096];
+        dev.read_at(nx.mkb_locker.start() as u64 * 4096, &mut raw).unwrap();
+        assert!(apfuse_core::checksum::verify(&raw));
+        assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 80);
+        let mkb = Keybag::from_blocks(&raw, 4096).unwrap();
+        assert_eq!(mkb.entries.len(), 1);
+        assert_eq!(mkb.entries[0].uuid, nx.uuid);
+        assert_eq!(mkb.entries[0].tag, tag::MEDIA_KEY);
+        assert_eq!(mkb.entries[0].data, wrapped);
+
+        // The container keybag: only readable through the media key.
+        assert_eq!(nx.keylocker.len(), 1);
+        let first_bag = nx.keylocker.start();
+        dev.read_at(first_bag as u64 * 4096, &mut raw).unwrap();
+        assert!(Keybag::from_blocks(&raw, 4096).is_err());
+        let mut bag = vec![0u8; 4096];
+        crate::device::KeyedIo::read_block(&media, first_bag as u64, 4096, &mut bag).unwrap();
+        let keys = Keybag::from_blocks(&bag, 4096).unwrap();
+        assert_eq!(u32::from_le_bytes(bag[24..28].try_into().unwrap()), OBJECT_TYPE_KEYBAG);
+        assert_eq!(keys.find(&uuid, tag::VOLUME_KEY).unwrap().data, record);
+
+        // The volume: a key for each file, its tree node under its own key.
+        let (slot, _) = *cx.volume_slots().last().unwrap();
+        let sb = Volume::superblock_in_slot(&cx, slot).unwrap();
+        assert_eq!(sb.vol_uuid, uuid);
+        assert_eq!(sb.role(), VolumeRole::DATA);
+        assert_eq!(sb.fs_flags.get(), 0);
+        assert!(sb.is_encrypted());
+        assert_eq!(sb.meta_crypto.major_version.get(), 5);
+        assert_eq!(sb.meta_crypto.persistent_class.get(), 6);
+        assert_eq!(sb.meta_crypto.key_os_version.get(), 0x1a42_007b);
+        assert_eq!(sb.meta_crypto.key_revision.get(), 1);
+        let omap = cx.read_checked(sb.omap_oid.get() as Paddr, ObjType::OMAP).unwrap();
+        let tree = pod::get::<OmapPhys>(&omap).unwrap().tree_oid.get() as Paddr;
+        let node = cx.read_checked(tree, ObjType::BTREE).unwrap();
+        let leaf = Node::new(&node, 16, 16).unwrap();
+        let (_, val) = leaf.entry(0).unwrap();
+        let val = pod::get::<OmapVal>(val).unwrap();
+        assert_eq!(val.flags.get(), apfuse_core::omap::omap_val_flag::ENCRYPTED);
+        let at = val.paddr.get();
+        dev.read_at(at as u64 * 4096, &mut raw).unwrap();
+        assert!(!apfuse_core::checksum::verify(&raw));
+        crate::device::KeyedIo::read_block(&data_key, at as u64, 4096, &mut raw).unwrap();
+        assert!(apfuse_core::checksum::verify(&raw));
+        let hdr = pod::get::<ObjPhys>(&raw).unwrap();
+        assert_ne!(hdr.ty.get() & Storage::ENCRYPTED, 0);
+        assert_eq!(Node::new(&raw, 0, 0).unwrap().len(), 4);
+
+        // A second volume joins the keybag, which moves; no second media key.
+        let mut second = VolumeOptions::new("Second");
+        second.role = VolumeRole::DATA;
+        second.uuid = Some([0x22; 16]);
+        let enc2 = VolumeEncryption { new_media_key: None, ..enc };
+        let twice = create_encrypted_volume(
+            &cx,
+            second.clone(),
+            &VolumeEncryption { new_media_key: Some(&wrapped), ..enc2 },
+        );
+        assert!(matches!(twice, Err(Error::Invalid(_))), "{:?}", twice.map(|_| ()));
+        let (_, cx) = create_encrypted_volume(&cx, second, &enc2).expect("second");
+        check_invariants(&cx);
+        let nx = cx.superblock();
+        assert_ne!(nx.keylocker.start(), first_bag);
+        crate::device::KeyedIo::read_block(&media, nx.keylocker.start() as u64, 4096, &mut bag).unwrap();
+        let keys = Keybag::from_blocks(&bag, 4096).unwrap();
+        assert_eq!(keys.all(tag::VOLUME_KEY).count(), 2);
+
+        // The same UUID twice is refused before anything changes.
+        let xid = cx.xid();
+        assert!(create_encrypted_volume(&cx, opts, &enc2).is_err());
+        assert_eq!(cx.xid(), xid);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_volume_needs_a_media_key_and_a_uuid() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(dev.clone() as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let k = StandInKey { dev: dev.clone(), key: 1, bs: 4096 };
+        let record = [1u8; 64];
+        let enc = VolumeEncryption {
+            volume_key: &record,
+            volume_io: &k,
+            media_io: &k,
+            new_media_key: None,
+            key_os_version: 0,
+        };
+        let mut opts = VolumeOptions::new("D");
+        opts.role = VolumeRole::DATA;
+        assert!(matches!(create_encrypted_volume(&cx, opts.clone(), &enc), Err(Error::Invalid(_))));
+        opts.uuid = Some([9; 16]);
+        assert!(matches!(create_encrypted_volume(&cx, opts, &enc), Err(Error::Invalid(_))));
+        assert_eq!(cx.superblock().mkb_locker.len(), 0);
+        assert_eq!(cx.superblock().keylocker.len(), 0);
+    }
+
     #[test]
     fn format_empty_and_add_first_volume() {
         let dev = MemDev::new(64 * 1024 * 1024);
@@ -1665,6 +2127,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_size: 16384,
+                max_file_systems: Some(2),
                 initial_volume: Some(initial),
                 ..FormatOptions::default()
             },
@@ -1902,6 +2365,7 @@ mod tests {
         let cx = format_container(
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2062,6 +2526,7 @@ mod tests {
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
                 block_count: Some(16384),
+                max_file_systems: Some(5),
                 initial_volume: Some(data_opts),
                 ..FormatOptions::default()
             },
@@ -2380,6 +2845,7 @@ mod tests {
         let cx = format_container(
             dev.clone() as Arc<dyn Device>,
             FormatOptions {
+                max_file_systems: Some(2),
                 initial_volume: Some(VolumeOptions::new("Keep")),
                 ..FormatOptions::default()
             },
@@ -2535,5 +3001,511 @@ mod tests {
             sm.ip_base.get()
         );
         check_invariants(&grown);
+    }
+
+    #[test]
+    fn delete_volume_succeeds_for_reserved_volume_in_tight_container() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let mut opts = VolumeOptions::new("Reserved");
+        opts.reserve_blocks = 2000;
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                initial_volume: Some(opts),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        // Shrink container until unreserved free space is 0 (free_blocks == protected),
+        // which resize_container allows. Deleting the reserved volume must release
+        // its unused reserve before container_omap_remove allocates CoW blocks.
+        let (free_now, protected) = {
+            let sm_blk = cx.ephemeral(cx.superblock().spaceman_oid.get()).expect("spaceman");
+            let sm = pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys");
+            (
+                sm.dev[SD_MAIN].free_count.get(),
+                sm.fs_reserve_block_count
+                    .get()
+                    .saturating_sub(sm.fs_reserve_alloc_count.get()),
+            )
+        };
+        assert!(free_now > protected);
+        let target = cx.block_count() - (free_now - protected);
+        let tight = resize_container(&cx, target).expect("shrink to reserve floor");
+        let (free_after, prot_after) = {
+            let sm_blk = tight
+                .ephemeral(tight.superblock().spaceman_oid.get())
+                .expect("spaceman");
+            let sm = pod::read::<SpacemanPhys>(&sm_blk).expect("SpacemanPhys");
+            (
+                sm.dev[SD_MAIN].free_count.get(),
+                sm.fs_reserve_block_count
+                    .get()
+                    .saturating_sub(sm.fs_reserve_alloc_count.get()),
+            )
+        };
+        assert!(
+            free_after - prot_after < 2,
+            "expected < 2 unreserved free blocks, got free={free_after} protected={prot_after}"
+        );
+
+        let after = delete_volume(&tight, slot_sel(0)).expect("delete reserved volume");
+        assert!(after.volume_slots().is_empty());
+        check_invariants(&after);
+    }
+
+    #[test]
+    fn delete_volume_reclaims_sealed_fext_tree_extents() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                max_file_systems: Some(2),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("Sealed")).expect("create Sealed");
+
+        // Attach a physical fext_tree leaf holding a 2-block SealedExtent whose
+        // physical blocks are absent from extentref_tree and fs_tree.
+        let vol_oid = cx.volume_oid(1).expect("vol oid");
+        let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+        let mut sb = Volume::superblock_in_slot(&cx, 1).expect("vol sb");
+        let (fext_root, data_paddr, cx) = {
+            let mut txn = cx.begin().expect("begin");
+            let bs = txn.block_size();
+            let xid = txn.xid();
+            let data_paddr = txn.alloc(2).expect("alloc sealed data");
+            let fext_root = txn.alloc(1).expect("alloc fext root");
+
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&42u64.to_le_bytes());
+            let mut v = [0u8; 16];
+            v[..8].copy_from_slice(&((2 * bs) as u64).to_le_bytes());
+            v[8..].copy_from_slice(&(data_paddr as u64).to_le_bytes());
+
+            let entries = [(k.as_slice(), v.as_slice())];
+            let mut fext_blk = txn.take_block();
+            let info = BtreeInfo {
+                fixed: BtreeInfoFixed {
+                    flags: U32::new(tree_flag::PHYSICAL),
+                    node_size: U32::new(bs as u32),
+                    key_size: U32::new(16),
+                    val_size: U32::new(16),
+                },
+                longest_key: U32::new(16),
+                longest_val: U32::new(16),
+                key_count: U64::new(1),
+                node_count: U64::new(1),
+            };
+            let spec = NodeSpec {
+                oid: fext_root as u64,
+                xid,
+                storage: Storage::PHYSICAL,
+                subtype: ObjType::FEXT_TREE,
+                level: 0,
+                is_root: true,
+                is_leaf: true,
+                hashed: false,
+                noheader: false,
+                layout: Layout::Fixed {
+                    key_size: 16,
+                    val_size: 16,
+                },
+            };
+            build_btree_node(&mut fext_blk, &spec, entries.into_iter(), Some(&info))
+                .expect("build fext root");
+            checksum::seal(&mut fext_blk);
+            txn.stage(fext_root, fext_blk).expect("stage fext root");
+
+            let new_sb_paddr = txn.alloc(1).expect("alloc vol sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read vol sb")).clone();
+            sb.o.xid = U64::new(xid);
+            sb.fext_tree_oid = U64::new(fext_root as u64);
+            sb.fext_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+            sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 3);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage vol sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("update omap");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit fext");
+            next.record_clean_unmount().expect("clean unmount");
+            (fext_root as u64, data_paddr as u64, next)
+        };
+
+        assert!(is_block_allocated(&cx, fext_root));
+        assert!(is_block_allocated(&cx, data_paddr));
+        assert!(is_block_allocated(&cx, data_paddr + 1));
+
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete sealed volume");
+        let cx = push_commits(cx, 6);
+        assert!(!is_block_allocated(&cx, fext_root), "fext_tree root must be freed");
+        assert!(!is_block_allocated(&cx, data_paddr), "fext extent block 0 must be freed");
+        assert!(
+            !is_block_allocated(&cx, data_paddr + 1),
+            "fext extent block 1 must be freed"
+        );
+        check_invariants(&cx);
+    }
+
+    #[test]
+    fn delete_volume_rejects_wrong_subtype_fext_tree_leaf() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                max_file_systems: Some(2),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("BadFext")).expect("create BadFext");
+
+        let vol_oid = cx.volume_oid(1).expect("vol oid");
+        let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+        let mut sb = Volume::superblock_in_slot(&cx, 1).expect("vol sb");
+        let (fext_root, data_paddr, cx) = {
+            let mut txn = cx.begin().expect("begin");
+            let bs = txn.block_size();
+            let xid = txn.xid();
+            let fext_root = txn.alloc(1).expect("alloc fext root");
+            let data_paddr = txn.alloc(2).expect("alloc data extent");
+
+            let mut k = [0u8; 16];
+            k[..8].copy_from_slice(&100u64.to_le_bytes());
+            let mut v = [0u8; 16];
+            v[..8].copy_from_slice(&((2 * bs) as u64).to_le_bytes());
+            v[8..].copy_from_slice(&(data_paddr as u64).to_le_bytes());
+
+            let entries = [(k.as_slice(), v.as_slice())];
+            let mut fext_blk = txn.take_block();
+            let info = BtreeInfo {
+                fixed: BtreeInfoFixed {
+                    flags: U32::new(tree_flag::PHYSICAL),
+                    node_size: U32::new(bs as u32),
+                    key_size: U32::new(16),
+                    val_size: U32::new(16),
+                },
+                longest_key: U32::new(16),
+                longest_val: U32::new(16),
+                key_count: U64::new(1),
+                node_count: U64::new(1),
+            };
+            // Valid physical B-tree framing and 16-byte records, but wrong subtype (OMAP).
+            let spec = NodeSpec {
+                oid: fext_root as u64,
+                xid,
+                storage: Storage::PHYSICAL,
+                subtype: ObjType::OMAP,
+                level: 0,
+                is_root: true,
+                is_leaf: true,
+                hashed: false,
+                noheader: false,
+                layout: Layout::Fixed {
+                    key_size: 16,
+                    val_size: 16,
+                },
+            };
+            build_btree_node(&mut fext_blk, &spec, entries.into_iter(), Some(&info))
+                .expect("build wrong-subtype root");
+            checksum::seal(&mut fext_blk);
+            txn.stage(fext_root, fext_blk).expect("stage root");
+
+            let new_sb_paddr = txn.alloc(1).expect("alloc vol sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read vol sb")).clone();
+            sb.o.xid = U64::new(xid);
+            sb.fext_tree_oid = U64::new(fext_root as u64);
+            sb.fext_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+            sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 3);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage vol sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("update omap");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit bad fext");
+            next.record_clean_unmount().expect("clean unmount");
+            (fext_root as u64, data_paddr as u64, next)
+        };
+
+        let err = delete_volume(&cx, slot_sel(1)).unwrap_err();
+        assert!(
+            matches!(err, Error::Malformed(_)),
+            "expected Malformed for wrong-subtype fext_tree leaf, got {err:?}"
+        );
+        assert!(is_block_allocated(&cx, fext_root));
+        assert!(is_block_allocated(&cx, data_paddr));
+        assert!(is_block_allocated(&cx, data_paddr + 1));
+    }
+
+    #[test]
+    fn delete_volume_refuses_locked_encrypted_volume_without_authoritative_extentref() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(4096),
+                max_file_systems: Some(2),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let (_, cx) = create_volume(&cx, VolumeOptions::new("Locked")).expect("create Locked");
+
+        let rewrite_flags = |cx: &Arc<Container>, encrypted: bool, always_extref: bool| {
+            let vol_oid = cx.volume_oid(1).expect("vol oid");
+            let old_sb_paddr = cx.resolve(cx.omap(), vol_oid).expect("vol sb paddr");
+            let mut sb = Volume::superblock_in_slot(cx, 1).expect("vol sb");
+            let mut txn = cx.begin().expect("begin");
+            let new_sb_paddr = txn.alloc(1).expect("alloc sb");
+            let mut sb_blk = (*txn.read(old_sb_paddr).expect("read sb")).clone();
+            sb.o.xid = U64::new(txn.xid());
+            let mut flags = sb.fs_flags.get();
+            if encrypted {
+                flags &= !fs_flag::UNENCRYPTED;
+            } else {
+                flags |= fs_flag::UNENCRYPTED;
+            }
+            if always_extref {
+                flags |= fs_flag::ALWAYS_CHECK_EXTENTREF;
+            } else {
+                flags &= !fs_flag::ALWAYS_CHECK_EXTENTREF;
+            }
+            sb.fs_flags = U64::new(flags);
+            sb_blk[..size_of::<ApfsSuperblock>()].copy_from_slice(pod::as_bytes(&*sb));
+            checksum::seal(&mut sb_blk);
+            txn.stage(new_sb_paddr, sb_blk).expect("stage sb");
+            txn.container_omap_put(vol_oid, new_sb_paddr)
+                .expect("omap put");
+            txn.free(old_sb_paddr, 1).expect("free old sb");
+            let (_, next) = txn.commit().expect("commit");
+            next.record_clean_unmount().expect("clean unmount");
+            next
+        };
+
+        // Locked encrypted volume without ALWAYS_CHECK_EXTENTREF must be refused.
+        let cx = rewrite_flags(&cx, true, false);
+        let before = dev.snapshot();
+        assert_eq!(delete_volume(&cx, slot_sel(1)).unwrap_err(), Error::NeedsKey);
+        assert_eq!(dev.snapshot(), before);
+
+        // With ALWAYS_CHECK_EXTENTREF set (and non-zero extentref_tree), extentref_tree
+        // is authoritative so locked deletion succeeds cleanly.
+        let cx = rewrite_flags(&cx, true, true);
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete locked volume with authoritative extentref");
+        assert_eq!(cx.volume_slots().len(), 1);
+        check_invariants(&cx);
+    }
+
+    struct SparseMemDev {
+        size: u64,
+        pages: Mutex<std::collections::BTreeMap<u64, [u8; 4096]>>,
+    }
+
+    impl SparseMemDev {
+        fn new(size: u64) -> Arc<Self> {
+            Arc::new(Self {
+                size,
+                pages: Mutex::new(std::collections::BTreeMap::new()),
+            })
+        }
+    }
+
+    impl Device for SparseMemDev {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            if end > self.size {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let guard = self.pages.lock().unwrap();
+            let mut pos = offset;
+            let mut out = 0usize;
+            while out < buf.len() {
+                let page_idx = pos / 4096;
+                let page_off = (pos % 4096) as usize;
+                let take = (4096 - page_off).min(buf.len() - out);
+                match guard.get(&page_idx) {
+                    Some(page) => buf[out..out + take].copy_from_slice(&page[page_off..page_off + take]),
+                    None => buf[out..out + take].fill(0),
+                }
+                pos += take as u64;
+                out += take;
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            if end > self.size {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            let mut guard = self.pages.lock().unwrap();
+            let mut pos = offset;
+            let mut inp = 0usize;
+            while inp < buf.len() {
+                let page_idx = pos / 4096;
+                let page_off = (pos % 4096) as usize;
+                let take = (4096 - page_off).min(buf.len() - inp);
+                let page = guard.entry(page_idx).or_insert([0u8; 4096]);
+                page[page_off..page_off + take].copy_from_slice(&buf[inp..inp + take]);
+                pos += take as u64;
+                inp += take;
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> Option<u64> {
+            Some(self.size)
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn default_max_file_systems_matches_size_boundaries() {
+        assert_eq!(default_max_file_systems(0), 1);
+        assert_eq!(default_max_file_systems(64 << 20), 1);
+        assert_eq!(default_max_file_systems((512 << 20) - 4096), 1);
+        assert_eq!(default_max_file_systems(512 << 20), 1);
+        assert_eq!(default_max_file_systems((512 << 20) + 4096), 2);
+        assert_eq!(default_max_file_systems(1024 << 20), 2);
+        assert_eq!(default_max_file_systems((1024 << 20) + 4096), 3);
+        assert_eq!(default_max_file_systems(50u64 << 30), 100);
+        assert_eq!(default_max_file_systems(100u64 << 30), 100);
+        assert_eq!(default_max_file_systems(u64::MAX), 100);
+    }
+
+    #[test]
+    fn format_and_resize_update_max_file_systems_across_512m_boundary() {
+        // 1024 MiB sparse backing store (262,144 * 4 KiB blocks).
+        let dev = SparseMemDev::new(1024 << 20);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(131_072), // 512 MiB
+                initial_volume: Some(VolumeOptions::new("Vol0")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 512 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        check_invariants(&cx);
+
+        // Slot 1 is unavailable at 512 MiB default max_file_systems=1.
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("Blocked")),
+            Err(Error::NoSpace)
+        ));
+
+        // Growing one block past 512 MiB raises nx_max_file_systems to 2.
+        let cx = resize_container(&cx, 131_073).expect("grow to 512 MiB + 4 KiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        check_invariants(&cx);
+
+        // Growing to 1024 MiB keeps nx_max_file_systems at 2 and allows a second volume.
+        let cx = resize_container(&cx, 262_144).expect("grow to 1024 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        let (vol1_oid, cx) = create_volume(&cx, VolumeOptions::new("Vol1")).expect("create Vol1");
+        let (_, cx) = write_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt", b"slot1-alive");
+        check_invariants(&cx);
+
+        // Shrinking back to 512 MiB while slot 1 is occupied must not hide slot 1.
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink to 512 MiB with 2 volumes");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        assert_eq!(read_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt"), b"slot1-alive");
+        check_invariants(&cx);
+
+        // Even if slot 0 is deleted while slot 1 stays occupied, resizing preserves slot 1.
+        let cx = resize_container(&cx, 262_144).expect("grow back to 1024 MiB");
+        let cx = delete_volume(&cx, slot_sel(0)).expect("delete Vol0");
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink to 512 MiB with slot 1 occupied");
+        assert_eq!(cx.superblock().max_file_systems.get(), 2);
+        assert_eq!(read_file(&cx, vol1_oid, ino::ROOT_DIR, b"v1.txt"), b"slot1-alive");
+        check_invariants(&cx);
+
+        // Once slot 1 is deleted, shrinking to 512 MiB drops nx_max_file_systems back to 1.
+        let cx = resize_container(&cx, 262_144).expect("grow to 1024 MiB");
+        let cx = delete_volume(&cx, slot_sel(1)).expect("delete Vol1");
+        let cx = push_commits(cx, 6);
+        let cx = resize_container(&cx, 131_072).expect("shrink empty container to 512 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        check_invariants(&cx);
+    }
+
+    #[test]
+    fn resize_preserves_explicit_max_file_systems_override() {
+        // 2048 MiB sparse backing store (524,288 * 4 KiB blocks).
+        // Format at 768 MiB (196,608 blocks; size-derived default = 2) with explicit max=1.
+        let dev = SparseMemDev::new(2048 << 20);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(196_608), // 768 MiB
+                max_file_systems: Some(1),
+                initial_volume: Some(VolumeOptions::new("Only")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 768 MiB with explicit max_file_systems=1");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        check_invariants(&cx);
+
+        // Same-bucket grow (768 MiB -> 1024 MiB; both default to 2) preserves explicit max=1
+        // and continues to reject a second volume.
+        let cx = resize_container(&cx, 262_144).expect("grow 768 MiB -> 1024 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("Rejected")),
+            Err(Error::NoSpace)
+        ));
+        check_invariants(&cx);
+
+        // Cross-bucket grow (1024 MiB -> 2048 MiB; default 2 -> 4) also preserves explicit max=1.
+        let cx = resize_container(&cx, 524_288).expect("grow 1024 MiB -> 2048 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 1);
+        assert!(matches!(
+            create_volume(&cx, VolumeOptions::new("StillRejected")),
+            Err(Error::NoSpace)
+        ));
+        check_invariants(&cx);
+
+        // Explicit higher override (64 MiB with max=5, 1 volume) is also preserved across resize.
+        let small_dev = SparseMemDev::new(192 << 20);
+        let cx = format_container(
+            small_dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                block_count: Some(16_384), // 64 MiB (default=1)
+                max_file_systems: Some(5),
+                initial_volume: Some(VolumeOptions::new("One")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format 64 MiB with explicit max_file_systems=5");
+        let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
+        assert_eq!(cx.superblock().max_file_systems.get(), 5);
+        check_invariants(&cx);
     }
 }

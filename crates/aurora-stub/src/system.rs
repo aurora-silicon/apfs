@@ -119,8 +119,14 @@ impl SystemState {
             sv,
             app,
             app_exists,
-            boot_bin: read(BOOT_BIN)?,
-            boot_bin_next: read(&format!("{BOOT_BIN}{NEXT}"))?,
+            // Execute-window padded Mach-O objects can exceed the metadata
+            // limit. Read them without trimming their padding or variables.
+            boot_bin: stub.read_optional(Role::System, BOOT_BIN, crate::boot::OBJECT_LIMIT)?,
+            boot_bin_next: stub.read_optional(
+                Role::System,
+                &format!("{BOOT_BIN}{NEXT}"),
+                crate::boot::OBJECT_LIMIT,
+            )?,
             step2: text(read(STEP2)?),
             step2_next: text(read(&format!("{STEP2}{NEXT}"))?),
             version,

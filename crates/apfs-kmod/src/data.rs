@@ -252,7 +252,22 @@ pub unsafe extern "C" fn apfs_engine_promised(engine: *const Engine, ino: u64) -
         let bs = self.block_size;
         let t = self.session.writeback_target(ino, pos, len, limit)?;
         let (key, dun) = match &self.cipher {
-            Some(cipher) => cipher.data_key(&self.session.read().volume(), &t)?,
+            Some(cipher) => {
+                let res = {
+                    let guard = self.session.read();
+                    cipher.data_key(&guard.volume(), &t)
+                };
+                match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if t.held {
+                            self.session
+                                .release_unused(ino, t.first, t.paddr, t.count, true);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
             None => (ptr::null(), 0),
         };
         Ok(Extent {

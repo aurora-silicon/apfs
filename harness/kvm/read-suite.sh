@@ -156,7 +156,7 @@ done <<< "$MOUNTS"
 # see read_checks.py for the form.
 second=$(uuid_of "${image[multi]}" 2)
 cat > "$RUN/mount-rules" <<EOF
-multi -|identity:First volume=0|identity:First volume=2|identity:Second vol=2|identity:Second volume_uuid=$second|identity:Second volume_uuid=$second,volume=2|identity:Second volume_uuid=$second,volume=0|ENOENT volume=1|ENOENT volume=9|ENOENT volume_uuid=not-a-uuid|EINVAL rw:-|EROFS rw:volume=2|EROFS snapshot=first|ENOENT volume=0&volume=2|EBUSY volume=2&volume_uuid=$second|mounted -&-|mounted
+multi -|identity:First volume=0|identity:First volume=2|identity:Second vol=2|identity:Second volume_uuid=$second|identity:Second volume_uuid=$second,volume=2|identity:Second volume_uuid=$second,volume=0|ENOENT volume=1|ENOENT volume=9|ENOENT volume_uuid=not-a-uuid|EINVAL snapshot=first|ENOENT volume=0&volume=2|EBUSY volume=2&volume_uuid=$second|mounted -&-|mounted
 snapshot -|snapshot-views/moved:latest snapshot=first|snapshot-views/original:first snapshot=second|snapshot-views/moved:second snapshot=missing|ENOENT snapshot=first&snapshot=second|EBUSY snapshot=first&-|EBUSY
 encrypted volume=1|ENOKEY volume=0|identity:First volume=2|identity:Replacement
 EOF

@@ -850,13 +850,13 @@ impl Container {
         if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.block_count {
             return Err(Error::OutOfBounds { paddr });
         }
-        keyed
+        let res = keyed
             .write_volume_blocks(paddr as u64, paddr as u64, buf)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| Error::Io);
         for i in 0..blocks {
             self.invalidate(paddr + i as Paddr);
         }
-        Ok(())
+        res
     }
 
     /// Whether keys for new files can be made, which writing a volume with a
@@ -904,13 +904,13 @@ impl Container {
         if paddr < 0 || (paddr as u64).saturating_add(blocks) > self.block_count {
             return Err(Error::OutOfBounds { paddr });
         }
-        maker
+        let res = maker
             .write_file_blocks(crypto, paddr as u64, tweak, buf)
-            .map_err(|_| Error::Io)?;
+            .map_err(|_| Error::Io);
         for i in 0..blocks {
             self.invalidate(paddr + i as Paddr);
         }
-        Ok(())
+        res
     }
 
     /// Where a block sits, counted the way the cipher numbers things.
@@ -1191,6 +1191,15 @@ impl Container {
     /// writing it is the last thing an unmount does.
     #[cfg(feature = "rw")]
     pub fn record_clean_unmount(&self) -> Result<()> {
+        if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
+            return Err(Error::ReadOnly);
+        }
+        if self.superblock().is_fusion() {
+            return Err(Error::Unsupported {
+                feature: "writing a Fusion container",
+                bits: self.superblock().incompatible_features.get(),
+            });
+        }
         let sb = &self.nxsb;
         let slot = (sb.xp_desc_index.get() + sb.xp_desc_len.get() - 1) % sb.xp_desc_blocks.get();
         let block = self.read_checked(

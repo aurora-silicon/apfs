@@ -27,6 +27,7 @@ mod image4;
 mod inspect;
 mod iscp;
 mod journal;
+mod keys;
 mod m1n1;
 mod owner;
 mod plist;
@@ -38,6 +39,7 @@ mod source;
 mod stage1;
 mod stub;
 mod system;
+mod sysfw;
 mod tss;
 mod zip;
 
@@ -49,6 +51,7 @@ use session::{Options, Session};
 
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
+       aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
   create            create a new stub container from nothing (format + personalize + populate)
@@ -70,6 +73,12 @@ commands:
       --system-firmware <ver>  target Mac system firmware version for offline builds
                                (required when --isc does not provide SFR/current/SystemVersion.plist)
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
+      --data encrypted|plain   the Data volume: encrypted under new Secure Enclave
+                               keys as macOS makes it (default on a partition;
+                               needs the APFS module's /dev/apfs-keys), or plain
+                               (image files only: iBoot will not boot a stub
+                               whose Data volume is unencrypted or missing, so
+                               a partition always gets an encrypted one)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
       --esp-uuid <uuid>        ESP partition UUID for Stage 1 STACKBOT variables
@@ -83,6 +92,10 @@ commands:
       --replace-container <uuid>
                                with --force, replace an existing disposable stub container
                                whose container UUID matches <uuid>
+      --owner-container <path> the macOS container (read only), with --owner-mount: write
+                               the Mac owner's files into the new group (as owner-sync)
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: the only user macOS lists)
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -96,6 +109,22 @@ commands:
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
   rollback          undo every step of the update in progress
+  sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
+                    /chosen versions, NOR exposure) against a target macOS;
+                    reads only; exit 3 when below the target, 4 when unknown,
+                    5 when iSCPreboot and the running firmware disagree
+  sysfw plan        status, then the steps that would raise the system
+                    firmware by one route (dry run; there is no write path)
+      --target <version>       the stub macOS it must carry (default 27.2)
+      --route <route>          dfu-update (default, proven) | recovery-install |
+                               macos-update | installer-usb (unproven) |
+                               stub-finish (refused) |
+                               linux-native (refused)
+      --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
+      --isc <path>             the iSCPreboot partition (strongly recommended)
+      --disk <path>            the whole internal disk (or a GPT image), read
+                               only: is there a recoveryOS container? dfu-update
+                               refuses a disk without one
   policy            create the stub's first LocalPolicy from Linux, through the
                     Secure Enclave (/dev/sep-pnon); needs --isc
       --phase plan|txn|write|commit  how far to go (default plan; past plan
@@ -105,6 +134,13 @@ commands:
       --owner <uuid>           the owner (default: the only user macOS lists)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
+  owner-sync        copy the Mac owner's user lists (AdminUserRecoveryInfo,
+                    AllUsersInfo, CryptoUserInfo) from the macOS install's
+                    Preboot var/db into the stub's, so bputil in the stub's 1TR
+                    finds the owner; replaced files are kept as .prev-<sha>
+      --owner-container <path> the macOS container (read only)
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: the only user macOS lists)
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -121,6 +157,7 @@ struct Args {
     device: Option<PathBuf>,
     container: Option<String>,
     vgid: Option<String>,
+    data: Option<String>,
     name: Option<String>,
     device_class: Option<String>,
     board_id: Option<String>,
@@ -156,6 +193,10 @@ struct Args {
     owner: Option<String>,
     uid: Option<String>,
     password_fd: Option<String>,
+    sysfw_action: Option<String>,
+    target: Option<String>,
+    route: Option<String>,
+    disk: Option<PathBuf>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -164,8 +205,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         command: argv.next().ok_or_else(|| usage("no command".into()))?,
         ..Default::default()
     };
+    if a.command == "sysfw" {
+        match argv.next().as_deref() {
+            Some(act @ ("status" | "plan")) => a.sysfw_action = Some(act.into()),
+            _ => return Err(usage("sysfw needs status or plan".into())),
+        }
+    }
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
+        "sysfw" => &["--target", "--route", "--ipsw", "--disk"],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -183,6 +231,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--no-personalize",
             "--system-firmware",
             "--vgid",
+            "--data",
             "--object",
             "--format",
             "--esp-uuid",
@@ -193,6 +242,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--app",
             "--force",
             "--replace-container",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
         ],
         "inspect" => &[],
         "policy" => &[
@@ -203,6 +255,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--uid",
             "--password-fd",
         ],
+        "owner-sync" => &["--owner-container", "--owner-mount", "--owner"],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "update-firmware" => &[
@@ -278,6 +331,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--container-uuid" => a.container.replace(value).map(drop),
             "--replace-container" => a.replace_container.replace(value).map(drop),
             "--vgid" => a.vgid.replace(value).map(drop),
+            "--data" => a.data.replace(value).map(drop),
             "--name" => a.name.replace(value).map(drop),
             "--device-class" => a.device_class.replace(value).map(drop),
             "--board-id" => a.board_id.replace(value).map(drop),
@@ -308,6 +362,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner" => a.owner.replace(value).map(drop),
             "--uid" => a.uid.replace(value).map(drop),
             "--password-fd" => a.password_fd.replace(value).map(drop),
+            "--target" => a.target.replace(value).map(drop),
+            "--route" => a.route.replace(value).map(drop),
+            "--disk" => a.disk.replace(value.into()).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -317,8 +374,49 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     Ok(a)
 }
 
+/// The Mac owner's files for `create`: both of --owner-container and
+/// --owner-mount, or neither (and --owner only with them).
+fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
+    let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    match (&a.owner_container, &a.owner_mount) {
+        (Some(cont), Some(mount)) => {
+            let explicit = match &a.owner {
+                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+                None => None,
+            };
+            Ok(Some(owner::OwnerFiles::from_macos(cont, mount, explicit)?))
+        }
+        (None, None) if a.owner.is_none() => Ok(None),
+        _ => Err(usage(
+            "create needs --owner-container and --owner-mount together (and --owner only with them)",
+        )),
+    }
+}
+
 fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    if a.command == "sysfw" {
+        if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
+            return Err(usage("sysfw takes only --isc, --disk, --target, --route and --ipsw"));
+        }
+        if a.sysfw_action.as_deref() == Some("status") && (a.route.is_some() || a.ipsw.is_some()) {
+            return Err(usage("--route and --ipsw belong to sysfw plan"));
+        }
+        let verdict = sysfw::run(&sysfw::Args {
+            action: a.sysfw_action.unwrap_or_default(),
+            isc: a.isc,
+            target: a.target,
+            route: a.route,
+            ipsw: a.ipsw,
+            disk: a.disk,
+        })?;
+        return Err(Error::Exit(match verdict {
+            sysfw::Verdict::Meets => 0,
+            sysfw::Verdict::Below => sysfw::EXIT_BELOW,
+            sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
+            sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
+        }));
+    }
     let Some(device) = a.device.clone() else {
         return Err(usage("name the stub with --device"));
     };
@@ -332,6 +430,7 @@ fn run(a: Args) -> Result<(), Error> {
         if a.journal.is_some() {
             return Err(usage("create takes no --journal"));
         }
+        let owner = create_owner(&a)?;
         let Some(ipsw) = a.ipsw else {
             return Err(usage("create needs --ipsw"));
         };
@@ -346,6 +445,12 @@ fn run(a: Args) -> Result<(), Error> {
             ),
             None => None,
         };
+        let data = match a.data.as_deref() {
+            None => create::DataMode::Auto,
+            Some("encrypted") => create::DataMode::Encrypted,
+            Some("plain") => create::DataMode::Plain,
+            Some(_) => return Err(usage("--data is encrypted or plain")),
+        };
         let format = match a.format.as_deref() {
             None => m1n1::Format::Raw,
             Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
@@ -355,6 +460,7 @@ fn run(a: Args) -> Result<(), Error> {
             container_uuid: container,
             replace_container,
             vgid,
+            data,
             name: a.name.unwrap_or_else(|| "Aurora Linux".into()),
             ipsw,
             basesystem: a.basesystem,
@@ -381,6 +487,7 @@ fn run(a: Args) -> Result<(), Error> {
             app_dir: a.app,
             force: a.force,
             commit: a.commit,
+            owner,
         });
     }
     if a.command == "policy" {
@@ -401,12 +508,15 @@ fn run(a: Args) -> Result<(), Error> {
         isc: a.isc,
         commit: a.commit,
     };
+    let partition = std::fs::metadata(&opts.device)
+        .map(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()))
+        .unwrap_or(false);
     let mut s = Session::open(opts, writes)?;
     if writes && !s.commit {
         println!("plan only: nothing is written without --commit");
     }
     match a.command.as_str() {
-        "inspect" => inspect::run(&s),
+        "inspect" => inspect::run(&s, partition),
         "stage-stage1" => {
             let format = match a.format.as_deref() {
                 None => m1n1::Format::Raw,
@@ -426,6 +536,16 @@ fn run(a: Args) -> Result<(), Error> {
                     esp: a.esp,
                 },
             )
+        }
+        "owner-sync" => {
+            let (Some(cont), Some(mount)) = (a.owner_container, a.owner_mount) else {
+                return Err(usage("owner-sync needs --owner-container and --owner-mount"));
+            };
+            let explicit = match &a.owner {
+                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+                None => None,
+            };
+            owner::sync(&mut s, &owner::OwnerFiles::from_macos(&cont, &mount, explicit)?)
         }
         "arm-finish" => stage1::arm(&mut s),
         "disarm" => stage1::disarm(&mut s),
@@ -489,6 +609,13 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         },
         false,
     )?;
+    // iBoot does not boot a volume group whose Data volume is unencrypted:
+    // a LocalPolicy for one would only arm an unbootable stub.
+    if !s.stub.vol(stub::Role::Data).encrypted {
+        return Err(Error::Refused(
+            "the stub's Data volume is unencrypted, so iBoot will not boot it; recreate it with `create --data encrypted` before a policy".into(),
+        ));
+    }
     // The stub must not be newer than the Mac's system firmware: checked
     // before the enclave or iSCPreboot is touched.
     let manifest = firmware::policy_preflight(&s.stub, &isc_path)?;
@@ -500,7 +627,11 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     }
     let mut isc = iscp::Isc::open(&isc_path, phase >= policy::Phase::Write)?;
     let mut sep = sepdev::SepPnon::open()?;
-    let (mut password, unlock, volume_key) = if phase > policy::Phase::Plan {
+    let uid = match &a.uid {
+        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
+        None => 501,
+    };
+    let (password, unlock, volume_key) = if phase > policy::Phase::Plan {
         let (Some(cont), Some(mount), Some(fd)) = (a.owner_container, a.owner_mount, a.password_fd)
         else {
             return Err(usage(
@@ -508,27 +639,16 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             ));
         };
         let (volume, group) = owner::macos_data_volume(&cont)?;
-        let user = match &a.owner {
-            Some(u) => stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?,
-            None => match owner::owner_candidates(&mount, &group)?.as_slice() {
-                [one] => *one,
-                many => {
-                    return Err(Error::Refused(format!(
-                        "macOS lists {} users; name the owner with --owner",
-                        many.len()
-                    )));
-                }
-            },
+        let explicit = match &a.owner {
+            Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+            None => None,
         };
+        let user = owner::choose_owner(&mount, &group, explicit)?;
         let (unlock, key) = owner::records(&mount, &volume, &group, &user)?;
         let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
         (owner::password_from_fd(fd)?, unlock, key)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
-    };
-    let uid = match &a.uid {
-        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
-        None => 501,
+        (owner::SecretBytes::empty(), Vec::new(), Vec::new())
     };
     let result = policy::run(
         &mut sep,
@@ -549,7 +669,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             let _ = out.flush();
         },
     );
-    owner::wipe(&mut password);
+    drop(password);
     result
 }
 
@@ -563,7 +683,8 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     match parse(std::env::args().skip(1)).and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) | Err(Error::Exit(0)) => ExitCode::SUCCESS,
+        Err(Error::Exit(code)) => ExitCode::from(code),
         Err(Error::Usage(text)) => {
             eprintln!("{text}");
             ExitCode::from(2)
@@ -663,5 +784,21 @@ mod tests {
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--ecid", "0x1"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--no-personalize"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--apticket", "/tmp/t"]).is_err());
+    }
+
+    #[test]
+    fn create_owner_flags_go_together() {
+        let base = ["create", "--device=/tmp/stub.img", "--ipsw=/tmp/macOS.ipsw"];
+        let with = |extra: &[&str]| parse_args(&[&base[..], extra].concat()).unwrap();
+        assert!(create_owner(&with(&[])).unwrap().is_none());
+        for extra in [
+            &["--owner-container=/dev/nvme0n1p2"][..],
+            &["--owner-mount=/run/macos-preboot"][..],
+            &["--owner=11111111-2222-4333-8444-555555555555"][..],
+            &["--owner-mount=/run/macos-preboot", "--owner=11111111-2222-4333-8444-555555555555"][..],
+        ] {
+            let e = create_owner(&with(extra)).err().expect("refused");
+            assert!(e.to_string().contains("--owner-container and --owner-mount together"), "{extra:?}: {e}");
+        }
     }
 }

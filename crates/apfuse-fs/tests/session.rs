@@ -2891,3 +2891,611 @@ fn zero_range_quota_rollback_preserves_committed_data() {
     assert_eq!(vol.read(&inode, 0, &mut got).expect("read"), payload.len());
     assert_eq!(got, payload, "failed zero_range must never overwrite committed data");
 }
+
+#[test]
+fn zero_length_reserve_unreserve_and_writeback_target() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ZeroLen")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"f", FILE)
+        })
+        .expect("create");
+
+    // Non-block-aligned zero-length reserve must not promise block 0.
+    session.reserve(id, 100, 0).expect("zero reserve");
+    assert_eq!(session.promised_blocks(id), 0);
+
+    // Non-block-aligned zero-length unreserve must not strip promised block 0.
+    session.reserve(id, 0, bs).expect("reserve block 0");
+    assert_eq!(session.promised_blocks(id), 1);
+    session.unreserve(id, 100, 0);
+    assert_eq!(session.promised_blocks(id), 1);
+
+    // Zero-length writeback_target must fail cleanly as Invalid without holding blocks.
+    assert!(matches!(
+        session.writeback_target(id, 100, 0, 100),
+        Err(apfuse_core::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        session.writeback_target(id, bs, 0, bs),
+        Err(apfuse_core::Error::Invalid(_))
+    ));
+    assert_eq!(session.promised_blocks(id), 1);
+    session.unreserve(id, 0, bs);
+    assert_eq!(session.promised_blocks(id), 0);
+}
+
+#[test]
+fn writeback_target_reclaims_queued_free_blocks() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbReclaim")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let victim = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"victim", FILE)
+        })
+        .expect("create victim");
+    let target = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"target", FILE)
+        })
+        .expect("create target");
+    let filler = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"filler", FILE)
+        })
+        .expect("create filler");
+
+    // Allocate 256 blocks in `victim` and sync so unlinking it queues those blocks
+    // in the free queue rather than freeing them immediately.
+    let chunk = vec![0x33u8; (64 * bs) as usize];
+    for i in 0..4u64 {
+        session
+            .change(
+                Edit::Write {
+                    offset: i * 64 * bs,
+                    len: chunk.len(),
+                },
+                |w, txn| w.write_at(txn, victim, i * 64 * bs, &chunk),
+            )
+            .expect("write victim");
+    }
+    // Fill the container with `filler` until almost no free space remains.
+    let mut off = 0u64;
+    let step = (16 * bs) as usize;
+    let buf16 = vec![0x44u8; step];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: step,
+            },
+            |w, txn| w.write_at(txn, filler, off, &buf16),
+        )
+        .is_ok()
+    {
+        off += step as u64;
+    }
+    let one = vec![0x44u8; bs as usize];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: one.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &one),
+        )
+        .is_ok()
+    {
+        off += bs;
+    }
+    session.sync().expect("sync full");
+
+    // Unlink `victim` so its 256 blocks sit in the free queue (`reclaim_until > xid`),
+    // then immediately call `writeback_target` for `target` while the free bitmap is
+    // still exhausted. `writeback_target` must publish checkpoints to reclaim the
+    // free queue instead of failing with `Error::NoSpace`.
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"victim"))
+        .expect("unlink victim");
+
+    let xid_before_wb = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    // Map 128 blocks in flight while `victim`'s 256 blocks sit in the free queue.
+    // Once the checkpoint headroom blocks in the free bitmap are held, subsequent
+    // `writeback_target` calls must publish checkpoints to reclaim the free queue
+    // rather than failing with `Error::NoSpace`.
+    let mut targets = Vec::new();
+    let mut mapped = 0u64;
+    while mapped < 128 {
+        let t = session
+            .writeback_target(target, mapped * bs, bs, 128 * bs)
+            .expect("writeback_target must reclaim queued free blocks");
+        mapped += t.count;
+        targets.push(t);
+    }
+    let xid_after_wb = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert!(
+        xid_after_wb > xid_before_wb,
+        "expected writeback_target to publish checkpoints to reclaim free queue (xid {xid_before_wb} -> {xid_after_wb})"
+    );
+    for t in targets {
+        dev.write_at(t.paddr * bs, &vec![0x77u8; (t.count * bs) as usize])
+            .expect("dev write");
+        session
+            .written(target, t.first, t.count, t.paddr, mapped * bs)
+            .expect("written");
+    }
+    session.sync().expect("sync");
+}
+
+#[test]
+fn quota_exceeded_does_not_publish_empty_checkpoints() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let bs = cx.block_size() as u64;
+    let mut opts = VolumeOptions::new("QuotaNoChurn");
+    opts.quota_blocks = 128;
+    let (oid, cx) = create_volume(&cx, opts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    // Create and unlink a file so the free queue has a pending reclaim_until > xid.
+    let tmp = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"tmp", FILE)
+        })
+        .expect("create tmp");
+    let data = vec![0x11u8; (32 * bs) as usize];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: data.len(),
+            },
+            |w, txn| w.write_at(txn, tmp, 0, &data),
+        )
+        .expect("write tmp");
+    session.sync().expect("sync tmp");
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink(txn, ROOT_DIR, b"tmp"))
+        .expect("unlink tmp");
+    session.sync().expect("sync unlink");
+
+    let xid_before = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    let big = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"big", FILE)
+        })
+        .expect("create big");
+    session.sync().expect("sync create");
+    let xid_after_create = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert!(xid_after_create > xid_before);
+
+    // Exceeding quota while container space is plentiful must return QuotaExceeded
+    // immediately without publishing empty checkpoints to drain the free queue.
+    assert!(matches!(
+        session.reserve(big, 0, 256 * bs),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+    let xid_after_reserve = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert_eq!(xid_after_reserve, xid_after_create);
+
+    let huge = vec![0x22u8; (256 * bs) as usize];
+    assert!(matches!(
+        session.change(
+            Edit::Write {
+                offset: 0,
+                len: huge.len(),
+            },
+            |w, txn| w.write_at(txn, big, 0, &huge),
+        ),
+        Err(apfuse_core::Error::QuotaExceeded)
+    ));
+    let xid_after_write = Container::open(Arc::clone(&dev) as Arc<dyn Device>)
+        .expect("reopen")
+        .xid();
+    assert_eq!(xid_after_write, xid_after_create);
+}
+
+#[test]
+fn unreserve_zero_len_inside_reserved_range_does_not_split_run() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let bs = cx.block_size() as u64;
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("ZeroUnreserve")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    let ino = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"f", FILE)
+        })
+        .expect("create");
+    session.reserve(ino, 0, 3 * bs).expect("reserve 3 blocks");
+    assert_eq!(session.promised_blocks(ino), 3);
+
+    // Zero-length unreserve inside [0, 3) must be a no-op and must not split the run.
+    session.unreserve(ino, bs, 0);
+    session.unreserve(ino, bs + 123, 0);
+    assert_eq!(session.promised_blocks(ino), 3);
+
+    // A writeback_target spanning [0, 3*bs) must still see one contiguous 3-block run.
+    let t = session
+        .writeback_target(ino, 0, bs, 3 * bs)
+        .expect("writeback_target");
+    assert_eq!((t.first, t.count), (0, 3));
+}
+
+#[test]
+fn record_written_unshares_cloned_stream_and_rejects_oversized_size() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbUnshare")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let a = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"a", FILE)
+        })
+        .expect("create a");
+    let orig = vec![0x11u8; (2 * bs) as usize];
+    session
+        .change(Edit::Write { offset: 0, len: orig.len() }, |w, txn| {
+            w.write_at(txn, a, 0, &orig)
+        })
+        .expect("write a");
+    // Clone `a` to `b` so both share the same private_id stream (refcnt == 2).
+    let b = session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_file(txn, a, ROOT_DIR, b"b")
+        })
+        .expect("clone_file");
+    session.sync().expect("sync clone");
+
+    let target = session
+        .writeback_target(b, 0, bs, 2 * bs)
+        .expect("writeback_target on cloned stream");
+    assert!(target.held, "shared clone stream must allocate COW blocks");
+    let updated = vec![0x99u8; (target.count * bs) as usize];
+    dev.write_at(target.paddr * bs, &updated).expect("dev write");
+
+    // Oversized `size` must fail cleanly without recording or leaking blocks.
+    let bad_t = session
+        .writeback_target(b, bs, bs, 2 * bs)
+        .expect("second target");
+    let err = session
+        .written(b, bad_t.first, bad_t.count, bad_t.paddr, (i64::MAX as u64) + 1)
+        .expect_err("oversized size must fail");
+    assert!(matches!(err, apfuse_core::Error::Invalid(_)), "got {err:?}");
+
+    session
+        .written(b, target.first, target.count, target.paddr, 2 * bs)
+        .expect("record_written on cloned stream");
+    session.sync().expect("sync written");
+
+    let held = session.read();
+    let vol = held.volume();
+    let mut got_a = vec![0u8; (2 * bs) as usize];
+    let mut got_b = vec![0u8; (2 * bs) as usize];
+    let ino_a = vol.inode(a).unwrap().unwrap();
+    let ino_b = vol.inode(b).unwrap().unwrap();
+    assert_eq!(vol.read(&ino_a, 0, &mut got_a).unwrap(), got_a.len());
+    assert_eq!(vol.read(&ino_b, 0, &mut got_b).unwrap(), got_b.len());
+    assert_eq!(got_a, orig, "sibling clone `a` must stay intact after writeback to `b`");
+    assert_eq!(&got_b[..bs as usize], &vec![0x99u8; bs as usize][..]);
+}
+
+#[test]
+fn writeback_target_matches_unbacked_blocks_across_shared_and_staged_prefix() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("WbStep")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let a = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"a", FILE)
+        })
+        .expect("create a");
+    let b = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"b", FILE)
+        })
+        .expect("create b");
+    session
+        .change(Edit::Write { offset: 0, len: (3 * bs) as usize }, |w, txn| {
+            w.write_at(txn, a, 0, &vec![0x22u8; (3 * bs) as usize])
+        })
+        .expect("write 3 blocks");
+    // Share ONLY block 0 with `b` so `a`'s single 3-block extent has
+    // [shared block 0, unshared block 1, unshared block 2].
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, a, 0, b, 0, bs)
+        })
+        .expect("clone block 0");
+    session.sync().expect("sync");
+
+    session.reserve(a, 0, 3 * bs).expect("reserve");
+    let t = session
+        .writeback_target(a, 0, 3 * bs, 3 * bs)
+        .expect("writeback_target");
+    assert!(t.held);
+    assert_eq!(t.count, 1, "only shared block 0 needs COW; blocks 1..3 are exclusive");
+    let t1 = session
+        .writeback_target(a, bs, 2 * bs, 3 * bs)
+        .expect("writeback_target for exclusive suffix");
+    assert!(!t1.held, "exclusive blocks 1..3 must rewrite in place");
+    assert_eq!(t1.count, 2);
+    session.release_unused(a, t.first, t.paddr, t.count, false);
+
+    // Also stage block 1 so the 3-block extent is [shared 0, staged 1, unshared 2]:
+    // writeback_target(0, 3*bs) must stop at unshared block 2 (count == 2, not 3).
+    session
+        .change(Edit::Write { offset: bs, len: 16 }, |w, txn| {
+            w.write_at(txn, a, bs, &[0x33u8; 16])
+        })
+        .expect("stage block 1");
+    let t_mixed = session
+        .writeback_target(a, 0, 3 * bs, 3 * bs)
+        .expect("writeback_target across [shared, staged, unshared]");
+    assert!(t_mixed.held);
+    assert_eq!(t_mixed.count, 2, "must stop at unshared block 2 instead of skipping past staged block 1");
+    session.release_unused(a, t_mixed.first, t_mixed.paddr, t_mixed.count, false);
+}
+
+#[test]
+fn clone_range_rejects_oversized_dst_and_non_reg_and_clears_is_sparse() {
+    use apfuse_core::jrec::inode_flag;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("CloneHard")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let src = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"src", FILE)
+        })
+        .expect("create src");
+    let dst = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"dst", FILE)
+        })
+        .expect("create dst");
+    let link = session
+        .change(Edit::Namespace, |w, txn| {
+            w.symlink(txn, ROOT_DIR, b"sym", b"target", FILE)
+        })
+        .expect("symlink");
+
+    session
+        .change(Edit::Write { offset: 0, len: bs as usize }, |w, txn| {
+            w.write_at(txn, src, 0, &vec![0x44u8; bs as usize])
+        })
+        .expect("write src");
+
+    // 1. Oversized dst_off > MAX_FILE_SIZE must fail cleanly.
+    let bad_off = (i64::MAX as u64) & !(bs - 1);
+    let err = session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, src, 0, dst, bad_off, bs)
+        })
+        .expect_err("clone_range past MAX_FILE_SIZE must fail");
+    assert!(matches!(err, apfuse_core::Error::Invalid(_)), "got {err:?}");
+
+    // 2. Non-regular destination (symlink) must be rejected with NotPermitted.
+    let err = session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, src, 0, link, 0, bs)
+        })
+        .expect_err("clone_range into symlink must fail");
+    assert!(matches!(err, apfuse_core::Error::NotPermitted), "got {err:?}");
+
+    // 3. Filling the only hole in `dst` via clone_range must clear IS_SPARSE.
+    session
+        .change(Edit::Write { offset: bs, len: bs as usize }, |w, txn| {
+            w.write_at(txn, dst, bs, &vec![0x55u8; bs as usize])
+        })
+        .expect("write sparse dst");
+    assert_ne!(
+        session.read().volume().inode(dst).unwrap().unwrap().val().internal_flags
+            & inode_flag::IS_SPARSE,
+        0
+    );
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, src, 0, dst, 0, bs)
+        })
+        .expect("clone over hole");
+    session.sync().expect("sync");
+    assert_eq!(
+        session.read().volume().inode(dst).unwrap().unwrap().val().internal_flags
+            & inode_flag::IS_SPARSE,
+        0,
+        "IS_SPARSE must be cleared once all holes are filled by clone_range"
+    );
+}
+
+#[test]
+fn quota_stream_allocation_respects_remaining_quota() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let mut vopts = VolumeOptions::new("PreallocQuota");
+    vopts.quota_blocks = 30;
+    let (oid, cx) = create_volume(&cx, vopts).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size() as u64;
+
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"f", FILE)
+        })
+        .expect("create");
+
+    // Consume 15 blocks so remaining quota is ~10 blocks (< total quota 30).
+    session
+        .change(Edit::Write { offset: 0, len: (15 * bs) as usize }, |w, txn| {
+            w.write_at(txn, id, 0, &vec![0x77u8; (15 * bs) as usize])
+        })
+        .expect("write 15 blocks");
+    session.sync().expect("sync 15");
+
+    // Streamed xattr needing 14 blocks (< total quota 30, > remaining quota) must fail QuotaExceeded.
+    let big = vec![0x88u8; (14 * bs) as usize];
+    let err = session
+        .change(
+            Edit::SetXattr {
+                inode: id,
+                len: big.len() as u64,
+                expands: false,
+                streamed: true,
+            },
+            |w, txn| w.set_xattr(txn, id, b"user.big", &big, 0),
+        )
+        .expect_err("streamed xattr exceeding remaining quota must fail");
+    assert!(matches!(err, apfuse_core::Error::QuotaExceeded), "got {err:?}");
+}
+
+#[test]
+fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
+    use apfuse_core::le::U64;
+    use apfuse_core::nx::{NxSuperblock, incompat as nx_incompat};
+    use apfuse_core::volume::ApfsSuperblock;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let patch_nx = |mutate: fn(&mut NxSuperblock)| -> (Vec<u8>, u64) {
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Test")).expect("create_volume");
+        let bs = cx.block_size();
+        let sb = cx.superblock();
+        let slot = (sb.xp_desc_index.get() + sb.xp_desc_len.get() - 1) % sb.xp_desc_blocks.get();
+        let active_paddr = (sb.xp_desc_base.get() + i64::from(slot)) as usize;
+        drop(cx);
+
+        let mut image = dev.0.lock().unwrap().clone();
+        for paddr in [0usize, active_paddr] {
+            let block = &mut image[paddr * bs..(paddr + 1) * bs];
+            let nxsb = apfuse_core::pod::read_mut::<NxSuperblock>(block).expect("nxsb");
+            mutate(nxsb);
+            apfuse_core::checksum::seal(block);
+        }
+        (image, oid)
+    };
+
+    // 1. Container with unsupported nx_readonly_compatible_features.
+    let (image, oid) = patch_nx(|sb| {
+        sb.readonly_compatible_features = U64::new(0x1);
+    });
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "container read-only compatible",
+            bits: 0x1,
+        })
+    ));
+    assert!(matches!(
+        cx.record_clean_unmount(),
+        Err(apfuse_core::Error::ReadOnly)
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on nx rocompat");
+
+    // 2. Fusion container (incompat::FUSION is readable, not writable).
+    let (image, oid) = patch_nx(|sb| {
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | nx_incompat::FUSION);
+    });
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "writing a Fusion container",
+            ..
+        })
+    ));
+    assert!(matches!(
+        cx.record_clean_unmount(),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "writing a Fusion container",
+            ..
+        })
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on Fusion container");
+
+    // 3. Volume with unsupported apfs_readonly_compatible_features.
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Test")).expect("create_volume");
+    let bs = cx.block_size();
+    let sb_paddr = cx.resolve(cx.omap(), oid).expect("resolve vol sb") as usize;
+    drop(cx);
+
+    let mut image = dev.0.lock().unwrap().clone();
+    let block = &mut image[sb_paddr * bs..(sb_paddr + 1) * bs];
+    let vsb = apfuse_core::pod::read_mut::<ApfsSuperblock>(block).expect("apsb");
+    vsb.readonly_compatible_features = U64::new(0x1);
+    apfuse_core::checksum::seal(block);
+
+    let dev = Arc::new(MemDevice(Mutex::new(image.clone())));
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    assert!(matches!(
+        Session::open(Arc::clone(&cx), oid, None, false),
+        Err(apfuse_core::Error::Unsupported {
+            feature: "volume read-only compatible",
+            bits: 0x1,
+        })
+    ));
+    let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
+    ro.unmount().expect("read-only unmount");
+    assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
+}

@@ -48,6 +48,8 @@ const OFF_SQES: i64 = 0x1000_0000;
 
 const ENTER_GETEVENTS: u32 = 1 << 0;
 
+/// `IORING_OP_POLL_ADD`.
+pub const OP_POLL_ADD: u8 = 6;
 /// `IORING_OP_URING_CMD`.
 pub const OP_URING_CMD: u8 = 46;
 
@@ -69,6 +71,15 @@ impl Sqe<'_> {
         // finds a value it does not recognise, and refuses the command before
         // anyone is asked about it.
         self.0[8..12].copy_from_slice(&cmd_op.to_ne_bytes());
+        self.0[32..40].copy_from_slice(&user_data.to_ne_bytes());
+    }
+
+    /// Prepare an `IORING_OP_POLL_ADD` entry watching `fd` for `events`.
+    pub fn prepare_poll_add(&mut self, fd: RawFd, events: u16, user_data: u64) {
+        self.0.fill(0);
+        self.0[0] = OP_POLL_ADD;
+        self.0[4..8].copy_from_slice(&fd.to_ne_bytes());
+        self.0[28..30].copy_from_slice(&events.to_ne_bytes());
         self.0[32..40].copy_from_slice(&user_data.to_ne_bytes());
     }
 
@@ -475,5 +486,52 @@ mod tests {
         let (left, res) = submit_non_polled(2, 0, |_, _, _| Ok(0));
         assert_eq!(left, 2);
         assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+    }
+
+    #[test]
+    fn poll_add_wakes_ring_on_pipe_write() {
+        use std::os::fd::FromRawFd;
+
+        // Exercise a non-power-of-two slot count (matching `total + 1`) and
+        // confirm `OP_POLL_ADD` wakes `submit_and_wait(1)` on an SQE128 ring.
+        let mut ring = match Ring::new(9, false) {
+            Ok(r) => r,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => return,
+            Err(e) => panic!("Ring::new failed unexpectedly: {e}"),
+        };
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+
+        const WAKE_TAG: u64 = u64::MAX;
+        ring.slot()
+            .prepare_poll_add(rd.as_raw_fd(), libc::POLLIN as u16, WAKE_TAG);
+        ring.submit_and_wait(0).expect("submit poll_add");
+
+        let waiter = std::thread::spawn(move || {
+            ring.submit_and_wait(1).expect("wait for wake");
+            ring.reap()
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b: u8 = 1;
+        assert_eq!(
+            unsafe { libc::write(wr.as_raw_fd(), (&b as *const u8).cast(), 1) },
+            1
+        );
+
+        let cqe = waiter
+            .join()
+            .expect("waiter joined")
+            .expect("wake CQE reaped");
+        assert_eq!(cqe.user_data, WAKE_TAG);
+        assert!(cqe.res >= 0, "unexpected poll_add error: {}", cqe.res);
+        assert_ne!(cqe.res & libc::POLLIN as i32, 0);
+        drop(rd);
+        drop(wr);
     }
 }
