@@ -27,6 +27,7 @@ mod image4;
 mod inspect;
 mod iscp;
 mod journal;
+mod keys;
 mod m1n1;
 mod owner;
 mod plist;
@@ -72,6 +73,10 @@ commands:
       --system-firmware <ver>  target Mac system firmware version for offline builds
                                (required when --isc does not provide SFR/current/SystemVersion.plist)
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
+      --data encrypted|plain   the Data volume: encrypted under new Secure Enclave
+                               keys as macOS makes it (default on a partition;
+                               needs the APFS module's /dev/apfs-keys), or plain
+                               (default for an image; iBoot cannot use it)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
       --esp-uuid <uuid>        ESP partition UUID for Stage 1 STACKBOT variables
@@ -148,6 +153,7 @@ struct Args {
     device: Option<PathBuf>,
     container: Option<String>,
     vgid: Option<String>,
+    data: Option<String>,
     name: Option<String>,
     device_class: Option<String>,
     board_id: Option<String>,
@@ -221,6 +227,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--no-personalize",
             "--system-firmware",
             "--vgid",
+            "--data",
             "--object",
             "--format",
             "--esp-uuid",
@@ -320,6 +327,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--container-uuid" => a.container.replace(value).map(drop),
             "--replace-container" => a.replace_container.replace(value).map(drop),
             "--vgid" => a.vgid.replace(value).map(drop),
+            "--data" => a.data.replace(value).map(drop),
             "--name" => a.name.replace(value).map(drop),
             "--device-class" => a.device_class.replace(value).map(drop),
             "--board-id" => a.board_id.replace(value).map(drop),
@@ -433,6 +441,12 @@ fn run(a: Args) -> Result<(), Error> {
             ),
             None => None,
         };
+        let data = match a.data.as_deref() {
+            None => create::DataMode::Auto,
+            Some("encrypted") => create::DataMode::Encrypted,
+            Some("plain") => create::DataMode::Plain,
+            Some(_) => return Err(usage("--data is encrypted or plain")),
+        };
         let format = match a.format.as_deref() {
             None => m1n1::Format::Raw,
             Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
@@ -442,6 +456,7 @@ fn run(a: Args) -> Result<(), Error> {
             container_uuid: container,
             replace_container,
             vgid,
+            data,
             name: a.name.unwrap_or_else(|| "Aurora Linux".into()),
             ipsw,
             basesystem: a.basesystem,

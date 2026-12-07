@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m += apfs.o
-apfs-y := super.o inode.o dir.o file.o ioctl.o xattr.o dev.o crypto.o rt.o \
+apfs-y := super.o inode.o dir.o file.o ioctl.o xattr.o dev.o crypto.o ctl.o rt.o \
 	  rt-locks.o apfs_engine.o
 
 # The engine is the Rust static library the Makefile builds with cargo,
