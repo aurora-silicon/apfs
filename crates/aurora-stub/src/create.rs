@@ -3244,6 +3244,368 @@ mod tests {
         .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
     }
 
+    /// An installer-shaped synthetic stub, with an offline ECID ticket and
+    /// an execute-window-sized object. No hardware, TSS or Apple bytes.
+    fn upgrade_fixture(tmp: &TempDir, size: u64) -> (PathBuf, PathBuf, PathBuf) {
+        let ipsw = tmp.path().join("old.ipsw");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let ticket = im4m(
+            &[
+                (b"ECID", int_u64(TEST_ECID)),
+                (b"BORD", int_u64(TEST_BOARD_ID)),
+                (b"CHIP", int_u64(TEST_CHIP_ID)),
+                (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+            ],
+            &[
+                (b"ibss", digests.ibss),
+                (b"ibot", digests.ibot),
+                (b"dcp2", digests.dcp2),
+            ],
+        );
+        let ticket_path = tmp.path().join("offline.im4m");
+        fs::write(&ticket_path, ticket).unwrap();
+        let object = tmp.path().join("padded.macho");
+        let mut bytes = b"\xcf\xfa\xed\xfe synthetic Mach-O STACKBOTchainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin\n\0\0\0\0".to_vec();
+        bytes.resize(20 << 20, 0); // Greater than the former 16 MiB state reader limit.
+        fs::write(&object, bytes).unwrap();
+        let step2 = tmp.path().join("step2.sh");
+        fs::write(&step2, "#!/bin/sh\nVGID=\"##VGID##\"\nPREBOOT=\"##PREBOOT##\"\nkmutil configure-boot -c boot.bin -v /Volumes/System\n").unwrap();
+        let app = tmp.path().join("Finish Installation.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/MacOS/run"), b"#!/bin/sh\n").unwrap();
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, size);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.apticket = Some(ticket_path);
+        args.object = Some(object);
+        args.format = Format::MachO;
+        args.step2 = Some(step2);
+        args.app_dir = Some(app);
+        args.commit = true;
+        run(&args).unwrap();
+        refresh_inode(&img);
+        let isc = tmp.path().join("isc.img");
+        write_synthetic_isc(
+            &isc,
+            TEST_ECID,
+            TEST_BOARD_ID,
+            TEST_CHIP_ID,
+            TEST_SECURITY_DOMAIN,
+        );
+        (img, ipsw, isc)
+    }
+
+    fn upgrade_session(tmp: &TempDir, img: &Path, isc: &Path, commit: bool) -> Session {
+        let container = Stub::open(Arc::new(FileDevice::open(img, true).unwrap())).unwrap().uuid;
+        Session::open(
+            Options {
+                device: img.to_owned(),
+                container: Some(container),
+                journal: Some(tmp.path().join("firmware.journal")),
+                isc: Some(isc.to_owned()),
+                commit,
+            },
+            commit,
+        )
+        .unwrap()
+    }
+
+    fn snapshot_image(path: &Path) -> PathBuf {
+        let before = path.with_extension("before");
+        fs::copy(path, &before).unwrap();
+        before
+    }
+
+    fn assert_image_unchanged(path: &Path, before: &Path) {
+        let mut actual = fs::File::open(path).unwrap();
+        let mut expected = fs::File::open(before).unwrap();
+        assert_eq!(actual.metadata().unwrap().len(), expected.metadata().unwrap().len());
+        let mut a = vec![0; 1 << 20];
+        let mut b = vec![0; 1 << 20];
+        loop {
+            let n = actual.read(&mut a).unwrap();
+            if n == 0 { break; }
+            expected.read_exact(&mut b[..n]).unwrap();
+            assert_eq!(&a[..n], &b[..n], "dry-run changed image bytes");
+        }
+    }
+
+    #[test]
+    fn firmware_upgrade_preserves_group_owners_padded_stage1_and_rolls_back() {
+        let tmp = TempDir::new("firmware-preserve");
+        // Sparse headroom keeps the real space policy active during the test.
+        let (img, _, isc) = upgrade_fixture(&tmp, 1200 << 20);
+        let incoming = tmp.path().join("new.ipsw");
+        write_synthetic_ipsw(
+            &incoming,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                iboot_desc: Some(b"iBoot-999.1"),
+                ..Default::default()
+            },
+        );
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let vgid = s.stub.vgid_text();
+        // Owner-sync is separately implemented; the updater must preserve its
+        // output without parsing, printing, or replacing account records.
+        let owner_names = [
+            "AdminUserRecoveryInfo.plist",
+            "AllUsersInfo.plist",
+            "CryptoUserInfo.plist",
+        ];
+        let mut ops = vec![
+            Op::Mkdir {
+                path: format!("{vgid}/var"),
+            },
+            Op::Mkdir {
+                path: format!("{vgid}/var/db"),
+            },
+        ];
+        for name in owner_names {
+            ops.push(Op::Write {
+                path: format!("{vgid}/var/db/{name}"),
+                content: crate::edit::Content::Bytes(b"synthetic private owner record".to_vec()),
+                mode: 0o600,
+            });
+        }
+        crate::edit::apply(&mut s.stub, Role::Preboot, &ops, |_| Ok(())).unwrap();
+        stage1::disarm(&mut s).unwrap();
+        // The disarm setup is not part of the firmware update's journal.
+        fs::remove_file(tmp.path().join("firmware.journal")).unwrap();
+        drop(s);
+        refresh_inode(&img);
+        let mut dry = upgrade_session(&tmp, &img, &isc, false);
+        let sys = SystemState::read(&dry.stub).unwrap();
+        assert_eq!(sys.boot_bin.as_ref().unwrap().len(), 20 << 20);
+        let report = firmware::recipe_report(&dry.stub, &sys).unwrap();
+        assert!(report.contains("freshness requires owner-sync"));
+        assert!(!report.contains("synthetic private owner record"));
+        assert!(report.contains("preserved byte-for-byte"));
+        let uuids: Vec<_> = dry.stub.volumes.iter().map(|v| (v.role, v.uuid)).collect();
+        let data_sb = dry.stub.volume(Role::Data).unwrap().superblock().clone();
+        let boot_before = boot::active(&dry.stub, Role::Preboot).unwrap();
+        let old_ticket_name = format!("{vgid}/Restore/apticket.j413ap.{TEST_ECID:X}.im4m");
+        let old_ticket = dry
+            .stub
+            .read(Role::Preboot, &old_ticket_name, 1 << 20)
+            .unwrap();
+        let original_sv = dry.stub.read(Role::System, SV, 1 << 20).unwrap();
+        let original_bs = dry
+            .stub
+            .read(
+                Role::Recovery,
+                &format!("{vgid}/{}", firmware::BASESYSTEM),
+                1 << 20,
+            )
+            .unwrap();
+        let before = snapshot_image(&img);
+        let fw_args = |mode| firmware::Args {
+            ipsw: Some(incoming.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode,
+        };
+        firmware::run(&mut dry, &fw_args(firmware::Mode::DryRun)).unwrap();
+        assert_image_unchanged(&img, &before);
+        assert!(!tmp.path().join("firmware.journal").exists());
+        drop(dry);
+        refresh_inode(&img);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        firmware::run(&mut s, &fw_args(firmware::Mode::Stage)).unwrap();
+        let armed = SystemState::read(&s.stub).unwrap();
+        assert_eq!(armed.markers(), Markers::Armed);
+        assert_eq!(armed.build(), Some("22G99"));
+        assert_eq!(armed.boot_bin, sys.boot_bin);
+        assert_eq!(armed.step2, sys.step2);
+        assert!(s.stub.find(Role::System, SV).unwrap().is_none());
+        assert!(s.stub.find(Role::System, IAPM).unwrap().is_some());
+        assert_eq!(s.stub.vgid_text(), vgid);
+        assert_eq!(s.stub.vgid, s.stub.vol(Role::Data).uuid);
+        assert_eq!(
+            s.stub
+                .volumes
+                .iter()
+                .map(|v| (v.role, v.uuid))
+                .collect::<Vec<_>>(),
+            uuids
+        );
+        let data_after = s.stub.volume(Role::Data).unwrap().superblock().clone();
+        assert_eq!(data_after.fs_flags, data_sb.fs_flags);
+        assert_eq!(data_after.omap_oid, data_sb.omap_oid);
+        assert_eq!(data_after.root_tree_oid, data_sb.root_tree_oid);
+        assert_eq!(boot::active(&s.stub, Role::Preboot).unwrap(), boot_before);
+        for name in owner_names {
+            let n = s
+                .stub
+                .find(Role::Preboot, &format!("{vgid}/var/db/{name}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(n.mode, 0o600);
+            assert_eq!((n.uid, n.gid), (crate::edit::STUB_OWNER.uid, crate::edit::STUB_OWNER.gid));
+            assert_eq!(
+                s.stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)
+                    .unwrap(),
+                b"synthetic private owner record"
+            );
+        }
+        assert_eq!(
+            s.stub
+                .read(
+                    Role::Preboot,
+                    &old_ticket_name.replace("/Restore/", "/Restore.prev-22G74/"),
+                    1 << 20
+                )
+                .unwrap(),
+            old_ticket
+        );
+        let new_global = s
+            .stub
+            .read(
+                Role::Preboot,
+                &format!("{vgid}/Restore/apticket.j413ap.im4m"),
+                1 << 20,
+            )
+            .unwrap();
+        assert!(
+            crate::image4::Manifest::parse(&new_global)
+                .unwrap()
+                .property("ECID")
+                .is_none()
+        );
+        assert!(
+            s.stub
+                .find(Role::Preboot, &old_ticket_name)
+                .unwrap()
+                .is_none()
+        );
+        stage1::rollback(&mut s).unwrap();
+        let restored = SystemState::read(&s.stub).unwrap();
+        assert_eq!(restored.markers(), Markers::Installed);
+        assert_eq!(restored.boot_bin, sys.boot_bin);
+        assert_eq!(restored.step2, sys.step2);
+        assert_eq!(s.stub.read(Role::System, SV, 1 << 20).unwrap(), original_sv);
+        assert_eq!(
+            s.stub
+                .read(
+                    Role::Recovery,
+                    &format!("{vgid}/{}", firmware::BASESYSTEM),
+                    1 << 20
+                )
+                .unwrap(),
+            original_bs
+        );
+        assert_eq!(
+            s.stub
+                .read(Role::Preboot, &old_ticket_name, 1 << 20)
+                .unwrap(),
+            old_ticket
+        );
+        assert!(s.journal.is_empty());
+    }
+
+    #[test]
+    fn firmware_dry_run_refuses_armed_or_staged_stage1_without_writes() {
+        let tmp = TempDir::new("firmware-preconditions");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let args = firmware::Args {
+            ipsw: Some(ipsw.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode: firmware::Mode::DryRun,
+        };
+        let mut s = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        assert!(
+            firmware::run(&mut s, &args)
+                .unwrap_err()
+                .to_string()
+                .contains("installed stub")
+        );
+        assert_image_unchanged(&img, &before);
+        drop(s);
+        refresh_inode(&img);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        crate::edit::apply(
+            &mut s.stub,
+            Role::System,
+            &[Op::Write {
+                path: format!("{BOOT_BIN}.next"),
+                content: crate::edit::Content::Bytes(b"different Stage 1".to_vec()),
+                mode: 0o644,
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let before = snapshot_image(&img);
+        for mode in [firmware::Mode::DryRun, firmware::Mode::Stage] {
+            let args = firmware::Args {
+                ipsw: args.ipsw.clone(),
+                basesystem: None,
+                mode,
+            };
+            assert!(
+                firmware::run(&mut s, &args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Stage 1 files are already staged")
+            );
+        }
+        assert_image_unchanged(&img, &before);
+    }
+
+    #[test]
+    fn firmware_finalize_accepts_personalized_ticket_and_rejects_old_generation() {
+        let tmp = TempDir::new("firmware-finalize-ticket");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        // Global remains global while boot/active names its ECID sibling.
+        firmware::verify_staged_boot(&s.stub).unwrap();
+        let new_ipsw = tmp.path().join("new.ipsw");
+        let new_digests = write_synthetic_ipsw(
+            &new_ipsw,
+            &FixtureOpts {
+                iboot_desc: Some(b"iBoot-999.1"),
+                build_version: Some("22G99"),
+                ..Default::default()
+            },
+        );
+        let vgid = s.stub.vgid_text();
+        let global_path = format!("{vgid}/Restore/apticket.j413ap.im4m");
+        let new_global = im4m(
+            &[
+                (b"BORD", int_u64(TEST_BOARD_ID)),
+                (b"CHIP", int_u64(TEST_CHIP_ID)),
+            ],
+            &[
+                (b"ibss", new_digests.ibss),
+                (b"ibot", new_digests.ibot),
+                (b"dcp2", new_digests.dcp2),
+            ],
+        );
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                Op::Rename {
+                    from: global_path.clone(),
+                    to: format!("{global_path}.old"),
+                },
+                Op::Write {
+                    path: global_path,
+                    content: crate::edit::Content::Bytes(new_global),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let err = firmware::verify_staged_boot(&s.stub)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("digest is not the staged release"), "{err}");
+        assert!(!err.contains(&format!("{TEST_ECID:X}")));
+    }
+
     #[test]
     fn create_resolves_alternate_identity_boot_object_collision() {
         let tmp = TempDir::new("alt-identity-collision");

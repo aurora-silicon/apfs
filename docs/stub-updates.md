@@ -140,17 +140,21 @@ least 1 GiB stays free in the stub container.
    bundle (`Restore` becomes `Restore.prev-<build>`); swap the BaseSystem; and
    arm, swapping in the metadata. Linux still boots as before.
 
-3. Boot macOS and run, with network access:
+3. Personalize the new firmware for this Mac, with network access.
 
-   ```sh
-   sudo bless --setBoot --mount "/Volumes/<stub volume name>"
-   ```
+   Firmware personalization and policy authorization are still separate from
+   Linux staging. Keep the known-good startup default: use a one-shot selection
+   (`bless --nextonly` / Startup Options) to reach the stub's paired 1TR. If
+   that opens a different group's recovery, stop. A default change requires an
+   armed fallback and an enrol runner that restores the previous default on
+   success or failure. Refresh the owner files with `owner-sync` from the
+   current macOS Preboot before enrolment. Run `bputil -nc` and `kmutil` in
+   that same visit, with no reboot between them.
 
-   This personalizes the new firmware for this Mac and signs the stub's
-   policies for it, as the installer did on install day. From here until the
-   next step finishes, the stub boots only into Finish Installation.
-
-4. Shut down and do the long-press boot of Stage 1 step 3.
+4. Complete Finish Installation in that paired 1TR, using the existing Stage 1
+   on disk. Verify that the object supports the incoming firmware; retain its
+   full padding and variables. Avoid repeated downloads into the recoveryOS
+   RAM disk.
 
 5. Back in Linux:
 
@@ -159,7 +163,8 @@ least 1 GiB stays free in the stub container.
        --container-uuid <uuid> --isc /dev/nvme0n1p1 --commit
    ```
 
-   It checks that Preboot and Recovery now boot the staged ticket, that every
+   It checks that Preboot and Recovery now boot the staged release's global
+   ticket or its ECID-personalized sibling, that every
    object in the new boot directories is signed by it, that both policies name
    it, that the enrolled Stage 1 is `boot.bin` and matches the policy's `coih`,
    and that the running system reports the new OS firmware. Then it removes
@@ -239,3 +244,40 @@ Not done by the tool:
 - A 27.x update of this 2.5 GB stub would not fit: its BaseSystem is about
   1.8 GB uncompressed beside the old one, and the tool refuses rather than
   delete the old one first.
+
+## In-place upgrade recipe audit
+
+`update-firmware --dry-run` checks the same marker, journal and occupied-path
+preconditions as staging and prints the seven-rule audit before its operation
+list. A firmware update preserves the current Stage 1: if `boot.bin.next` or
+`step2.sh.next` exists, finish or roll back that separate update first. State
+inspection accepts existing padded objects up to the boot-object reader's
+256 MiB bound, including their full padding and variables.
+
+| Rule | What the firmware update does | Remaining prerequisite |
+| --- | --- | --- |
+| Keep the group | Retains container, volume and group UUIDs; never writes Data | An existing valid group and its live encrypted Data key record |
+| Awaiting install | Activates `.IAPhysicalMedia`, disables `SystemVersion.plist` in the final transaction | The paired 1TR enrol runner completes the install |
+| Startup selection | Describes a one-shot; performs no startup-default write | Prove that selection reaches this group's recovery with a fallback available |
+| Owner files | Reports presence and preserves `Preboot/<group>/var/db` | `owner-sync` checks freshness against current macOS Preboot (separate owner-sync work) |
+| Ticket layout | Writes the new global ticket; preserves the previous bundle, including ECID tickets, for rollback | Ticket-layout validation is separate; personalization must create the new release's ECID sibling |
+| Padded Stage 1 | Keeps the existing file and script byte for byte, including padding, variables and ESP target | Verify that existing Stage 1 supports the incoming firmware; an upgrade does not create a new Stage 1 |
+| Identity and enrolment | Addresses the opened container/group by UUID; describes one uninterrupted bputil/kmutil visit | The enrol runner must resolve mounted volumes by UUID |
+
+A complete operation list is a dry-run result, not proof of a bootable upgrade.
+The system-firmware, kernel-support and free-space checks remain active.
+27.2 staging is still refused by the existing kernel-support list; the updater
+needs a board-specific support qualification before admitting it. For an
+AEA-encrypted BaseSystem, pass the matching decrypted UDIF with `--basesystem`;
+the tool does not decode AEA or authenticate that override against the release's
+root hash. It also still requires firmware personalization outside this update
+command. These are explicit gaps in an entirely Linux-driven upgrade, not steps
+that a dry run has completed.
+
+Synthetic image tests exercise staging and rollback with the real space policy,
+including group identity, owner records, a padded Mach-O larger than the former
+16 MiB read limit, the awaiting-install markers and both ticket filenames.
+Finalization's boot verification follows `boot/active` to the personalized
+sibling and rejects a ticket whose firmware digests belong to an older release;
+Preboot and Recovery must both match before cleanup. Hardware enrolment and a
+runtime 27.2 boot are still required to qualify the upgrade.
