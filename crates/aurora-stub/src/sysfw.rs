@@ -390,6 +390,10 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
             s(
                 "target: record `aurora-stub sysfw status --isc <iSCPreboot>`, the default boot entry and a GPT backup",
             ),
+            s(
+                "target: the disk must have a RecoveryOSContainer (Apple_APFS_Recovery) partition; without one the \
+                 update writes NOR and SEP firmware, then stops before the SFR records (INCONSISTENT)",
+            ),
             s("host: put the target in DFU (VDM over the tether, or the key combination)"),
             s(
                 "host: idevicerestore update (never erase): personalizes via TSS and writes system firmware + system recoveryOS",
