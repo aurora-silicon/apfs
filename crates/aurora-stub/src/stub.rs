@@ -42,6 +42,11 @@ pub fn parse_uuid(text: &str) -> Option<[u8; 16]> {
 /// is locked. A block device must be a partition, not a whole disk, and must
 /// not be mounted or held by anything; an image must not back a loop device.
 pub fn open_device(path: &Path, writable: bool) -> Result<Arc<dyn Device>> {
+    Ok(open_file_device(path, writable)?)
+}
+
+/// [`open_device`], keeping the file: its descriptor holds the device.
+pub fn open_file_device(path: &Path, writable: bool) -> Result<Arc<FileDevice>> {
     let meta = fs::metadata(path)?;
     if meta.file_type().is_block_device() {
         let sys = PathBuf::from(format!(
@@ -201,12 +206,24 @@ pub(crate) fn find_live_boot_disk_conflict(
     None
 }
 
+/// The GPT partition type of an APFS container, as stored on disk (the GUID
+/// 7C3457EF-0000-11AA-AA11-00306543ECAC in mixed-endian byte order).
+const GPT_TYPE_APFS: [u8; 16] = [
+    0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+];
+
 /// Refuse any block device that shares a whole disk with the live system's
-/// active `/`, `/boot`, `/boot/efi`, or `/efi` mounts.
+/// active `/`, `/boot`, `/boot/efi`, or `/efi` mounts, except an unmounted
+/// partition the GPT types as APFS.
 ///
 /// Regular image files are unaffected. This runs unconditionally before any
-/// `--force` decision so an unmounted macOS partition or sibling of the active
-/// Linux boot/root partition can never be formatted by `create`.
+/// `--force` decision, so a sibling of the active Linux boot/root partition
+/// (Linux, ESP, iBoot or recoveryOS partition) can never be formatted by
+/// `create`. A Mac's internal disk is always the live boot disk under Linux,
+/// and a stub's container is an APFS partition on it, so an APFS-typed
+/// partition that nothing mounts or holds is let through to the container
+/// gates, which still refuse macOS's own containers (sealed, booted, encrypted
+/// System, firmware, or without positive stub markers) even with `--force`.
 pub fn check_not_live_boot_disk(path: &Path) -> Result<()> {
     let meta = fs::metadata(path)?;
     if !meta.file_type().is_block_device() {
@@ -237,12 +254,125 @@ pub fn check_not_live_boot_disk(path: &Path) -> Result<()> {
         &resolve_source,
         &backing_whole_disks_for_dev_id,
     ) {
-        refuse!(
-            "{} is on live boot disk {disk_name} (backs active {mount_point} mount); refusing to format a partition on the live boot disk",
+        if let Err(why) =
+            apfs_partition_beside_live_system(&dev_id, &disk_name, &mountinfo, &resolve_source)
+        {
+            refuse!(
+                "{} is on live boot disk {disk_name} (backs active {mount_point} mount) and {why}; refusing to format it",
+                path.display()
+            );
+        }
+        eprintln!(
+            "note: {} is on the live boot disk {disk_name}: an unmounted APFS partition, allowed",
             path.display()
         );
     }
     Ok(())
+}
+
+/// Whether partition `dev_id` of whole disk `disk_name` may be formatted
+/// although the disk is the live boot disk: the GPT entry the kernel's
+/// partition `dev_id` comes from types it as APFS, and nothing mounts or holds
+/// it. `Err` names what is wrong.
+fn apfs_partition_beside_live_system(
+    dev_id: &str,
+    disk_name: &str,
+    mountinfo: &str,
+    resolve_source: &dyn Fn(&str) -> Option<String>,
+) -> std::result::Result<(), String> {
+    use std::os::unix::fs::FileExt;
+
+    let sys = PathBuf::from(format!("/sys/dev/block/{dev_id}"));
+    let read = |name: &str| fs::read_to_string(sys.join(name)).ok();
+    let number: u32 = read("partition")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or("it is not a partition")?;
+    let start: u64 = read("start")
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or("its start is unknown")?;
+    if partition_is_mounted(dev_id, mountinfo, resolve_source) {
+        return Err("it is mounted".into());
+    }
+    if fs::read_dir(sys.join("holders")).is_ok_and(|mut d| d.next().is_some()) {
+        return Err("another block device holds it".into());
+    }
+    let disk = PathBuf::from(format!("/dev/{disk_name}"));
+    let sector: u64 =
+        fs::read_to_string(format!("/sys/block/{disk_name}/queue/logical_block_size"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or("its disk's sector size is unknown")?;
+    let f = fs::File::open(&disk).map_err(|e| format!("its disk cannot be read ({e})"))?;
+    let entry = gpt_entry(sector, number, |buf, off| f.read_exact_at(buf, off))?;
+    // sysfs counts the start in 512-byte units whatever the sector size.
+    if entry.first_lba.checked_mul(sector) != start.checked_mul(512) {
+        return Err("its GPT entry does not match the kernel's partition".into());
+    }
+    if entry.type_guid != GPT_TYPE_APFS {
+        return Err("the GPT does not type it as APFS".into());
+    }
+    Ok(())
+}
+
+/// One GPT partition entry: its type and first sector.
+#[derive(Debug, PartialEq)]
+struct GptEntry {
+    type_guid: [u8; 16],
+    first_lba: u64,
+}
+
+/// Read entry `number` (1-based, as Linux numbers partitions) of the primary
+/// GPT of a disk with `sector`-byte sectors through `read_at`.
+fn gpt_entry(
+    sector: u64,
+    number: u32,
+    read_at: impl Fn(&mut [u8], u64) -> std::io::Result<()>,
+) -> std::result::Result<GptEntry, String> {
+    if !(512..=65536).contains(&sector) || number == 0 {
+        return Err("its GPT cannot be read".into());
+    }
+    let mut header = vec![0u8; sector as usize];
+    read_at(&mut header, sector).map_err(|e| format!("its GPT cannot be read ({e})"))?;
+    let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    if &header[..8] != b"EFI PART" {
+        return Err("its disk has no GPT".into());
+    }
+    let (entries_lba, count, size) = (le64(&header, 72), le32(&header, 80), le32(&header, 84));
+    if number > count || !(128..=4096).contains(&size) {
+        return Err("its GPT has no such entry".into());
+    }
+    let mut raw = vec![0u8; size as usize];
+    let at = entries_lba
+        .checked_mul(sector)
+        .and_then(|b| b.checked_add(u64::from(number - 1) * u64::from(size)))
+        .ok_or("its GPT has no such entry")?;
+    read_at(&mut raw, at).map_err(|e| format!("its GPT cannot be read ({e})"))?;
+    Ok(GptEntry {
+        type_guid: raw[..16].try_into().unwrap(),
+        first_lba: le64(&raw, 32),
+    })
+}
+
+/// Whether any mount, wherever it is, comes straight from block device
+/// `dev_id`.
+fn partition_is_mounted(
+    dev_id: &str,
+    mountinfo: &str,
+    resolve_source: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    mountinfo.lines().any(|line| {
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
+        left.split_whitespace().nth(2) == Some(dev_id)
+            || right
+                .split_whitespace()
+                .nth(1)
+                .filter(|src| src.starts_with('/'))
+                .and_then(resolve_source)
+                .is_some_and(|id| id == dev_id)
+    })
 }
 
 /// Return `true` only when `path` is a block device sharing a whole disk with
@@ -625,6 +755,97 @@ pub fn walk(vol: &Volume<'_>, root: &Node) -> Result<Vec<(String, Node)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk image with a primary GPT: header at LBA 1, entries at LBA 2,
+    /// `entries` as (number, type, first LBA).
+    fn gpt_disk(sector: usize, entries: &[(u32, [u8; 16], u64)]) -> Vec<u8> {
+        let mut disk = vec![0u8; sector * 40];
+        let h = sector;
+        disk[h..h + 8].copy_from_slice(b"EFI PART");
+        disk[h + 72..h + 80].copy_from_slice(&2u64.to_le_bytes());
+        disk[h + 80..h + 84].copy_from_slice(&128u32.to_le_bytes());
+        disk[h + 84..h + 88].copy_from_slice(&128u32.to_le_bytes());
+        for &(n, ty, first) in entries {
+            let e = 2 * sector + (n as usize - 1) * 128;
+            disk[e..e + 16].copy_from_slice(&ty);
+            disk[e + 32..e + 40].copy_from_slice(&first.to_le_bytes());
+        }
+        disk
+    }
+
+    fn read_from(disk: &[u8]) -> impl Fn(&mut [u8], u64) -> std::io::Result<()> + '_ {
+        move |buf: &mut [u8], off: u64| {
+            let off = off as usize;
+            let src = disk
+                .get(off..off + buf.len())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn gpt_entry_reads_type_and_start_at_any_sector_size() {
+        const LINUX: [u8; 16] = [
+            0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47,
+            0x7d, 0xe4,
+        ];
+        for sector in [512usize, 4096] {
+            let disk = gpt_disk(
+                sector,
+                &[
+                    (2, GPT_TYPE_APFS, 128006),
+                    (6, LINUX, 42292598),
+                    (8, GPT_TYPE_APFS, 58264576),
+                ],
+            );
+            let read = read_from(&disk);
+            assert_eq!(
+                gpt_entry(sector as u64, 8, &read).unwrap(),
+                GptEntry {
+                    type_guid: GPT_TYPE_APFS,
+                    first_lba: 58264576
+                }
+            );
+            assert_eq!(gpt_entry(sector as u64, 6, &read).unwrap().type_guid, LINUX);
+            // An unused slot reads as all zero, never as APFS.
+            assert_ne!(
+                gpt_entry(sector as u64, 3, &read).unwrap().type_guid,
+                GPT_TYPE_APFS
+            );
+            assert!(gpt_entry(sector as u64, 129, &read).is_err());
+            assert!(gpt_entry(sector as u64, 0, &read).is_err());
+        }
+        let mut disk = gpt_disk(4096, &[(1, GPT_TYPE_APFS, 6)]);
+        disk[4096] = b'X';
+        assert!(
+            gpt_entry(4096, 1, read_from(&disk))
+                .unwrap_err()
+                .contains("no GPT")
+        );
+        assert!(gpt_entry(100, 1, read_from(&disk)).is_err());
+    }
+
+    #[test]
+    fn partition_is_mounted_by_device_or_by_source() {
+        let mountinfo = "\
+22 1 0:25 /root / rw,relatime shared:1 - btrfs /dev/nvme0n1p6 rw,ssd
+41 22 259:5 / /boot rw,relatime shared:2 - ext4 /dev/nvme0n1p5 rw
+60 22 259:8 / /mnt/scratch rw,relatime shared:5 - apfs /dev/nvme0n1p8 rw
+";
+        let resolve_source = |src: &str| match src {
+            "/dev/nvme0n1p6" => Some("259:6".into()),
+            "/dev/nvme0n1p5" => Some("259:5".into()),
+            "/dev/nvme0n1p8" => Some("259:8".into()),
+            _ => None,
+        };
+        // btrfs shows an anonymous device; its source names the partition.
+        assert!(partition_is_mounted("259:6", mountinfo, &resolve_source));
+        assert!(partition_is_mounted("259:5", mountinfo, &resolve_source));
+        // Mounted anywhere counts, not only at the live boot mounts.
+        assert!(partition_is_mounted("259:8", mountinfo, &resolve_source));
+        assert!(!partition_is_mounted("259:9", mountinfo, &resolve_source));
+    }
 
     #[test]
     fn live_boot_disk_conflict_detects_direct_dm_and_btrfs_siblings() {

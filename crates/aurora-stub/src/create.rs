@@ -19,7 +19,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,15 +28,18 @@ use apfuse_core::jrec::ino;
 use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
+use apfuse_fs::keybag::{self, Keybag};
 use apfuse_fs::{Container, Device, Volume};
 use apfuse_fs::manage::{
-    FormatOptions, VolumeOptions, create_volume, default_max_file_systems, format_container,
+    FormatOptions, VolumeEncryption, VolumeOptions, create_encrypted_volume, create_volume,
+    default_max_file_systems, format_container,
 };
 
 use crate::boot::{self, short};
 use crate::edit::{self, Content, Op};
 use crate::error::{Result, refuse};
 use crate::firmware::{self, PlanPolicy, Target};
+use crate::keys;
 use crate::m1n1::{self, Format};
 use crate::plist::{self, Value};
 use crate::stage1;
@@ -67,6 +71,7 @@ pub struct CreateArgs {
     pub container_uuid: Option<[u8; 16]>,
     pub replace_container: Option<[u8; 16]>,
     pub vgid: Option<[u8; 16]>,
+    pub data: DataMode,
     pub name: String,
     pub ipsw: String,
     pub basesystem: Option<PathBuf>,
@@ -93,6 +98,18 @@ pub struct CreateArgs {
     pub app_dir: Option<PathBuf>,
     pub force: bool,
     pub commit: bool,
+}
+
+/// How `create` makes the Data volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataMode {
+    /// Encrypted on a partition, plain in an image file.
+    Auto,
+    /// Under new Secure Enclave keys, as macOS makes a Data volume: what
+    /// iBoot needs to use the volume group.
+    Encrypted,
+    /// Unencrypted: for images and tests.
+    Plain,
 }
 
 /// Extract a BuildManifest `DeviceClass` (such as `j413ap`) from a NUL-separated
@@ -453,13 +470,14 @@ fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
 /// Inspect `dev` before formatting and before consulting `--force`.
 ///
 /// - Any existing APFS container is inspected unconditionally: protected
-///   containers (sealed, encrypted, snapshotted, non-stub roles, firmware/SFR
-///   containers, the currently booted container, or ordinary APFS containers
-///   lacking positive Aurora stub markers) are always refused, even with
-///   `--force` or `--replace-container`.
-/// - Only a positively identified unsealed, unencrypted disposable Aurora stub
-///   container may be replaced, and only when both `--force` and
-///   `--replace-container <exact-existing-uuid>` are given.
+///   containers (sealed, snapshotted, non-stub roles, an encrypted volume
+///   other than the Data volume, firmware/SFR containers, the currently booted
+///   container, or ordinary APFS containers lacking positive Aurora stub
+///   markers) are always refused, even with `--force` or
+///   `--replace-container`.
+/// - Only a positively identified unsealed disposable Aurora stub container
+///   (whose Data volume may be encrypted) may be replaced, and only when both
+///   `--force` and `--replace-container <exact-existing-uuid>` are given.
 /// - Non-APFS targets with recognized filesystem/partition signatures are
 ///   always refused; arbitrary non-zero scratch bytes require `--force`.
 fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &CreateArgs) -> Result<()> {
@@ -497,7 +515,10 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     args.device.display()
                 );
             }
-            if sb.is_encrypted() {
+            // A stub's own Data volume is encrypted as macOS makes it (and as
+            // `create` makes it), so an encrypted Data volume is allowed here;
+            // the container must still carry every positive stub marker below.
+            if sb.is_encrypted() && sb.role() != VolumeRole::DATA {
                 refuse!(
                     "{} holds protected encrypted APFS volume {vol_name:?} (container {existing_uuid_text}); refusing to overwrite",
                     args.device.display()
@@ -540,7 +561,7 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
         }
         drop(existing);
 
-        // Positively identify an unsealed, unencrypted disposable Aurora stub.
+        // Positively identify an unsealed disposable Aurora stub.
         let Ok(stub) = Stub::open(Arc::clone(dev)) else {
             refuse!(
                 "{} holds existing APFS container {existing_uuid_text}, which is not a disposable Aurora stub; refusing to overwrite",
@@ -646,6 +667,136 @@ struct TargetFirmwareEvidence {
 /// carries its own matching SFR version, and has no explicit target identity
 /// overrides).
 #[allow(clippy::too_many_arguments)]
+/// The key device for an encrypted Data volume, or `None` for a plain one.
+fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
+    let partition = fs::metadata(&args.device)?.file_type().is_block_device();
+    let want = match args.data {
+        DataMode::Plain => false,
+        DataMode::Encrypted => true,
+        DataMode::Auto => partition,
+    };
+    if !want {
+        if partition {
+            println!(
+                "note: --data plain: iBoot will not use a volume group whose Data volume is unencrypted"
+            );
+        }
+        return Ok(None);
+    }
+    if !partition {
+        refuse!("an encrypted Data volume needs a partition; an image takes --data plain");
+    }
+    match keys::Keys::open()? {
+        Some(k) => Ok(Some(k)),
+        None => refuse!(
+            "{} is missing: load the APFS module (apfs.ko) with Secure Enclave support, or pass --data plain",
+            keys::DEVICE
+        ),
+    }
+}
+
+/// The volume key records of the container on `dev`, read through its media
+/// key; none when it has no media keybag or they cannot be read.
+fn old_volume_keys(dev: &Arc<dyn Device>, keys: &keys::Keys, fd: i32) -> Vec<Vec<u8>> {
+    let read = || -> Result<Vec<Vec<u8>>> {
+        let cx = Container::open(Arc::clone(dev))?;
+        let nx = cx.superblock();
+        if nx.mkb_locker.is_empty() || nx.keylocker.is_empty() {
+            return Ok(Vec::new());
+        }
+        let bs = cx.block_size();
+        let mut raw = vec![0u8; bs];
+        dev.read_at(nx.mkb_locker.start() as u64 * bs as u64, &mut raw)?;
+        let media = Keybag::from_blocks(&raw, bs)?;
+        let Some(wrapped) = media.all(keybag::tag::MEDIA_KEY).next() else {
+            return Ok(Vec::new());
+        };
+        let io = keys::KeyedBlocks::media(keys, fd, &wrapped.data);
+        let mut bag = vec![0u8; nx.keylocker.len() as usize * bs];
+        for (i, chunk) in bag.chunks_mut(bs).enumerate() {
+            apfuse_fs::device::KeyedIo::read_block(
+                &io,
+                nx.keylocker.start() as u64 + i as u64,
+                bs,
+                chunk,
+            )?;
+        }
+        Ok(Keybag::from_blocks(&bag, bs)?
+            .all(keybag::tag::VOLUME_KEY)
+            .map(|e| e.data.clone())
+            .collect())
+    };
+    read().unwrap_or_default()
+}
+
+/// Format the container with an encrypted Data volume as its first volume:
+/// a new media key, a new key for the Data volume, both from the Secure
+/// Enclave. A volume key made for a volume that does not come about is
+/// retired again.
+fn format_encrypted(
+    dev: &Arc<dyn Device>,
+    keys: &keys::Keys,
+    fd: i32,
+    mut data: VolumeOptions,
+    max_volumes: u32,
+    container_uuid: Option<[u8; 16]>,
+    build: &str,
+) -> Result<Arc<Container>> {
+    let Some(key_os_version) = keys::key_os_version(build) else {
+        refuse!("cannot tell the OS build of {build:?} for the Data volume's keys");
+    };
+    let container_uuid = container_uuid.unwrap_or_else(random_uuid);
+    let vgid = data.uuid.unwrap_or_else(random_uuid);
+    data.uuid = Some(vgid);
+    data.volume_group_id = Some(vgid);
+    let media = keys.new_media_key(&container_uuid)?;
+    let record = keys.new_volume_key(&vgid)?;
+    let made = (|| -> Result<Arc<Container>> {
+        let cx = format_container(
+            Arc::clone(dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: Some(container_uuid),
+                max_file_systems: Some(max_volumes),
+                initial_volume: None,
+            },
+        )?;
+        let media_io = keys::KeyedBlocks::media(keys, fd, &media);
+        let volume_io = keys::KeyedBlocks::volume(keys, fd, vgid, &record);
+        let (_, cx) = create_encrypted_volume(
+            &cx,
+            data,
+            &VolumeEncryption {
+                volume_key: &record,
+                volume_io: &volume_io,
+                media_io: &media_io,
+                new_media_key: Some(&media),
+                key_os_version,
+            },
+        )?;
+        Ok(cx)
+    })();
+    if made.is_err() {
+        let _ = keys.retire_volume_key(&record);
+    }
+    made
+}
+
+/// A random (version 4) UUID.
+fn random_uuid() -> [u8; 16] {
+    let mut u = [0u8; 16];
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut u))
+        .is_err()
+    {
+        panic!("no /dev/urandom");
+    }
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    u
+}
+
 fn resolve_target_firmware(
     args: &CreateArgs,
     target_device_class: &str,
@@ -717,7 +868,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     };
 
     stub::check_not_live_boot_disk(&args.device)?;
-    let dev = stub::open_device(&args.device, args.commit)?;
+    let file_dev = stub::open_file_device(&args.device, args.commit)?;
+    let dev: Arc<dyn Device> = file_dev.clone();
     let Some(dev_size) = dev.size() else {
         refuse!("cannot determine size of {}", args.device.display());
     };
@@ -730,6 +882,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
     check_target_before_format(&dev, dev_size, args)?;
+    let keys = data_keys(args)?;
 
     let isc_identity = match &args.isc {
         Some(isc) => Some(tss::identity_from_isc(isc)?),
@@ -1012,7 +1165,14 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             NX_DEFAULT_BLOCK_SIZE,
             max_volumes
         );
-        println!("  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview})");
+        println!(
+            "  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview}, {})",
+            if keys.is_some() {
+                "encrypted under new Secure Enclave keys, with the container's media key"
+            } else {
+                "unencrypted"
+            }
+        );
         println!(
             "  create volume slot 1: {:?} (role System, grouped with slot 0, root 0:0 0755)",
             args.name
@@ -1047,21 +1207,47 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         return Ok(());
     }
 
-    // 1. Format the APFS container with Data as the initial volume so its UUID
+    // 1. Format the APFS container with Data as the first volume so its UUID
     //    becomes the volume group UUID (matching Apple's convention).
     let mut data_opts = VolumeOptions::new(&data_name);
     data_opts.role = VolumeRole::DATA;
     data_opts.uuid = args.vgid;
-    let cx = format_container(
-        Arc::clone(&dev),
-        FormatOptions {
-            block_size: NX_DEFAULT_BLOCK_SIZE,
-            block_count: None,
-            uuid: args.container_uuid,
-            max_file_systems: Some(max_volumes),
-            initial_volume: Some(data_opts),
-        },
-    )?;
+    let cx = match &keys {
+        None => format_container(
+            Arc::clone(&dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: args.container_uuid,
+                max_file_systems: Some(max_volumes),
+                initial_volume: Some(data_opts),
+            },
+        )?,
+        Some(keys) => {
+            // The volumes of the container being replaced lose their keys only
+            // once it is gone, so a failure before that leaves them readable.
+            let old_keys = old_volume_keys(&dev, keys, file_dev.as_raw_fd());
+            let cx = format_encrypted(
+                &dev,
+                keys,
+                file_dev.as_raw_fd(),
+                data_opts,
+                max_volumes,
+                args.container_uuid,
+                &plan.release.build,
+            )?;
+            let mut retired = 0;
+            for record in old_keys {
+                if keys.retire_volume_key(&record).is_ok() {
+                    retired += 1;
+                }
+            }
+            if retired > 0 {
+                println!("Retired {retired} volume key(s) of the container it replaced");
+            }
+            cx
+        }
+    };
 
     // 2. Create System joined to Data's volume group (sets VOLGRP_SYSTEM_INO_SPACE
     //    on both, starts System at SYSTEM_INO_SPACE_BASE + FIRST_USER_ID, and
@@ -1969,6 +2155,7 @@ mod tests {
             container_uuid: None,
             replace_container: None,
             vgid: None,
+            data: DataMode::Plain,
             name: "Aurora Linux".into(),
             ipsw: ipsw.to_string_lossy().into_owned(),
             basesystem: None,
@@ -3704,5 +3891,76 @@ mod tests {
         let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true);
         assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
+    }
+
+    /// Mark the volume in `slot` encrypted the way its superblock says it:
+    /// clear APFS_FS_UNENCRYPTED and reseal the block in place.
+    fn mark_volume_encrypted(img: &Path, slot: usize) {
+        use apfuse_core::checksum;
+        use apfuse_core::pod;
+        use apfuse_core::volume::{ApfsSuperblock, fs_flag};
+        use std::os::unix::fs::FileExt;
+
+        let (paddr, bs) = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, true).unwrap());
+            let cx = Container::open(dev).unwrap();
+            let oid = cx.volume_oid(slot).unwrap();
+            (cx.resolve_at(cx.omap(), oid, cx.xid()).unwrap(), cx.block_size())
+        };
+        let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+        let mut block = vec![0u8; bs];
+        f.read_exact_at(&mut block, paddr as u64 * bs as u64).unwrap();
+        let flags = pod::read::<ApfsSuperblock>(&block).unwrap().fs_flags.get();
+        let at = std::mem::offset_of!(ApfsSuperblock, fs_flags);
+        block[at..at + 8].copy_from_slice(&(flags & !fs_flag::UNENCRYPTED).to_le_bytes());
+        checksum::seal(&mut block);
+        f.write_all_at(&block, paddr as u64 * bs as u64).unwrap();
+        refresh_inode(img);
+    }
+
+    #[test]
+    fn replaces_a_stub_whose_data_volume_is_encrypted() {
+        let tmp = TempDir::new("encrypted-data-stub");
+        let ipsw = tmp.path().join("good.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let uuid_of = |img: &Path| {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, true).unwrap());
+            Container::open(dev).unwrap().superblock().uuid
+        };
+        let make_stub = |name: &str| {
+            let img = tmp.path().join(name);
+            blank_image(&img, 32 << 20);
+            let mut args = base_args(img.clone(), &ipsw);
+            args.no_personalize = true;
+            args.commit = true;
+            run(&args).expect("create a stub");
+            refresh_inode(&img);
+            img
+        };
+        let replace = |img: &Path| {
+            let mut args = base_args(img.to_path_buf(), &ipsw);
+            args.no_personalize = true;
+            args.commit = true;
+            args.force = true;
+            args.replace_container = Some(uuid_of(img));
+            let out = run(&args);
+            refresh_inode(img);
+            out
+        };
+
+        // The stub's Data volume (slot 0) encrypted: it is still our stub.
+        let img = make_stub("data-encrypted.img");
+        let old = uuid_of(&img);
+        mark_volume_encrypted(&img, 0);
+        replace(&img).expect("a stub with an encrypted Data volume is replaced");
+        assert_ne!(uuid_of(&img), old);
+
+        // Its System volume (slot 1) encrypted: refused, container untouched.
+        let img = make_stub("system-encrypted.img");
+        let old = uuid_of(&img);
+        mark_volume_encrypted(&img, 1);
+        let err = replace(&img).expect_err("an encrypted System volume is protected");
+        assert!(err.to_string().contains("protected encrypted"), "unexpected error: {err}");
+        assert_eq!(uuid_of(&img), old);
     }
 }

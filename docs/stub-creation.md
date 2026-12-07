@@ -35,7 +35,7 @@ recoveryOS (1TR)** after owner authentication:
 | --- | --- | --- |
 | GPT partition (`7C3457EF-0000-11AA-AA11-00306543ECAC`) | Linux (`sgdisk` / installer) | Partition entry sized for the stub (typically >= 2.5 GiB) |
 | APFS container (`max_file_systems = clamp(ceil(size / 512 MiB), 4, 100)`, 4096 B blocks) | Linux (`aurora-stub create`) | `NXSB`, space manager, omap, checkpoint ring |
-| 4 volumes: `<Name> - Data` (slot 0, `DATA`), `<Name>` (slot 1, `SYSTEM`, grouped with slot 0 with `VOLGRP_SYSTEM_INO_SPACE` and `0:0 0755` root), `Preboot` (slot 2, `PREBOOT`), `Recovery` (slot 3, `RECOVERY`) | Linux (`aurora-stub create`) | Volume superblocks, volume-group UUID (`vgid` = Data volume UUID), System inode space (`0x0fff_ffff_0000_0010+`) |
+| 4 volumes: `<Name> - Data` (slot 0, `DATA`), `<Name>` (slot 1, `SYSTEM`, grouped with slot 0 with `VOLGRP_SYSTEM_INO_SPACE` and `0:0 0755` root), `Preboot` (slot 2, `PREBOOT`), `Recovery` (slot 3, `RECOVERY`) | Linux (`aurora-stub create`) | Volume superblocks, volume-group UUID (`vgid` = Data volume UUID), System inode space (`0x0fff_ffff_0000_0010+`); on a partition the Data volume is encrypted as macOS makes it (see [Encrypted Data volume](#encrypted-data-volume)) |
 | Preboot Restore bundle (`/<vgid>/<RestoreBundlePath>/...`, default `/<vgid>/Restore/...`) | Linux (`aurora-stub create`) | Single-identity `BuildManifest.plist`, ticket-verified IM4P firmware members, unstitched `ManifestRule 0` objects (such as `Ap,ExclaveOS` `.dmg.aea` alongside its IM4P `.integrity_catalog`/`.trustcache`/`.root_hash` sidecars), `SystemVersion.plist`, `RestoreVersion.plist`, `usr/standalone/bootcaches.plist`, `Bootability/` tree + symlinks + `Bootability.trustcache`, global `apticket.<class>.im4m`, and personalized `apticket.<class>.<ECID>.im4m` (honoring `bless2.RestoreBundlePath` from `usr/standalone/bootcaches.plist`) |
 | Personalized boot directories (`Preboot/<vgid>/boot/<nsih>`, `Recovery/<vgid>/boot/<nsih>`, `boot/active`) | Linux (`aurora-stub create` via Apple TSS or `--apticket`) | Verified `System/Library/Caches/apticket.der`, all `bootcaches.plist` `bless2.BootObjects` stitched with the personalized `IM4M` (rewriting `Img4PayloadType` tags such as `dcpf` -> `dcp2`) or copied raw for `ManifestRule 0` objects, `ExtraPaths` payloads, Recovery `arm64eBaseSystem.dmg` relative symlink, and `boot/active` (`nsih` = uppercase SHA-384 of `apticket.der`) |
 | Recovery BaseSystem (`/<vgid>/usr/standalone/firmware/arm64eBaseSystem.dmg`) | Linux (`aurora-stub create`) | Paired UDIF `BaseSystem` from the IPSW (or decrypted `--basesystem`) |
@@ -115,18 +115,27 @@ any bytes to `--device`:
   `--device`.
 - **Exclusive device & live boot disk checks:** `--device` must be a partition
   (never a whole block device) or a regular image file not backing a loop
-  device, must not be mounted or held by another device, and must not share a
-  whole disk with the live system's active `/`, `/boot`, `/boot/efi`, or `/efi`
-  mounts (resolving dm-crypt/LUKS/LVM/md slaves and btrfs mount sources). With
-  `--commit`, the device is opened exclusively (`O_EXCL` / file lock).
+  device, and must not be mounted or held by another device. On the disk behind
+  the live system's active `/`, `/boot`, `/boot/efi`, or `/efi` mounts
+  (resolving dm-crypt/LUKS/LVM/md slaves and btrfs mount sources), which on a
+  Mac running Linux is the internal disk, only a partition that the disk's GPT
+  types as APFS (`7C3457EF-0000-11AA-AA11-00306543ECAC`, checked against the
+  kernel's partition start) is accepted, and the container gates below still
+  apply to it. Linux, ESP, iBoot and recoveryOS partitions there are always
+  refused. With `--commit`, the device is opened exclusively (`O_EXCL` / file
+  lock).
 - **Protected container and filesystem gates (before `--force`):** any existing
   APFS container is inspected before `--force` is consulted. Sealed, encrypted,
   snapshotted, non-stub-role, `iSCPreboot`/SFR, currently booted, or ordinary
   APFS System/Data containers lacking positive Aurora stub markers — as well as
   recognized non-APFS filesystems/partition tables (GPT, LUKS, ext2/3/4, btrfs,
   XFS, HFS+, FAT/ESP, or unreadable `NXSB`) — are always refused, even with
-  `--force`. Replacing an existing unsealed, unencrypted disposable Aurora stub
-  requires both `--force` and `--replace-container <exact-existing-uuid>`.
+  `--force`. An encrypted volume is protected too, except the Data volume of a
+  container that carries every positive Aurora stub marker (a stub's Data
+  volume is encrypted). Replacing an existing unsealed disposable Aurora stub
+  requires both `--force` and `--replace-container <exact-existing-uuid>`; the
+  replaced Data volume's key is retired in the enclave after the new container
+  is committed.
   Arbitrary non-zero scratch bytes in the first 128 KiB require `--force`.
 - **No hardcoded model tables:** when `--device-class` is omitted on Apple
   Silicon Linux, the BuildManifest `DeviceClass` is derived directly from
@@ -159,6 +168,10 @@ any bytes to `--device`:
        --step2 step2.sh.template \
        --app /path/to/Finish\ Installation.app
    ```
+
+   On a partition the Data volume is encrypted by default, which needs apfs.ko
+   with `/dev/apfs-keys` (see [Encrypted Data volume](#encrypted-data-volume));
+   `--data plain` makes it unencrypted, which iBoot does not boot from.
 
    If the IPSW's BaseSystem is AEA-encrypted, supply a decrypted UDIF image with
    `--basesystem <decrypted.dmg>`. When running from another Linux host without
@@ -216,6 +229,32 @@ any bytes to `--device`:
      `kmutil configure-boot` (Stage 1) and flips the markers. Never set a newly
      created stub as the default startup volume until it has booted once via the
      boot picker / one-shot. No macOS boot is required.
+
+## Encrypted Data volume
+
+macOS encrypts a group's Data volume even without FileVault, and iBoot expects
+that. `aurora-stub create` makes it the same way on a partition, through the
+APFS module's root-only `/dev/apfs-keys` (apfs.ko on a kernel with the apple-sep
+calls `apple_sep_fv_new_volume_key()` and `apple_sep_fv_new_media_key()`):
+
+1. The enclave makes a media key for the new container (a 40-byte key wrapped
+   for protection class 14) and a volume key bound to the Data volume's UUID
+   (a key record of about 346 bytes, registered in the enclave).
+2. The container is formatted, and its media keybag (plain, one tag-7 entry
+   under the container UUID) and container keybag (one tag-2 entry with the
+   volume key record, under the Data UUID, ciphered under the media key) are
+   written.
+3. The Data volume's first node is written through the volume key with the
+   ANS inline engine (each 4096-byte block ciphered under its own block
+   number) and flagged encrypted. The superblock has neither UNENCRYPTED nor
+   ONEKEY set, and has meta_crypto 5 / class 6 / key revision 1, with the
+   stub's macOS build as the key OS version.
+
+If anything fails before the commit, the volume key is retired again. The keys
+never leave the enclave and the ANS controller; nothing in userspace sees
+them. Without `/dev/apfs-keys`, `--data encrypted` (the default on a partition)
+is refused before anything is written. Image files take `--data plain`, since
+the inline engine only works on the internal disk.
 
 ## Verification
 
