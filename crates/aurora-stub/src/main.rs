@@ -100,7 +100,8 @@ commands:
   rollback          undo every step of the update in progress
   sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
                     /chosen versions, NOR exposure) against a target macOS;
-                    reads only; exit 3 when below the target, 4 when unknown
+                    reads only; exit 3 when below the target, 4 when unknown,
+                    5 when iSCPreboot and the running firmware disagree
   sysfw plan        status, then the steps that would raise the system
                     firmware by one route (dry run; there is no write path)
       --target <version>       the stub macOS it must carry (default 27.2)
@@ -361,6 +362,7 @@ fn run(a: Args) -> Result<(), Error> {
             sysfw::Verdict::Meets => 0,
             sysfw::Verdict::Below => sysfw::EXIT_BELOW,
             sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
+            sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
         }));
     }
     let Some(device) = a.device.clone() else {

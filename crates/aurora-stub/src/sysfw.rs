@@ -35,6 +35,8 @@ pub const DEFAULT_TARGET: &str = "27.2";
 pub const EXIT_BELOW: u8 = 3;
 /// Exit status when no source names the system firmware version.
 pub const EXIT_UNKNOWN: u8 = 4;
+/// Exit status when iSCPreboot and the running system disagree.
+pub const EXIT_INCONSISTENT: u8 = 5;
 
 pub struct Args {
     pub action: String,
@@ -81,6 +83,10 @@ pub enum Verdict {
     Meets,
     Below,
     Unknown,
+    /// iSCPreboot's SFR record and the running iBoot1 name different
+    /// releases: a firmware update did not finish (seen after a DFU update
+    /// that stopped before it wrote the SFR plists).
+    Inconsistent,
 }
 
 impl Facts {
@@ -98,6 +104,7 @@ impl Facts {
     pub fn verdict(&self, target: &str) -> Verdict {
         match self.system_firmware() {
             None => Verdict::Unknown,
+            Some(_) if self.sources_disagree() => Verdict::Inconsistent,
             Some(v) if version_gt(target, v) => Verdict::Below,
             Some(_) => Verdict::Meets,
         }
@@ -310,13 +317,6 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
     if let Some(c) = f.chosen_system_fw.as_deref().filter(|c| !is_version(c)) {
         println!("  WARNING: /chosen system-fw {c:?} is not a version; ignored");
     }
-    if f.sources_disagree() {
-        println!(
-            "  WARNING: iSCPreboot says {} but this boot reports {}; using iSCPreboot",
-            f.sfr.as_ref().map(|r| r.version.as_str()).unwrap_or("?"),
-            opt(&f.chosen_system_fw)
-        );
-    }
     let v = f.verdict(target);
     match v {
         Verdict::Meets => println!(
@@ -326,6 +326,13 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
         Verdict::Below => println!(
             "verdict: BELOW: system firmware {} < target {target}; `aurora-stub sysfw plan` lists the ways to raise it",
             f.system_firmware().unwrap_or("?")
+        ),
+        Verdict::Inconsistent => println!(
+            "verdict: INCONSISTENT: iSCPreboot SFR/current says {} but this boot's system firmware is {}: \
+             the last firmware update did not finish. `create` and `policy` go by iSCPreboot; \
+             finish the update (`sysfw plan`) before relying on either",
+            f.sfr.as_ref().map(|r| r.version.as_str()).unwrap_or("?"),
+            opt(&f.chosen_system_fw)
         ),
         Verdict::Unknown => println!(
             "verdict: UNKNOWN: no source names the system firmware (give --isc <iSCPreboot partition>)"
@@ -560,12 +567,22 @@ mod tests {
             version: "27.2.1".into(),
             build: "26B131".into(),
         });
-        assert_eq!(f.verdict("27.2"), Verdict::Meets);
+        assert_eq!(f.verdict("27.2"), Verdict::Inconsistent);
         assert!(f.sources_disagree());
         f.chosen_system_fw = Some("27.2".into());
         assert!(!f.sources_disagree(), "/chosen truncates the patch level");
+        assert_eq!(f.verdict("27.2"), Verdict::Meets);
         f.chosen_system_fw = Some("27.3".into());
         assert!(f.sources_disagree());
+        // The j316s after a DFU update that stopped at 41%: NOR runs 27.2,
+        // the SFR plist still says 26.2. Neither OK nor BELOW.
+        f.sfr = Some(Release {
+            version: "26.2".into(),
+            build: "25C56".into(),
+        });
+        f.chosen_system_fw = Some("27.2".into());
+        assert_eq!(f.verdict("27.2"), Verdict::Inconsistent);
+        assert_eq!(f.verdict("13.5"), Verdict::Inconsistent);
         assert_eq!(Facts::default().verdict("27.2"), Verdict::Unknown);
         // A malformed or missing SFR version is skipped, never compared.
         for bad in ["?", "27.2.unknown", "", "27..2"] {
