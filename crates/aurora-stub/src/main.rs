@@ -117,7 +117,9 @@ commands:
                     firmware by one route (dry run; there is no write path)
       --target <version>       the stub macOS it must carry (default 27.2)
       --route <route>          dfu-update (default, proven) | recovery-install |
-                               stub-finish | linux-native (refused)
+                               macos-update | installer-usb (unproven) |
+                               stub-finish (refused) |
+                               linux-native (refused)
       --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
       --isc <path>             the iSCPreboot partition (strongly recommended)
       --disk <path>            the whole internal disk (or a GPT image), read

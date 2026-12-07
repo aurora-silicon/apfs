@@ -457,7 +457,14 @@ pub enum Route {
     DfuUpdate,
     /// Apple's installer run in a recoveryOS, onto a new throwaway volume.
     RecoveryInstall,
+    /// Software Update inside a macOS that is still installed on this Mac.
+    MacosUpdate,
+    /// Apple's installer app on an external USB disk built from Linux; its
+    /// firmware-only update raises a Mac with no macOS left. Not yet proven
+    /// on hardware.
+    InstallerUsb,
     /// A Linux-made stub whose own recoveryOS installs the update.
+    /// Refused: it does not work on hardware (see `route_steps`).
     StubFinish,
     /// Linux writes the NOR and iSCPreboot itself. Refused by design.
     LinuxNative,
@@ -468,6 +475,8 @@ impl Route {
         Some(match s {
             "dfu-update" => Route::DfuUpdate,
             "recovery-install" => Route::RecoveryInstall,
+            "macos-update" => Route::MacosUpdate,
+            "installer-usb" => Route::InstallerUsb,
             "stub-finish" => Route::StubFinish,
             "linux-native" => Route::LinuxNative,
             _ => return None,
@@ -478,6 +487,8 @@ impl Route {
         match self {
             Route::DfuUpdate => "dfu-update",
             Route::RecoveryInstall => "recovery-install",
+            Route::MacosUpdate => "macos-update",
+            Route::InstallerUsb => "installer-usb",
             Route::StubFinish => "stub-finish",
             Route::LinuxNative => "linux-native",
         }
@@ -528,15 +539,65 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                 "target: back in Linux, `sysfw status` must name the new release; then delete the throwaway volume",
             ),
         ],
-        Route::StubFinish => vec![
+        Route::MacosUpdate => vec![
             s(
-                "UNPROVEN: a stub newer than the system firmware may not boot its paired recoveryOS (see DESIGN.md)",
+                "target: needs a macOS on this Mac that starts by itself (it has its own startup security \
+                 policy); a whole-disk Aurora install has none: use installer-usb or recovery-install. \
+                 Write down the startup disk and `sysfw status` first",
+            ),
+            s(
+                "owner: shut down, hold the power button, pick the macOS volume in Startup Options, log in",
             ),
             format!(
-                "Linux: build a {target} stub (`create` with the floor lifted for this flow only)"
+                "owner: System Settings > General > Software Update: install macOS {target} or newer \
+                 (an upgrade, not a smaller update of the current major version), owner password"
             ),
-            s("owner: boot the stub's recoveryOS from Startup Options and run the update there"),
+            s(
+                "Apple's updater raises the system firmware and system recoveryOS with the macOS; \
+                 Linux and the Aurora stubs stay untouched",
+            ),
+            s(
+                "owner: the update leaves the updated macOS as the startup disk; to put back the one that was \
+                 the startup disk before (written down in the first step), shut down, hold the power button, \
+                 pick that volume, Option + 'Always Use'",
+            ),
+            s(
+                "target: back in Linux, `sysfw status` must name the new release; the raise also replaced \
+                 the sepOS: check that aurora-sep.service is active",
+            ),
         ],
+        Route::InstallerUsb => vec![
+            s(
+                "target: for a Mac with no macOS left (whole-disk Aurora); with a macOS, macos-update needs \
+                 no USB disk. Write down the startup disk and `sysfw status` first",
+            ),
+            format!(
+                "any Linux machine: build an HFS+ 'Install macOS' volume (>= {target}) from Apple's public \
+                 InstallAssistant package (installer app + SharedSupport, checked against Apple's catalog) and \
+                 write it to an erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
+            ),
+            s(
+                "owner: plug the USB disk into the Mac, shut down, hold the power button, pick the \
+                 'Install macOS' volume in Startup Options",
+            ),
+            s(
+                "Apple's installer checks the system firmware: when it is too old for the new macOS it offers \
+                 a firmware-only update; take that (not a full install), owner password; the Mac restarts by itself",
+            ),
+            s(
+                "owner: shut down, hold the power button, pick the volume that was the startup disk before, \
+                 Option + 'Always Use'",
+            ),
+            s(
+                "target: back in Linux, `sysfw status` must name the new release; check that aurora-sep.service \
+                 is active (new sepOS); then the USB disk can be erased",
+            ),
+        ],
+        Route::StubFinish => refuse!(
+            "stub-finish does not work: a stub newer than the system firmware, picked in Startup Options, \
+             stalls at the Apple logo and never offers the update (T8140 on 26.6.2 system firmware with a 27.2 stub, \
+             2026-12-07, with and without a Data volume); use macos-update, installer-usb or recovery-install"
+        ),
         Route::LinuxNative => refuse!(
             "linux-native is not implemented and is refused by design: the NOR firmware region is read only \
              to Linux, and a firmware update also re-personalizes the SEP and peripheral firmware (DESIGN.md)"
@@ -660,7 +721,8 @@ pub fn plan(
         None => Route::DfuUpdate,
         Some(r) => Route::parse(r).ok_or_else(|| {
             crate::Error::Usage(
-                "--route is dfu-update, recovery-install, stub-finish or linux-native".into(),
+                "--route is dfu-update, recovery-install, macos-update, installer-usb, stub-finish or linux-native"
+                    .into(),
             )
         })?,
     };
@@ -920,15 +982,30 @@ mod tests {
     fn routes() {
         assert!(route_steps(Route::DfuUpdate, "27.2").unwrap().len() > 3);
         assert!(route_steps(Route::LinuxNative, "27.2").is_err());
+        assert!(route_steps(Route::StubFinish, "27.2").is_err());
+        assert!(
+            route_steps(Route::MacosUpdate, "27.2")
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("27.2"))
+        );
         for r in [
             "dfu-update",
             "recovery-install",
+            "macos-update",
+            "installer-usb",
             "stub-finish",
             "linux-native",
         ] {
             assert_eq!(Route::parse(r).unwrap().name(), r);
         }
         assert!(Route::parse("nor").is_none());
+        let usb = route_steps(Route::InstallerUsb, "27.2").unwrap();
+        assert!(
+            usb.iter()
+                .any(|l| l.contains("EXTERNAL") && l.contains("27.2"))
+        );
+        assert!(usb.iter().any(|l| l.contains("firmware-only")));
     }
 
     #[test]
