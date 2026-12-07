@@ -68,7 +68,10 @@ pub fn run(s: &Session) -> Result<()> {
         (Markers::Armed, None, None) => {
             "incomplete: armed without boot directories (unpersonalized)"
         }
-        (_, None, _) => "incomplete: no Stage 1 is enrolled",
+        (Markers::Installed, None, _) => {
+            "NOT BOOTABLE: installed markers but no Stage 1 enrolled; iBoot would boot it as \
+             full macOS and fail (cryptex = os); run arm-finish"
+        }
         (Markers::Armed, _, _) => {
             "armed: the next 1TR boot of the stub offers Finish Installation"
         }

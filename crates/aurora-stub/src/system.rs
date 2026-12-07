@@ -167,6 +167,27 @@ impl SystemState {
     }
 }
 
+/// Whether iBoot can boot the stub at all, from its markers and whether a
+/// Stage 1 is enrolled. A System in the installed state (SystemVersion.plist
+/// visible, `.IAPhysicalMedia` disabled) with no Stage 1 is booted as full
+/// macOS: the stub carries no macOS, so iBoot fails ("failed to load trust
+/// cache: cryptex = os") and the Mac loops back to the picker. Such a stub must
+/// be armed (awaiting Finish Installation) before anything makes it bootable.
+pub fn check_bootable(markers: Markers, enrolled: bool) -> Result<()> {
+    match (markers, enrolled) {
+        (Markers::Armed, _) | (Markers::Installed, true) => Ok(()),
+        (Markers::Installed, false) => refuse!(
+            "the stub's System is in the installed state but no Stage 1 is enrolled: \
+             iBoot would boot it as full macOS and fail (\"failed to load trust cache: \
+             cryptex = os\"); run `aurora-stub arm-finish` first"
+        ),
+        (Markers::Inconsistent, _) => refuse!(
+            "the stub's System markers disagree (.IAPhysicalMedia vs SystemVersion.plist); \
+             fix them before anything makes the stub bootable"
+        ),
+    }
+}
+
 /// A `NAME="value"` assignment in step2.sh.
 pub fn step2_value<'a>(script: &'a str, name: &str) -> Option<&'a str> {
     script
@@ -188,5 +209,18 @@ mod tests {
             Some("11111111-2222-4333-8444-555555555555")
         );
         assert_eq!(step2_value(s, "PREBOOT"), None);
+    }
+
+    #[test]
+    fn bootable_needs_armed_or_an_enrolled_stage1() {
+        assert!(check_bootable(Markers::Armed, false).is_ok());
+        assert!(check_bootable(Markers::Armed, true).is_ok());
+        assert!(check_bootable(Markers::Installed, true).is_ok());
+        let e = check_bootable(Markers::Installed, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("arm-finish"), "{e}");
+        assert!(check_bootable(Markers::Inconsistent, true).is_err());
+        assert!(check_bootable(Markers::Inconsistent, false).is_err());
     }
 }
