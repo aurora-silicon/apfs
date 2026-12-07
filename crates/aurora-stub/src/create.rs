@@ -2756,11 +2756,52 @@ mod tests {
             fs::copy(src.join(name), mnt_db.join(name)).unwrap();
         }
         let before = fs::read(&img).unwrap();
-        let argv = [
+        // The stub itself is not a macOS install, whatever its Preboot holds.
+        let stub_as_source = [
             "create".to_string(),
             format!("--device={}", img.display()),
             format!("--ipsw={}", ipsw.display()),
             format!("--owner-container={}", img.display()),
+            format!("--owner-mount={}", mnt.display()),
+            "--owner".into(),
+            uuid_text(&owner),
+        ];
+        let e = crate::run(crate::parse(stub_as_source.into_iter()).unwrap())
+            .expect_err("a stub is not an owner source");
+        assert!(e.to_string().contains("is an Aurora stub"), "{e}");
+        assert!(fs::read(&img).unwrap() == before, "target untouched");
+        // A stand-in for the macOS container: a copy with the markers gone.
+        let macos = tmp.path().join("macos.img");
+        fs::copy(&img, &macos).unwrap();
+        {
+            let mut m = Session::open(
+                Options {
+                    device: macos.clone(),
+                    container: Some(container_uuid),
+                    journal: Some(tmp.path().join("macos.journal")),
+                    isc: None,
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            for marker in [crate::system::IAPM, crate::system::IAPM_OFF, crate::system::SV_OFF]
+                .into_iter()
+                .chain(crate::system::APPS)
+            {
+                if m.stub.find(Role::System, marker).unwrap().is_some() {
+                    ops.push(crate::edit::Op::Remove { path: format!("/{marker}") });
+                }
+            }
+            assert!(!ops.is_empty());
+            m.step(Role::System, "strip stub markers", ops).unwrap();
+        }
+        let argv = [
+            "create".to_string(),
+            format!("--device={}", img.display()),
+            format!("--ipsw={}", ipsw.display()),
+            format!("--owner-container={}", macos.display()),
             format!("--owner-mount={}", mnt.display()),
             "--force".into(),
             format!("--replace-container={}", uuid_text(&container_uuid)),
