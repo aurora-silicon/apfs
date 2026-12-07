@@ -73,6 +73,23 @@ pub struct SystemState {
     pub staged: Vec<&'static str>,
 }
 
+/// The System's markers from which marker files exist; nothing else in the
+/// System (boot objects, step2.sh, version files) is read.
+pub fn read_markers(stub: &Stub) -> Result<Markers> {
+    let exists = |p: &str| -> Result<bool> { Ok(stub.find(Role::System, p)?.is_some()) };
+    let iapm = Pair::of(exists(IAPM)?, exists(IAPM_OFF)?);
+    let sv = Pair::of(exists(SV)?, exists(SV_OFF)?);
+    Ok(markers_of(iapm, sv))
+}
+
+fn markers_of(iapm: Pair, sv: Pair) -> Markers {
+    match (iapm, sv) {
+        (Pair::Off, Pair::On) => Markers::Installed,
+        (Pair::On, Pair::Off) => Markers::Armed,
+        _ => Markers::Inconsistent,
+    }
+}
+
 impl SystemState {
     pub fn read(stub: &Stub) -> Result<Self> {
         let exists = |p: &str| -> Result<bool> { Ok(stub.find(Role::System, p)?.is_some()) };
@@ -129,11 +146,7 @@ impl SystemState {
     }
 
     pub fn markers(&self) -> Markers {
-        match (self.iapm, self.sv) {
-            (Pair::Off, Pair::On) => Markers::Installed,
-            (Pair::On, Pair::Off) => Markers::Armed,
-            _ => Markers::Inconsistent,
-        }
+        markers_of(self.iapm, self.sv)
     }
 
     pub fn build(&self) -> Option<&str> {

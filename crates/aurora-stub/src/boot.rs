@@ -61,6 +61,22 @@ pub struct Enrolled {
 }
 
 /// The enrolled object in Preboot's active boot directory, if there is one.
+/// Whether the active boot directory holds a custom (Stage 1) object, from
+/// the directory listing alone: the object itself is not read.
+pub fn has_enrolled(stub: &Stub) -> Result<bool> {
+    let Some(active) = active(stub, Role::Preboot)? else {
+        return Ok(false);
+    };
+    let vol = stub.volume(Role::Preboot)?;
+    let caches = format!("{}/boot/{active}/{KERNELCACHES}", stub.vgid_text());
+    let Some(dir) = stub::find(&vol, &caches)? else {
+        return Ok(false);
+    };
+    Ok(stub::list(&vol, &dir)?
+        .iter()
+        .any(|(name, n)| name.starts_with(CUSTOM) && n.kind == Kind::File))
+}
+
 pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
     let Some(active) = active(stub, Role::Preboot)? else {
         return Ok(None);
