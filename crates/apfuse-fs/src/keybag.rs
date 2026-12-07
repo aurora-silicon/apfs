@@ -63,6 +63,7 @@ struct LockerHeader {
     padding: [u8; 8],
 }
 apfuse_core::on_disk!(LockerHeader, 16, 4);
+apfuse_core::assert_no_padding!(LockerHeader, [version, keys, bytes, padding]);
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -73,6 +74,7 @@ struct EntryHeader {
     padding: [u8; 4],
 }
 apfuse_core::on_disk!(EntryHeader, 24, 2);
+apfuse_core::assert_no_padding!(EntryHeader, [uuid, tag, len, padding]);
 
 /// One record of a keybag.
 #[derive(Clone, Debug)]
@@ -260,6 +262,56 @@ impl Keybag {
                 .ok_or(Error::Malformed("keybag entry alignment"))?;
         }
         Ok(Self { entries })
+    }
+
+    /// Lay the keybag out as an object of type `ty`, the way [`Self::parse`]
+    /// reads it: the object header, the locker header, then each entry on a
+    /// sixteen-byte boundary, in whole blocks, checksummed over all of them.
+    /// The locker's byte count includes its own sixteen-byte header, as in the
+    /// media keybags macOS writes (80 for one 40-byte key).
+    pub fn encode(&self, ty: u32, oid: u64, xid: u64, block_size: usize) -> Result<Vec<u8>> {
+        let head = size_of::<apfuse_core::object::ObjPhys>();
+        let mut locker = vec![0u8; size_of::<LockerHeader>()];
+        for entry in &self.entries {
+            let len = u16::try_from(entry.data.len())
+                .map_err(|_| Error::Invalid("keybag entry too long"))?;
+            let header = EntryHeader {
+                uuid: entry.uuid,
+                tag: U16::new(entry.tag),
+                len: U16::new(len),
+                padding: [0; 4],
+            };
+            locker.extend_from_slice(pod::as_bytes(&header));
+            locker.extend_from_slice(&entry.data);
+            locker.resize(locker.len().next_multiple_of(16), 0);
+        }
+        let keys = u16::try_from(self.entries.len())
+            .map_err(|_| Error::Invalid("too many keybag entries"))?;
+        let bytes =
+            u32::try_from(locker.len()).map_err(|_| Error::Invalid("keybag too large"))?;
+        let header = LockerHeader {
+            version: U16::new(KB_VERSION),
+            keys: U16::new(keys),
+            bytes: U32::new(bytes),
+            padding: [0; 8],
+        };
+        locker[..size_of::<LockerHeader>()].copy_from_slice(pod::as_bytes(&header));
+        let blocks = (head + locker.len()).div_ceil(block_size).max(1);
+        if blocks as u64 > MAX_BAG_BLOCKS {
+            return Err(Error::Invalid("keybag too large"));
+        }
+        let mut out = vec![0u8; blocks * block_size];
+        let object = apfuse_core::object::ObjPhys {
+            cksum: apfuse_core::le::U64::new(0),
+            oid: apfuse_core::le::U64::new(oid),
+            xid: apfuse_core::le::U64::new(xid),
+            ty: U32::new(ty),
+            subtype: U32::new(0),
+        };
+        out[..head].copy_from_slice(pod::as_bytes(&object));
+        out[head..head + locker.len()].copy_from_slice(&locker);
+        apfuse_core::checksum::seal(&mut out);
+        Ok(out)
     }
 
     /// The wrapped key a keybag entry carries, and what unwraps it.
@@ -1278,5 +1330,30 @@ mod tests {
             None
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The locker byte counts of keybags macOS wrote (J413, read through the
+    /// media key): a media keybag with one 40-byte key says 80, a container
+    /// keybag with one 346-byte volume key record says 400, and one with a
+    /// 16-byte tag-3 entry and a 430-byte record says 528. So the count is the
+    /// sixteen-byte locker header plus every entry, the last one included,
+    /// padded to sixteen bytes.
+    #[test]
+    fn encode_counts_bytes_as_macos_does() {
+        let count = |entries: &[(u16, usize)]| {
+            let bag = Keybag {
+                entries: entries
+                    .iter()
+                    .map(|&(tag, len)| Entry { uuid: VOLUME, tag, data: vec![0x5a; len] })
+                    .collect(),
+            };
+            let raw = bag.encode(OBJECT_TYPE_KEYBAG, 0, 1, BS).unwrap();
+            assert_eq!(raw.len(), BS);
+            let head = size_of::<ObjPhys>();
+            u32::from_le_bytes(raw[head + 4..head + 8].try_into().unwrap())
+        };
+        assert_eq!(count(&[(7, 40)]), 80);
+        assert_eq!(count(&[(2, 346)]), 400);
+        assert_eq!(count(&[(3, 16), (2, 430)]), 528);
     }
 }

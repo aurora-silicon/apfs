@@ -281,6 +281,14 @@ mod file_device {
         }
     }
 
+    /// The descriptor, for calls on the device itself (such as the APFS
+    /// module's key device, which needs the exclusive hold a writer has).
+    impl std::os::fd::AsRawFd for FileDevice {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            std::os::fd::AsRawFd::as_raw_fd(&self.file)
+        }
+    }
+
     impl Device for FileDevice {
         #[inline]
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {

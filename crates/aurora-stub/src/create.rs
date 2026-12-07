@@ -19,7 +19,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,15 +28,18 @@ use apfuse_core::jrec::ino;
 use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
+use apfuse_fs::keybag::{self, Keybag};
 use apfuse_fs::{Container, Device, Volume};
 use apfuse_fs::manage::{
-    FormatOptions, VolumeOptions, create_volume, default_max_file_systems, format_container,
+    FormatOptions, VolumeEncryption, VolumeOptions, create_encrypted_volume, create_volume,
+    default_max_file_systems, format_container,
 };
 
 use crate::boot::{self, short};
 use crate::edit::{self, Content, Op};
 use crate::error::{Result, refuse};
 use crate::firmware::{self, PlanPolicy, Target};
+use crate::keys;
 use crate::m1n1::{self, Format};
 use crate::plist::{self, Value};
 use crate::stage1;
@@ -67,6 +71,7 @@ pub struct CreateArgs {
     pub container_uuid: Option<[u8; 16]>,
     pub replace_container: Option<[u8; 16]>,
     pub vgid: Option<[u8; 16]>,
+    pub data: DataMode,
     pub name: String,
     pub ipsw: String,
     pub basesystem: Option<PathBuf>,
@@ -93,6 +98,21 @@ pub struct CreateArgs {
     pub app_dir: Option<PathBuf>,
     pub force: bool,
     pub commit: bool,
+    /// The Mac owner's files from the macOS install, written into the new
+    /// group's Preboot `var/db` so bputil in its 1TR finds the owner.
+    pub owner: Option<crate::owner::OwnerFiles>,
+}
+
+/// How `create` makes the Data volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataMode {
+    /// Encrypted on a partition, plain in an image file.
+    Auto,
+    /// Under new Secure Enclave keys, as macOS makes a Data volume: what
+    /// iBoot needs to use the volume group.
+    Encrypted,
+    /// Unencrypted: for images and tests.
+    Plain,
 }
 
 /// Extract a BuildManifest `DeviceClass` (such as `j413ap`) from a NUL-separated
@@ -393,30 +413,6 @@ fn extra_bytes(
 
 const PROTECTED_VOLUME_NAMES: [&str; 5] = ["iscpreboot", "hardware", "xart", "vm", "update"];
 
-/// Read any APFS UUIDs published by the bootloader in `/proc/device-tree/chosen`
-/// for the currently booted stub container / volume group.
-fn booted_apfs_uuids() -> Vec<[u8; 16]> {
-    let mut out = Vec::new();
-    for prop in ["apfs-preboot-uuid", "apfs-container-uuid"] {
-        let Ok(raw) = fs::read(format!("/proc/device-tree/chosen/{prop}")) else {
-            continue;
-        };
-        if raw.len() == 16 {
-            let mut u = [0u8; 16];
-            u.copy_from_slice(&raw);
-            if u != [0; 16] {
-                out.push(u);
-                continue;
-            }
-        }
-        let text = String::from_utf8_lossy(&raw);
-        if let Some(u) = stub::parse_uuid(text.trim_end_matches('\0').trim()) {
-            out.push(u);
-        }
-    }
-    out
-}
-
 /// Detect recognized non-APFS filesystem or partition-table magic bytes in a
 /// 128 KiB target header probe. These are always refused before `--force`.
 fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
@@ -453,20 +449,21 @@ fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
 /// Inspect `dev` before formatting and before consulting `--force`.
 ///
 /// - Any existing APFS container is inspected unconditionally: protected
-///   containers (sealed, encrypted, snapshotted, non-stub roles, firmware/SFR
-///   containers, the currently booted container, or ordinary APFS containers
-///   lacking positive Aurora stub markers) are always refused, even with
-///   `--force` or `--replace-container`.
-/// - Only a positively identified unsealed, unencrypted disposable Aurora stub
-///   container may be replaced, and only when both `--force` and
-///   `--replace-container <exact-existing-uuid>` are given.
+///   containers (sealed, snapshotted, non-stub roles, an encrypted volume
+///   other than the Data volume, firmware/SFR containers, the currently booted
+///   container, or ordinary APFS containers lacking positive Aurora stub
+///   markers) are always refused, even with `--force` or
+///   `--replace-container`.
+/// - Only a positively identified unsealed disposable Aurora stub container
+///   (whose Data volume may be encrypted) may be replaced, and only when both
+///   `--force` and `--replace-container <exact-existing-uuid>` are given.
 /// - Non-APFS targets with recognized filesystem/partition signatures are
 ///   always refused; arbitrary non-zero scratch bytes require `--force`.
 fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &CreateArgs) -> Result<()> {
     if let Ok(existing) = Container::open(Arc::clone(dev)) {
         let existing_uuid = existing.superblock().uuid;
         let existing_uuid_text = uuid_text(&existing_uuid);
-        let booted = booted_apfs_uuids();
+        let booted = stub::booted_apfs_uuids();
         if booted.contains(&existing_uuid) {
             refuse!(
                 "{} holds currently booted APFS container {existing_uuid_text}; refusing to overwrite",
@@ -497,7 +494,10 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     args.device.display()
                 );
             }
-            if sb.is_encrypted() {
+            // A stub's own Data volume is encrypted as macOS makes it (and as
+            // `create` makes it), so an encrypted Data volume is allowed here;
+            // the container must still carry every positive stub marker below.
+            if sb.is_encrypted() && sb.role() != VolumeRole::DATA {
                 refuse!(
                     "{} holds protected encrypted APFS volume {vol_name:?} (container {existing_uuid_text}); refusing to overwrite",
                     args.device.display()
@@ -540,7 +540,7 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
         }
         drop(existing);
 
-        // Positively identify an unsealed, unencrypted disposable Aurora stub.
+        // Positively identify an unsealed disposable Aurora stub.
         let Ok(stub) = Stub::open(Arc::clone(dev)) else {
             refuse!(
                 "{} holds existing APFS container {existing_uuid_text}, which is not a disposable Aurora stub; refusing to overwrite",
@@ -633,6 +633,246 @@ struct TargetFirmwareEvidence {
     system_iboot: Option<String>,
 }
 
+/// The key device for an encrypted Data volume, or `None` for a plain one.
+///
+/// `--data auto` picks an encrypted Data volume only on a partition of a disk
+/// whose inline engine takes wrapped keys (the ANS engine of a Mac); an
+/// explicit `--data encrypted` is refused anywhere else.
+fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
+    let partition = fs::metadata(&args.device)?.file_type().is_block_device();
+    let engine = partition && stub::has_wrapped_key_engine(&args.device);
+    if !wants_encrypted_data(args.data, partition, engine, &args.device)? {
+        return Ok(None);
+    }
+    if !partition {
+        refuse!("an encrypted Data volume needs a partition; an image takes --data plain");
+    }
+    if !engine {
+        refuse!(
+            "{} has no inline engine for wrapped keys (queue/crypto/hw_wrapped_keys); an encrypted Data volume cannot be written there",
+            args.device.display()
+        );
+    }
+    match keys::Keys::open()? {
+        Some(k) => Ok(Some(k)),
+        None => refuse!(
+            "{} is missing: load the APFS module (apfs.ko) with Secure Enclave support, or pass --data plain",
+            keys::DEVICE
+        ),
+    }
+}
+
+/// Whether `create` makes the Data volume encrypted.
+///
+/// A stub on a partition is something a Mac will try to boot, and iBoot
+/// does not use a volume group whose Data volume is unencrypted or missing:
+/// on 2026-12-05 Startup Options crashed when such a stub (plain Data) was
+/// offered, and on 2026-12-07 a Data-less group hung at the Apple logo. So
+/// on a partition the Data volume is always encrypted, and `create` refuses
+/// rather than make a stub that cannot boot. A plain Data volume is for
+/// image files (tests, rehearsals) only.
+fn wants_encrypted_data(mode: DataMode, partition: bool, engine: bool, dev: &Path) -> Result<bool> {
+    match (mode, partition) {
+        (DataMode::Encrypted, _) => Ok(true),
+        (DataMode::Plain | DataMode::Auto, false) => Ok(false),
+        (DataMode::Auto, true) if engine => Ok(true),
+        (DataMode::Auto, true) => refuse!(
+            "{} has no inline engine for wrapped keys (queue/crypto/hw_wrapped_keys), so the Data volume cannot be encrypted; iBoot will not boot a stub with an unencrypted Data volume; nothing written",
+            dev.display()
+        ),
+        (DataMode::Plain, true) => refuse!(
+            "--data plain on a partition makes a stub iBoot will not boot (unencrypted Data volume); use --data encrypted, or an image file for tests; nothing written"
+        ),
+    }
+}
+
+/// A volume's UUID and its key record, as a container keybag keeps them.
+type OldKey = ([u8; 16], Vec<u8>);
+
+/// The volume key records that the container on `dev` keeps for its own
+/// volumes, read through its media key before anything is written. None when
+/// `dev` holds no container or no keybags.
+///
+/// Without a key device (`keys` is `None`) the records cannot be read; a note
+/// says that they stay registered in the Secure Enclave.
+fn old_volume_keys(
+    dev: &Arc<dyn Device>,
+    keys: Option<&dyn keys::KeySource>,
+) -> Result<Vec<OldKey>> {
+    let Ok(cx) = Container::open(Arc::clone(dev)) else {
+        return Ok(Vec::new());
+    };
+    let nx = cx.superblock();
+    if nx.mkb_locker.is_empty() || nx.keylocker.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(keys) = keys else {
+        println!(
+            "note: without {} the volume keys of the container being replaced cannot be retired; they stay registered in the Secure Enclave",
+            keys::DEVICE
+        );
+        return Ok(Vec::new());
+    };
+    let mut volumes = Vec::new();
+    for (_, oid) in cx.volume_slots() {
+        volumes.push(Volume::superblock_of(&cx, oid, cx.xid())?.vol_uuid);
+    }
+    let read = || -> Result<Vec<OldKey>> {
+        let bs = cx.block_size();
+        let mut raw = vec![0u8; bs];
+        dev.read_at(nx.mkb_locker.start() as u64 * bs as u64, &mut raw)?;
+        let media = Keybag::from_blocks(&raw, bs)?;
+        let Some(wrapped) = media.all(keybag::tag::MEDIA_KEY).next() else {
+            return Ok(Vec::new());
+        };
+        let io = keys.media_io(&wrapped.data);
+        let mut bag = vec![0u8; nx.keylocker.len() as usize * bs];
+        for (i, chunk) in bag.chunks_mut(bs).enumerate() {
+            io.read_block(nx.keylocker.start() as u64 + i as u64, bs, chunk)?;
+        }
+        Ok(Keybag::from_blocks(&bag, bs)?
+            .all(keybag::tag::VOLUME_KEY)
+            .filter(|e| volumes.contains(&e.uuid))
+            .map(|e| (e.uuid, e.data.clone()))
+            .collect())
+    };
+    match read() {
+        Ok(found) => Ok(found),
+        Err(e) => refuse!(
+            "cannot read the keybags of the container being replaced ({e}); nothing written"
+        ),
+    }
+}
+
+/// Retire the volume key records of the container that was just replaced,
+/// saying how many there were and how many the Secure Enclave let go.
+fn retire_old_volume_keys(keys: &dyn keys::KeySource, records: &[OldKey]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut retired = 0;
+    for (uuid, record) in records {
+        match keys.retire_volume_key(uuid, record) {
+            Ok(()) => retired += 1,
+            Err(e) => {
+                eprintln!("warning: retiring a volume key of the replaced container failed: {e}")
+            }
+        }
+    }
+    println!(
+        "Volume keys of the replaced container: {} found, {retired} retired",
+        records.len()
+    );
+}
+
+/// Format the container with an encrypted Data volume as its first volume:
+/// a new media key, a new key for the Data volume, both from the Secure
+/// Enclave.
+///
+/// Everything that can be refused is done before `dev` is written: one block
+/// is read through the new media key (a disk the inline engine cannot serve),
+/// and the Data volume's key is made (the kernel refuses it, for instance,
+/// under `xart_guard=2`). When the new Data volume reuses the UUID of a
+/// replaced volume that has a key record, that record is retired first, so
+/// the new record never meets it; a refused retire stops here too. The
+/// replaced container's other records (`old_keys`) are retired right after
+/// the format. A volume key made for a volume that does not come about is
+/// retired again.
+#[allow(clippy::too_many_arguments)]
+fn format_encrypted(
+    dev: &Arc<dyn Device>,
+    keys: &dyn keys::KeySource,
+    mut data: VolumeOptions,
+    max_volumes: u32,
+    container_uuid: Option<[u8; 16]>,
+    build: &str,
+    old_keys: &[OldKey],
+) -> Result<Arc<Container>> {
+    let Some(key_os_version) = keys::key_os_version(build) else {
+        refuse!("cannot tell the OS build of {build:?} for the Data volume's keys");
+    };
+    let container_uuid = match container_uuid {
+        Some(u) => u,
+        None => random_uuid()?,
+    };
+    let vgid = match data.uuid {
+        Some(u) => u,
+        None => random_uuid()?,
+    };
+    data.uuid = Some(vgid);
+    data.volume_group_id = Some(vgid);
+    // The media key leaves no record in the enclave: nothing to retire.
+    let media = keys.new_media_key(&container_uuid)?;
+    let media_io = keys.media_io(&media);
+    let mut probe = vec![0u8; NX_DEFAULT_BLOCK_SIZE as usize];
+    if let Err(e) = media_io.read_block(0, NX_DEFAULT_BLOCK_SIZE as usize, &mut probe) {
+        refuse!("cannot read the target through a new media key ({e}); nothing written");
+    }
+    let (same, others): (Vec<&OldKey>, Vec<&OldKey>) =
+        old_keys.iter().partition(|(uuid, _)| *uuid == vgid);
+    for (uuid, record) in &same {
+        match keys.retire_volume_key(uuid, record) {
+            Ok(()) => println!("Retired the replaced volume's key under the reused Data UUID"),
+            Err(crate::Error::Io(e)) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => refuse!(
+                "cannot retire the replaced volume's key under the reused Data UUID ({e}); nothing written"
+            ),
+        }
+    }
+    let record = match keys.new_volume_key(&vgid) {
+        Ok(r) => r,
+        Err(e) if same.is_empty() => {
+            refuse!("the Secure Enclave made no Data volume key ({e}); nothing written")
+        }
+        Err(e) => refuse!(
+            "the Secure Enclave made no Data volume key ({e}); nothing written, but the replaced Data volume's key is already retired"
+        ),
+    };
+    let made = (|| -> Result<Arc<Container>> {
+        let cx = format_container(
+            Arc::clone(dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: Some(container_uuid),
+                max_file_systems: Some(max_volumes),
+                initial_volume: None,
+            },
+        )?;
+        let others: Vec<OldKey> = others.into_iter().cloned().collect();
+        retire_old_volume_keys(keys, &others);
+        let volume_io = keys.volume_io(vgid, &record);
+        let (_, cx) = create_encrypted_volume(
+            &cx,
+            data,
+            &VolumeEncryption {
+                volume_key: &record,
+                volume_io: &*volume_io,
+                media_io: &*media_io,
+                new_media_key: Some(&media),
+                key_os_version,
+            },
+        )?;
+        Ok(cx)
+    })();
+    if made.is_err()
+        && let Err(r) = keys.retire_volume_key(&vgid, &record)
+    {
+        eprintln!("warning: retiring the unused Data volume key failed: {r}");
+    }
+    made
+}
+
+/// A random (version 4) UUID.
+fn random_uuid() -> Result<[u8; 16]> {
+    let mut u = [0u8; 16];
+    let mut f = fs::File::open("/dev/urandom")?;
+    std::io::Read::read_exact(&mut f, &mut u)?;
+    u[6] = (u[6] & 0x0f) | 0x40;
+    u[8] = (u[8] & 0x3f) | 0x80;
+    Ok(u)
+}
+
 /// Resolve target system firmware and optional Stage 1 iBoot1 versions.
 ///
 /// Target system firmware MUST come from explicit target evidence:
@@ -717,7 +957,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     };
 
     stub::check_not_live_boot_disk(&args.device)?;
-    let dev = stub::open_device(&args.device, args.commit)?;
+    let file_dev = stub::open_file_device(&args.device, args.commit)?;
+    let dev: Arc<dyn Device> = file_dev.clone();
     let Some(dev_size) = dev.size() else {
         refuse!("cannot determine size of {}", args.device.display());
     };
@@ -730,6 +971,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
     check_target_before_format(&dev, dev_size, args)?;
+    let keys = data_keys(args)?;
 
     let isc_identity = match &args.isc {
         Some(isc) => Some(tss::identity_from_isc(isc)?),
@@ -964,6 +1206,13 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         if let Some(pb) = &personalized {
             ops.extend(pb.preboot_ops(vgid_str));
         }
+        if let Some(owner) = &args.owner {
+            // A new group has no owner files to back up, so nothing can be refused.
+            ops.extend(
+                crate::owner::sync_ops(vgid_str, (false, false), owner, &[], &[])
+                    .expect("a new group has no backups to name"),
+            );
+        }
         ops
     };
 
@@ -1012,7 +1261,14 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             NX_DEFAULT_BLOCK_SIZE,
             max_volumes
         );
-        println!("  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview})");
+        println!(
+            "  create volume slot 0: {data_name:?} (role Data, uuid {vgid_preview}, {})",
+            if keys.is_some() {
+                "encrypted under new Secure Enclave keys, with the container's media key"
+            } else {
+                "unencrypted"
+            }
+        );
         println!(
             "  create volume slot 1: {:?} (role System, grouped with slot 0, root 0:0 0755)",
             args.name
@@ -1047,21 +1303,61 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         return Ok(());
     }
 
-    // 1. Format the APFS container with Data as the initial volume so its UUID
+    // 1. Format the APFS container with Data as the first volume so its UUID
     //    becomes the volume group UUID (matching Apple's convention).
     let mut data_opts = VolumeOptions::new(&data_name);
     data_opts.role = VolumeRole::DATA;
     data_opts.uuid = args.vgid;
-    let cx = format_container(
-        Arc::clone(&dev),
-        FormatOptions {
-            block_size: NX_DEFAULT_BLOCK_SIZE,
-            block_count: None,
-            uuid: args.container_uuid,
-            max_file_systems: Some(max_volumes),
-            initial_volume: Some(data_opts),
-        },
-    )?;
+    let cx = match &keys {
+        None => {
+            // A plain Data volume still replaces a container whose volumes
+            // may have keys in the enclave: retire them when the key device
+            // is there (a partition only; keyed reads need one).
+            let partition = fs::metadata(&args.device)?.file_type().is_block_device();
+            let key_dev = if partition { keys::Keys::open()? } else { None };
+            let key_src = key_dev.as_ref().map(|keys| keys::KeysOn {
+                keys,
+                fd: file_dev.as_raw_fd(),
+            });
+            let old_keys = if partition {
+                old_volume_keys(&dev, key_src.as_ref().map(|k| k as &dyn keys::KeySource))?
+            } else {
+                Vec::new()
+            };
+            let cx = format_container(
+                Arc::clone(&dev),
+                FormatOptions {
+                    block_size: NX_DEFAULT_BLOCK_SIZE,
+                    block_count: None,
+                    uuid: args.container_uuid,
+                    max_file_systems: Some(max_volumes),
+                    initial_volume: Some(data_opts),
+                },
+            )?;
+            if let Some(k) = &key_src {
+                retire_old_volume_keys(k, &old_keys);
+            }
+            cx
+        }
+        Some(keys) => {
+            // Read before the format; format_encrypted retires them (the one
+            // under a reused Data UUID before its new key is made).
+            let src = keys::KeysOn {
+                keys,
+                fd: file_dev.as_raw_fd(),
+            };
+            let old_keys = old_volume_keys(&dev, Some(&src))?;
+            format_encrypted(
+                &dev,
+                &src,
+                data_opts,
+                max_volumes,
+                args.container_uuid,
+                &plan.release.build,
+                &old_keys,
+            )?
+        }
+    };
 
     // 2. Create System joined to Data's volume group (sets VOLGRP_SYSTEM_INO_SPACE
     //    on both, starts System at SYSTEM_INO_SPACE_BASE + FIRST_USER_ID, and
@@ -1242,12 +1538,23 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     println!("  System   {}", uuid_text(&stub.vol(Role::System).uuid));
     println!("  Preboot  {}", uuid_text(&stub.vol(Role::Preboot).uuid));
     println!("  Recovery {}", uuid_text(&stub.vol(Role::Recovery).uuid));
-    print_handoff_steps(&args.name, &vgid_text, personalized.is_some());
+    print_handoff_steps(&args.name, &vgid_text, personalized.is_some(), args.owner.is_some());
     Ok(())
 }
 
-fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
-    if personalized {
+fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written: bool) -> String {
+    let owner = if owner_written {
+        format!(
+            "\n  Owner files written from the macOS install (Preboot/{vgid}/var/db). If the macOS owner\n  \
+             changes before Finish Installation, re-run `aurora-stub owner-sync`."
+        )
+    } else {
+        "\n  Owner files NOT written: run `aurora-stub owner-sync` (--owner-container <macOS container>\n  \
+         --owner-mount <its Preboot, mounted read only>) before Finish Installation, so bputil in the\n  \
+         stub's 1TR finds the Mac owner; run it again if the macOS owner changes."
+            .to_string()
+    };
+    let steps = if personalized {
         format!(
             "\nNext steps (container creation and Linux TSS personalization complete):\n  \
              1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
@@ -1262,8 +1569,11 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
                   adding `--compress` on chips with an execute window), and\n     \
                 - flip `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and\n       \
                   `SystemVersion-disabled.plist` -> `SystemVersion.plist`.\n  \
-             Note: never set a newly created stub as the default startup volume until it has booted\n  \
-             once via the boot picker / one-shot."
+             Note: pick the stub once in the boot picker first (its \"verify startup disk\" authorization\n  \
+             writes the main policy). Its own 1TR opens only while it is the default startup disk (a\n  \
+             picker pick or a one-shot opens the default's 1TR), so make it the default only for the\n  \
+             enrollment, with `bless --mount /Volumes/\"{name}\" --setBoot` (Startup Disk refuses a stub that\n  \
+             is awaiting installation), and restore the previous default right after kmutil or on any failure."
         )
     } else {
         format!(
@@ -1271,11 +1581,12 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
              were not materialized. Re-run with --isc <iSCPreboot>, --ecid <hex>, or --apticket <im4m>\n  \
              to personalize the stub's boot objects from Linux before LocalPolicy creation and 1TR enrollment."
         )
-    }
+    };
+    steps + &owner
 }
 
-fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
-    println!("{}", handoff_steps_text(name, vgid, personalized));
+fn print_handoff_steps(name: &str, vgid: &str, personalized: bool, owner_written: bool) {
+    println!("{}", handoff_steps_text(name, vgid, personalized, owner_written));
 }
 
 #[cfg(test)]
@@ -1969,6 +2280,7 @@ mod tests {
             container_uuid: None,
             replace_container: None,
             vgid: None,
+            data: DataMode::Plain,
             name: "Aurora Linux".into(),
             ipsw: ipsw.to_string_lossy().into_owned(),
             basesystem: None,
@@ -1995,6 +2307,7 @@ mod tests {
             app_dir: None,
             force: false,
             commit: false,
+            owner: None,
         }
     }
 
@@ -2226,6 +2539,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(restore_ticket, parsed_dcp.im4m);
+        // The global ticket stays at the class name, the ECID one beside it.
+        assert_eq!(
+            crate::firmware::ticket_layout(&stub).unwrap(),
+            Vec::<String>::new()
+        );
 
         let rec_vol = stub.volume(Role::Recovery).unwrap();
         let bs_link = stub
@@ -2305,7 +2623,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect works on newly created personalized stub");
+        inspect::run(&inspect_s, false).expect("inspect works on newly created personalized stub");
         drop(inspect_s);
 
         refresh_inode(&img);
@@ -2358,6 +2676,152 @@ mod tests {
             crate::system::read_markers(&arm_s.stub).unwrap(),
             Markers::Armed
         );
+
+        // owner-sync: a stub made from Linux has no var/db; it gets the macOS
+        // install's owner files, read back intact, and a second run is a no-op.
+        let owner = crate::stub::parse_uuid("92C97846-0000-4000-8000-000000000001").unwrap();
+        let src = tmp.path().join("macos-var-db");
+        fs::create_dir_all(&src).unwrap();
+        for name in crate::owner::OWNER_FILES {
+            fs::write(
+                src.join(name),
+                crate::owner::test_owner_plist(name, &[&uuid_text(&owner)]),
+            )
+            .unwrap();
+        }
+        let files = crate::owner::OwnerFiles::read(&src, owner).unwrap();
+        crate::owner::sync(&mut arm_s, &files).expect("owner-sync commits");
+        let vgid = arm_s.stub.vgid_text();
+        for name in crate::owner::OWNER_FILES {
+            assert_eq!(
+                arm_s
+                    .stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)
+                    .unwrap(),
+                fs::read(src.join(name)).unwrap()
+            );
+        }
+        let steps = arm_s.journal.steps.len();
+        crate::owner::sync(&mut arm_s, &files).expect("owner-sync again");
+        assert_eq!(arm_s.journal.steps.len(), steps, "second owner-sync wrote nothing");
+
+        // A -> B -> A -> B on one file: every sync commits, none collides on
+        // the backup name it used before.
+        let admin = crate::owner::OWNER_FILES[0];
+        let other = "0AA8170B-0000-4000-8000-000000000002";
+        let a = crate::owner::test_owner_plist(admin, &[&uuid_text(&owner)]);
+        let b = crate::owner::test_owner_plist(admin, &[other, &uuid_text(&owner)]);
+        for (round, bytes) in [&b, &a, &b].into_iter().enumerate() {
+            fs::write(src.join(admin), bytes).unwrap();
+            let files = crate::owner::OwnerFiles::read(&src, owner).unwrap();
+            crate::owner::sync(&mut arm_s, &files)
+                .unwrap_or_else(|e| panic!("owner-sync round {round}: {e}"));
+            assert_eq!(
+                &arm_s
+                    .stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{admin}"), 1 << 20)
+                    .unwrap(),
+                bytes
+            );
+        }
+        let dir = arm_s
+            .stub
+            .find(Role::Preboot, &format!("{vgid}/var/db"))
+            .unwrap()
+            .unwrap();
+        let mut backups: Vec<String> = crate::stub::list(&arm_s.stub.volume(Role::Preboot).unwrap(), &dir)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.starts_with(&format!("{admin}.prev-")))
+            .collect();
+        backups.sort();
+        let (sa, sb) = (crate::boot::sha8(&a), crate::boot::sha8(&b));
+        let mut want = vec![
+            format!("{admin}.prev-{sa}"),
+            format!("{admin}.prev-{sb}"),
+            format!("{admin}.prev-{sa}-2"),
+        ];
+        want.sort();
+        assert_eq!(backups, want);
+
+        // A bad owner source refuses `create` before anything is written: the
+        // macOS Preboot lacks CryptoUserInfo.plist, and even a forced
+        // replace of this (pre-filled) stub leaves its bytes as they were.
+        drop(arm_s);
+        let mnt = tmp.path().join("macos-preboot");
+        let mnt_db = mnt.join(&vgid).join("var/db");
+        fs::create_dir_all(&mnt_db).unwrap();
+        for name in &crate::owner::OWNER_FILES[..2] {
+            fs::copy(src.join(name), mnt_db.join(name)).unwrap();
+        }
+        let before = fs::read(&img).unwrap();
+        let argv = [
+            "create".to_string(),
+            format!("--device={}", img.display()),
+            format!("--ipsw={}", ipsw.display()),
+            format!("--owner-container={}", img.display()),
+            format!("--owner-mount={}", mnt.display()),
+            "--force".into(),
+            format!("--replace-container={}", uuid_text(&container_uuid)),
+            "--commit".into(),
+        ];
+        for owner_flag in [None, Some(format!("--owner={}", uuid_text(&owner)))] {
+            let a = crate::parse(argv.iter().cloned().chain(owner_flag)).unwrap();
+            let e = crate::run(a).expect_err("create refuses a bad owner source");
+            assert!(e.to_string().contains("CryptoUserInfo.plist"), "{e}");
+            assert!(fs::read(&img).unwrap() == before, "target untouched");
+        }
+    }
+
+    #[test]
+    fn a_stub_on_a_partition_always_gets_an_encrypted_data_volume() {
+        let d = Path::new("/dev/nvme0n1p12");
+        // Image files: plain is the default and allowed (rehearsals, tests).
+        assert!(!wants_encrypted_data(DataMode::Plain, false, false, d).unwrap());
+        assert!(!wants_encrypted_data(DataMode::Auto, false, false, d).unwrap());
+        // Partitions: encrypted, or refused before anything is written.
+        assert!(wants_encrypted_data(DataMode::Encrypted, true, true, d).unwrap());
+        assert!(wants_encrypted_data(DataMode::Auto, true, true, d).unwrap());
+        for (mode, engine) in [(DataMode::Plain, true), (DataMode::Plain, false), (DataMode::Auto, false)] {
+            let err = wants_encrypted_data(mode, true, engine, d).expect_err("unbootable stub refused");
+            assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+            assert!(err.to_string().contains("nothing written"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_data_less_group_is_refused_by_name() {
+        let tmp = TempDir::new("data-less");
+        let ipsw = tmp.path().join("test.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let mut a = base_args(img.clone(), &ipsw);
+        a.no_personalize = true;
+        a.commit = true;
+        run(&a).expect("create succeeds");
+        refresh_inode(&img);
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let stub = Stub::open(Arc::clone(&dev)).expect("a stub with its Data volume opens");
+        let data_slot = stub.vol(Role::Data).slot;
+        drop(stub);
+        // What the Neo's 2026-12-07 stub had: the Data volume deleted by hand.
+        let cx = Arc::new(apfuse_fs::keybag::open(Arc::clone(&dev)).unwrap());
+        apfuse_fs::manage::delete_volume(
+            &cx,
+            apfuse_fs::core::volume_select::VolumeSelector {
+                slot: Some(data_slot as usize),
+                uuid: None,
+            },
+        )
+        .unwrap();
+        drop(cx);
+        refresh_inode(&img);
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let err = Stub::open(dev).err().expect("a Data-less group is refused");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        assert!(err.to_string().contains("Data-less volume group does not boot"), "{err}");
     }
 
     #[test]
@@ -2389,6 +2853,19 @@ mod tests {
         let mut a = base_args(img_offline.clone(), &ipsw);
         a.apticket = Some(ticket_path);
         a.commit = true;
+        // With the owner's files from the macOS install (as --owner-container/--owner-mount).
+        let owner = crate::stub::parse_uuid("92C97846-0000-4000-8000-000000000001").unwrap();
+        let owner_plist = |name: &str| crate::owner::test_owner_plist(name, &[&uuid_text(&owner)]);
+        a.owner = Some(
+            crate::owner::OwnerFiles::new(
+                owner,
+                crate::owner::OWNER_FILES
+                    .iter()
+                    .map(|n| (*n, owner_plist(n)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
         run(&a).expect("offline --apticket create succeeds");
         refresh_inode(&img_offline);
 
@@ -2402,6 +2879,17 @@ mod tests {
             boot::active(&stub, Role::Recovery).unwrap().as_deref(),
             Some(hex_upper(&sha384(&ticket)).as_str())
         );
+        for name in crate::owner::OWNER_FILES {
+            assert_eq!(
+                stub.read(
+                    Role::Preboot,
+                    &format!("{}/var/db/{name}", stub.vgid_text()),
+                    1 << 20
+                )
+                .unwrap(),
+                owner_plist(name)
+            );
+        }
         drop(stub);
 
         // 2. Explicit --no-personalize skips boot/<nsih> and boot/active.
@@ -2872,7 +3360,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on custom RestoreBundlePath stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on custom RestoreBundlePath stub");
         drop(inspect_s);
 
         // Replacing this custom-path disposable stub requires --force --replace-container <exact-uuid>.
@@ -2979,7 +3467,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on ManifestRule 0 stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on ManifestRule 0 stub");
         drop(inspect_s);
 
         // 2. An unsupported ManifestRule (e.g. 2) must be rejected BEFORE TSS or formatting.
@@ -3093,6 +3581,35 @@ mod tests {
             "error should show redacted path: {err_text}"
         );
         assert_no_ecid("edit error", &err_text);
+
+        // 5. Ticket layout on the image: right as created; the personalized
+        // ticket at the global name, then no global ticket at all, are
+        // reported without the ECID (inspect needs no global ticket for it).
+        assert_eq!(crate::firmware::ticket_layout(&stub).unwrap(), Vec::<String>::new());
+        let global = format!("{vgid_str}/Restore/apticket.j413ap.im4m");
+        let personal = format!("{vgid_str}/Restore/apticket.j413ap.{TEST_ECID:X}.im4m");
+        let swap = vec![
+            Op::Rename {
+                from: global.clone(),
+                to: format!("{global}.orig"),
+            },
+            Op::Rename {
+                from: personal.clone(),
+                to: global.clone(),
+            },
+        ];
+        edit::apply(&mut stub, Role::Preboot, &swap, |_| Ok(())).unwrap();
+        let p = crate::firmware::ticket_layout(&stub).unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("apticket.j413ap.im4m is personalized"), "{p:?}");
+        assert_no_ecid("swapped layout", &p.join("\n"));
+        let drop_global = vec![Op::Rename {
+            from: global.clone(),
+            to: personal.clone(),
+        }];
+        edit::apply(&mut stub, Role::Preboot, &drop_global, |_| Ok(())).unwrap();
+        let p = crate::firmware::ticket_layout(&stub).unwrap();
+        assert_eq!(p, vec!["apticket.j413ap.im4m (the global ticket) is missing".to_string()]);
     }
 
     #[test]
@@ -3258,6 +3775,368 @@ mod tests {
         .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
     }
 
+    /// An installer-shaped synthetic stub, with an offline ECID ticket and
+    /// an execute-window-sized object. No hardware, TSS or Apple bytes.
+    fn upgrade_fixture(tmp: &TempDir, size: u64) -> (PathBuf, PathBuf, PathBuf) {
+        let ipsw = tmp.path().join("old.ipsw");
+        let digests = write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let ticket = im4m(
+            &[
+                (b"ECID", int_u64(TEST_ECID)),
+                (b"BORD", int_u64(TEST_BOARD_ID)),
+                (b"CHIP", int_u64(TEST_CHIP_ID)),
+                (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+            ],
+            &[
+                (b"ibss", digests.ibss),
+                (b"ibot", digests.ibot),
+                (b"dcp2", digests.dcp2),
+            ],
+        );
+        let ticket_path = tmp.path().join("offline.im4m");
+        fs::write(&ticket_path, ticket).unwrap();
+        let object = tmp.path().join("padded.macho");
+        let mut bytes = b"\xcf\xfa\xed\xfe synthetic Mach-O STACKBOTchainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin\n\0\0\0\0".to_vec();
+        bytes.resize(20 << 20, 0); // Greater than the former 16 MiB state reader limit.
+        fs::write(&object, bytes).unwrap();
+        let step2 = tmp.path().join("step2.sh");
+        fs::write(&step2, "#!/bin/sh\nVGID=\"##VGID##\"\nPREBOOT=\"##PREBOOT##\"\nkmutil configure-boot -c boot.bin -v /Volumes/System\n").unwrap();
+        let app = tmp.path().join("Finish Installation.app");
+        fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        fs::write(app.join("Contents/MacOS/run"), b"#!/bin/sh\n").unwrap();
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, size);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.apticket = Some(ticket_path);
+        args.object = Some(object);
+        args.format = Format::MachO;
+        args.step2 = Some(step2);
+        args.app_dir = Some(app);
+        args.commit = true;
+        run(&args).unwrap();
+        refresh_inode(&img);
+        let isc = tmp.path().join("isc.img");
+        write_synthetic_isc(
+            &isc,
+            TEST_ECID,
+            TEST_BOARD_ID,
+            TEST_CHIP_ID,
+            TEST_SECURITY_DOMAIN,
+        );
+        (img, ipsw, isc)
+    }
+
+    fn upgrade_session(tmp: &TempDir, img: &Path, isc: &Path, commit: bool) -> Session {
+        let container = Stub::open(Arc::new(FileDevice::open(img, true).unwrap())).unwrap().uuid;
+        Session::open(
+            Options {
+                device: img.to_owned(),
+                container: Some(container),
+                journal: Some(tmp.path().join("firmware.journal")),
+                isc: Some(isc.to_owned()),
+                commit,
+            },
+            commit,
+        )
+        .unwrap()
+    }
+
+    fn snapshot_image(path: &Path) -> PathBuf {
+        let before = path.with_extension("before");
+        fs::copy(path, &before).unwrap();
+        before
+    }
+
+    fn assert_image_unchanged(path: &Path, before: &Path) {
+        let mut actual = fs::File::open(path).unwrap();
+        let mut expected = fs::File::open(before).unwrap();
+        assert_eq!(actual.metadata().unwrap().len(), expected.metadata().unwrap().len());
+        let mut a = vec![0; 1 << 20];
+        let mut b = vec![0; 1 << 20];
+        loop {
+            let n = actual.read(&mut a).unwrap();
+            if n == 0 { break; }
+            expected.read_exact(&mut b[..n]).unwrap();
+            assert_eq!(&a[..n], &b[..n], "dry-run changed image bytes");
+        }
+    }
+
+    #[test]
+    fn firmware_upgrade_preserves_group_owners_padded_stage1_and_rolls_back() {
+        let tmp = TempDir::new("firmware-preserve");
+        // Sparse headroom keeps the real space policy active during the test.
+        let (img, _, isc) = upgrade_fixture(&tmp, 1200 << 20);
+        let incoming = tmp.path().join("new.ipsw");
+        write_synthetic_ipsw(
+            &incoming,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                iboot_desc: Some(b"iBoot-999.1"),
+                ..Default::default()
+            },
+        );
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let vgid = s.stub.vgid_text();
+        // Owner-sync is separately implemented; the updater must preserve its
+        // output without parsing, printing, or replacing account records.
+        let owner_names = [
+            "AdminUserRecoveryInfo.plist",
+            "AllUsersInfo.plist",
+            "CryptoUserInfo.plist",
+        ];
+        let mut ops = vec![
+            Op::Mkdir {
+                path: format!("{vgid}/var"),
+            },
+            Op::Mkdir {
+                path: format!("{vgid}/var/db"),
+            },
+        ];
+        for name in owner_names {
+            ops.push(Op::Write {
+                path: format!("{vgid}/var/db/{name}"),
+                content: crate::edit::Content::Bytes(b"synthetic private owner record".to_vec()),
+                mode: 0o600,
+            });
+        }
+        crate::edit::apply(&mut s.stub, Role::Preboot, &ops, |_| Ok(())).unwrap();
+        stage1::disarm(&mut s).unwrap();
+        // The disarm setup is not part of the firmware update's journal.
+        fs::remove_file(tmp.path().join("firmware.journal")).unwrap();
+        drop(s);
+        refresh_inode(&img);
+        let mut dry = upgrade_session(&tmp, &img, &isc, false);
+        let sys = SystemState::read(&dry.stub).unwrap();
+        assert_eq!(sys.boot_bin.as_ref().unwrap().len(), 20 << 20);
+        let report = firmware::recipe_report(&dry.stub, &sys).unwrap();
+        assert!(report.contains("freshness requires owner-sync"));
+        assert!(!report.contains("synthetic private owner record"));
+        assert!(report.contains("preserved byte-for-byte"));
+        let uuids: Vec<_> = dry.stub.volumes.iter().map(|v| (v.role, v.uuid)).collect();
+        let data_sb = dry.stub.volume(Role::Data).unwrap().superblock().clone();
+        let boot_before = boot::active(&dry.stub, Role::Preboot).unwrap();
+        let old_ticket_name = format!("{vgid}/Restore/apticket.j413ap.{TEST_ECID:X}.im4m");
+        let old_ticket = dry
+            .stub
+            .read(Role::Preboot, &old_ticket_name, 1 << 20)
+            .unwrap();
+        let original_sv = dry.stub.read(Role::System, SV, 1 << 20).unwrap();
+        let original_bs = dry
+            .stub
+            .read(
+                Role::Recovery,
+                &format!("{vgid}/{}", firmware::BASESYSTEM),
+                1 << 20,
+            )
+            .unwrap();
+        let before = snapshot_image(&img);
+        let fw_args = |mode| firmware::Args {
+            ipsw: Some(incoming.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode,
+        };
+        firmware::run(&mut dry, &fw_args(firmware::Mode::DryRun)).unwrap();
+        assert_image_unchanged(&img, &before);
+        assert!(!tmp.path().join("firmware.journal").exists());
+        drop(dry);
+        refresh_inode(&img);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        firmware::run(&mut s, &fw_args(firmware::Mode::Stage)).unwrap();
+        let armed = SystemState::read(&s.stub).unwrap();
+        assert_eq!(armed.markers(), Markers::Armed);
+        assert_eq!(armed.build(), Some("22G99"));
+        assert_eq!(armed.boot_bin, sys.boot_bin);
+        assert_eq!(armed.step2, sys.step2);
+        assert!(s.stub.find(Role::System, SV).unwrap().is_none());
+        assert!(s.stub.find(Role::System, IAPM).unwrap().is_some());
+        assert_eq!(s.stub.vgid_text(), vgid);
+        assert_eq!(s.stub.vgid, s.stub.vol(Role::Data).uuid);
+        assert_eq!(
+            s.stub
+                .volumes
+                .iter()
+                .map(|v| (v.role, v.uuid))
+                .collect::<Vec<_>>(),
+            uuids
+        );
+        let data_after = s.stub.volume(Role::Data).unwrap().superblock().clone();
+        assert_eq!(data_after.fs_flags, data_sb.fs_flags);
+        assert_eq!(data_after.omap_oid, data_sb.omap_oid);
+        assert_eq!(data_after.root_tree_oid, data_sb.root_tree_oid);
+        assert_eq!(boot::active(&s.stub, Role::Preboot).unwrap(), boot_before);
+        for name in owner_names {
+            let n = s
+                .stub
+                .find(Role::Preboot, &format!("{vgid}/var/db/{name}"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(n.mode, 0o600);
+            assert_eq!((n.uid, n.gid), (crate::edit::STUB_OWNER.uid, crate::edit::STUB_OWNER.gid));
+            assert_eq!(
+                s.stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)
+                    .unwrap(),
+                b"synthetic private owner record"
+            );
+        }
+        assert_eq!(
+            s.stub
+                .read(
+                    Role::Preboot,
+                    &old_ticket_name.replace("/Restore/", "/Restore.prev-22G74/"),
+                    1 << 20
+                )
+                .unwrap(),
+            old_ticket
+        );
+        let new_global = s
+            .stub
+            .read(
+                Role::Preboot,
+                &format!("{vgid}/Restore/apticket.j413ap.im4m"),
+                1 << 20,
+            )
+            .unwrap();
+        assert!(
+            crate::image4::Manifest::parse(&new_global)
+                .unwrap()
+                .property("ECID")
+                .is_none()
+        );
+        assert!(
+            s.stub
+                .find(Role::Preboot, &old_ticket_name)
+                .unwrap()
+                .is_none()
+        );
+        stage1::rollback(&mut s).unwrap();
+        let restored = SystemState::read(&s.stub).unwrap();
+        assert_eq!(restored.markers(), Markers::Installed);
+        assert_eq!(restored.boot_bin, sys.boot_bin);
+        assert_eq!(restored.step2, sys.step2);
+        assert_eq!(s.stub.read(Role::System, SV, 1 << 20).unwrap(), original_sv);
+        assert_eq!(
+            s.stub
+                .read(
+                    Role::Recovery,
+                    &format!("{vgid}/{}", firmware::BASESYSTEM),
+                    1 << 20
+                )
+                .unwrap(),
+            original_bs
+        );
+        assert_eq!(
+            s.stub
+                .read(Role::Preboot, &old_ticket_name, 1 << 20)
+                .unwrap(),
+            old_ticket
+        );
+        assert!(s.journal.is_empty());
+    }
+
+    #[test]
+    fn firmware_dry_run_refuses_armed_or_staged_stage1_without_writes() {
+        let tmp = TempDir::new("firmware-preconditions");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let args = firmware::Args {
+            ipsw: Some(ipsw.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode: firmware::Mode::DryRun,
+        };
+        let mut s = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        assert!(
+            firmware::run(&mut s, &args)
+                .unwrap_err()
+                .to_string()
+                .contains("installed stub")
+        );
+        assert_image_unchanged(&img, &before);
+        drop(s);
+        refresh_inode(&img);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        crate::edit::apply(
+            &mut s.stub,
+            Role::System,
+            &[Op::Write {
+                path: format!("{BOOT_BIN}.next"),
+                content: crate::edit::Content::Bytes(b"different Stage 1".to_vec()),
+                mode: 0o644,
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let before = snapshot_image(&img);
+        for mode in [firmware::Mode::DryRun, firmware::Mode::Stage] {
+            let args = firmware::Args {
+                ipsw: args.ipsw.clone(),
+                basesystem: None,
+                mode,
+            };
+            assert!(
+                firmware::run(&mut s, &args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Stage 1 files are already staged")
+            );
+        }
+        assert_image_unchanged(&img, &before);
+    }
+
+    #[test]
+    fn firmware_finalize_accepts_personalized_ticket_and_rejects_old_generation() {
+        let tmp = TempDir::new("firmware-finalize-ticket");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        // Global remains global while boot/active names its ECID sibling.
+        firmware::verify_staged_boot(&s.stub).unwrap();
+        let new_ipsw = tmp.path().join("new.ipsw");
+        let new_digests = write_synthetic_ipsw(
+            &new_ipsw,
+            &FixtureOpts {
+                iboot_desc: Some(b"iBoot-999.1"),
+                build_version: Some("22G99"),
+                ..Default::default()
+            },
+        );
+        let vgid = s.stub.vgid_text();
+        let global_path = format!("{vgid}/Restore/apticket.j413ap.im4m");
+        let new_global = im4m(
+            &[
+                (b"BORD", int_u64(TEST_BOARD_ID)),
+                (b"CHIP", int_u64(TEST_CHIP_ID)),
+            ],
+            &[
+                (b"ibss", new_digests.ibss),
+                (b"ibot", new_digests.ibot),
+                (b"dcp2", new_digests.dcp2),
+            ],
+        );
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                Op::Rename {
+                    from: global_path.clone(),
+                    to: format!("{global_path}.old"),
+                },
+                Op::Write {
+                    path: global_path,
+                    content: crate::edit::Content::Bytes(new_global),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let err = firmware::verify_staged_boot(&s.stub)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("digest is not the staged release"), "{err}");
+        assert!(!err.contains(&format!("{TEST_ECID:X}")));
+    }
+
     #[test]
     fn create_resolves_alternate_identity_boot_object_collision() {
         let tmp = TempDir::new("alt-identity-collision");
@@ -3314,7 +4193,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect agrees with selected identity layout");
+        inspect::run(&inspect_s, false).expect("inspect agrees with selected identity layout");
     }
 
     #[test]
@@ -3397,7 +4276,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on ExclaveOS stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on ExclaveOS stub");
     }
 
     #[test]
@@ -3715,8 +4594,278 @@ mod tests {
 
         // Handoff text keeps paired-recovery LocalPolicy creation as its own
         // Linux command, distinct from 1TR enrollment.
-        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true);
+        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, false);
         assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
+        assert!(handoff.contains("Owner files NOT written") && handoff.contains("aurora-stub owner-sync"));
+        let written = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, true);
+        assert!(written.contains("Owner files written from the macOS install"));
+        assert!(written.contains("Preboot/11111111-2222-3333-4444-555555555555/var/db"));
+        assert!(written.contains("re-run `aurora-stub owner-sync`"));
+    }
+
+    /// Mark the volume in `slot` encrypted the way its superblock says it:
+    /// clear APFS_FS_UNENCRYPTED and reseal the block in place.
+    /// A key source with no enclave: blocks are XORed under their number,
+    /// records are made up, and every call is logged. `refuse_new` and
+    /// `refuse_retire` answer EPERM, as the kernel does under xart_guard=2.
+    struct StandInKeys {
+        dev: Arc<dyn Device>,
+        refuse_new: bool,
+        refuse_retire: bool,
+        log: std::sync::Mutex<Vec<String>>,
+    }
+
+    struct StandInIo {
+        dev: Arc<dyn Device>,
+        key: u8,
+    }
+
+    impl StandInIo {
+        fn cipher(&self, block: u64, buf: &mut [u8]) {
+            for (i, chunk) in buf.chunks_mut(4096).enumerate() {
+                let t = (block + i as u64).to_le_bytes();
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    *b ^= self.key ^ t[j % 8] ^ (j as u8);
+                }
+            }
+        }
+    }
+
+    impl apfuse_fs::device::KeyedIo for StandInIo {
+        fn read_block(&self, paddr: u64, bs: usize, buf: &mut [u8]) -> std::io::Result<()> {
+            self.dev.read_at(paddr * bs as u64, buf)?;
+            self.cipher(paddr, buf);
+            Ok(())
+        }
+        fn writes(&self) -> bool {
+            true
+        }
+        fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut sealed = buf.to_vec();
+            self.cipher(tweak, &mut sealed);
+            self.dev.write_at(paddr * 4096, &sealed)
+        }
+    }
+
+    impl StandInKeys {
+        fn new(dev: &Arc<dyn Device>) -> Self {
+            StandInKeys {
+                dev: Arc::clone(dev),
+                refuse_new: false,
+                refuse_retire: false,
+                log: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn note(&self, what: &str) {
+            self.log.lock().unwrap().push(what.to_string());
+        }
+        fn calls(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    fn eperm() -> crate::Error {
+        crate::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
+
+    impl keys::KeySource for StandInKeys {
+        fn new_volume_key(&self, _uuid: &[u8; 16]) -> Result<Vec<u8>> {
+            self.note("new_volume_key");
+            if self.refuse_new {
+                return Err(eperm());
+            }
+            Ok(vec![0x30; 346])
+        }
+        fn new_media_key(&self, _uuid: &[u8; 16]) -> Result<[u8; keys::MEDIA_KEY_LEN]> {
+            self.note("new_media_key");
+            Ok([0x77; keys::MEDIA_KEY_LEN])
+        }
+        fn retire_volume_key(&self, _uuid: &[u8; 16], _record: &[u8]) -> Result<()> {
+            self.note("retire_volume_key");
+            if self.refuse_retire {
+                return Err(eperm());
+            }
+            Ok(())
+        }
+        fn media_io<'a>(&'a self, _w: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+            Box::new(StandInIo {
+                dev: Arc::clone(&self.dev),
+                key: 0x5a,
+            })
+        }
+        fn volume_io<'a>(
+            &'a self,
+            _uuid: [u8; 16],
+            _record: &[u8],
+        ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+            Box::new(StandInIo {
+                dev: Arc::clone(&self.dev),
+                key: 0xc3,
+            })
+        }
+    }
+
+    /// A one-volume container on a fresh image: the device, its UUID and the
+    /// UUID of its volume.
+    fn container_to_replace(tmp: &TempDir) -> (Arc<dyn Device>, [u8; 16], [u8; 16]) {
+        let img = tmp.path().join("old.img");
+        blank_image(&img, 64 << 20);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let mut data = VolumeOptions::new("Old - Data");
+        data.role = VolumeRole::DATA;
+        let cx = format_container(
+            Arc::clone(&dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: None,
+                max_file_systems: Some(4),
+                initial_volume: Some(data),
+            },
+        )
+        .unwrap();
+        let vol = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap().vol_uuid;
+        (dev, cx.superblock().uuid, vol)
+    }
+
+    fn data_opts(uuid: Option<[u8; 16]>) -> VolumeOptions {
+        let mut o = VolumeOptions::new("Aurora - Data");
+        o.role = VolumeRole::DATA;
+        o.uuid = uuid;
+        o
+    }
+
+    fn still_the_old_container(dev: &Arc<dyn Device>, uuid: [u8; 16]) {
+        let cx = Container::open(Arc::clone(dev)).expect("the old container is still there");
+        assert_eq!(cx.superblock().uuid, uuid);
+        assert_eq!(cx.volume_slots().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_volume_key_leaves_the_old_container_unchanged() {
+        let tmp = TempDir::new("refused-volume-key");
+        let (dev, old, _) = container_to_replace(&tmp);
+        let mut keys = StandInKeys::new(&dev);
+        keys.refuse_new = true;
+        let err = format_encrypted(&dev, &keys, data_opts(None), 4, None, "26B131", &[])
+            .expect_err("EPERM for the volume key is refused");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        still_the_old_container(&dev, old);
+        assert_eq!(keys.calls(), ["new_media_key", "new_volume_key"]);
+    }
+
+    #[test]
+    fn a_reused_data_uuid_retires_the_old_record_before_the_new_key() {
+        let tmp = TempDir::new("reused-data-uuid");
+        let (dev, old, vol) = container_to_replace(&tmp);
+        let old_keys: Vec<OldKey> = vec![(vol, vec![0x31; 346]), ([0x42; 16], vec![0x32; 346])];
+
+        // The retire refused (xart_guard=2): nothing written, no new key.
+        let mut keys = StandInKeys::new(&dev);
+        keys.refuse_retire = true;
+        let err = format_encrypted(
+            &dev,
+            &keys,
+            data_opts(Some(vol)),
+            4,
+            None,
+            "26B131",
+            &old_keys,
+        )
+        .expect_err("a refused retire stops before the format");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        still_the_old_container(&dev, old);
+        assert_eq!(keys.calls(), ["new_media_key", "retire_volume_key"]);
+
+        // Allowed: the reused UUID's record goes first, the others after.
+        let keys = StandInKeys::new(&dev);
+        let cx = format_encrypted(
+            &dev,
+            &keys,
+            data_opts(Some(vol)),
+            4,
+            None,
+            "26B131",
+            &old_keys,
+        )
+        .expect("replaced");
+        assert_ne!(cx.superblock().uuid, old);
+        let data = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap();
+        assert_eq!(data.vol_uuid, vol);
+        assert!(data.is_encrypted());
+        assert_eq!(
+            keys.calls(),
+            ["new_media_key", "retire_volume_key", "new_volume_key", "retire_volume_key"]
+        );
+    }
+
+    fn mark_volume_encrypted(img: &Path, slot: usize) {
+        use apfuse_core::checksum;
+        use apfuse_core::pod;
+        use apfuse_core::volume::{ApfsSuperblock, fs_flag};
+        use std::os::unix::fs::FileExt;
+
+        let (paddr, bs) = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, true).unwrap());
+            let cx = Container::open(dev).unwrap();
+            let oid = cx.volume_oid(slot).unwrap();
+            (cx.resolve_at(cx.omap(), oid, cx.xid()).unwrap(), cx.block_size())
+        };
+        let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+        let mut block = vec![0u8; bs];
+        f.read_exact_at(&mut block, paddr as u64 * bs as u64).unwrap();
+        let flags = pod::read::<ApfsSuperblock>(&block).unwrap().fs_flags.get();
+        let at = std::mem::offset_of!(ApfsSuperblock, fs_flags);
+        block[at..at + 8].copy_from_slice(&(flags & !fs_flag::UNENCRYPTED).to_le_bytes());
+        checksum::seal(&mut block);
+        f.write_all_at(&block, paddr as u64 * bs as u64).unwrap();
+        refresh_inode(img);
+    }
+
+    #[test]
+    fn replaces_a_stub_whose_data_volume_is_encrypted() {
+        let tmp = TempDir::new("encrypted-data-stub");
+        let ipsw = tmp.path().join("good.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let uuid_of = |img: &Path| {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, true).unwrap());
+            Container::open(dev).unwrap().superblock().uuid
+        };
+        let make_stub = |name: &str| {
+            let img = tmp.path().join(name);
+            blank_image(&img, 32 << 20);
+            let mut args = base_args(img.clone(), &ipsw);
+            args.no_personalize = true;
+            args.commit = true;
+            run(&args).expect("create a stub");
+            refresh_inode(&img);
+            img
+        };
+        let replace = |img: &Path| {
+            let mut args = base_args(img.to_path_buf(), &ipsw);
+            args.no_personalize = true;
+            args.commit = true;
+            args.force = true;
+            args.replace_container = Some(uuid_of(img));
+            let out = run(&args);
+            refresh_inode(img);
+            out
+        };
+
+        // The stub's Data volume (slot 0) encrypted: it is still our stub.
+        let img = make_stub("data-encrypted.img");
+        let old = uuid_of(&img);
+        mark_volume_encrypted(&img, 0);
+        replace(&img).expect("a stub with an encrypted Data volume is replaced");
+        assert_ne!(uuid_of(&img), old);
+
+        // Its System volume (slot 1) encrypted: refused, container untouched.
+        let img = make_stub("system-encrypted.img");
+        let old = uuid_of(&img);
+        mark_volume_encrypted(&img, 1);
+        let err = replace(&img).expect_err("an encrypted System volume is protected");
+        assert!(err.to_string().contains("protected encrypted"), "unexpected error: {err}");
+        assert_eq!(uuid_of(&img), old);
     }
 }
