@@ -410,30 +410,6 @@ fn extra_bytes(
 
 const PROTECTED_VOLUME_NAMES: [&str; 5] = ["iscpreboot", "hardware", "xart", "vm", "update"];
 
-/// Read any APFS UUIDs published by the bootloader in `/proc/device-tree/chosen`
-/// for the currently booted stub container / volume group.
-fn booted_apfs_uuids() -> Vec<[u8; 16]> {
-    let mut out = Vec::new();
-    for prop in ["apfs-preboot-uuid", "apfs-container-uuid"] {
-        let Ok(raw) = fs::read(format!("/proc/device-tree/chosen/{prop}")) else {
-            continue;
-        };
-        if raw.len() == 16 {
-            let mut u = [0u8; 16];
-            u.copy_from_slice(&raw);
-            if u != [0; 16] {
-                out.push(u);
-                continue;
-            }
-        }
-        let text = String::from_utf8_lossy(&raw);
-        if let Some(u) = stub::parse_uuid(text.trim_end_matches('\0').trim()) {
-            out.push(u);
-        }
-    }
-    out
-}
-
 /// Detect recognized non-APFS filesystem or partition-table magic bytes in a
 /// 128 KiB target header probe. These are always refused before `--force`.
 fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
@@ -484,7 +460,7 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
     if let Ok(existing) = Container::open(Arc::clone(dev)) {
         let existing_uuid = existing.superblock().uuid;
         let existing_uuid_text = uuid_text(&existing_uuid);
-        let booted = booted_apfs_uuids();
+        let booted = stub::booted_apfs_uuids();
         if booted.contains(&existing_uuid) {
             refuse!(
                 "{} holds currently booted APFS container {existing_uuid_text}; refusing to overwrite",
@@ -654,26 +630,26 @@ struct TargetFirmwareEvidence {
     system_iboot: Option<String>,
 }
 
-/// Resolve target system firmware and optional Stage 1 iBoot1 versions.
-///
-/// Target system firmware MUST come from explicit target evidence:
-/// `--system-firmware` or `--isc` (`SFR/current/SystemVersion.plist`).
-/// Host `/proc/device-tree/chosen/asahi,system-fw-version` is never accepted
-/// as target evidence on its own.
-///
-/// Host `/proc/device-tree/chosen/asahi,iboot1-version` is consulted only as an
-/// additional point-release check when `--isc` positively belongs to the
-/// running Mac (shares the live boot disk, matches the host DT device class,
-/// carries its own matching SFR version, and has no explicit target identity
-/// overrides).
-#[allow(clippy::too_many_arguments)]
 /// The key device for an encrypted Data volume, or `None` for a plain one.
+///
+/// `--data auto` picks an encrypted Data volume only on a partition of a disk
+/// whose inline engine takes wrapped keys (the ANS engine of a Mac); an
+/// explicit `--data encrypted` is refused anywhere else.
 fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
     let partition = fs::metadata(&args.device)?.file_type().is_block_device();
+    let engine = partition && stub::has_wrapped_key_engine(&args.device);
     let want = match args.data {
         DataMode::Plain => false,
         DataMode::Encrypted => true,
-        DataMode::Auto => partition,
+        DataMode::Auto => {
+            if partition && !engine {
+                println!(
+                    "note: {} has no inline engine for wrapped keys: making a plain Data volume",
+                    args.device.display()
+                );
+            }
+            engine
+        }
     };
     if !want {
         if partition {
@@ -686,6 +662,12 @@ fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
     if !partition {
         refuse!("an encrypted Data volume needs a partition; an image takes --data plain");
     }
+    if !engine {
+        refuse!(
+            "{} has no inline engine for wrapped keys (queue/crypto/hw_wrapped_keys); an encrypted Data volume cannot be written there",
+            args.device.display()
+        );
+    }
     match keys::Keys::open()? {
         Some(k) => Ok(Some(k)),
         None => refuse!(
@@ -695,15 +677,36 @@ fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
     }
 }
 
-/// The volume key records of the container on `dev`, read through its media
-/// key; none when it has no media keybag or they cannot be read.
-fn old_volume_keys(dev: &Arc<dyn Device>, keys: &keys::Keys, fd: i32) -> Vec<Vec<u8>> {
+/// The volume key records that the container on `dev` keeps for its own
+/// volumes, read through its media key before anything is written. None when
+/// `dev` holds no container or no keybags.
+///
+/// Without a key device (`keys` is `None`) the records cannot be read; a note
+/// says that they stay registered in the Secure Enclave.
+fn old_volume_keys(
+    dev: &Arc<dyn Device>,
+    keys: Option<&keys::Keys>,
+    fd: i32,
+) -> Result<Vec<Vec<u8>>> {
+    let Ok(cx) = Container::open(Arc::clone(dev)) else {
+        return Ok(Vec::new());
+    };
+    let nx = cx.superblock();
+    if nx.mkb_locker.is_empty() || nx.keylocker.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(keys) = keys else {
+        println!(
+            "note: without {} the volume keys of the container being replaced cannot be retired; they stay registered in the Secure Enclave",
+            keys::DEVICE
+        );
+        return Ok(Vec::new());
+    };
+    let mut volumes = Vec::new();
+    for (_, oid) in cx.volume_slots() {
+        volumes.push(Volume::superblock_of(&cx, oid, cx.xid())?.vol_uuid);
+    }
     let read = || -> Result<Vec<Vec<u8>>> {
-        let cx = Container::open(Arc::clone(dev))?;
-        let nx = cx.superblock();
-        if nx.mkb_locker.is_empty() || nx.keylocker.is_empty() {
-            return Ok(Vec::new());
-        }
         let bs = cx.block_size();
         let mut raw = vec![0u8; bs];
         dev.read_at(nx.mkb_locker.start() as u64 * bs as u64, &mut raw)?;
@@ -723,16 +726,50 @@ fn old_volume_keys(dev: &Arc<dyn Device>, keys: &keys::Keys, fd: i32) -> Vec<Vec
         }
         Ok(Keybag::from_blocks(&bag, bs)?
             .all(keybag::tag::VOLUME_KEY)
+            .filter(|e| volumes.contains(&e.uuid))
             .map(|e| e.data.clone())
             .collect())
     };
-    read().unwrap_or_default()
+    match read() {
+        Ok(found) => Ok(found),
+        Err(e) => refuse!(
+            "cannot read the keybags of the container being replaced ({e}); nothing written"
+        ),
+    }
+}
+
+/// Retire the volume key records of the container that was just replaced,
+/// saying how many there were and how many the Secure Enclave let go.
+fn retire_old_volume_keys(keys: &keys::Keys, records: &[Vec<u8>]) {
+    if records.is_empty() {
+        return;
+    }
+    let mut retired = 0;
+    for record in records {
+        match keys.retire_volume_key(record) {
+            Ok(()) => retired += 1,
+            Err(e) => {
+                eprintln!("warning: retiring a volume key of the replaced container failed: {e}")
+            }
+        }
+    }
+    println!(
+        "Volume keys of the replaced container: {} found, {retired} retired",
+        records.len()
+    );
 }
 
 /// Format the container with an encrypted Data volume as its first volume:
 /// a new media key, a new key for the Data volume, both from the Secure
-/// Enclave. A volume key made for a volume that does not come about is
-/// retired again.
+/// Enclave.
+///
+/// Before anything is written, one block of `dev` is read through the new
+/// media key, so a disk the inline engine cannot serve is refused untouched.
+/// The replaced container's volume keys (`old_keys`) are retired right after
+/// the format and before the new volume key is made, so a new Data volume
+/// that reuses an old volume's UUID never meets that volume's record. A
+/// volume key made for a volume that does not come about is retired again.
+#[allow(clippy::too_many_arguments)]
 fn format_encrypted(
     dev: &Arc<dyn Device>,
     keys: &keys::Keys,
@@ -741,62 +778,91 @@ fn format_encrypted(
     max_volumes: u32,
     container_uuid: Option<[u8; 16]>,
     build: &str,
+    old_keys: &[Vec<u8>],
 ) -> Result<Arc<Container>> {
     let Some(key_os_version) = keys::key_os_version(build) else {
         refuse!("cannot tell the OS build of {build:?} for the Data volume's keys");
     };
-    let container_uuid = container_uuid.unwrap_or_else(random_uuid);
-    let vgid = data.uuid.unwrap_or_else(random_uuid);
+    let container_uuid = match container_uuid {
+        Some(u) => u,
+        None => random_uuid()?,
+    };
+    let vgid = match data.uuid {
+        Some(u) => u,
+        None => random_uuid()?,
+    };
     data.uuid = Some(vgid);
     data.volume_group_id = Some(vgid);
+    // The media key leaves no record in the enclave: nothing to retire.
     let media = keys.new_media_key(&container_uuid)?;
-    let record = keys.new_volume_key(&vgid)?;
-    let made = (|| -> Result<Arc<Container>> {
-        let cx = format_container(
-            Arc::clone(dev),
-            FormatOptions {
-                block_size: NX_DEFAULT_BLOCK_SIZE,
-                block_count: None,
-                uuid: Some(container_uuid),
-                max_file_systems: Some(max_volumes),
-                initial_volume: None,
-            },
-        )?;
-        let media_io = keys::KeyedBlocks::media(keys, fd, &media);
-        let volume_io = keys::KeyedBlocks::volume(keys, fd, vgid, &record);
-        let (_, cx) = create_encrypted_volume(
-            &cx,
-            data,
-            &VolumeEncryption {
-                volume_key: &record,
-                volume_io: &volume_io,
-                media_io: &media_io,
-                new_media_key: Some(&media),
-                key_os_version,
-            },
-        )?;
-        Ok(cx)
-    })();
-    if made.is_err() {
-        let _ = keys.retire_volume_key(&record);
+    let media_io = keys::KeyedBlocks::media(keys, fd, &media);
+    let mut probe = vec![0u8; NX_DEFAULT_BLOCK_SIZE as usize];
+    if let Err(e) = apfuse_fs::device::KeyedIo::read_block(
+        &media_io,
+        0,
+        NX_DEFAULT_BLOCK_SIZE as usize,
+        &mut probe,
+    ) {
+        refuse!("cannot read the target through a new media key ({e}); nothing written");
     }
-    made
+    let cx = format_container(
+        Arc::clone(dev),
+        FormatOptions {
+            block_size: NX_DEFAULT_BLOCK_SIZE,
+            block_count: None,
+            uuid: Some(container_uuid),
+            max_file_systems: Some(max_volumes),
+            initial_volume: None,
+        },
+    )?;
+    retire_old_volume_keys(keys, old_keys);
+    let record = keys.new_volume_key(&vgid)?;
+    let volume_io = keys::KeyedBlocks::volume(keys, fd, vgid, &record);
+    let made = create_encrypted_volume(
+        &cx,
+        data,
+        &VolumeEncryption {
+            volume_key: &record,
+            volume_io: &volume_io,
+            media_io: &media_io,
+            new_media_key: Some(&media),
+            key_os_version,
+        },
+    );
+    match made {
+        Ok((_, cx)) => Ok(cx),
+        Err(e) => {
+            if let Err(r) = keys.retire_volume_key(&record) {
+                eprintln!("warning: retiring the unused Data volume key failed: {r}");
+            }
+            Err(e.into())
+        }
+    }
 }
 
 /// A random (version 4) UUID.
-fn random_uuid() -> [u8; 16] {
+fn random_uuid() -> Result<[u8; 16]> {
     let mut u = [0u8; 16];
-    if fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut u))
-        .is_err()
-    {
-        panic!("no /dev/urandom");
-    }
+    let mut f = fs::File::open("/dev/urandom")?;
+    std::io::Read::read_exact(&mut f, &mut u)?;
     u[6] = (u[6] & 0x0f) | 0x40;
     u[8] = (u[8] & 0x3f) | 0x80;
-    u
+    Ok(u)
 }
 
+/// Resolve target system firmware and optional Stage 1 iBoot1 versions.
+///
+/// Target system firmware MUST come from explicit target evidence:
+/// `--system-firmware` or `--isc` (`SFR/current/SystemVersion.plist`).
+/// Host `/proc/device-tree/chosen/asahi,system-fw-version` is never accepted
+/// as target evidence on its own.
+///
+/// Host `/proc/device-tree/chosen/asahi,iboot1-version` is consulted only as an
+/// additional point-release check when `--isc` positively belongs to the
+/// running Mac (shares the live boot disk, matches the host DT device class,
+/// carries its own matching SFR version, and has no explicit target identity
+/// overrides).
+#[allow(clippy::too_many_arguments)]
 fn resolve_target_firmware(
     args: &CreateArgs,
     target_device_class: &str,
@@ -1213,21 +1279,37 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     data_opts.role = VolumeRole::DATA;
     data_opts.uuid = args.vgid;
     let cx = match &keys {
-        None => format_container(
-            Arc::clone(&dev),
-            FormatOptions {
-                block_size: NX_DEFAULT_BLOCK_SIZE,
-                block_count: None,
-                uuid: args.container_uuid,
-                max_file_systems: Some(max_volumes),
-                initial_volume: Some(data_opts),
-            },
-        )?,
+        None => {
+            // A plain Data volume still replaces a container whose volumes
+            // may have keys in the enclave: retire them when the key device
+            // is there (a partition only; keyed reads need one).
+            let partition = fs::metadata(&args.device)?.file_type().is_block_device();
+            let key_dev = if partition { keys::Keys::open()? } else { None };
+            let old_keys = if partition {
+                old_volume_keys(&dev, key_dev.as_ref(), file_dev.as_raw_fd())?
+            } else {
+                Vec::new()
+            };
+            let cx = format_container(
+                Arc::clone(&dev),
+                FormatOptions {
+                    block_size: NX_DEFAULT_BLOCK_SIZE,
+                    block_count: None,
+                    uuid: args.container_uuid,
+                    max_file_systems: Some(max_volumes),
+                    initial_volume: Some(data_opts),
+                },
+            )?;
+            if let Some(k) = &key_dev {
+                retire_old_volume_keys(k, &old_keys);
+            }
+            cx
+        }
         Some(keys) => {
-            // The volumes of the container being replaced lose their keys only
-            // once it is gone, so a failure before that leaves them readable.
-            let old_keys = old_volume_keys(&dev, keys, file_dev.as_raw_fd());
-            let cx = format_encrypted(
+            // Read before the format; retired by format_encrypted right after
+            // it, before the new Data volume's key is made.
+            let old_keys = old_volume_keys(&dev, Some(keys), file_dev.as_raw_fd())?;
+            format_encrypted(
                 &dev,
                 keys,
                 file_dev.as_raw_fd(),
@@ -1235,17 +1317,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                 max_volumes,
                 args.container_uuid,
                 &plan.release.build,
-            )?;
-            let mut retired = 0;
-            for record in old_keys {
-                if keys.retire_volume_key(&record).is_ok() {
-                    retired += 1;
-                }
-            }
-            if retired > 0 {
-                println!("Retired {retired} volume key(s) of the container it replaced");
-            }
-            cx
+                &old_keys,
+            )?
         }
     };
 

@@ -121,7 +121,10 @@ any bytes to `--device`:
   Mac running Linux is the internal disk, only a partition that the disk's GPT
   types as APFS (`7C3457EF-0000-11AA-AA11-00306543ECAC`, checked against the
   kernel's partition start) is accepted, and the container gates below still
-  apply to it. Linux, ESP, iBoot and recoveryOS partitions there are always
+  apply to it. That exception needs the booted container's UUID from the
+  bootloader (`/proc/device-tree/chosen/apfs-preboot-uuid`); without it, the
+  whole live boot disk is refused, since the gates could not tell the running
+  Mac's own stub apart. Linux, ESP, iBoot and recoveryOS partitions there are always
   refused. With `--commit`, the device is opened exclusively (`O_EXCL` / file
   lock).
 - **Protected container and filesystem gates (before `--force`):** any existing
@@ -133,9 +136,13 @@ any bytes to `--device`:
   `--force`. An encrypted volume is protected too, except the Data volume of a
   container that carries every positive Aurora stub marker (a stub's Data
   volume is encrypted). Replacing an existing unsealed disposable Aurora stub
-  requires both `--force` and `--replace-container <exact-existing-uuid>`; the
-  replaced Data volume's key is retired in the enclave after the new container
-  is committed.
+  requires both `--force` and `--replace-container <exact-existing-uuid>`. The
+  replaced container's volume key records (only those under its own volumes'
+  UUIDs) are read through its media key before anything is written (an
+  unreadable keybag is refused) and retired in the enclave right after the
+  format; `create` prints how many it found and retired. Without
+  `/dev/apfs-keys` (a `--data plain` replace) it says that they stay
+  registered.
   Arbitrary non-zero scratch bytes in the first 128 KiB require `--force`.
 - **No hardcoded model tables:** when `--device-class` is omitted on Apple
   Silicon Linux, the BuildManifest `DeviceClass` is derived directly from
@@ -169,7 +176,9 @@ any bytes to `--device`:
        --app /path/to/Finish\ Installation.app
    ```
 
-   On a partition the Data volume is encrypted by default, which needs apfs.ko
+   On a partition of a disk whose inline engine takes wrapped keys (the
+   internal NVMe of a Mac: `queue/crypto/hw_wrapped_keys`) the Data volume is
+   encrypted by default, which needs apfs.ko
    with `/dev/apfs-keys` (see [Encrypted Data volume](#encrypted-data-volume));
    `--data plain` makes it unencrypted, which iBoot does not boot from.
 
@@ -238,9 +247,13 @@ APFS module's root-only `/dev/apfs-keys` (apfs.ko on a kernel with the apple-sep
 calls `apple_sep_fv_new_volume_key()` and `apple_sep_fv_new_media_key()`):
 
 1. The enclave makes a media key for the new container (a 40-byte key wrapped
-   for protection class 14) and a volume key bound to the Data volume's UUID
-   (a key record of about 346 bytes, registered in the enclave).
-2. The container is formatted, and its media keybag (plain, one tag-7 entry
+   for protection class 14), and one block of the target is read through it,
+   so a disk the inline engine cannot serve is refused untouched.
+2. The container is formatted, and the keys of a container it replaces are
+   retired. Only then does the enclave make the volume key bound to the Data
+   volume's UUID (a key record of about 346 bytes, registered in the enclave),
+   so a Data volume that reuses an old one's UUID never meets the old record.
+   The new container's media keybag (plain, one tag-7 entry
    under the container UUID) and container keybag (one tag-2 entry with the
    volume key record, under the Data UUID, ciphered under the media key) are
    written.
@@ -250,11 +263,14 @@ calls `apple_sep_fv_new_volume_key()` and `apple_sep_fv_new_media_key()`):
    ONEKEY set, and has meta_crypto 5 / class 6 / key revision 1, with the
    stub's macOS build as the key OS version.
 
-If anything fails before the commit, the volume key is retired again. The keys
+If anything fails after the volume key is made, it is retired again (a failed
+retire is printed). The keys
 never leave the enclave and the ANS controller; nothing in userspace sees
-them. Without `/dev/apfs-keys`, `--data encrypted` (the default on a partition)
-is refused before anything is written. Image files take `--data plain`, since
-the inline engine only works on the internal disk.
+them. Without `/dev/apfs-keys`, `--data encrypted` (the default on such a
+partition) is refused before anything is written, and so is an explicit
+`--data encrypted` on a disk without the engine (`--data auto` makes a plain
+Data volume there, with a note). Image files take `--data plain`, since the
+inline engine only works on the internal disk.
 
 ## Verification
 

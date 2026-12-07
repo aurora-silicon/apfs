@@ -98,8 +98,45 @@ pub fn open_file_device(path: &Path, writable: bool) -> Result<Arc<FileDevice>> 
     Ok(Arc::new(FileDevice::open(path, !writable)?))
 }
 
+/// Read any APFS UUIDs published by the bootloader in `/proc/device-tree/chosen`
+/// for the currently booted stub container / volume group.
+pub(crate) fn booted_apfs_uuids() -> Vec<[u8; 16]> {
+    let mut out = Vec::new();
+    for prop in ["apfs-preboot-uuid", "apfs-container-uuid"] {
+        let Ok(raw) = fs::read(format!("/proc/device-tree/chosen/{prop}")) else {
+            continue;
+        };
+        if raw.len() == 16 {
+            let mut u = [0u8; 16];
+            u.copy_from_slice(&raw);
+            if u != [0; 16] {
+                out.push(u);
+                continue;
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        if let Some(u) = parse_uuid(text.trim_end_matches('\0').trim()) {
+            out.push(u);
+        }
+    }
+    out
+}
+
 /// Mount points whose backing disks belong to the live booted system.
 const LIVE_BOOT_MOUNTS: [&str; 4] = ["/", "/boot", "/boot/efi", "/efi"];
+
+/// Whether the disk behind block device `path` has an inline encryption
+/// engine that takes hardware-wrapped keys (`queue/crypto/hw_wrapped_keys`),
+/// as the ANS NVMe of a Mac does.
+pub(crate) fn has_wrapped_key_engine(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let dev_id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    whole_disk_for_dev_id(&dev_id).is_some_and(|(_, disk)| {
+        Path::new(&format!("/sys/block/{disk}/queue/crypto/hw_wrapped_keys")).exists()
+    })
+}
 
 /// Resolve the whole-disk `major:minor` identifier (and sysfs disk name) for a
 /// block device `dev_id` (`"major:minor"`). For a partition, walks up to its
@@ -254,9 +291,17 @@ pub fn check_not_live_boot_disk(path: &Path) -> Result<()> {
         &resolve_source,
         &backing_whole_disks_for_dev_id,
     ) {
-        if let Err(why) =
+        // The container gates tell the running Mac's own containers apart
+        // only by the UUIDs its bootloader names; without them, no exception.
+        let why = if booted_apfs_uuids().is_empty() {
+            Err(
+                "the bootloader names no booted APFS container (no apfs-preboot-uuid in /chosen)"
+                    .to_string(),
+            )
+        } else {
             apfs_partition_beside_live_system(&dev_id, &disk_name, &mountinfo, &resolve_source)
-        {
+        };
+        if let Err(why) = why {
             refuse!(
                 "{} is on live boot disk {disk_name} (backs active {mount_point} mount) and {why}; refusing to format it",
                 path.display()
