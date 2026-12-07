@@ -1112,10 +1112,14 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
 // and executing the enrol runner belong to the installer; never prescribe an
 // unconditional --setBoot here.
 const FIRMWARE_HANDOFF: &str = "\nRemaining steps (not performed by update-firmware):
-  Personalize the new firmware, then enter the stub's paired 1TR using a one-shot
-  (bless --nextonly / Startup Options). Keep the known-good startup default.
-  If the one-shot opens another group's recovery, stop; do not change the default
-  without an armed fallback and a runner that restores it on success or failure.
+  Personalize the new firmware, then enter the stub's paired 1TR. Startup Options
+  ('Options') opens the paired 1TR of the DEFAULT startup volume only; a one-shot
+  (bless --nextonly) or a picker selection of a non-default stub opens the default
+  group's recovery, which reports this stub as Not Paired (J616s, 2026-12-07).
+  If this stub is the default, hold power and choose Options. If it is not, the
+  owner-run enrol runner makes it the temporary default (fallback armed: the old
+  default stays bootable), the owner holds power and chooses Options, and the
+  runner restores the previous default on success or failure.
   Refresh owner files from the current macOS Preboot with owner-sync before enrolment.
   In the stub's 1TR, run bputil -nc and kmutil together, with no reboot between them.
   Verify the existing on-disk Stage 1 supports the target; preserve its padding.
@@ -1159,7 +1163,7 @@ pub(crate) fn recipe_report(stub: &Stub, sys: &SystemState) -> Result<String> {
     Ok(format!(
         "Upgrade recipe:\n  1. Keep existing group {vgid}, all volume UUIDs and Data encryption; Data is never written.\n  \
          2. Arm awaiting-install: .IAPhysicalMedia present, SystemVersion.plist disabled.\n  \
-         3. One-shot paired 1TR only; keep the known-good startup default.\n  \
+         3. Paired 1TR via Options on the default volume; a non-default stub becomes the temporary default only through the enrol runner, which restores the previous default.\n  \
          4. Owner files: {owners}; existing var/db is preserved.\n  \
          5. New Restore keeps the GLOBAL ticket; old global/ECID tickets stay in Restore.prev for rollback.\n  \
          6. Stage 1: {object}; step2.sh and ESP/Stage 2 are preserved.\n  \

@@ -143,11 +143,15 @@ least 1 GiB stays free in the stub container.
 3. Personalize the new firmware for this Mac, with network access.
 
    Firmware personalization and policy authorization are still separate from
-   Linux staging. Keep the known-good startup default: use a one-shot selection
-   (`bless --nextonly` / Startup Options) to reach the stub's paired 1TR. If
-   that opens a different group's recovery, stop. A default change requires an
-   armed fallback and an enrol runner that restores the previous default on
-   success or failure. Refresh the owner files with `owner-sync` from the
+   Linux staging. Startup Options ("Options") opens the paired 1TR of the
+   default startup volume only. A one-shot (`bless --nextonly`) or a picker
+   selection of a stub that is not the default opens the default group's
+   recovery instead, which reports the stub as Not Paired (seen on a J616s,
+   2026-12-07). So: if the stub is the default, hold the power button and
+   choose Options. If it is not, the owner-run enrol runner makes it the
+   temporary default with a fallback armed (the old default stays bootable),
+   the owner holds the power button and chooses Options, and the runner
+   restores the previous default on success or failure. Refresh the owner files with `owner-sync` from the
    current macOS Preboot before enrolment. Run `bputil -nc` and `kmutil` in
    that same visit, with no reboot between them.
 
@@ -258,7 +262,7 @@ inspection accepts existing padded objects up to the boot-object reader's
 | --- | --- | --- |
 | Keep the group | Retains container, volume and group UUIDs; never writes Data | An existing valid group and its live encrypted Data key record |
 | Awaiting install | Activates `.IAPhysicalMedia`, disables `SystemVersion.plist` in the final transaction | The paired 1TR enrol runner completes the install |
-| Startup selection | Describes a one-shot; performs no startup-default write | Prove that selection reaches this group's recovery with a fallback available |
+| Startup selection | Performs no startup-default write; says Options opens only the default volume's 1TR | A non-default stub goes through the enrol runner's temporary default, with a fallback armed and the previous default restored |
 | Owner files | Reports presence and preserves `Preboot/<group>/var/db` | `owner-sync` checks freshness against current macOS Preboot (separate owner-sync work) |
 | Ticket layout | Writes the new global ticket; preserves the previous bundle, including ECID tickets, for rollback | Ticket-layout validation is separate; personalization must create the new release's ECID sibling |
 | Padded Stage 1 | Keeps the existing file and script byte for byte, including padding, variables and ESP target | Verify that existing Stage 1 supports the incoming firmware; an upgrade does not create a new Stage 1 |
