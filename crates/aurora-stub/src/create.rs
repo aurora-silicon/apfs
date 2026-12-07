@@ -2344,6 +2344,33 @@ mod tests {
             SystemState::read(&arm_s.stub).unwrap().markers(),
             Markers::Armed
         );
+
+        // owner-sync: a stub made from Linux has no var/db; it gets the macOS
+        // install's owner files, read back intact, and a second run is a no-op.
+        let owner = crate::stub::parse_uuid("92C97846-0000-4000-8000-000000000001").unwrap();
+        let src = tmp.path().join("macos-var-db");
+        fs::create_dir_all(&src).unwrap();
+        for name in crate::owner::OWNER_FILES {
+            fs::write(
+                src.join(name),
+                format!("<plist><dict><key>{}</key><dict/></dict></plist>", uuid_text(&owner)),
+            )
+            .unwrap();
+        }
+        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync commits");
+        let vgid = arm_s.stub.vgid_text();
+        for name in crate::owner::OWNER_FILES {
+            assert_eq!(
+                arm_s
+                    .stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)
+                    .unwrap(),
+                fs::read(src.join(name)).unwrap()
+            );
+        }
+        let steps = arm_s.journal.steps.len();
+        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync again");
+        assert_eq!(arm_s.journal.steps.len(), steps, "second owner-sync wrote nothing");
     }
 
     #[test]
