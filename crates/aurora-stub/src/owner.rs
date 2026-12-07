@@ -41,6 +41,9 @@ pub fn macos_data_volume(path: &Path) -> Result<([u8; 16], [u8; 16])> {
             found.push((sb.vol_uuid, *group));
         }
     }
+    if let [(_, group)] = found.as_slice() {
+        refuse_stub_system(&cx, group, path)?;
+    }
     match found.as_slice() {
         [one] => Ok(*one),
         [] => refuse!(
@@ -52,6 +55,31 @@ pub fn macos_data_volume(path: &Path) -> Result<([u8; 16], [u8; 16])> {
             path.display()
         ),
     }
+}
+
+/// Refuse a container whose System volume in `group` carries an Aurora
+/// stub's markers or app: the owner's files come from macOS, and the stub
+/// itself (often the other APFS container on the same disk) has none or a
+/// stale copy.
+fn refuse_stub_system(cx: &Container, group: &[u8; 16], path: &Path) -> Result<()> {
+    use crate::system::{APPS, IAPM, IAPM_OFF, SV_OFF};
+    for (_, oid) in cx.volume_slots() {
+        let sb = Volume::superblock_of(cx, oid, cx.xid())?;
+        if sb.role() != VolumeRole::SYSTEM || sb.group_id() != Some(group) {
+            continue;
+        }
+        let vol = Volume::open(cx, oid)?;
+        for marker in [IAPM, IAPM_OFF, SV_OFF].into_iter().chain(APPS) {
+            if crate::stub::find(&vol, marker)?.is_some() {
+                refuse!(
+                    "{} is an Aurora stub (its System has {marker}), not the macOS install: \
+                     point --owner-container at the macOS container",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The users the macOS install lists as able to unlock it, from
