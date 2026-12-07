@@ -167,6 +167,19 @@ any bytes to `--device`:
    `--chip-id` if needed), or supply a pre-fetched personalized manifest with
    `--apticket <file.im4m>`.
 
+   To write the Mac owner's user lists (`AdminUserRecoveryInfo.plist`,
+   `AllUsersInfo.plist`, `CryptoUserInfo.plist`) into the new group's
+   `Preboot/<vgid>/var/db`, where `bputil` in the stub's 1TR looks for the
+   owner, add `--owner-container <macOS container>` and `--owner-mount <its
+   Preboot, mounted read only>` (both or neither), and `--owner <uuid>` if
+   macOS lists more than one user. The files are checked for the owner's record
+   before anything is written; a bad source stops `create` with the target
+   untouched. Without these flags, run `aurora-stub owner-sync` with the same
+   two flags before Finish Installation. The files are a snapshot: if the macOS
+   owner changes (user added, removed or renamed) before Finish Installation,
+   re-run `aurora-stub owner-sync`; it keeps any file it replaces as
+   `<name>.prev-<sha>`.
+
 2. Format, personalize, and populate the stub partition:
 
    Re-run the same command with `--commit` (adding `--force` only for non-blank

@@ -357,6 +357,25 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     Ok(a)
 }
 
+/// The Mac owner's files for `create`: both of --owner-container and
+/// --owner-mount, or neither (and --owner only with them).
+fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
+    let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    match (&a.owner_container, &a.owner_mount) {
+        (Some(cont), Some(mount)) => {
+            let explicit = match &a.owner {
+                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+                None => None,
+            };
+            Ok(Some(owner::OwnerFiles::from_macos(cont, mount, explicit)?))
+        }
+        (None, None) if a.owner.is_none() => Ok(None),
+        _ => Err(usage(
+            "create needs --owner-container and --owner-mount together (and --owner only with them)",
+        )),
+    }
+}
+
 fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     if a.command == "sysfw" {
@@ -393,6 +412,7 @@ fn run(a: Args) -> Result<(), Error> {
         if a.journal.is_some() {
             return Err(usage("create takes no --journal"));
         }
+        let owner = create_owner(&a)?;
         let Some(ipsw) = a.ipsw else {
             return Err(usage("create needs --ipsw"));
         };
@@ -410,23 +430,6 @@ fn run(a: Args) -> Result<(), Error> {
         let format = match a.format.as_deref() {
             None => m1n1::Format::Raw,
             Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
-        };
-        let owner = match (&a.owner_container, &a.owner_mount) {
-            (Some(cont), Some(mount)) => {
-                let explicit = match &a.owner {
-                    Some(u) => {
-                        Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID".into()))?)
-                    }
-                    None => None,
-                };
-                Some(owner::OwnerFiles::from_macos(cont, mount, explicit)?)
-            }
-            (None, None) if a.owner.is_none() => None,
-            _ => {
-                return Err(usage(
-                    "create needs --owner-container and --owner-mount together (and --owner only with them)".into(),
-                ));
-            }
         };
         return create::run(&create::CreateArgs {
             device,
@@ -746,5 +749,21 @@ mod tests {
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--ecid", "0x1"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--no-personalize"]).is_err());
         assert!(parse_args(&["inspect", "--device", "/tmp/x", "--apticket", "/tmp/t"]).is_err());
+    }
+
+    #[test]
+    fn create_owner_flags_go_together() {
+        let base = ["create", "--device=/tmp/stub.img", "--ipsw=/tmp/macOS.ipsw"];
+        let with = |extra: &[&str]| parse_args(&[&base[..], extra].concat()).unwrap();
+        assert!(create_owner(&with(&[])).unwrap().is_none());
+        for extra in [
+            &["--owner-container=/dev/nvme0n1p2"][..],
+            &["--owner-mount=/run/macos-preboot"][..],
+            &["--owner=11111111-2222-4333-8444-555555555555"][..],
+            &["--owner-mount=/run/macos-preboot", "--owner=11111111-2222-4333-8444-555555555555"][..],
+        ] {
+            let e = create_owner(&with(extra)).err().expect("refused");
+            assert!(e.to_string().contains("--owner-container and --owner-mount together"), "{extra:?}: {e}");
+        }
     }
 }

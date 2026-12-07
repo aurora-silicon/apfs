@@ -1252,12 +1252,23 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     println!("  System   {}", uuid_text(&stub.vol(Role::System).uuid));
     println!("  Preboot  {}", uuid_text(&stub.vol(Role::Preboot).uuid));
     println!("  Recovery {}", uuid_text(&stub.vol(Role::Recovery).uuid));
-    print_handoff_steps(&args.name, &vgid_text, personalized.is_some());
+    print_handoff_steps(&args.name, &vgid_text, personalized.is_some(), args.owner.is_some());
     Ok(())
 }
 
-fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
-    if personalized {
+fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written: bool) -> String {
+    let owner = if owner_written {
+        format!(
+            "\n  Owner files written from the macOS install (Preboot/{vgid}/var/db). If the macOS owner\n  \
+             changes before Finish Installation, re-run `aurora-stub owner-sync`."
+        )
+    } else {
+        "\n  Owner files NOT written: run `aurora-stub owner-sync` (--owner-container <macOS container>\n  \
+         --owner-mount <its Preboot, mounted read only>) before Finish Installation, so bputil in the\n  \
+         stub's 1TR finds the Mac owner; run it again if the macOS owner changes."
+            .to_string()
+    };
+    let steps = if personalized {
         format!(
             "\nNext steps (container creation and Linux TSS personalization complete):\n  \
              1. Ensure the partition's GPT type GUID is 7C3457EF-0000-11AA-AA11-00306543ECAC (Apple APFS).\n  \
@@ -1281,11 +1292,12 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool) -> String {
              were not materialized. Re-run with --isc <iSCPreboot>, --ecid <hex>, or --apticket <im4m>\n  \
              to personalize the stub's boot objects from Linux before LocalPolicy creation and 1TR enrollment."
         )
-    }
+    };
+    steps + &owner
 }
 
-fn print_handoff_steps(name: &str, vgid: &str, personalized: bool) {
-    println!("{}", handoff_steps_text(name, vgid, personalized));
+fn print_handoff_steps(name: &str, vgid: &str, personalized: bool, owner_written: bool) {
+    println!("{}", handoff_steps_text(name, vgid, personalized, owner_written));
 }
 
 #[cfg(test)]
@@ -2423,6 +2435,34 @@ mod tests {
         ];
         want.sort();
         assert_eq!(backups, want);
+
+        // A bad owner source refuses `create` before anything is written: the
+        // macOS Preboot lacks CryptoUserInfo.plist, and even a forced
+        // replace of this (pre-filled) stub leaves its bytes as they were.
+        drop(arm_s);
+        let mnt = tmp.path().join("macos-preboot");
+        let mnt_db = mnt.join(&vgid).join("var/db");
+        fs::create_dir_all(&mnt_db).unwrap();
+        for name in &crate::owner::OWNER_FILES[..2] {
+            fs::copy(src.join(name), mnt_db.join(name)).unwrap();
+        }
+        let before = fs::read(&img).unwrap();
+        let argv = [
+            "create".to_string(),
+            format!("--device={}", img.display()),
+            format!("--ipsw={}", ipsw.display()),
+            format!("--owner-container={}", img.display()),
+            format!("--owner-mount={}", mnt.display()),
+            "--force".into(),
+            format!("--replace-container={}", uuid_text(&container_uuid)),
+            "--commit".into(),
+        ];
+        for owner_flag in [None, Some(format!("--owner={}", uuid_text(&owner)))] {
+            let a = crate::parse(argv.iter().cloned().chain(owner_flag)).unwrap();
+            let e = crate::run(a).expect_err("create refuses a bad owner source");
+            assert!(e.to_string().contains("CryptoUserInfo.plist"), "{e}");
+            assert!(fs::read(&img).unwrap() == before, "target untouched");
+        }
     }
 
     #[test]
@@ -3804,8 +3844,13 @@ mod tests {
 
         // Handoff text keeps paired-recovery LocalPolicy creation as its own
         // Linux command, distinct from 1TR enrollment.
-        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true);
+        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, false);
         assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
+        assert!(handoff.contains("Owner files NOT written") && handoff.contains("aurora-stub owner-sync"));
+        let written = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, true);
+        assert!(written.contains("Owner files written from the macOS install"));
+        assert!(written.contains("Preboot/11111111-2222-3333-4444-555555555555/var/db"));
+        assert!(written.contains("re-run `aurora-stub owner-sync`"));
     }
 }
