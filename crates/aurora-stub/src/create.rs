@@ -93,6 +93,9 @@ pub struct CreateArgs {
     pub app_dir: Option<PathBuf>,
     pub force: bool,
     pub commit: bool,
+    /// The Mac owner's files from the macOS install, written into the new
+    /// group's Preboot `var/db` so bputil in its 1TR finds the owner.
+    pub owner: Option<crate::owner::OwnerFiles>,
 }
 
 /// Extract a BuildManifest `DeviceClass` (such as `j413ap`) from a NUL-separated
@@ -963,6 +966,9 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         ops.extend(firmware::bundle_ops(&bundle_dir, &plan.bundle));
         if let Some(pb) = &personalized {
             ops.extend(pb.preboot_ops(vgid_str));
+        }
+        if let Some(owner) = &args.owner {
+            ops.extend(crate::owner::sync_ops(vgid_str, (false, false), owner, &[]));
         }
         ops
     };
@@ -1995,6 +2001,7 @@ mod tests {
             app_dir: None,
             force: false,
             commit: false,
+            owner: None,
         }
     }
 
@@ -2357,7 +2364,8 @@ mod tests {
             )
             .unwrap();
         }
-        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync commits");
+        let files = crate::owner::OwnerFiles::read(&src, owner).unwrap();
+        crate::owner::sync(&mut arm_s, &files).expect("owner-sync commits");
         let vgid = arm_s.stub.vgid_text();
         for name in crate::owner::OWNER_FILES {
             assert_eq!(
@@ -2369,7 +2377,7 @@ mod tests {
             );
         }
         let steps = arm_s.journal.steps.len();
-        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync again");
+        crate::owner::sync(&mut arm_s, &files).expect("owner-sync again");
         assert_eq!(arm_s.journal.steps.len(), steps, "second owner-sync wrote nothing");
     }
 
@@ -2402,6 +2410,22 @@ mod tests {
         let mut a = base_args(img_offline.clone(), &ipsw);
         a.apticket = Some(ticket_path);
         a.commit = true;
+        // With the owner's files from the macOS install (as --owner-container/--owner-mount).
+        let owner = crate::stub::parse_uuid("92C97846-0000-4000-8000-000000000001").unwrap();
+        let owner_plist = format!(
+            "<plist><dict><key>{}</key><dict/></dict></plist>",
+            uuid_text(&owner)
+        );
+        a.owner = Some(
+            crate::owner::OwnerFiles::new(
+                owner,
+                crate::owner::OWNER_FILES
+                    .iter()
+                    .map(|n| (*n, owner_plist.clone().into_bytes()))
+                    .collect(),
+            )
+            .unwrap(),
+        );
         run(&a).expect("offline --apticket create succeeds");
         refresh_inode(&img_offline);
 
@@ -2415,6 +2439,17 @@ mod tests {
             boot::active(&stub, Role::Recovery).unwrap().as_deref(),
             Some(hex_upper(&sha384(&ticket)).as_str())
         );
+        for name in crate::owner::OWNER_FILES {
+            assert_eq!(
+                stub.read(
+                    Role::Preboot,
+                    &format!("{}/var/db/{name}", stub.vgid_text()),
+                    1 << 20
+                )
+                .unwrap(),
+                owner_plist.as_bytes()
+            );
+        }
         drop(stub);
 
         // 2. Explicit --no-personalize skips boot/<nsih> and boot/active.

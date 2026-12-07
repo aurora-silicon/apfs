@@ -85,6 +85,10 @@ commands:
       --replace-container <uuid>
                                with --force, replace an existing disposable stub container
                                whose container UUID matches <uuid>
+      --owner-container <path> the macOS container (read only), with --owner-mount: write
+                               the Mac owner's files into the new group (as owner-sync)
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: the only user macOS lists)
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -223,6 +227,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--app",
             "--force",
             "--replace-container",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
         ],
         "inspect" => &[],
         "policy" => &[
@@ -404,6 +411,23 @@ fn run(a: Args) -> Result<(), Error> {
             None => m1n1::Format::Raw,
             Some(f) => m1n1::Format::parse(f).ok_or_else(|| usage("--format is raw or macho"))?,
         };
+        let owner = match (&a.owner_container, &a.owner_mount) {
+            (Some(cont), Some(mount)) => {
+                let explicit = match &a.owner {
+                    Some(u) => {
+                        Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID".into()))?)
+                    }
+                    None => None,
+                };
+                Some(owner::OwnerFiles::from_macos(cont, mount, explicit)?)
+            }
+            (None, None) if a.owner.is_none() => None,
+            _ => {
+                return Err(usage(
+                    "create needs --owner-container and --owner-mount together (and --owner only with them)".into(),
+                ));
+            }
+        };
         return create::run(&create::CreateArgs {
             device,
             container_uuid: container,
@@ -435,6 +459,7 @@ fn run(a: Args) -> Result<(), Error> {
             app_dir: a.app,
             force: a.force,
             commit: a.commit,
+            owner,
         });
     }
     if a.command == "policy" {
@@ -489,10 +514,7 @@ fn run(a: Args) -> Result<(), Error> {
                 Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
                 None => None,
             };
-            let (_, group) = owner::macos_data_volume(&cont)?;
-            let user = owner::choose_owner(&mount, &group, explicit)?;
-            let source_db = mount.join(stub::uuid_text(&group)).join("var/db");
-            owner::sync(&mut s, &source_db, &user)
+            owner::sync(&mut s, &owner::OwnerFiles::from_macos(&cont, &mount, explicit)?)
         }
         "arm-finish" => stage1::arm(&mut s),
         "disarm" => stage1::disarm(&mut s),
