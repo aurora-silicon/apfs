@@ -566,6 +566,12 @@ mod tests {
 
     #[test]
     fn owner_records_are_parsed_not_scanned() {
+        // A binary plist that names one large object many times is refused
+        // by the validator before it is expanded.
+        let bomb = crate::plist::tests::shared_refs_bplist(5, 65536);
+        let e = check_owner_record("AdminUserRecoveryInfo.plist", &bomb, &parse_uuid(OWNER).unwrap())
+            .expect_err("refused");
+        assert!(e.to_string().contains("decoding budget"), "{e}");
         let owner = parse_uuid(OWNER).unwrap();
         let ok = |name: &str, bytes: &[u8]| check_owner_record(name, bytes, &owner);
         for (name, bytes) in source(&[OLD, OWNER]) {
