@@ -132,6 +132,15 @@ pub fn run(s: &Session) -> Result<()> {
 
     println!("Preboot:");
     let bundle_ticket = restore_bundle(s)?;
+    match crate::firmware::ticket_layout(stub) {
+        Ok(p) if p.is_empty() => println!("  ticket layout:   ok (global ticket at the class name)"),
+        Ok(p) => {
+            for line in p {
+                println!("  ticket layout:   BAD: {line}");
+            }
+        }
+        Err(e) => println!("  ticket layout:   unknown ({e})"),
+    }
     let active = boot::active(stub, Role::Preboot)?;
     println!(
         "  boot/active:     {}",
