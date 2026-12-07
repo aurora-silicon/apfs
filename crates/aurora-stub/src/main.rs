@@ -38,6 +38,7 @@ mod source;
 mod stage1;
 mod stub;
 mod system;
+mod sysfw;
 mod tss;
 mod zip;
 
@@ -49,6 +50,7 @@ use session::{Options, Session};
 
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
+       aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
   create            create a new stub container from nothing (format + personalize + populate)
@@ -96,6 +98,17 @@ commands:
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
   rollback          undo every step of the update in progress
+  sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
+                    /chosen versions, NOR exposure) against a target macOS;
+                    reads only; exit 3 when below the target, 4 when unknown,
+                    5 when iSCPreboot and the running firmware disagree
+  sysfw plan        status, then the steps that would raise the system
+                    firmware by one route (dry run; there is no write path)
+      --target <version>       the stub macOS it must carry (default 27.2)
+      --route <route>          dfu-update (default, proven) | recovery-install |
+                               stub-finish | linux-native (refused)
+      --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
+      --isc <path>             the iSCPreboot partition (strongly recommended)
   policy            create the stub's first LocalPolicy from Linux, through the
                     Secure Enclave (/dev/sep-pnon); needs --isc
       --phase plan|txn|write|commit  how far to go (default plan; past plan
@@ -156,6 +169,9 @@ struct Args {
     owner: Option<String>,
     uid: Option<String>,
     password_fd: Option<String>,
+    sysfw_action: Option<String>,
+    target: Option<String>,
+    route: Option<String>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -164,8 +180,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         command: argv.next().ok_or_else(|| usage("no command".into()))?,
         ..Default::default()
     };
+    if a.command == "sysfw" {
+        match argv.next().as_deref() {
+            Some(act @ ("status" | "plan")) => a.sysfw_action = Some(act.into()),
+            _ => return Err(usage("sysfw needs status or plan".into())),
+        }
+    }
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
+        "sysfw" => &["--target", "--route", "--ipsw"],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -308,6 +331,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner" => a.owner.replace(value).map(drop),
             "--uid" => a.uid.replace(value).map(drop),
             "--password-fd" => a.password_fd.replace(value).map(drop),
+            "--target" => a.target.replace(value).map(drop),
+            "--route" => a.route.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -319,6 +344,27 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
 
 fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    if a.command == "sysfw" {
+        if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
+            return Err(usage("sysfw takes only --isc, --target, --route and --ipsw"));
+        }
+        if a.sysfw_action.as_deref() == Some("status") && (a.route.is_some() || a.ipsw.is_some()) {
+            return Err(usage("--route and --ipsw belong to sysfw plan"));
+        }
+        let verdict = sysfw::run(&sysfw::Args {
+            action: a.sysfw_action.unwrap_or_default(),
+            isc: a.isc,
+            target: a.target,
+            route: a.route,
+            ipsw: a.ipsw,
+        })?;
+        return Err(Error::Exit(match verdict {
+            sysfw::Verdict::Meets => 0,
+            sysfw::Verdict::Below => sysfw::EXIT_BELOW,
+            sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
+            sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
+        }));
+    }
     let Some(device) = a.device.clone() else {
         return Err(usage("name the stub with --device"));
     };
@@ -563,7 +609,8 @@ fn main() -> ExitCode {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     match parse(std::env::args().skip(1)).and_then(run) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) | Err(Error::Exit(0)) => ExitCode::SUCCESS,
+        Err(Error::Exit(code)) => ExitCode::from(code),
         Err(Error::Usage(text)) => {
             eprintln!("{text}");
             ExitCode::from(2)
