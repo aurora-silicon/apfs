@@ -226,9 +226,19 @@ any bytes to `--device`:
      down for 25 seconds, press and hold the power button until "Loading startup
      options..." appears, enter 1TR for `<Name>`, and authenticate as a Mac
      owner in Finish Installation so 1TR runs `bputil` (Permissive Security) and
-     `kmutil configure-boot` (Stage 1) and flips the markers. Never set a newly
-     created stub as the default startup volume until it has booted once via the
-     boot picker / one-shot. No macOS boot is required.
+     `kmutil configure-boot` (Stage 1) and flips the markers. No macOS boot is
+     required.
+   - **Reaching the stub's own 1TR:** pick the stub once in the boot picker
+     first; the "verify startup disk" authorization on that first pick writes
+     its main policy. The 1TR that "Loading startup options..." opens belongs to
+     the *default* startup disk: picking a non-default stub, or a one-shot
+     (`bless --nextonly`), lands in the default's 1TR, where `bputil -nc`
+     reports "Not Paired". Make the stub the default only for the enrollment
+     minutes, from the command line (`bless --mount "/Volumes/<Name>"
+     --setBoot`): the Startup Disk app refuses a stub that is awaiting
+     installation ("this version of macOS needs to be reinstalled"). Restore the
+     previous default right after `kmutil` or on any failure. Never leave an
+     unproven stub as the default.
 
 ## Verification
 

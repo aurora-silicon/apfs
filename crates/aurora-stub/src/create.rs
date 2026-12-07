@@ -1283,8 +1283,11 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written:
                   adding `--compress` on chips with an execute window), and\n     \
                 - flip `.IAPhysicalMedia` -> `IAPhysicalMedia-disabled.plist` and\n       \
                   `SystemVersion-disabled.plist` -> `SystemVersion.plist`.\n  \
-             Note: never set a newly created stub as the default startup volume until it has booted\n  \
-             once via the boot picker / one-shot."
+             Note: pick the stub once in the boot picker first (its \"verify startup disk\" authorization\n  \
+             writes the main policy). Its own 1TR opens only while it is the default startup disk (a\n  \
+             picker pick or a one-shot opens the default's 1TR), so make it the default only for the\n  \
+             enrollment, with `bless --mount /Volumes/\"{name}\" --setBoot` (Startup Disk refuses a stub that\n  \
+             is awaiting installation), and restore the previous default right after kmutil or on any failure."
         )
     } else {
         format!(
