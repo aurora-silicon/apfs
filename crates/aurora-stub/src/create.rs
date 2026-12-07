@@ -677,6 +677,9 @@ fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
     }
 }
 
+/// A volume's UUID and its key record, as a container keybag keeps them.
+type OldKey = ([u8; 16], Vec<u8>);
+
 /// The volume key records that the container on `dev` keeps for its own
 /// volumes, read through its media key before anything is written. None when
 /// `dev` holds no container or no keybags.
@@ -687,7 +690,7 @@ fn old_volume_keys(
     dev: &Arc<dyn Device>,
     keys: Option<&keys::Keys>,
     fd: i32,
-) -> Result<Vec<Vec<u8>>> {
+) -> Result<Vec<OldKey>> {
     let Ok(cx) = Container::open(Arc::clone(dev)) else {
         return Ok(Vec::new());
     };
@@ -706,7 +709,7 @@ fn old_volume_keys(
     for (_, oid) in cx.volume_slots() {
         volumes.push(Volume::superblock_of(&cx, oid, cx.xid())?.vol_uuid);
     }
-    let read = || -> Result<Vec<Vec<u8>>> {
+    let read = || -> Result<Vec<OldKey>> {
         let bs = cx.block_size();
         let mut raw = vec![0u8; bs];
         dev.read_at(nx.mkb_locker.start() as u64 * bs as u64, &mut raw)?;
@@ -727,7 +730,7 @@ fn old_volume_keys(
         Ok(Keybag::from_blocks(&bag, bs)?
             .all(keybag::tag::VOLUME_KEY)
             .filter(|e| volumes.contains(&e.uuid))
-            .map(|e| e.data.clone())
+            .map(|e| (e.uuid, e.data.clone()))
             .collect())
     };
     match read() {
@@ -740,13 +743,13 @@ fn old_volume_keys(
 
 /// Retire the volume key records of the container that was just replaced,
 /// saying how many there were and how many the Secure Enclave let go.
-fn retire_old_volume_keys(keys: &keys::Keys, records: &[Vec<u8>]) {
+fn retire_old_volume_keys(keys: &keys::Keys, records: &[OldKey]) {
     if records.is_empty() {
         return;
     }
     let mut retired = 0;
-    for record in records {
-        match keys.retire_volume_key(record) {
+    for (uuid, record) in records {
+        match keys.retire_volume_key(uuid, record) {
             Ok(()) => retired += 1,
             Err(e) => {
                 eprintln!("warning: retiring a volume key of the replaced container failed: {e}")
@@ -778,7 +781,7 @@ fn format_encrypted(
     max_volumes: u32,
     container_uuid: Option<[u8; 16]>,
     build: &str,
-    old_keys: &[Vec<u8>],
+    old_keys: &[OldKey],
 ) -> Result<Arc<Container>> {
     let Some(key_os_version) = keys::key_os_version(build) else {
         refuse!("cannot tell the OS build of {build:?} for the Data volume's keys");
@@ -832,7 +835,7 @@ fn format_encrypted(
     match made {
         Ok((_, cx)) => Ok(cx),
         Err(e) => {
-            if let Err(r) = keys.retire_volume_key(&record) {
+            if let Err(r) = keys.retire_volume_key(&vgid, &record) {
                 eprintln!("warning: retiring the unused Data volume key failed: {r}");
             }
             Err(e.into())

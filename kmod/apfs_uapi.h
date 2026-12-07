@@ -86,8 +86,10 @@ struct apfs_ioctl_owner_records {
  * no FileVault user, bound to uuid (the volume's), returned as the record its
  * container keybag keeps (tag 2); kind MEDIA, the media key of a new
  * container (uuid = the container's), returned wrapped as its media keybag
- * keeps it (40 bytes). APFS_IOC_KEYS_RETIRE retires a volume key that was
- * made and is not used after all (kind VOLUME, key/len as made).
+ * keeps it (40 bytes). APFS_IOC_KEYS_RETIRE retires the key of a volume that
+ * is not made after all or is deleted (kind VOLUME, uuid = the volume's,
+ * key/len = its record). It fails with ENOENT when the enclave no longer
+ * knows the record and with EBUSY while the volume is mounted.
  *
  * APFS_IOC_KEYS_READ and APFS_IOC_KEYS_WRITE read or write len bytes at
  * offset of the block device fd through a key: kind MEDIA (key = the 40-byte

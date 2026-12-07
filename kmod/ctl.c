@@ -43,7 +43,7 @@ static int apfs_keys_new(void __user *argp, bool retire)
 	if (retire) {
 		if (req->kind == APFS_KEYS_VOLUME && req->len &&
 		    req->len <= APPLE_SEP_FV_MAX_VOLUME_KEY_RECORD_SIZE)
-			err = apple_sep_fv_retire_volume_key(req->key,
+			err = apple_sep_fv_retire_volume_key(req->uuid, req->key,
 							     req->len);
 		goto out;
 	}
@@ -69,7 +69,8 @@ static int apfs_keys_new(void __user *argp, bool retire)
 		 * is its only copy: retire it rather than lose it.
 		 */
 		if (req->kind == APFS_KEYS_VOLUME)
-			apple_sep_fv_retire_volume_key(req->key, len);
+			apple_sep_fv_retire_volume_key(req->uuid, req->key,
+						       len);
 		err = -EFAULT;
 	}
 out:

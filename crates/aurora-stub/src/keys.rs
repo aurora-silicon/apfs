@@ -118,11 +118,14 @@ impl Keys {
         Ok(arg[24..24 + MEDIA_KEY_LEN].try_into().unwrap())
     }
 
-    pub fn retire_volume_key(&self, record: &[u8]) -> Result<(), Error> {
+    /// Retire the key `record` of volume `uuid` (kept under `uuid` in its
+    /// container keybag). The kernel refuses a mounted volume's key, and one
+    /// the enclave no longer knows.
+    pub fn retire_volume_key(&self, uuid: &[u8; 16], record: &[u8]) -> Result<(), Error> {
         if record.is_empty() || record.len() > KEY_MAX {
             return Err(Error::Usage("volume key record length out of range".into()));
         }
-        let mut arg = new_arg(KIND_VOLUME, record.len() as u32, &[0; 16], record);
+        let mut arg = new_arg(KIND_VOLUME, record.len() as u32, uuid, record);
         self.ioctl(RETIRE, arg.as_mut_ptr())?;
         Ok(())
     }
