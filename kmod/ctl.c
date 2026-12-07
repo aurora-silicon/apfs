@@ -63,8 +63,15 @@ static int apfs_keys_new(void __user *argp, bool retire)
 	if (err)
 		goto out;
 	req->len = len;
-	if (copy_to_user(argp, req, sizeof(*req)))
+	if (copy_to_user(argp, req, sizeof(*req))) {
+		/*
+		 * The enclave has registered a new volume key by now, and this
+		 * is its only copy: retire it rather than lose it.
+		 */
+		if (req->kind == APFS_KEYS_VOLUME)
+			apple_sep_fv_retire_volume_key(req->key, len);
 		err = -EFAULT;
+	}
 out:
 	kfree_sensitive(req);
 	return err;
@@ -130,8 +137,8 @@ static int apfs_keys_io(void __user *argp, bool write)
 	/*
 	 * Only through a descriptor that holds the device exclusively, as
 	 * O_EXCL does (blkdev_open() keeps that as the file being its own
-	 * holder): then nothing has it mounted, and nothing else writes it
-	 * while the call does.
+	 * holder): then nothing has it mounted and no other exclusive holder
+	 * claims it. A plain, non-exclusive opener can still write it.
 	 */
 	if (file->private_data != file || !(file->f_mode & FMODE_READ) ||
 	    (write && !(file->f_mode & FMODE_WRITE)))
@@ -161,6 +168,12 @@ static int apfs_keys_io(void __user *argp, bool write)
 					   io.offset / APFS_KEYS_BLOCK);
 		if (!err)
 			err = apfs_dev_flush(&dev);
+		/*
+		 * This can fail with -EBUSY after the blocks have landed: the
+		 * caller then sees a failed write that is on the disk. Nothing
+		 * names these blocks until the caller commits, so a retry or a
+		 * give-up is safe.
+		 */
 		if (!err)
 			err = invalidate_inode_pages2_range(file->f_mapping,
 				io.offset >> PAGE_SHIFT,
