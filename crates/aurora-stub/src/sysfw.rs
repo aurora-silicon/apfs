@@ -577,9 +577,10 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                  no USB disk. Write down the startup disk and `sysfw status` first",
             ),
             format!(
-                "any Linux machine: build an HFS+ 'Install macOS' volume (>= {target}) from Apple's public \
-                 InstallAssistant package (installer app + SharedSupport, checked against Apple's catalog) and \
-                 write it to an erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
+                "any Linux machine: `sudo aurora-restore media <version >= {target}> --device /dev/sdX` \
+                 (aurora-installer) builds the HFS+ 'Install macOS' volume from Apple's public InstallAssistant \
+                 package (installer app + SharedSupport, checked against the package's SHA-1s) and writes it to \
+                 an erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
             ),
             s(
                 "owner: plug the USB disk into the Mac, shut down, hold the power button, pick the \
@@ -1011,6 +1012,7 @@ mod tests {
                 .any(|l| l.contains("EXTERNAL") && l.contains("27.2"))
         );
         assert!(usb.iter().any(|l| l.contains("firmware-only")));
+        assert!(usb.iter().any(|l| l.contains("aurora-restore media")));
     }
 
     #[test]
