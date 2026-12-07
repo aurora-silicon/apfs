@@ -2349,6 +2349,72 @@ mod tests {
             SystemState::read(&arm_s.stub).unwrap().markers(),
             Markers::Armed
         );
+
+        // owner-sync: a stub made from Linux has no var/db; it gets the macOS
+        // install's owner files, read back intact, and a second run is a no-op.
+        let owner = crate::stub::parse_uuid("92C97846-0000-4000-8000-000000000001").unwrap();
+        let src = tmp.path().join("macos-var-db");
+        fs::create_dir_all(&src).unwrap();
+        for name in crate::owner::OWNER_FILES {
+            fs::write(
+                src.join(name),
+                crate::owner::test_owner_plist(name, &[&uuid_text(&owner)]),
+            )
+            .unwrap();
+        }
+        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync commits");
+        let vgid = arm_s.stub.vgid_text();
+        for name in crate::owner::OWNER_FILES {
+            assert_eq!(
+                arm_s
+                    .stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)
+                    .unwrap(),
+                fs::read(src.join(name)).unwrap()
+            );
+        }
+        let steps = arm_s.journal.steps.len();
+        crate::owner::sync(&mut arm_s, &src, &owner).expect("owner-sync again");
+        assert_eq!(arm_s.journal.steps.len(), steps, "second owner-sync wrote nothing");
+
+        // A -> B -> A -> B on one file: every sync commits, none collides on
+        // the backup name it used before.
+        let admin = crate::owner::OWNER_FILES[0];
+        let other = "0AA8170B-0000-4000-8000-000000000002";
+        let a = crate::owner::test_owner_plist(admin, &[&uuid_text(&owner)]);
+        let b = crate::owner::test_owner_plist(admin, &[other, &uuid_text(&owner)]);
+        for (round, bytes) in [&b, &a, &b].into_iter().enumerate() {
+            fs::write(src.join(admin), bytes).unwrap();
+            crate::owner::sync(&mut arm_s, &src, &owner)
+                .unwrap_or_else(|e| panic!("owner-sync round {round}: {e}"));
+            assert_eq!(
+                &arm_s
+                    .stub
+                    .read(Role::Preboot, &format!("{vgid}/var/db/{admin}"), 1 << 20)
+                    .unwrap(),
+                bytes
+            );
+        }
+        let dir = arm_s
+            .stub
+            .find(Role::Preboot, &format!("{vgid}/var/db"))
+            .unwrap()
+            .unwrap();
+        let mut backups: Vec<String> = crate::stub::list(&arm_s.stub.volume(Role::Preboot).unwrap(), &dir)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .filter(|n| n.starts_with(&format!("{admin}.prev-")))
+            .collect();
+        backups.sort();
+        let (sa, sb) = (crate::boot::sha8(&a), crate::boot::sha8(&b));
+        let mut want = vec![
+            format!("{admin}.prev-{sa}"),
+            format!("{admin}.prev-{sb}"),
+            format!("{admin}.prev-{sa}-2"),
+        ];
+        want.sort();
+        assert_eq!(backups, want);
     }
 
     #[test]

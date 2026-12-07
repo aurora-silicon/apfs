@@ -121,6 +121,13 @@ commands:
       --owner <uuid>           the owner (default: the only user macOS lists)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
+  owner-sync        copy the Mac owner's user lists (AdminUserRecoveryInfo,
+                    AllUsersInfo, CryptoUserInfo) from the macOS install's
+                    Preboot var/db into the stub's, so bputil in the stub's 1TR
+                    finds the owner; replaced files are kept as .prev-<sha>
+      --owner-container <path> the macOS container (read only)
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: the only user macOS lists)
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -230,6 +237,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--uid",
             "--password-fd",
         ],
+        "owner-sync" => &["--owner-container", "--owner-mount", "--owner"],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "update-firmware" => &[
@@ -479,6 +487,19 @@ fn run(a: Args) -> Result<(), Error> {
                 },
             )
         }
+        "owner-sync" => {
+            let (Some(cont), Some(mount)) = (a.owner_container, a.owner_mount) else {
+                return Err(usage("owner-sync needs --owner-container and --owner-mount"));
+            };
+            let explicit = match &a.owner {
+                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+                None => None,
+            };
+            let (_, group) = owner::macos_data_volume(&cont)?;
+            let user = owner::choose_owner(&mount, &group, explicit)?;
+            let source_db = mount.join(stub::uuid_text(&group)).join("var/db");
+            owner::sync(&mut s, &source_db, &user)
+        }
         "arm-finish" => stage1::arm(&mut s),
         "disarm" => stage1::disarm(&mut s),
         "rollback" => stage1::rollback(&mut s),
@@ -564,18 +585,11 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             ));
         };
         let (volume, group) = owner::macos_data_volume(&cont)?;
-        let user = match &a.owner {
-            Some(u) => stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?,
-            None => match owner::owner_candidates(&mount, &group)?.as_slice() {
-                [one] => *one,
-                many => {
-                    return Err(Error::Refused(format!(
-                        "macOS lists {} users; name the owner with --owner",
-                        many.len()
-                    )));
-                }
-            },
+        let explicit = match &a.owner {
+            Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
+            None => None,
         };
+        let user = owner::choose_owner(&mount, &group, explicit)?;
         let (unlock, key) = owner::records(&mount, &volume, &group, &user)?;
         let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
         (owner::password_from_fd(fd)?, unlock, key)
