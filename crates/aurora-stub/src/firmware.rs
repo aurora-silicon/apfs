@@ -263,7 +263,7 @@ pub(crate) enum BaseSystem {
     File(PathBuf),
 }
 
-fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
+pub(crate) fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
     let trimmed = v.trim();
     if trimmed.is_empty() {
         return None;
@@ -297,7 +297,7 @@ fn version_slices_gt(a: &[u32], b: &[u32]) -> bool {
     false
 }
 
-fn version_gt(target: &str, current: &str) -> bool {
+pub(crate) fn version_gt(target: &str, current: &str) -> bool {
     let a = parse_version_parts(target)
         .unwrap_or_else(|| target.split('.').map(|p| p.parse().unwrap_or(0)).collect());
     let b = parse_version_parts(current)
