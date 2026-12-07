@@ -81,6 +81,10 @@ pub struct CreateArgs {
     pub tss_url: Option<String>,
     pub tss_cacert: Option<PathBuf>,
     pub no_personalize: bool,
+    /// Allow a target macOS newer than the Mac's system firmware. Such a stub
+    /// cannot boot yet; it only makes recoveryOS offer its own system
+    /// firmware update. `policy` refuses it until the firmware catches up.
+    pub ahead_of_system_firmware: bool,
     pub system_firmware: Option<String>,
     pub isc: Option<PathBuf>,
     pub object: Option<PathBuf>,
@@ -794,6 +798,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             require_system_firmware: true,
             check_kernel_os_firmware: false,
             strict_gates: true,
+            ahead_of_system_firmware: args.ahead_of_system_firmware,
         },
     )?;
 
@@ -2008,6 +2013,7 @@ mod tests {
             tss_url: None,
             tss_cacert: None,
             no_personalize: false,
+            ahead_of_system_firmware: false,
             system_firmware: Some("13.5".into()),
             isc: None,
             object: None,
@@ -3619,6 +3625,18 @@ mod tests {
         );
         assert!(fs::read(&old_img).unwrap().iter().all(|&b| b == 0));
 
+        // 2b. The same older firmware is accepted with --ahead-of-system-firmware
+        //     (a stub that only triggers recoveryOS's system firmware update).
+        let ahead_img = tmp.path().join("sfr-ahead.img");
+        blank_image(&ahead_img, 32 << 20);
+        let mut ahead_args = base_args(ahead_img.clone(), &ipsw);
+        ahead_args.system_firmware = Some("26.2".into());
+        ahead_args.no_personalize = true;
+        ahead_args.ahead_of_system_firmware = true;
+        ahead_args.commit = true;
+        run(&ahead_args).expect("--ahead-of-system-firmware allows an older system firmware");
+        assert!(fs::read(&ahead_img).unwrap().iter().any(|&b| b != 0));
+
         // 3. Invalid --system-firmware string is refused before formatting.
         let bad_img = tmp.path().join("sfr-bad.img");
         blank_image(&bad_img, 32 << 20);
@@ -3657,6 +3675,7 @@ mod tests {
                 require_system_firmware: true,
                 check_kernel_os_firmware: false,
                 strict_gates: true,
+                ahead_of_system_firmware: false,
             },
         )
         .err()
@@ -3681,6 +3700,7 @@ mod tests {
                 require_system_firmware: true,
                 check_kernel_os_firmware: false,
                 strict_gates: true,
+                ahead_of_system_firmware: false,
             },
         )
         .expect("matching iBoot version must pass");

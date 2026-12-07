@@ -556,6 +556,9 @@ pub(crate) struct PlanPolicy<'a> {
     pub require_system_firmware: bool,
     pub check_kernel_os_firmware: bool,
     pub strict_gates: bool,
+    /// Downgrade "target newer than the system firmware" from a refusal to
+    /// a note (create --ahead-of-system-firmware).
+    pub ahead_of_system_firmware: bool,
 }
 
 fn parse_manifest_hex_u64(raw: &str, label: &str) -> Result<u64> {
@@ -684,6 +687,12 @@ pub(crate) fn plan_ipsw(
     // cannot boot; firmware the kernel's drivers do not speak leaves Linux
     // without them.
     match policy.system_firmware {
+        Some(sfr) if version_gt(&release.version, sfr) && policy.ahead_of_system_firmware => {
+            println!(
+                "  system firmware {sfr} is older than {}: --ahead-of-system-firmware, this stub only triggers recoveryOS's system firmware update; `policy` refuses it until then",
+                release.version
+            )
+        }
         Some(sfr) if version_gt(&release.version, sfr) => {
             refuse!(
                 "{} is newer than the system firmware {sfr}; update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)",
@@ -830,12 +839,17 @@ pub(crate) fn plan_ipsw(
             parse_iboot_version(tgt_iboot),
         )
     {
-        if version_slices_gt(&tgt_key, &sys_key) {
+        if version_slices_gt(&tgt_key, &sys_key) && policy.ahead_of_system_firmware {
+            println!(
+                "  target iBoot ({tgt_iboot}) is newer than system iBoot1 ({sys_iboot}): --ahead-of-system-firmware"
+            );
+        } else if version_slices_gt(&tgt_key, &sys_key) {
             refuse!(
                 "target iBoot ({tgt_iboot}) is newer than system iBoot1 ({sys_iboot}); update the Mac's system firmware first (either update macOS, or perform a non-erase DFU revive with `idevicerestore` in update mode from another machine if macOS is not installed)"
             );
+        } else {
+            println!("  system iBoot1 {sys_iboot}: not older than target {tgt_iboot}");
         }
-        println!("  system iBoot1 {sys_iboot}: not older than target {tgt_iboot}");
     }
     if unstitched > 0 {
         println!(
@@ -967,6 +981,7 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
             require_system_firmware: true,
             check_kernel_os_firmware: true,
             strict_gates: args.mode == Mode::Stage,
+            ahead_of_system_firmware: false,
         },
     )
 }

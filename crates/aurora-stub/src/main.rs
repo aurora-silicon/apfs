@@ -71,6 +71,11 @@ commands:
       --no-personalize         skip TSS personalization and boot/<nsih> creation
       --system-firmware <ver>  target Mac system firmware version for offline builds
                                (required when --isc does not provide SFR/current/SystemVersion.plist)
+      --ahead-of-system-firmware
+                               allow a macOS newer than the Mac's system firmware: the stub
+                               is only a trigger for recoveryOS's own system firmware update
+                               (software update required to use this startup disk);
+                               policy and the 1TR enrol refuse it until the firmware catches up
       --vgid <uuid>            explicit Data / volume-group UUID (default random)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
@@ -160,6 +165,7 @@ struct Args {
     tss_url: Option<String>,
     tss_cacert: Option<PathBuf>,
     no_personalize: bool,
+    ahead_of_system_firmware: bool,
     system_firmware: Option<String>,
     isc: Option<PathBuf>,
     journal: Option<PathBuf>,
@@ -219,6 +225,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-url",
             "--tss-cacert",
             "--no-personalize",
+            "--ahead-of-system-firmware",
             "--system-firmware",
             "--vgid",
             "--object",
@@ -274,7 +281,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         }
         if matches!(
             flag.as_str(),
-            "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
+            "--commit"
+                | "--force"
+                | "--no-personalize"
+                | "--ahead-of-system-firmware"
+                | "--dry-run"
+                | "--stage"
+                | "--finalize"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -295,6 +308,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--no-personalize" => {
                     if std::mem::replace(&mut a.no_personalize, true) {
                         return Err(usage("--no-personalize given twice".into()));
+                    }
+                    continue;
+                }
+                "--ahead-of-system-firmware" => {
+                    if std::mem::replace(&mut a.ahead_of_system_firmware, true) {
+                        return Err(usage("--ahead-of-system-firmware given twice".into()));
                     }
                     continue;
                 }
@@ -456,6 +475,7 @@ fn run(a: Args) -> Result<(), Error> {
             tss_url: a.tss_url,
             tss_cacert: a.tss_cacert,
             no_personalize: a.no_personalize,
+            ahead_of_system_firmware: a.ahead_of_system_firmware,
             system_firmware: a.system_firmware,
             isc: a.isc,
             object: a.object,
