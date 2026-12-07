@@ -435,11 +435,18 @@ mod binary {
     use super::{Error, Value, bad};
 
     const MAX_DEPTH: usize = 32;
+    /// What one parse may decode in total: each object visited costs
+    /// [`NODE_COST`] plus the bytes it copies. Objects can be shared, so a
+    /// small file may name one object many times; the budget bounds the
+    /// expansion, not just the input.
+    pub(super) const BUDGET: usize = 16 << 20;
+    const NODE_COST: usize = 16;
 
     struct Reader<'a> {
         buf: &'a [u8],
         offsets: Vec<usize>,
         ref_size: usize,
+        budget: std::cell::Cell<usize>,
     }
 
     fn be(bytes: &[u8]) -> u64 {
@@ -483,11 +490,21 @@ mod binary {
             buf: &buf[..table],
             offsets,
             ref_size,
+            budget: std::cell::Cell::new(BUDGET),
         };
         r.object(top as usize, 0)
     }
 
     impl Reader<'_> {
+        /// Take `n` from the decoding budget before allocating anything.
+        fn charge(&self, n: usize) -> Result<(), Error> {
+            let left = self.budget.get().checked_sub(n).ok_or_else(|| {
+                bad("binary plist expands past its decoding budget (shared objects repeated)")
+            })?;
+            self.budget.set(left);
+            Ok(())
+        }
+
         fn bytes(&self, at: usize, len: usize) -> Result<&[u8], Error> {
             at.checked_add(len)
                 .and_then(|e| self.buf.get(at..e))
@@ -525,6 +542,7 @@ mod binary {
                 .offsets
                 .get(index)
                 .ok_or_else(|| bad("binary plist object reference"))?;
+            self.charge(NODE_COST)?;
             let marker = self.bytes(at, 1)?[0];
             let info = marker & 0x0F;
             match marker >> 4 {
@@ -558,10 +576,12 @@ mod binary {
                 }
                 0x4 => {
                     let (n, start) = self.count(at, info)?;
+                    self.charge(n)?;
                     Ok(Value::Data(self.bytes(start, n)?.to_vec()))
                 }
                 0x5 => {
                     let (n, start) = self.count(at, info)?;
+                    self.charge(n)?;
                     let b = self.bytes(start, n)?;
                     if !b.is_ascii() {
                         return Err(bad("binary plist ASCII string"));
@@ -570,7 +590,9 @@ mod binary {
                 }
                 0x6 => {
                     let (n, start) = self.count(at, info)?;
-                    let b = self.bytes(start, n.checked_mul(2).ok_or_else(|| bad("binary plist string"))?)?;
+                    let len = n.checked_mul(2).ok_or_else(|| bad("binary plist string"))?;
+                    self.charge(len)?;
+                    let b = self.bytes(start, len)?;
                     let units: Vec<u16> = b.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
                     String::from_utf16(&units)
                         .map(Value::String)
@@ -578,6 +600,7 @@ mod binary {
                 }
                 0xA => {
                     let (n, start) = self.count(at, info)?;
+                    self.charge(n.saturating_mul(NODE_COST))?;
                     self.refs(start, n)?
                         .into_iter()
                         .map(|r| self.object(r, depth + 1))
@@ -586,6 +609,7 @@ mod binary {
                 }
                 0xD => {
                     let (n, start) = self.count(at, info)?;
+                    self.charge(n.saturating_mul(2 * NODE_COST))?;
                     let keys = self.refs(start, n)?;
                     let values = self.refs(start + n * self.ref_size, n)?;
                     let mut entries = Vec::with_capacity(n);
@@ -604,8 +628,52 @@ mod binary {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A binary plist whose top object is `levels` nested arrays of 8
+    /// references to the level below, ending in one `leaf`-byte data object:
+    /// it names 8^levels copies of the data in about `leaf` bytes.
+    pub(crate) fn shared_refs_bplist(levels: usize, leaf: usize) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = vec![out.len()];
+        out.push(0x4F);
+        out.push(0x12);
+        out.extend_from_slice(&(leaf as u32).to_be_bytes());
+        out.extend(std::iter::repeat_n(0xAA, leaf));
+        for level in 1..=levels {
+            offsets.push(out.len());
+            out.push(0xA8);
+            out.extend(std::iter::repeat_n((level - 1) as u8, 8));
+        }
+        let table = out.len();
+        for o in &offsets {
+            out.extend_from_slice(&(*o as u32).to_be_bytes());
+        }
+        out.extend_from_slice(&[0; 6]);
+        out.push(4); // offset size
+        out.push(1); // ref size
+        out.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(levels as u64).to_be_bytes());
+        out.extend_from_slice(&(table as u64).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn binary_shared_references_are_bounded() {
+        // Shallow sharing decodes as usual.
+        let small = shared_refs_bplist(1, 16);
+        let Value::Array(items) = parse_any(&small).unwrap() else { panic!("array") };
+        assert_eq!(items.len(), 8);
+        // 8^5 x 64 KiB = 2 GiB named from a ~65 KiB file: refused, not decoded.
+        let bomb = shared_refs_bplist(5, 65536);
+        assert!(bomb.len() < 70_000);
+        let e = parse_any(&bomb).expect_err("refused");
+        assert!(e.to_string().contains("decoding budget"), "{e}");
+        // Many tiny shared nodes are charged too.
+        let wide = shared_refs_bplist(8, 1);
+        assert!(parse_any(&wide).expect_err("refused").to_string().contains("decoding budget"));
+    }
 
     const SAMPLE: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
