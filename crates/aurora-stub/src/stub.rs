@@ -546,6 +546,13 @@ impl Stub {
         }
         for role in [Role::System, Role::Data, Role::Preboot, Role::Recovery] {
             if !volumes.iter().any(|v| v.role == role) {
+                if role == Role::Data && volumes.iter().any(|v| v.role == Role::System) {
+                    // iBoot does not boot a volume group without its Data
+                    // volume (a Data-less stub hung at the Apple logo).
+                    refuse!(
+                        "no Data volume: a Data-less volume group does not boot; recreate the stub with `create` (it always makes the Data volume)"
+                    );
+                }
                 refuse!("no {} volume: not a stub container", role.name());
             }
         }

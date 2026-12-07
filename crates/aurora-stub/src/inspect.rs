@@ -2,7 +2,7 @@
 //! `inspect`: report the stub's state, reading only.
 
 use crate::boot::{self, short};
-use crate::error::Result;
+use crate::error::{Result, refuse};
 use crate::hash::{hex, hex_upper, sha256, sha384};
 use crate::m1n1;
 use crate::plist;
@@ -14,7 +14,23 @@ fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "NO" }
 }
 
-pub fn run(s: &Session) -> Result<()> {
+/// Report the stub, then fail if a Mac would not boot it: a stub on a
+/// partition whose Data volume is unencrypted (iBoot does not use such a
+/// volume group; Startup Options crashed on one). An image file is a
+/// rehearsal and only gets the note.
+pub fn run(s: &Session, partition: bool) -> Result<()> {
+    report(s)?;
+    if !s.stub.vol(Role::Data).encrypted {
+        if partition {
+            println!("bootable: NO (the Data volume is unencrypted; iBoot will not boot this volume group)");
+            refuse!("not bootable: the stub's Data volume is unencrypted; recreate it with `create --data encrypted`");
+        }
+        println!("bootable: no on a Mac (image with an unencrypted Data volume: rehearsal only)");
+    }
+    Ok(())
+}
+
+fn report(s: &Session) -> Result<()> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     println!(

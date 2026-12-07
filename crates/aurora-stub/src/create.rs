@@ -641,25 +641,7 @@ struct TargetFirmwareEvidence {
 fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
     let partition = fs::metadata(&args.device)?.file_type().is_block_device();
     let engine = partition && stub::has_wrapped_key_engine(&args.device);
-    let want = match args.data {
-        DataMode::Plain => false,
-        DataMode::Encrypted => true,
-        DataMode::Auto => {
-            if partition && !engine {
-                println!(
-                    "note: {} has no inline engine for wrapped keys: making a plain Data volume",
-                    args.device.display()
-                );
-            }
-            engine
-        }
-    };
-    if !want {
-        if partition {
-            println!(
-                "note: --data plain: iBoot will not use a volume group whose Data volume is unencrypted"
-            );
-        }
+    if !wants_encrypted_data(args.data, partition, engine, &args.device)? {
         return Ok(None);
     }
     if !partition {
@@ -676,6 +658,30 @@ fn data_keys(args: &CreateArgs) -> Result<Option<keys::Keys>> {
         None => refuse!(
             "{} is missing: load the APFS module (apfs.ko) with Secure Enclave support, or pass --data plain",
             keys::DEVICE
+        ),
+    }
+}
+
+/// Whether `create` makes the Data volume encrypted.
+///
+/// A stub on a partition is something a Mac will try to boot, and iBoot
+/// does not use a volume group whose Data volume is unencrypted or missing:
+/// on 2026-12-05 Startup Options crashed when such a stub (plain Data) was
+/// offered, and on 2026-12-07 a Data-less group hung at the Apple logo. So
+/// on a partition the Data volume is always encrypted, and `create` refuses
+/// rather than make a stub that cannot boot. A plain Data volume is for
+/// image files (tests, rehearsals) only.
+fn wants_encrypted_data(mode: DataMode, partition: bool, engine: bool, dev: &Path) -> Result<bool> {
+    match (mode, partition) {
+        (DataMode::Encrypted, _) => Ok(true),
+        (DataMode::Plain | DataMode::Auto, false) => Ok(false),
+        (DataMode::Auto, true) if engine => Ok(true),
+        (DataMode::Auto, true) => refuse!(
+            "{} has no inline engine for wrapped keys (queue/crypto/hw_wrapped_keys), so the Data volume cannot be encrypted; iBoot will not boot a stub with an unencrypted Data volume; nothing written",
+            dev.display()
+        ),
+        (DataMode::Plain, true) => refuse!(
+            "--data plain on a partition makes a stub iBoot will not boot (unencrypted Data volume); use --data encrypted, or an image file for tests; nothing written"
         ),
     }
 }
@@ -2617,7 +2623,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect works on newly created personalized stub");
+        inspect::run(&inspect_s, false).expect("inspect works on newly created personalized stub");
         drop(inspect_s);
 
         refresh_inode(&img);
@@ -2752,6 +2758,56 @@ mod tests {
             assert!(e.to_string().contains("CryptoUserInfo.plist"), "{e}");
             assert!(fs::read(&img).unwrap() == before, "target untouched");
         }
+    }
+
+    #[test]
+    fn a_stub_on_a_partition_always_gets_an_encrypted_data_volume() {
+        let d = Path::new("/dev/nvme0n1p12");
+        // Image files: plain is the default and allowed (rehearsals, tests).
+        assert!(!wants_encrypted_data(DataMode::Plain, false, false, d).unwrap());
+        assert!(!wants_encrypted_data(DataMode::Auto, false, false, d).unwrap());
+        // Partitions: encrypted, or refused before anything is written.
+        assert!(wants_encrypted_data(DataMode::Encrypted, true, true, d).unwrap());
+        assert!(wants_encrypted_data(DataMode::Auto, true, true, d).unwrap());
+        for (mode, engine) in [(DataMode::Plain, true), (DataMode::Plain, false), (DataMode::Auto, false)] {
+            let err = wants_encrypted_data(mode, true, engine, d).expect_err("unbootable stub refused");
+            assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+            assert!(err.to_string().contains("nothing written"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_data_less_group_is_refused_by_name() {
+        let tmp = TempDir::new("data-less");
+        let ipsw = tmp.path().join("test.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let mut a = base_args(img.clone(), &ipsw);
+        a.no_personalize = true;
+        a.commit = true;
+        run(&a).expect("create succeeds");
+        refresh_inode(&img);
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let stub = Stub::open(Arc::clone(&dev)).expect("a stub with its Data volume opens");
+        let data_slot = stub.vol(Role::Data).slot;
+        drop(stub);
+        // What the Neo's 2026-12-07 stub had: the Data volume deleted by hand.
+        let cx = Arc::new(apfuse_fs::keybag::open(Arc::clone(&dev)).unwrap());
+        apfuse_fs::manage::delete_volume(
+            &cx,
+            apfuse_fs::core::volume_select::VolumeSelector {
+                slot: Some(data_slot as usize),
+                uuid: None,
+            },
+        )
+        .unwrap();
+        drop(cx);
+        refresh_inode(&img);
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let err = Stub::open(dev).err().expect("a Data-less group is refused");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        assert!(err.to_string().contains("Data-less volume group does not boot"), "{err}");
     }
 
     #[test]
@@ -3290,7 +3346,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on custom RestoreBundlePath stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on custom RestoreBundlePath stub");
         drop(inspect_s);
 
         // Replacing this custom-path disposable stub requires --force --replace-container <exact-uuid>.
@@ -3397,7 +3453,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on ManifestRule 0 stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on ManifestRule 0 stub");
         drop(inspect_s);
 
         // 2. An unsupported ManifestRule (e.g. 2) must be rejected BEFORE TSS or formatting.
@@ -3761,7 +3817,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect agrees with selected identity layout");
+        inspect::run(&inspect_s, false).expect("inspect agrees with selected identity layout");
     }
 
     #[test]
@@ -3844,7 +3900,7 @@ mod tests {
             false,
         )
         .unwrap();
-        inspect::run(&inspect_s).expect("inspect succeeds on ExclaveOS stub");
+        inspect::run(&inspect_s, false).expect("inspect succeeds on ExclaveOS stub");
     }
 
     #[test]
