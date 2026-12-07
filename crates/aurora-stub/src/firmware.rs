@@ -180,7 +180,108 @@ pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
             inst.release.version
         );
     }
+    check_ticket_layout(stub, &inst)?;
     booted_ticket(stub, &inst)
+}
+
+/// The tickets in the installed Restore bundle, by file name.
+fn restore_tickets(stub: &Stub, inst: &Installed) -> Result<Vec<(String, Vec<u8>)>> {
+    let vgid = stub.vgid_text();
+    let vol = stub.volume(Role::Preboot)?;
+    let dir_rel = format!("{vgid}/{}", inst.bundle);
+    let Some(dir) = crate::stub::find(&vol, &dir_rel)? else {
+        refuse!("Preboot has no {dir_rel}");
+    };
+    let mut tickets = Vec::new();
+    for (name, node) in crate::stub::list(&vol, &dir)? {
+        if node.is_dir() || !is_ticket_name(&name) {
+            continue;
+        }
+        let t = stub.read(Role::Preboot, &format!("{dir_rel}/{name}"), 1 << 20)?;
+        tickets.push((name, t));
+    }
+    Ok(tickets)
+}
+
+/// Refuse a Restore bundle whose tickets are filed under the wrong names.
+/// bputil verifies the Restore bundle against `apticket.<class>.im4m` and
+/// fails with "Manifest verification failed" (EAUTH) when a personalized
+/// ticket sits there; the ECID ticket belongs at `apticket.<class>.<ECID>.im4m`.
+fn check_ticket_layout(stub: &Stub, inst: &Installed) -> Result<()> {
+    let tickets = restore_tickets(stub, inst)?;
+    let problems = ticket_layout_problems(&inst.release.device_class, &tickets);
+    if !problems.is_empty() {
+        refuse!(
+            "Preboot/{}/{} has a ticket layout bputil refuses: {}",
+            stub.vgid_text(),
+            inst.bundle,
+            problems.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// The ticket-layout problems of the stub's installed Restore bundle, for
+/// `inspect` (empty when the layout is right).
+pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+    let inst = installed(stub)?;
+    let tickets = restore_tickets(stub, &inst)?;
+    Ok(ticket_layout_problems(&inst.release.device_class, &tickets))
+}
+
+/// What is wrong with a Restore bundle's ticket names: the global name must
+/// hold a ticket without an ECID, and `apticket.<class>.<hex>.im4m` must hold
+/// a ticket personalized to that ECID. Other names are left alone.
+pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)]) -> Vec<String> {
+    let global = format!("apticket.{class}.im4m");
+    let prefix = format!("apticket.{class}.").to_ascii_lowercase();
+    let mut problems = Vec::new();
+    let mut have_global = false;
+    for (name, bytes) in tickets {
+        let lower = name.to_ascii_lowercase();
+        let ecid_in_name = if lower == global.to_ascii_lowercase() {
+            have_global = true;
+            None
+        } else if let Some(mid) = lower
+            .strip_prefix(&prefix)
+            .and_then(|r| r.strip_suffix(".im4m"))
+            .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            match u64::from_str_radix(mid, 16) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    problems.push(format!("{name}: ECID in the name does not fit 64 bits"));
+                    continue;
+                }
+            }
+        } else {
+            continue;
+        };
+        let ecid = match Manifest::parse(bytes) {
+            Ok(m) => m.property("ECID").and_then(|v| v.int()),
+            Err(e) => {
+                problems.push(format!("{name}: not an IM4M ({e})"));
+                continue;
+            }
+        };
+        match (ecid_in_name, ecid) {
+            (None, Some(e)) => problems.push(format!(
+                "{name} is personalized (ECID {e:X}); it must be the global ticket, \
+                 and the personalized one belongs at apticket.{class}.{e:X}.im4m"
+            )),
+            (Some(n), None) => {
+                problems.push(format!("{name} is a global ticket under an ECID name ({n:X})"))
+            }
+            (Some(n), Some(e)) if n != e => {
+                problems.push(format!("{name} is personalized to ECID {e:X}, not {n:X}"))
+            }
+            _ => {}
+        }
+    }
+    if !have_global {
+        problems.push(format!("{global} (the global ticket) is missing"));
+    }
+    problems
 }
 
 /// The ticket the stub's group boots. Preboot's `boot/active` names the
@@ -195,20 +296,14 @@ fn booted_ticket(stub: &Stub, inst: &Installed) -> Result<Vec<u8>> {
         return Ok(inst.ticket.clone());
     };
     let vgid = stub.vgid_text();
-    let vol = stub.volume(Role::Preboot)?;
     let dir_rel = format!("{vgid}/{}", inst.bundle);
-    let Some(dir) = crate::stub::find(&vol, &dir_rel)? else {
-        refuse!("Preboot has no {dir_rel}");
-    };
     let global = format!("apticket.{}.im4m", inst.release.device_class);
     let mut tickets = vec![(global.clone(), inst.ticket.clone())];
-    for (name, node) in crate::stub::list(&vol, &dir)? {
-        if node.is_dir() || !is_ticket_name(&name) || name.eq_ignore_ascii_case(&global) {
-            continue;
-        }
-        let t = stub.read(Role::Preboot, &format!("{dir_rel}/{name}"), 1 << 20)?;
-        tickets.push((name, t));
-    }
+    tickets.extend(
+        restore_tickets(stub, inst)?
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case(&global)),
+    );
     match pick_ticket(&active, tickets) {
         Ok(t) => Ok(t),
         Err(names) => refuse!(
@@ -1344,6 +1439,58 @@ mod ticket_board_chip_tests {
             pick_ticket("00", both()).unwrap_err(),
             vec!["apticket.j616sap.im4m", "apticket.j616sap.ABC.im4m"]
         );
+    }
+
+    fn ticket(ecid: Option<u64>) -> Vec<u8> {
+        use crate::image4::tests::{im4m, int, int_u64};
+        let mut manp: Vec<(&[u8; 4], Vec<u8>)> = vec![(b"BORD", int(0x0a)), (b"CHIP", int(0x60))];
+        if let Some(e) = ecid {
+            manp.push((b"ECID", int_u64(e)));
+        }
+        im4m(&manp, &[])
+    }
+
+    #[test]
+    fn ticket_layout_global_at_class_name_ecid_beside_it() {
+        let global = ticket(None);
+        let personal = ticket(Some(0x1A2B3C));
+        let ok = vec![
+            ("apticket.j616sap.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), personal.clone()),
+        ];
+        assert!(ticket_layout_problems("j616sap", &ok).is_empty());
+        // Lower-case hex, and a global-only bundle (made by create), are fine too.
+        let ok2 = vec![
+            ("apticket.j616sap.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.1a2b3c.im4m".to_string(), personal.clone()),
+        ];
+        assert!(ticket_layout_problems("j616sap", &ok2).is_empty());
+        assert!(ticket_layout_problems("j616sap", &ok[..1]).is_empty());
+
+        // The J616s 12-07 swap: the personalized ticket at the global name.
+        let swapped = vec![
+            ("apticket.j616sap.im4m".to_string(), personal.clone()),
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), personal.clone()),
+        ];
+        let p = ticket_layout_problems("j616sap", &swapped);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("is personalized (ECID 1A2B3C)"), "{p:?}");
+
+        // A global ticket under an ECID name, the wrong ECID, junk, no global.
+        let bad = vec![
+            ("apticket.j616sap.1A2B3C.im4m".to_string(), global.clone()),
+            ("apticket.j616sap.FFFF.im4m".to_string(), personal.clone()),
+            ("apticket.j616sap.ABCD.im4m".to_string(), b"junk".to_vec()),
+            // Backups and other names are not judged.
+            ("apticket.j616sap.im4m.ca18-orig".to_string(), personal.clone()),
+            ("apticket.j616sap.fef5-swap.im4m".to_string(), personal.clone()),
+        ];
+        let p = ticket_layout_problems("j616sap", &bad);
+        assert_eq!(p.len(), 4, "{p:?}");
+        assert!(p[0].contains("global ticket under an ECID name"));
+        assert!(p[1].contains("personalized to ECID 1A2B3C, not FFFF"));
+        assert!(p[2].contains("not an IM4M"));
+        assert!(p[3].contains("apticket.j616sap.im4m (the global ticket) is missing"));
     }
 
     #[test]

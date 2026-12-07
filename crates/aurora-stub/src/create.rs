@@ -2226,6 +2226,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(restore_ticket, parsed_dcp.im4m);
+        // The global ticket stays at the class name, the ECID one beside it.
+        assert_eq!(
+            crate::firmware::ticket_layout(&stub).unwrap(),
+            Vec::<String>::new()
+        );
 
         let rec_vol = stub.volume(Role::Recovery).unwrap();
         let bs_link = stub
