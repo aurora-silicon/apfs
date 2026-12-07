@@ -1068,7 +1068,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     let vgid = s.stub.vgid_text();
     let bundle = format!("{vgid}/{}", current.bundle);
     let old = current.release.build.clone();
-    if args.mode == Mode::Stage {
+    // A dry run must describe operations applicable to this image, including
+    // the same marker and journal preconditions as staging.
+    {
         s.check_open_update()?;
         if sys.markers() != Markers::Installed {
             refuse!(
@@ -1077,6 +1079,12 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             );
         }
         sys.check_app(&s.stub)?;
+        if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
+            refuse!(
+                "Stage 1 files are already staged; finish or roll back that update first; \
+                 update-firmware preserves the current Stage 1"
+            );
+        }
         if !sys.staged.is_empty() {
             refuse!("version metadata is already staged; run `rollback` first");
         }
@@ -1097,6 +1105,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             }
         }
     }
+    println!("{}", recipe_report(&s.stub, &sys)?);
     let plan = plan(s, &current, args)?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
@@ -1168,8 +1177,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             ],
         )
     });
-    let stage1 = (sys.boot_bin_next.is_some(), sys.step2_next.is_some());
-    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], stage1)?;
+    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], (false, false))?;
 
     if args.mode == Mode::DryRun {
         crate::edit::print_plan(Role::Preboot, "write the new Restore bundle", &c);
@@ -1182,6 +1190,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Recovery, "swap the BaseSystem", r2);
         }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
+        println!("{}", FIRMWARE_HANDOFF);
         return Ok(());
     }
     s.step(Role::Preboot, "firmware-bundle", c)?;
@@ -1206,15 +1215,71 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         "Staged macOS {} ({}); new nsih {}.",
         plan.release.version, plan.release.build, plan.nsih
     );
-    let name = &s.stub.vol(Role::System).name;
-    println!(
-        "\nNext, in macOS (this signs the new firmware for this Mac and needs the network):\n  \
-         sudo bless --setBoot --mount \"/Volumes/{name}\"\n\
-         then shut down and finish as below. Until bless runs, Linux still boots as before\n\
-         and `rollback` undoes all of this."
-    );
-    stage1::print_owner_steps(s);
+    println!("{}", FIRMWARE_HANDOFF);
     Ok(())
+}
+
+// No default-disk change is authorized by staging. Selecting the paired 1TR
+// and executing the enrol runner belong to the installer; never prescribe an
+// unconditional --setBoot here.
+const FIRMWARE_HANDOFF: &str = "\nRemaining steps (not performed by update-firmware):
+  Personalize the new firmware, then enter the stub's paired 1TR. Startup Options
+  ('Options') opens the paired 1TR of the DEFAULT startup volume only; a one-shot
+  (bless --nextonly) or a picker selection of a non-default stub opens the default
+  group's recovery, which reports this stub as Not Paired (J616s, 2026-12-07).
+  If this stub is the default, hold power and choose Options. If it is not, the
+  owner-run enrol runner makes it the temporary default (fallback armed: the old
+  default stays bootable), the owner holds power and chooses Options, and the
+  runner restores the previous default on success or failure.
+  Refresh owner files from the current macOS Preboot with owner-sync before enrolment.
+  In the stub's 1TR, run bputil -nc and kmutil together, with no reboot between them.
+  Verify the existing on-disk Stage 1 supports the target; preserve its padding.
+  Do not download repeated copies to the recoveryOS RAM disk.
+  After booting Linux, run update-firmware --finalize to verify before cleanup.
+  Linux-only firmware personalization is not implemented by this update command.";
+
+/// A non-secret audit of the seven upgrade invariants. Presence of an owner
+/// file is deliberately not a claim that it still names the current owner.
+pub(crate) fn recipe_report(stub: &Stub, sys: &SystemState) -> Result<String> {
+    let vgid = stub.vgid_text();
+    let mut missing = Vec::new();
+    for name in [
+        "AdminUserRecoveryInfo.plist",
+        "AllUsersInfo.plist",
+        "CryptoUserInfo.plist",
+    ] {
+        if !stub
+            .find(Role::Preboot, &format!("{vgid}/var/db/{name}"))?
+            .is_some_and(|n| n.kind == crate::stub::Kind::File)
+        {
+            missing.push(name);
+        }
+    }
+    let owners = if missing.is_empty() {
+        "present; freshness requires owner-sync against current macOS Preboot".into()
+    } else {
+        format!(
+            "missing {}; run owner-sync before enrolment",
+            missing.join(", ")
+        )
+    };
+    let object = match &sys.boot_bin {
+        Some(b) => format!(
+            "{} bytes, 16 KiB aligned: {}; preserved byte-for-byte (padding and variables included)",
+            b.len(),
+            b.len().is_multiple_of(crate::m1n1::PAGE)
+        ),
+        None => "MISSING; provide and verify Stage 1 before enrolment".into(),
+    };
+    Ok(format!(
+        "Upgrade recipe:\n  1. Keep existing group {vgid}, all volume UUIDs and Data encryption; Data is never written.\n  \
+         2. Arm awaiting-install: .IAPhysicalMedia present, SystemVersion.plist disabled.\n  \
+         3. Paired 1TR via Options on the default volume; a non-default stub becomes the temporary default only through the enrol runner, which restores the previous default.\n  \
+         4. Owner files: {owners}; existing var/db is preserved.\n  \
+         5. New Restore keeps the GLOBAL ticket; old global/ECID tickets stay in Restore.prev for rollback.\n  \
+         6. Stage 1: {object}; step2.sh and ESP/Stage 2 are preserved.\n  \
+         7. Address this container/group by UUID; no reboot between bputil and kmutil."
+    ))
 }
 
 /// The swapped-in bundle holds exactly what was planned.
@@ -1358,31 +1423,13 @@ fn finalize(s: &mut Session) -> Result<()> {
     let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
     if firmware {
         let current = installed(&s.stub)?;
-        if hex_upper(&sha384(&current.ticket)) != active {
-            return fail("Preboot does not boot the staged Restore bundle's ticket".into());
-        }
-        for role in [Role::Preboot, Role::Recovery] {
-            if boot::active(&s.stub, role)?.as_deref() != Some(&active) {
-                return fail(format!(
-                    "{}'s boot/active is not {}",
-                    role.name(),
-                    short(&active)
-                ));
-            }
-            let check = boot::check_dir(&s.stub, role, &active)?;
-            if !check.named_by_ticket
-                || check.ticket != current.ticket
-                || !check.mismatched.is_empty()
-            {
-                return fail(format!(
-                    "{} boot/{} does not match the staged ticket",
-                    role.name(),
-                    short(&active)
-                ));
-            }
-        }
-        if let Some((_, rec)) = &policies.recovery
-            && boot::policy_hash(rec, "nsih").as_deref() != Some(&active)
+        verify_staged_boot(&s.stub)?;
+        if policies
+            .recovery
+            .as_ref()
+            .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
+            .as_deref()
+            != Some(&active)
         {
             return fail("the recovery LocalPolicy does not name the new firmware".into());
         }
@@ -1425,6 +1472,51 @@ fn finalize(s: &mut Session) -> Result<()> {
     if s.commit {
         let kept = s.journal.close()?;
         println!("Update complete; its journal is kept as {}", kept.display());
+    }
+    Ok(())
+}
+
+/// A macOS-personalized bundle keeps the global ticket at its global name;
+/// boot/active names the ECID ticket beside it. Check both roles against that
+/// selected ticket and its firmware digests against the staged global release,
+/// so an old personalized generation cannot satisfy finalization.
+pub(crate) fn verify_staged_boot(stub: &Stub) -> Result<()> {
+    let current = installed(stub)?;
+    let Some(active) = boot::active(stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    let ticket = booted_ticket(stub, &current)?;
+    let global = Manifest::parse(&current.ticket)?;
+    let selected = Manifest::parse(&ticket)?;
+    verify_ticket_board_chip(
+        &selected,
+        "active ticket",
+        &current.release.board,
+        &current.release.chip,
+    )?;
+    let mut digests = 0;
+    for tag in selected.objects.keys() {
+        if let Some(digest) = selected.digest(tag) {
+            if global.digest(tag) != Some(digest) {
+                refuse!("the active ticket's {tag} digest is not the staged release's");
+            }
+            digests += 1;
+        }
+    }
+    if digests == 0 {
+        refuse!("the active ticket signs no firmware objects");
+    }
+    for role in [Role::Preboot, Role::Recovery] {
+        if boot::active(stub, role)?.as_deref() != Some(&active) {
+            refuse!("{}'s boot/active does not match Preboot", role.name());
+        }
+        let check = boot::check_dir(stub, role, &active)?;
+        if !check.named_by_ticket || check.ticket != ticket || !check.mismatched.is_empty() {
+            refuse!(
+                "{} boot directory does not match the staged ticket",
+                role.name()
+            );
+        }
     }
     Ok(())
 }
