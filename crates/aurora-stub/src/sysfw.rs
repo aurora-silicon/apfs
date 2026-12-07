@@ -507,11 +507,16 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                 "host: idevicerestore update (never erase): personalizes via TSS and writes system firmware + system recoveryOS",
             ),
             s(
-                "target: boots its default OS by itself; run `sysfw status` again: SFR/current must name the new release",
+                "target: the restore clears the startup disk choice, so the Mac may boot another OS (or sit at its \
+                 setup) instead of this one; then hold power to Startup Options, pick this OS and choose Always Use",
+            ),
+            s(
+                "target: run `sysfw status` again: SFR/current must name the new release, with a system recoveryOS record",
             ),
             s(
                 "target: the raise also replaced the sepOS: check that aurora-sep.service is active before relying on \
-                 SEP keys or Touch ID",
+                 SEP keys or Touch ID; a refused unlock while `sysfw status` says INCONSISTENT means the update did \
+                 not finish: finish it, and keep the key bag",
             ),
         ],
         Route::RecoveryInstall => vec![
