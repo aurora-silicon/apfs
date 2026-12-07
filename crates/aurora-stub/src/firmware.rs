@@ -165,7 +165,8 @@ struct Installed {
 /// Before `policy` creates the stub's first LocalPolicy: the stub's macOS
 /// must not be newer than the Mac's system firmware, read from the
 /// iSCPreboot container at `isc` (the gate `create` applies). Returns the
-/// stub's global ticket, which the enclave creates the policy against.
+/// ticket the stub boots, which the enclave creates the policy against (see
+/// [`booted_ticket`]).
 pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
     let inst = installed(stub)?;
     let Some(sfr) = system_firmware_from_isc_only(isc)? else {
@@ -179,7 +180,64 @@ pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
             inst.release.version
         );
     }
-    Ok(inst.ticket)
+    booted_ticket(stub, &inst)
+}
+
+/// The ticket the stub's group boots. Preboot's `boot/active` names the
+/// `nsih` (the SHA-384 of one ticket in the Restore bundle), and the policy
+/// must carry that same `nsih`, or iBoot finds no `boot/<nsih>` to load. A
+/// stub made by `create` boots the global `apticket.<class>.im4m`. A stub made
+/// by macOS (the installer's) boots the ECID-personalized
+/// `apticket.<class>.<ECID>.im4m` beside it. Without `boot/active` (an
+/// unpersonalized stub) the global ticket is used, as before.
+fn booted_ticket(stub: &Stub, inst: &Installed) -> Result<Vec<u8>> {
+    let Some(active) = boot::active(stub, Role::Preboot)? else {
+        return Ok(inst.ticket.clone());
+    };
+    let vgid = stub.vgid_text();
+    let vol = stub.volume(Role::Preboot)?;
+    let dir_rel = format!("{vgid}/{}", inst.bundle);
+    let Some(dir) = crate::stub::find(&vol, &dir_rel)? else {
+        refuse!("Preboot has no {dir_rel}");
+    };
+    let global = format!("apticket.{}.im4m", inst.release.device_class);
+    let mut tickets = vec![(global.clone(), inst.ticket.clone())];
+    for (name, node) in crate::stub::list(&vol, &dir)? {
+        if node.is_dir() || !is_ticket_name(&name) || name.eq_ignore_ascii_case(&global) {
+            continue;
+        }
+        let t = stub.read(Role::Preboot, &format!("{dir_rel}/{name}"), 1 << 20)?;
+        tickets.push((name, t));
+    }
+    match pick_ticket(&active, tickets) {
+        Ok(t) => Ok(t),
+        Err(names) => refuse!(
+            "Preboot/{vgid}/boot/active names {} but no ticket in {dir_rel} has that SHA-384 \
+             (tried {}); the policy would point at a boot/ directory that does not exist",
+            short(&active),
+            names.join(", ")
+        ),
+    }
+}
+
+fn is_ticket_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with("apticket.") && n.ends_with(".im4m")
+}
+
+/// The ticket whose SHA-384 is `active`, or the names that were tried.
+fn pick_ticket(
+    active: &str,
+    tickets: Vec<(String, Vec<u8>)>,
+) -> std::result::Result<Vec<u8>, Vec<String>> {
+    let mut names = Vec::new();
+    for (name, t) in tickets {
+        if hex_upper(&sha384(&t)).eq_ignore_ascii_case(active) {
+            return Ok(t);
+        }
+        names.push(name);
+    }
+    Err(names)
 }
 
 fn installed(stub: &Stub) -> Result<Installed> {
@@ -1265,6 +1323,36 @@ mod ticket_board_chip_tests {
     use super::*;
     use crate::image4::Value as Im4Value;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pick_ticket_follows_boot_active() {
+        let global = b"global ticket".to_vec();
+        let ecid = b"ecid ticket".to_vec();
+        let both = || {
+            vec![
+                ("apticket.j616sap.im4m".to_string(), global.clone()),
+                ("apticket.j616sap.ABC.im4m".to_string(), ecid.clone()),
+            ]
+        };
+        // Made by aurora-stub: boot/active is the global ticket's hash.
+        assert_eq!(pick_ticket(&hex_upper(&sha384(&global)), both()).unwrap(), global);
+        // Made by macOS: boot/active is the ECID ticket's hash, in any case.
+        let lower = hex_upper(&sha384(&ecid)).to_lowercase();
+        assert_eq!(pick_ticket(&lower, both()).unwrap(), ecid);
+        // Neither: refused, with the names tried.
+        assert_eq!(
+            pick_ticket("00", both()).unwrap_err(),
+            vec!["apticket.j616sap.im4m", "apticket.j616sap.ABC.im4m"]
+        );
+    }
+
+    #[test]
+    fn ticket_names() {
+        assert!(is_ticket_name("apticket.j616sap.im4m"));
+        assert!(is_ticket_name("APTicket.j616sap.1A2B3C.im4m"));
+        assert!(!is_ticket_name("BuildManifest.plist"));
+        assert!(!is_ticket_name("apticket.der"));
+    }
 
     #[test]
     fn accepts_uppercase_0x_and_rejects_missing_bord_or_chip() {
