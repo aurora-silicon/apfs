@@ -743,6 +743,83 @@ pub fn format_container(dev: Arc<dyn Device>, opts: FormatOptions) -> Result<Arc
 /// Preserves all pre-existing volumes. If validation or allocation fails, no
 /// checkpoint is published and the on-disk container is left untouched.
 pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, Arc<Container>)> {
+    create_volume_with(cx, opts, None)
+}
+
+/// What makes a new volume encrypted the way Apple-silicon storage keeps a
+/// Data volume that no FileVault user protects: the nodes of its filesystem
+/// tree under its own key, and that key, wrapped, in the container's keybag
+/// (tag 2 under the volume's UUID), which is itself encrypted under the
+/// container's media key. The keys never reach the engine: `volume_io` and
+/// `media_io` cipher whole blocks under the block's own number.
+#[cfg(feature = "encryption")]
+pub struct VolumeEncryption<'a> {
+    /// The volume key record the Secure Enclave made for this volume's UUID
+    /// (`VolumeOptions::uuid` must be set).
+    pub volume_key: &'a [u8],
+    /// Writes through the new volume's key.
+    pub volume_io: &'a dyn crate::device::KeyedIo,
+    /// Reads and writes through the container's media key.
+    pub media_io: &'a dyn crate::device::KeyedIo,
+    /// The container's new media key, wrapped as its media keybag keeps it,
+    /// when it has no media keybag yet; `None` when it has one.
+    pub new_media_key: Option<&'a [u8]>,
+    /// The OS build the volume's keys are tied to (`key_os_version`).
+    pub key_os_version: u32,
+}
+
+/// Add an encrypted volume to `cx` in one transaction: a media keybag if the
+/// container has none, the volume's key in the container keybag, and the
+/// volume with its filesystem tree under that key.
+///
+/// The volume is laid out as a Data volume of an older macOS would be: none of
+/// the newer optional structures, which macOS adds when it next mounts it.
+#[cfg(feature = "encryption")]
+pub fn create_encrypted_volume(
+    cx: &Arc<Container>,
+    opts: VolumeOptions,
+    encryption: &VolumeEncryption<'_>,
+) -> Result<(Oid, Arc<Container>)> {
+    if opts.uuid.is_none() {
+        return Err(Error::Invalid("an encrypted volume needs its UUID before its key"));
+    }
+    if encryption.volume_key.is_empty() {
+        return Err(Error::Invalid("no volume key"));
+    }
+    if !encryption.volume_io.writes() || !encryption.media_io.writes() {
+        return Err(Error::NeedsKey);
+    }
+    match (cx.superblock().mkb_locker.len(), encryption.new_media_key) {
+        (0, None) => return Err(Error::Invalid("the container has no media key")),
+        (n, Some(_)) if n != 0 => {
+            return Err(Error::Invalid("the container already has a media key"));
+        }
+        _ => {}
+    }
+    let old = cx.superblock().keylocker;
+    let (oid, next) = create_volume_with(cx, opts, Some(encryption))?;
+    if old.is_empty() {
+        return Ok((oid, next));
+    }
+    // The superblock names the keybag it had until that transaction
+    // committed, and the space manager keeps what the superblock names, so
+    // the old copy is let go in the next one. Were that lost, one block would
+    // stay allocated and nothing else would be wrong.
+    let mut txn = next.begin()?;
+    txn.free(old.start(), old.len())?;
+    let (_, next) = txn.commit()?;
+    next.record_clean_unmount()?;
+    Ok((oid, next))
+}
+
+#[cfg(not(feature = "encryption"))]
+struct VolumeEncryption<'a>(core::marker::PhantomData<&'a ()>);
+
+fn create_volume_with(
+    cx: &Arc<Container>,
+    opts: VolumeOptions,
+    encryption: Option<&VolumeEncryption<'_>>,
+) -> Result<(Oid, Arc<Container>)> {
     validate_volume_options(&opts)?;
     let mut txn = cx.begin()?;
     let bs = txn.block_size();
@@ -822,7 +899,10 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         .charged
         .checked_add(initial_charged)
         .ok_or(Error::NoSpace)?;
-    let extra_blocks = 6u64 + u64::from(peer_update.is_some());
+    // An encrypted volume also needs the keybag rewritten and, for a
+    // container that has never had one, a media keybag.
+    let keybag_blocks = encryption.map_or(Ok(0), |e| keybag_room(cx, e))?;
+    let extra_blocks = 6u64 + u64::from(peer_update.is_some()) + keybag_blocks;
     let reserve_need = opts.reserve_blocks.saturating_sub(initial_charged);
     if !txn.can_afford(extra_blocks.saturating_add(reserve_need)) {
         return Err(Error::NoSpace);
@@ -929,16 +1009,35 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
             Some(&info),
         )
         .ok_or(Error::Malformed("initial fs tree does not fit"))?;
+        if encryption.is_some() {
+            // Said in the node's own header as well as in the map.
+            let o = pod::read_mut::<ObjPhys>(&mut fs_tree_block)
+                .ok_or(Error::Malformed("block too small for a node"))?;
+            o.ty = U32::new(o.ty.get() | Storage::ENCRYPTED);
+        }
         checksum::seal(&mut fs_tree_block);
     }
-    txn.stage(fs_tree_paddr, fs_tree_block)?;
+    match encryption {
+        // Under the volume's key, at the tweak of the block it lands in. The
+        // block is this transaction's and nothing names it until it commits.
+        #[cfg(feature = "encryption")]
+        Some(e) => e
+            .volume_io
+            .write_volume_blocks(fs_tree_paddr as u64, fs_tree_paddr as u64, &fs_tree_block)
+            .map_err(|_| Error::Io)?,
+        _ => txn.stage(fs_tree_paddr, fs_tree_block)?,
+    }
 
     // Volume object map B-tree with single mapping for root_tree_oid -> fs_tree_paddr.
     let mut vol_omap_tree = txn.take_block();
     {
         let k = OmapKey::new(root_tree_oid, xid);
         let v = OmapVal {
-            flags: U32::new(0),
+            flags: U32::new(if encryption.is_some() {
+                apfuse_core::omap::omap_val_flag::ENCRYPTED
+            } else {
+                0
+            }),
             size: U32::new(bs_u32),
             paddr: I64::new(fs_tree_paddr),
         };
@@ -1090,6 +1189,23 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         sb.vol_uuid = vol_uuid;
         sb.last_mod_time = U64::new(opts.now_ns);
         sb.fs_flags = U64::new(fs_flag::UNENCRYPTED);
+        #[cfg(feature = "encryption")]
+        if let Some(e) = encryption {
+            // A key for each file, as macOS keeps a Data volume: neither
+            // unencrypted nor one key for all.
+            sb.fs_flags = U64::new(0);
+            sb.meta_crypto = apfuse_core::volume::WrappedMetaCryptoState {
+                major_version: U16::new(META_CRYPTO_MAJOR),
+                minor_version: U16::new(0),
+                cpflags: U32::new(0),
+                persistent_class: U32::new(META_CRYPTO_CLASS),
+                key_os_version: U32::new(e.key_os_version),
+                key_revision: U16::new(1),
+                unused: U16::new(0),
+            };
+            sb.cloneinfo_id_epoch = U64::new(next_obj_id);
+            sb.cloneinfo_xid = U64::new(xid);
+        }
         sb.formatted_by = make_modified_by(b"apfuse-rs", opts.now_ns, xid);
         sb.volname[..opts.name.len()].copy_from_slice(opts.name.as_bytes());
         sb.next_doc_id = U32::new(3);
@@ -1121,9 +1237,121 @@ pub fn create_volume(cx: &Arc<Container>, opts: VolumeOptions) -> Result<(Oid, A
         txn.set_reserves(new_reserved, new_charged);
     }
 
+    #[cfg(feature = "encryption")]
+    if let Some(e) = encryption {
+        add_volume_key(&mut txn, cx, e, &vol_uuid)?;
+    }
+
     let (_, next_cx) = txn.commit()?;
     next_cx.record_clean_unmount()?;
     Ok((vol_oid, next_cx))
+}
+
+/// `wrapped_meta_crypto_state` of a Data volume as macOS writes it.
+#[cfg(feature = "encryption")]
+const META_CRYPTO_MAJOR: u16 = 5;
+#[cfg(feature = "encryption")]
+const META_CRYPTO_CLASS: u32 = 6;
+
+/// The container keybag as it is, or an empty one, read through the media key.
+#[cfg(feature = "encryption")]
+fn read_container_keybag(
+    cx: &Container,
+    encryption: &VolumeEncryption<'_>,
+) -> Result<crate::keybag::Keybag> {
+    let range = cx.superblock().keylocker;
+    if range.is_empty() {
+        return Ok(crate::keybag::Keybag::default());
+    }
+    let bs = cx.block_size();
+    let mut buf = alloc::vec![0u8; range.len() as usize * bs];
+    for (i, chunk) in buf.chunks_mut(bs).enumerate() {
+        encryption
+            .media_io
+            .read_block(range.start() as u64 + i as u64, bs, chunk)
+            .map_err(|_| Error::Io)?;
+    }
+    crate::keybag::Keybag::from_blocks(&buf, bs)
+}
+
+/// Blocks the keybag work of a new encrypted volume allocates.
+#[cfg(feature = "encryption")]
+fn keybag_room(cx: &Container, encryption: &VolumeEncryption<'_>) -> Result<u64> {
+    let bs = cx.block_size();
+    let mut bag = read_container_keybag(cx, encryption)?;
+    bag.entries.push(crate::keybag::Entry {
+        uuid: [0; 16],
+        tag: crate::keybag::tag::VOLUME_KEY,
+        data: encryption.volume_key.to_vec(),
+    });
+    let keys = bag.encode(crate::keybag::OBJECT_TYPE_KEYBAG, 0, 0, bs)?.len() / bs;
+    Ok(keys as u64 + u64::from(cx.superblock().mkb_locker.is_empty()))
+}
+
+#[cfg(not(feature = "encryption"))]
+fn keybag_room(_: &Container, _: &VolumeEncryption<'_>) -> Result<u64> {
+    Ok(0)
+}
+
+/// File the new volume's key in the container keybag, rewritten copy on write
+/// under the media key, making the media keybag first if there is none.
+#[cfg(feature = "encryption")]
+fn add_volume_key(
+    txn: &mut crate::txn::Transaction,
+    cx: &Container,
+    encryption: &VolumeEncryption<'_>,
+    vol_uuid: &[u8; 16],
+) -> Result<()> {
+    use crate::keybag::{Entry, Keybag, OBJECT_TYPE_KEYBAG, OBJECT_TYPE_MEDIA_KEYBAG, tag};
+    let bs = txn.block_size();
+    let xid = txn.xid();
+    let container_uuid = cx.superblock().uuid;
+
+    match (cx.superblock().mkb_locker.len(), encryption.new_media_key) {
+        (0, Some(wrapped)) => {
+            let media = Keybag {
+                entries: alloc::vec![Entry {
+                    uuid: container_uuid,
+                    tag: tag::MEDIA_KEY,
+                    data: wrapped.to_vec(),
+                }],
+            };
+            let bytes = media.encode(OBJECT_TYPE_MEDIA_KEYBAG, 0, xid, bs)?;
+            let at = txn.alloc(1)?;
+            let mut block = txn.take_block();
+            block.copy_from_slice(&bytes[..bs]);
+            txn.stage(at, block)?;
+            txn.nxsb_mut().mkb_locker = apfuse_core::nx::PRange {
+                start_paddr: I64::new(at),
+                block_count: U64::new(1),
+            };
+        }
+        (0, None) => return Err(Error::Invalid("the container has no media key")),
+        (_, Some(_)) => return Err(Error::Invalid("the container already has a media key")),
+        (_, None) => {}
+    }
+
+    let mut bag = read_container_keybag(cx, encryption)?;
+    if bag.find(vol_uuid, tag::VOLUME_KEY).is_some() {
+        return Err(Error::Exists);
+    }
+    bag.entries.push(Entry {
+        uuid: *vol_uuid,
+        tag: tag::VOLUME_KEY,
+        data: encryption.volume_key.to_vec(),
+    });
+    let bytes = bag.encode(OBJECT_TYPE_KEYBAG, 0, xid, bs)?;
+    let blocks = (bytes.len() / bs) as u64;
+    let at = txn.alloc(blocks)?;
+    encryption
+        .media_io
+        .write_volume_blocks(at as u64, at as u64, &bytes)
+        .map_err(|_| Error::Io)?;
+    txn.nxsb_mut().keylocker = apfuse_core::nx::PRange {
+        start_paddr: I64::new(at),
+        block_count: U64::new(blocks),
+    };
+    Ok(())
 }
 
 /// Delete a volume from `cx`, reclaiming all metadata and data blocks owned by
@@ -1690,6 +1918,176 @@ mod tests {
             cx = next;
         }
         cx
+    }
+
+    /// Stands in for a key the enclave holds: XOR under a key byte and the
+    /// block's number, so a block under the wrong key or tweak reads as noise.
+    #[cfg(feature = "encryption")]
+    struct StandInKey {
+        dev: Arc<MemDev>,
+        key: u8,
+        bs: usize,
+    }
+
+    #[cfg(feature = "encryption")]
+    impl StandInKey {
+        fn cipher(&self, block: u64, buf: &mut [u8]) {
+            for (i, chunk) in buf.chunks_mut(self.bs).enumerate() {
+                let tweak = (block + i as u64).to_le_bytes();
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    *b ^= self.key ^ tweak[j % 8] ^ (j as u8);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    impl crate::device::KeyedIo for StandInKey {
+        fn read_block(&self, paddr: u64, bs: usize, buf: &mut [u8]) -> std::io::Result<()> {
+            self.dev.read_at(paddr * bs as u64, buf)?;
+            self.cipher(paddr, buf);
+            Ok(())
+        }
+        fn writes(&self) -> bool {
+            true
+        }
+        fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+            assert_eq!(paddr, tweak, "APFS ciphers a block under its own number");
+            let mut sealed = buf.to_vec();
+            self.cipher(tweak, &mut sealed);
+            self.dev.write_at(paddr * self.bs as u64, &sealed)
+        }
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_data_volume_from_nothing() {
+        use crate::keybag::{Keybag, OBJECT_TYPE_KEYBAG, tag};
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions { max_file_systems: Some(4), ..FormatOptions::default() },
+        )
+        .expect("format");
+        assert_eq!(cx.superblock().mkb_locker.len(), 0);
+        let media = StandInKey { dev: dev.clone(), key: 0x5a, bs: 4096 };
+        let data_key = StandInKey { dev: dev.clone(), key: 0xc3, bs: 4096 };
+        let record = vec![0x30u8; 346];
+        let wrapped = [0x77u8; 40];
+        let uuid = [0x11u8; 16];
+        let mut opts = VolumeOptions::new("Aurora - Data");
+        opts.role = VolumeRole::DATA;
+        opts.uuid = Some(uuid);
+        opts.volume_group_id = Some(uuid);
+        let enc = VolumeEncryption {
+            volume_key: &record,
+            volume_io: &data_key,
+            media_io: &media,
+            new_media_key: Some(&wrapped),
+            key_os_version: 0x1a42_007b,
+        };
+        let (_, cx) = create_encrypted_volume(&cx, opts.clone(), &enc).expect("encrypted Data");
+        check_invariants(&cx);
+
+        // The media keybag: plain, one class key under the container's UUID,
+        // its byte count including the locker header, as macOS writes it.
+        let nx = cx.superblock();
+        assert_eq!(nx.mkb_locker.len(), 1);
+        let mut raw = vec![0u8; 4096];
+        dev.read_at(nx.mkb_locker.start() as u64 * 4096, &mut raw).unwrap();
+        assert!(apfuse_core::checksum::verify(&raw));
+        assert_eq!(u32::from_le_bytes(raw[36..40].try_into().unwrap()), 80);
+        let mkb = Keybag::from_blocks(&raw, 4096).unwrap();
+        assert_eq!(mkb.entries.len(), 1);
+        assert_eq!(mkb.entries[0].uuid, nx.uuid);
+        assert_eq!(mkb.entries[0].tag, tag::MEDIA_KEY);
+        assert_eq!(mkb.entries[0].data, wrapped);
+
+        // The container keybag: only readable through the media key.
+        assert_eq!(nx.keylocker.len(), 1);
+        let first_bag = nx.keylocker.start();
+        dev.read_at(first_bag as u64 * 4096, &mut raw).unwrap();
+        assert!(Keybag::from_blocks(&raw, 4096).is_err());
+        let mut bag = vec![0u8; 4096];
+        crate::device::KeyedIo::read_block(&media, first_bag as u64, 4096, &mut bag).unwrap();
+        let keys = Keybag::from_blocks(&bag, 4096).unwrap();
+        assert_eq!(u32::from_le_bytes(bag[24..28].try_into().unwrap()), OBJECT_TYPE_KEYBAG);
+        assert_eq!(keys.find(&uuid, tag::VOLUME_KEY).unwrap().data, record);
+
+        // The volume: a key for each file, its tree node under its own key.
+        let (slot, _) = *cx.volume_slots().last().unwrap();
+        let sb = Volume::superblock_in_slot(&cx, slot).unwrap();
+        assert_eq!(sb.vol_uuid, uuid);
+        assert_eq!(sb.role(), VolumeRole::DATA);
+        assert_eq!(sb.fs_flags.get(), 0);
+        assert!(sb.is_encrypted());
+        assert_eq!(sb.meta_crypto.major_version.get(), 5);
+        assert_eq!(sb.meta_crypto.persistent_class.get(), 6);
+        assert_eq!(sb.meta_crypto.key_os_version.get(), 0x1a42_007b);
+        assert_eq!(sb.meta_crypto.key_revision.get(), 1);
+        let omap = cx.read_checked(sb.omap_oid.get() as Paddr, ObjType::OMAP).unwrap();
+        let tree = pod::get::<OmapPhys>(&omap).unwrap().tree_oid.get() as Paddr;
+        let node = cx.read_checked(tree, ObjType::BTREE).unwrap();
+        let leaf = Node::new(&node, 16, 16).unwrap();
+        let (_, val) = leaf.entry(0).unwrap();
+        let val = pod::get::<OmapVal>(val).unwrap();
+        assert_eq!(val.flags.get(), apfuse_core::omap::omap_val_flag::ENCRYPTED);
+        let at = val.paddr.get();
+        dev.read_at(at as u64 * 4096, &mut raw).unwrap();
+        assert!(!apfuse_core::checksum::verify(&raw));
+        crate::device::KeyedIo::read_block(&data_key, at as u64, 4096, &mut raw).unwrap();
+        assert!(apfuse_core::checksum::verify(&raw));
+        let hdr = pod::get::<ObjPhys>(&raw).unwrap();
+        assert_ne!(hdr.ty.get() & Storage::ENCRYPTED, 0);
+        assert_eq!(Node::new(&raw, 0, 0).unwrap().len(), 4);
+
+        // A second volume joins the keybag, which moves; no second media key.
+        let mut second = VolumeOptions::new("Second");
+        second.role = VolumeRole::DATA;
+        second.uuid = Some([0x22; 16]);
+        let enc2 = VolumeEncryption { new_media_key: None, ..enc };
+        let twice = create_encrypted_volume(
+            &cx,
+            second.clone(),
+            &VolumeEncryption { new_media_key: Some(&wrapped), ..enc2 },
+        );
+        assert!(matches!(twice, Err(Error::Invalid(_))), "{:?}", twice.map(|_| ()));
+        let (_, cx) = create_encrypted_volume(&cx, second, &enc2).expect("second");
+        check_invariants(&cx);
+        let nx = cx.superblock();
+        assert_ne!(nx.keylocker.start(), first_bag);
+        crate::device::KeyedIo::read_block(&media, nx.keylocker.start() as u64, 4096, &mut bag).unwrap();
+        let keys = Keybag::from_blocks(&bag, 4096).unwrap();
+        assert_eq!(keys.all(tag::VOLUME_KEY).count(), 2);
+
+        // The same UUID twice is refused before anything changes.
+        let xid = cx.xid();
+        assert!(create_encrypted_volume(&cx, opts, &enc2).is_err());
+        assert_eq!(cx.xid(), xid);
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_volume_needs_a_media_key_and_a_uuid() {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(dev.clone() as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let k = StandInKey { dev: dev.clone(), key: 1, bs: 4096 };
+        let record = [1u8; 64];
+        let enc = VolumeEncryption {
+            volume_key: &record,
+            volume_io: &k,
+            media_io: &k,
+            new_media_key: None,
+            key_os_version: 0,
+        };
+        let mut opts = VolumeOptions::new("D");
+        opts.role = VolumeRole::DATA;
+        assert!(matches!(create_encrypted_volume(&cx, opts.clone(), &enc), Err(Error::Invalid(_))));
+        opts.uuid = Some([9; 16]);
+        assert!(matches!(create_encrypted_volume(&cx, opts, &enc), Err(Error::Invalid(_))));
+        assert_eq!(cx.superblock().mkb_locker.len(), 0);
+        assert_eq!(cx.superblock().keylocker.len(), 0);
     }
 
     #[test]
