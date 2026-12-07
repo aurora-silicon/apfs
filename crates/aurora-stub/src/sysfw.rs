@@ -84,12 +84,15 @@ pub enum Verdict {
 }
 
 impl Facts {
-    /// The system firmware version the verdict uses: iSCPreboot first.
+    /// The system firmware version the verdict uses: iSCPreboot first. A
+    /// source whose version does not parse (absent `ProductVersion`,
+    /// `27.2.unknown`) is skipped, never compared.
     pub fn system_firmware(&self) -> Option<&str> {
         self.sfr
             .as_ref()
             .map(|r| r.version.as_str())
-            .or(self.chosen_system_fw.as_deref())
+            .filter(|v| is_version(v))
+            .or(self.chosen_system_fw.as_deref().filter(|v| is_version(v)))
     }
 
     pub fn verdict(&self, target: &str) -> Verdict {
@@ -112,7 +115,8 @@ impl Facts {
                 let n = a.len().min(b.len());
                 a[..n] != b[..n]
             }
-            _ => r.version != *c,
+            // An unparseable source is reported on its own and not used.
+            _ => false,
         }
     }
 
@@ -123,6 +127,11 @@ impl Facts {
             .find(|m| m.name == "firmware")
             .map(|m| m.writable)
     }
+}
+
+/// Dotted decimal only, such as `27.2` or `27.2.1`.
+fn is_version(v: &str) -> bool {
+    parse_version_parts(v).is_some()
 }
 
 fn read_string(dir: &Path, name: &str) -> Option<String> {
@@ -292,6 +301,15 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
         Some(false) => println!("  NOR firmware partition: read only from Linux"),
         None => println!("  NOR firmware partition: not exposed"),
     }
+    if let Some(r) = f.sfr.as_ref().filter(|r| !is_version(&r.version)) {
+        println!(
+            "  WARNING: iSCPreboot SFR version {:?} is not a version; ignored",
+            r.version
+        );
+    }
+    if let Some(c) = f.chosen_system_fw.as_deref().filter(|c| !is_version(c)) {
+        println!("  WARNING: /chosen system-fw {c:?} is not a version; ignored");
+    }
     if f.sources_disagree() {
         println!(
             "  WARNING: iSCPreboot says {} but this boot reports {}; using iSCPreboot",
@@ -436,6 +454,9 @@ fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<()> {
     let version = manifest.string_at(&["ProductVersion"]).unwrap_or("?");
     let build = manifest.string_at(&["ProductBuildVersion"]).unwrap_or("?");
     println!("  IPSW: macOS {version} ({build})");
+    if !is_version(version) {
+        refuse!("the IPSW's ProductVersion {version:?} is not a version");
+    }
     if version_gt(target, version) {
         refuse!("the IPSW's macOS {version} is older than the target {target}");
     }
@@ -467,7 +488,24 @@ pub fn run(a: &Args) -> Result<Verdict> {
     if a.action == "status" {
         return Ok(verdict);
     }
-    let route = match a.route.as_deref() {
+    plan(
+        &facts,
+        verdict,
+        a.route.as_deref(),
+        a.ipsw.as_deref(),
+        target,
+    )
+}
+
+/// The `plan` half of `run`, after the status report.
+pub fn plan(
+    facts: &Facts,
+    verdict: Verdict,
+    route: Option<&str>,
+    ipsw: Option<&str>,
+    target: &str,
+) -> Result<Verdict> {
+    let route = match route {
         None => Route::DfuUpdate,
         Some(r) => Route::parse(r).ok_or_else(|| {
             crate::Error::Usage(
@@ -476,13 +514,15 @@ pub fn run(a: &Args) -> Result<Verdict> {
         })?,
     };
     println!("plan ({}), dry run: this tool writes nothing", route.name());
+    // The route and the IPSW are checked whatever the verdict, so a Mac that
+    // already meets the target gets the same refusals as one below it.
+    let steps = route_steps(route, target)?;
+    if let Some(ipsw) = ipsw {
+        check_ipsw(ipsw, facts, target)?;
+    }
     if verdict == Verdict::Meets {
         println!("  nothing to do: the system firmware already meets {target}");
         return Ok(verdict);
-    }
-    let steps = route_steps(route, target)?;
-    if let Some(ipsw) = &a.ipsw {
-        check_ipsw(ipsw, &facts, target)?;
     }
     for (n, step) in steps.iter().enumerate() {
         println!("  {}. {step}", n + 1);
@@ -527,6 +567,20 @@ mod tests {
         f.chosen_system_fw = Some("27.3".into());
         assert!(f.sources_disagree());
         assert_eq!(Facts::default().verdict("27.2"), Verdict::Unknown);
+        // A malformed or missing SFR version is skipped, never compared.
+        for bad in ["?", "27.2.unknown", "", "27..2"] {
+            f.sfr = Some(Release {
+                version: bad.into(),
+                build: "?".into(),
+            });
+            f.chosen_system_fw = Some("27.2".into());
+            assert_eq!(f.verdict("27.2"), Verdict::Meets, "{bad:?} masked /chosen");
+            assert!(!f.sources_disagree());
+            f.chosen_system_fw = None;
+            assert_eq!(f.verdict("27.2"), Verdict::Unknown, "{bad:?}");
+            f.chosen_system_fw = Some("27.x".into());
+            assert_eq!(f.verdict("27.2"), Verdict::Unknown, "{bad:?} + bad /chosen");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 
@@ -561,6 +615,30 @@ mod tests {
         };
         assert_eq!(f.nor_firmware_writable(), Some(false));
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn plan_checks_route_and_ipsw_even_when_met() {
+        let f = Facts {
+            chosen_system_fw: Some("27.2".into()),
+            ..Default::default()
+        };
+        let v = f.verdict("27.2");
+        assert_eq!(v, Verdict::Meets);
+        assert!(plan(&f, v, Some("linux-native"), None, "27.2").is_err());
+        assert!(plan(&f, v, Some("nor"), None, "27.2").is_err());
+        let missing = std::env::temp_dir().join("aurora-stub-sysfw-no-such.ipsw");
+        assert!(plan(&f, v, None, Some(missing.to_str().unwrap()), "27.2").is_err());
+        assert_eq!(plan(&f, v, None, None, "27.2").unwrap(), Verdict::Meets);
+        let below = Facts {
+            chosen_system_fw: Some("26.2".into()),
+            ..Default::default()
+        };
+        assert!(plan(&below, Verdict::Below, Some("linux-native"), None, "27.2").is_err());
+        assert_eq!(
+            plan(&below, Verdict::Below, Some("dfu-update"), None, "27.2").unwrap(),
+            Verdict::Below
+        );
     }
 
     #[test]
