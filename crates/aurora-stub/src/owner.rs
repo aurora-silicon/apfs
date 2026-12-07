@@ -99,26 +99,67 @@ pub const OWNER_FILES: [&str; 3] = [
     "CryptoUserInfo.plist",
 ];
 
-/// The steps that make the stub's `<vgid>/var/db` carry the macOS install's
-/// owner files: `source` holds each of [`OWNER_FILES`] from the macOS
-/// Preboot, `current` what the stub has now (None when absent). A file
-/// already identical is left alone; a different one is kept beside the new
-/// one as `<name>.prev-<sha8>`. Refuses when `owner` is missing from any
-/// source file, since bputil would then still not find them.
+/// The owner files of a macOS install, read and checked: each of
+/// [`OWNER_FILES`] is present and lists `user`.
+pub struct OwnerFiles {
+    pub user: [u8; 16],
+    pub files: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl OwnerFiles {
+    /// Check `files` (from a macOS Preboot `var/db`) for `user`. Refuses
+    /// when a file is missing or does not list the owner, since bputil
+    /// would then still not find them.
+    pub fn new(user: [u8; 16], files: Vec<(&'static str, Vec<u8>)>) -> Result<Self> {
+        for name in OWNER_FILES {
+            let Some((_, bytes)) = files.iter().find(|(n, _)| *n == name) else {
+                refuse!("the macOS Preboot has no var/db/{name}");
+            };
+            check_owner_record(name, bytes, &user)?;
+        }
+        Ok(Self { user, files })
+    }
+
+    /// Read them from `source_db`, the macOS group's `var/db` on its Preboot
+    /// (mounted read only).
+    pub fn read(source_db: &Path, user: [u8; 16]) -> Result<Self> {
+        let mut files = Vec::new();
+        for name in OWNER_FILES {
+            let file = source_db.join(name);
+            let bytes = std::fs::read(&file)
+                .map_err(|e| Error::Refused(format!("{}: {e}", file.display())))?;
+            if bytes.len() > 1 << 20 {
+                refuse!("{} is larger than 1 MiB", file.display());
+            }
+            files.push((name, bytes));
+        }
+        Self::new(user, files)
+    }
+
+    /// The macOS install on `container` (its Preboot mounted read only at
+    /// `mount`), for the owner `explicit` or the only one it lists.
+    pub fn from_macos(container: &Path, mount: &Path, explicit: Option<[u8; 16]>) -> Result<Self> {
+        let (_, group) = macos_data_volume(container)?;
+        let user = choose_owner(mount, &group, explicit)?;
+        Self::read(&mount.join(uuid_text(&group)).join("var/db"), user)
+    }
+
+    fn get(&self, name: &str) -> &[u8] {
+        &self.files.iter().find(|(n, _)| *n == name).expect("checked by new").1
+    }
+}
+
+/// The steps that make the stub's `<vgid>/var/db` carry `source`: `current`
+/// is what the stub has now (None when absent), `var_db` whether `var` and
+/// `var/db` exist. A file already identical is left alone; a different one
+/// is kept beside the new one as `<name>.prev-<sha8>`.
 pub fn sync_ops(
     vgid: &str,
     var_db: (bool, bool),
-    source: &[(&str, Vec<u8>)],
+    source: &OwnerFiles,
     current: &[(&str, Option<Vec<u8>>)],
     existing: &[String],
-    owner: &[u8; 16],
 ) -> Result<Vec<Op>> {
-    for name in OWNER_FILES {
-        let Some((_, bytes)) = source.iter().find(|(n, _)| *n == name) else {
-            refuse!("the macOS Preboot has no var/db/{name}");
-        };
-        check_owner_record(name, bytes, owner)?;
-    }
     let mut ops = Vec::new();
     let (has_var, has_var_db) = var_db;
     if !has_var {
@@ -132,7 +173,7 @@ pub fn sync_ops(
         });
     }
     for name in OWNER_FILES {
-        let new = &source.iter().find(|(n, _)| *n == name).unwrap().1;
+        let new = source.get(name);
         let path = format!("{vgid}/var/db/{name}");
         match current.iter().find(|(n, _)| *n == name).and_then(|(_, b)| b.as_ref()) {
             Some(old) if old == new => continue,
@@ -144,7 +185,7 @@ pub fn sync_ops(
         }
         ops.push(Op::Write {
             path,
-            content: Content::Bytes(new.clone()),
+            content: Content::Bytes(new.to_vec()),
             mode: 0o644,
         });
     }
@@ -203,19 +244,8 @@ fn backup_name(name: &str, old: &[u8], existing: &[String]) -> Result<String> {
     refuse!("var/db holds too many backups of {name}; remove old .prev- copies");
 }
 
-/// `owner-sync`: copy the owner files from `source_db` (the macOS group's
-/// `var/db` on its Preboot, mounted read only) into the stub's group.
-pub fn sync(s: &mut Session, source_db: &Path, owner: &[u8; 16]) -> Result<()> {
-    let mut source = Vec::new();
-    for name in OWNER_FILES {
-        let file = source_db.join(name);
-        let bytes = std::fs::read(&file)
-            .map_err(|e| Error::Refused(format!("{}: {e}", file.display())))?;
-        if bytes.len() > 1 << 20 {
-            refuse!("{} is larger than 1 MiB", file.display());
-        }
-        source.push((name, bytes));
-    }
+/// `owner-sync`: make the stub group's `var/db` carry `source`.
+pub fn sync(s: &mut Session, source: &OwnerFiles) -> Result<()> {
     let vgid = s.stub.vgid_text();
     let mut current = Vec::new();
     for name in OWNER_FILES {
@@ -226,7 +256,9 @@ pub fn sync(s: &mut Session, source_db: &Path, owner: &[u8; 16]) -> Result<()> {
             "  stub var/db/{name}: {}",
             match &b {
                 None => "missing",
-                Some(b) if check_owner_record(name, b, owner).is_ok() => "has the owner's record",
+                Some(b) if check_owner_record(name, b, &source.user).is_ok() => {
+                    "has the owner's record"
+                }
                 Some(_) => "does NOT have the owner's record",
             }
         );
@@ -243,7 +275,7 @@ pub fn sync(s: &mut Session, source_db: &Path, owner: &[u8; 16]) -> Result<()> {
             .collect(),
         None => Vec::new(),
     };
-    let ops = sync_ops(&vgid, var_db, &source, &current, &existing, owner)?;
+    let ops = sync_ops(&vgid, var_db, source, &current, &existing)?;
     if ops.is_empty() {
         println!("owner files already match the macOS install; nothing to do");
         return Ok(());
@@ -459,10 +491,10 @@ mod tests {
     #[test]
     fn owner_sync_copies_replaces_and_skips() {
         let owner = parse_uuid(OWNER).unwrap();
-        let src = source(&[OWNER]);
+        let src = OwnerFiles::new(owner, source(&[OWNER])).unwrap();
         // A stub with no var/db at all (made from Linux): mkdirs and three writes.
         let none: Vec<(&str, Option<Vec<u8>>)> = OWNER_FILES.iter().map(|n| (*n, None)).collect();
-        let ops = sync_ops("VG", (false, false), &src, &none, &[], &owner).unwrap();
+        let ops = sync_ops("VG", (false, false), &src, &none, &[]).unwrap();
         assert_eq!(
             paths(&ops),
             vec![
@@ -478,10 +510,10 @@ mod tests {
         let stale = super::test_owner_plist(OWNER_FILES[0], &[OLD]);
         let cur = vec![
             (OWNER_FILES[0], Some(stale.clone())),
-            (OWNER_FILES[1], Some(src[1].1.clone())),
-            (OWNER_FILES[2], Some(src[2].1.clone())),
+            (OWNER_FILES[1], Some(src.files[1].1.clone())),
+            (OWNER_FILES[2], Some(src.files[2].1.clone())),
         ];
-        let ops = sync_ops("VG", (true, true), &src, &cur, &[], &owner).unwrap();
+        let ops = sync_ops("VG", (true, true), &src, &cur, &[]).unwrap();
         let sha = crate::boot::sha8(&stale);
         let backup = format!("AdminUserRecoveryInfo.plist.prev-{sha}");
         assert_eq!(
@@ -493,15 +525,15 @@ mod tests {
         );
         // A -> B -> A -> B: that backup name is taken, so the next one is used.
         let existing = vec![backup.clone(), format!("{backup}-2")];
-        let ops = sync_ops("VG", (true, true), &src, &cur, &existing, &owner).unwrap();
+        let ops = sync_ops("VG", (true, true), &src, &cur, &existing).unwrap();
         assert_eq!(
             paths(&ops)[0],
             format!("rename VG/var/db/AdminUserRecoveryInfo.plist -> VG/var/db/{backup}-3")
         );
         // Already in sync: nothing to do.
         let same: Vec<(&str, Option<Vec<u8>>)> =
-            src.iter().map(|(n, b)| (*n, Some(b.clone()))).collect();
-        assert!(sync_ops("VG", (true, true), &src, &same, &[], &owner).unwrap().is_empty());
+            src.files.iter().map(|(n, b)| (*n, Some(b.clone()))).collect();
+        assert!(sync_ops("VG", (true, true), &src, &same, &[]).unwrap().is_empty());
     }
 
     #[test]
@@ -564,21 +596,20 @@ mod tests {
     #[test]
     fn owner_sync_refuses_a_source_without_the_owner() {
         let owner = parse_uuid(OWNER).unwrap();
-        let none: Vec<(&str, Option<Vec<u8>>)> = OWNER_FILES.iter().map(|n| (*n, None)).collect();
         // The owner missing from one file (AdminUserRecoveryInfo still names
         // an older user): copying it would not fix bputil.
         let mut src = source(&[OWNER]);
         src[0].1 = super::test_owner_plist(OWNER_FILES[0], &[OLD]);
-        let e = sync_ops("VG", (true, true), &src, &none, &[], &owner).err().unwrap();
+        let e = OwnerFiles::new(owner, src).err().unwrap();
         assert!(
             e.to_string()
                 .contains("AdminUserRecoveryInfo.plist has no record for the owner 92C97846"),
             "{e}"
         );
         // A file missing from the source.
-        let e = sync_ops("VG", (true, true), &source(&[OWNER])[..2], &none, &[], &owner)
-            .err()
-            .unwrap();
+        let mut src = source(&[OWNER]);
+        src.pop();
+        let e = OwnerFiles::new(owner, src).err().unwrap();
         assert!(e.to_string().contains("has no var/db/CryptoUserInfo.plist"), "{e}");
     }
 
