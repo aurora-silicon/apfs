@@ -110,16 +110,14 @@ pub fn sync_ops(
     var_db: (bool, bool),
     source: &[(&str, Vec<u8>)],
     current: &[(&str, Option<Vec<u8>>)],
+    existing: &[String],
     owner: &[u8; 16],
 ) -> Result<Vec<Op>> {
-    let short = &uuid_text(owner)[..8];
     for name in OWNER_FILES {
         let Some((_, bytes)) = source.iter().find(|(n, _)| *n == name) else {
             refuse!("the macOS Preboot has no var/db/{name}");
         };
-        if !uuids_in(bytes).contains(owner) {
-            refuse!("the macOS Preboot's var/db/{name} does not list the owner {short}…");
-        }
+        check_owner_record(name, bytes, owner)?;
     }
     let mut ops = Vec::new();
     let (has_var, has_var_db) = var_db;
@@ -140,7 +138,7 @@ pub fn sync_ops(
             Some(old) if old == new => continue,
             Some(old) => ops.push(Op::Rename {
                 from: path.clone(),
-                to: format!("{path}.prev-{}", crate::boot::sha8(old)),
+                to: format!("{vgid}/var/db/{}", backup_name(name, old, existing)?),
             }),
             None => {}
         }
@@ -151,6 +149,58 @@ pub fn sync_ops(
         });
     }
     Ok(ops)
+}
+
+/// Refuse `bytes` (the macOS install's `var/db/<name>`) unless it is a
+/// property list holding the owner's own record in that file's layout:
+/// CryptoUserInfo is keyed by user UUID; AdminUserRecoveryInfo and
+/// AllUsersInfo are keyed by short name, each entry naming its user in
+/// `GeneratedUID`. Copying anything less would leave bputil without an owner.
+pub fn check_owner_record(name: &str, bytes: &[u8], owner: &[u8; 16]) -> Result<()> {
+    let short = &uuid_text(owner)[..8];
+    let value = crate::plist::parse_any(bytes).map_err(|e| {
+        Error::Refused(format!(
+            "the macOS Preboot's var/db/{name} is not a property list ({e})"
+        ))
+    })?;
+    let Some(entries) = value.as_dict() else {
+        refuse!("the macOS Preboot's var/db/{name} is not a dictionary");
+    };
+    let is_owner = |text: &str| parse_uuid(text).as_ref() == Some(owner);
+    let found = if name == "CryptoUserInfo.plist" {
+        entries
+            .iter()
+            .any(|(key, record)| is_owner(key) && record.as_dict().is_some())
+    } else {
+        entries.iter().any(|(_, record)| {
+            record
+                .get("GeneratedUID")
+                .and_then(|g| g.as_str())
+                .is_some_and(is_owner)
+        })
+    };
+    if !found {
+        refuse!("the macOS Preboot's var/db/{name} has no record for the owner {short}…");
+    }
+    Ok(())
+}
+
+/// A free name in `existing` (the stub's `var/db` names) to keep the
+/// replaced `old` under: `<name>.prev-<sha8>`, or `-2`, `-3`… after it when
+/// an earlier sync already used that name (A -> B -> A -> B).
+fn backup_name(name: &str, old: &[u8], existing: &[String]) -> Result<String> {
+    let base = format!("{name}.prev-{}", crate::boot::sha8(old));
+    let taken = |n: &str| existing.iter().any(|e| e.eq_ignore_ascii_case(n));
+    if !taken(&base) {
+        return Ok(base);
+    }
+    for i in 2..1000 {
+        let n = format!("{base}-{i}");
+        if !taken(&n) {
+            return Ok(n);
+        }
+    }
+    refuse!("var/db holds too many backups of {name}; remove old .prev- copies");
 }
 
 /// `owner-sync`: copy the owner files from `source_db` (the macOS group's
@@ -172,13 +222,12 @@ pub fn sync(s: &mut Session, source_db: &Path, owner: &[u8; 16]) -> Result<()> {
         let b = s
             .stub
             .read_optional(Role::Preboot, &format!("{vgid}/var/db/{name}"), 1 << 20)?;
-        let listed = b.as_deref().map(uuids_in).unwrap_or_default();
         println!(
             "  stub var/db/{name}: {}",
             match &b {
-                None => "missing".to_string(),
-                Some(_) if listed.contains(owner) => "lists the owner".to_string(),
-                Some(_) => format!("does NOT list the owner ({} other users)", listed.len()),
+                None => "missing",
+                Some(b) if check_owner_record(name, b, owner).is_ok() => "has the owner's record",
+                Some(_) => "does NOT have the owner's record",
             }
         );
         current.push((name, b));
@@ -187,12 +236,37 @@ pub fn sync(s: &mut Session, source_db: &Path, owner: &[u8; 16]) -> Result<()> {
         s.stub.find(Role::Preboot, &format!("{vgid}/var"))?.is_some(),
         s.stub.find(Role::Preboot, &format!("{vgid}/var/db"))?.is_some(),
     );
-    let ops = sync_ops(&vgid, var_db, &source, &current, owner)?;
+    let existing = match s.stub.find(Role::Preboot, &format!("{vgid}/var/db"))? {
+        Some(dir) => crate::stub::list(&s.stub.volume(Role::Preboot)?, &dir)?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect(),
+        None => Vec::new(),
+    };
+    let ops = sync_ops(&vgid, var_db, &source, &current, &existing, owner)?;
     if ops.is_empty() {
         println!("owner files already match the macOS install; nothing to do");
         return Ok(());
     }
     s.step(Role::Preboot, "owner-sync", ops)
+}
+
+/// An owner file in the layout macOS writes (XML), listing `users`.
+#[cfg(test)]
+pub(crate) fn test_owner_plist(name: &str, users: &[&str]) -> Vec<u8> {
+    let body: String = users
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            if name == "CryptoUserInfo.plist" {
+                format!("<key>{u}</key><dict><key>ShortName</key><string>u{i}</string></dict>")
+            } else {
+                format!("<key>u{i}</key><dict><key>GeneratedUID</key><string>{u}</string></dict>")
+            }
+        })
+        .collect();
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>{body}</dict></plist>\n")
+        .into_bytes()
 }
 
 /// Every UUID written out as text in `bytes`, once each, in order: the keys of
@@ -363,13 +437,11 @@ mod tests {
     const OWNER: &str = "92C97846-0000-4000-8000-000000000001";
     const OLD: &str = "0AA8170B-0000-4000-8000-000000000002";
 
-    fn plist_with(users: &[&str]) -> Vec<u8> {
-        let keys: String = users.iter().map(|u| format!("<key>{u}</key><dict/>")).collect();
-        format!("<plist><dict>{keys}</dict></plist>").into_bytes()
-    }
-
     fn source(users: &[&str]) -> Vec<(&'static str, Vec<u8>)> {
-        OWNER_FILES.iter().map(|n| (*n, plist_with(users))).collect()
+        OWNER_FILES
+            .iter()
+            .map(|n| (*n, super::test_owner_plist(n, users)))
+            .collect()
     }
 
     fn paths(ops: &[Op]) -> Vec<String> {
@@ -390,7 +462,7 @@ mod tests {
         let src = source(&[OWNER]);
         // A stub with no var/db at all (made from Linux): mkdirs and three writes.
         let none: Vec<(&str, Option<Vec<u8>>)> = OWNER_FILES.iter().map(|n| (*n, None)).collect();
-        let ops = sync_ops("VG", (false, false), &src, &none, &owner).unwrap();
+        let ops = sync_ops("VG", (false, false), &src, &none, &[], &owner).unwrap();
         assert_eq!(
             paths(&ops),
             vec![
@@ -403,27 +475,84 @@ mod tests {
         );
         // The J616s 12-07 shape: a stale AdminUserRecoveryInfo from an older
         // install (another user), the other two already current.
-        let stale = plist_with(&[OLD]);
+        let stale = super::test_owner_plist(OWNER_FILES[0], &[OLD]);
         let cur = vec![
             (OWNER_FILES[0], Some(stale.clone())),
             (OWNER_FILES[1], Some(src[1].1.clone())),
             (OWNER_FILES[2], Some(src[2].1.clone())),
         ];
-        let ops = sync_ops("VG", (true, true), &src, &cur, &owner).unwrap();
+        let ops = sync_ops("VG", (true, true), &src, &cur, &[], &owner).unwrap();
         let sha = crate::boot::sha8(&stale);
+        let backup = format!("AdminUserRecoveryInfo.plist.prev-{sha}");
         assert_eq!(
             paths(&ops),
             vec![
-                format!(
-                    "rename VG/var/db/AdminUserRecoveryInfo.plist -> VG/var/db/AdminUserRecoveryInfo.plist.prev-{sha}"
-                ),
+                format!("rename VG/var/db/AdminUserRecoveryInfo.plist -> VG/var/db/{backup}"),
                 "write VG/var/db/AdminUserRecoveryInfo.plist".to_string(),
             ]
+        );
+        // A -> B -> A -> B: that backup name is taken, so the next one is used.
+        let existing = vec![backup.clone(), format!("{backup}-2")];
+        let ops = sync_ops("VG", (true, true), &src, &cur, &existing, &owner).unwrap();
+        assert_eq!(
+            paths(&ops)[0],
+            format!("rename VG/var/db/AdminUserRecoveryInfo.plist -> VG/var/db/{backup}-3")
         );
         // Already in sync: nothing to do.
         let same: Vec<(&str, Option<Vec<u8>>)> =
             src.iter().map(|(n, b)| (*n, Some(b.clone()))).collect();
-        assert!(sync_ops("VG", (true, true), &src, &same, &owner).unwrap().is_empty());
+        assert!(sync_ops("VG", (true, true), &src, &same, &[], &owner).unwrap().is_empty());
+    }
+
+    #[test]
+    fn owner_records_are_parsed_not_scanned() {
+        let owner = parse_uuid(OWNER).unwrap();
+        let ok = |name: &str, bytes: &[u8]| check_owner_record(name, bytes, &owner);
+        for (name, bytes) in source(&[OLD, OWNER]) {
+            ok(name, &bytes).unwrap();
+        }
+        // Binary property lists (plistlib FMT_BINARY), as older macOS writes.
+        ok("AdminUserRecoveryInfo.plist", &hex(BINARY_ADMIN)).unwrap();
+        ok("CryptoUserInfo.plist", &hex(BINARY_CRYPTO)).unwrap();
+        let refused = |name: &str, bytes: &[u8], why: &str| {
+            let e = ok(name, bytes).expect_err("refused").to_string();
+            assert!(e.contains(why), "{name}: {e}");
+        };
+        // The UUID as plain text, in a comment, or in a string value only.
+        refused("CryptoUserInfo.plist", OWNER.as_bytes(), "not a property list");
+        let comment = format!("<plist><dict><!-- {OWNER} --><key>{OLD}</key><dict/></dict></plist>");
+        refused("CryptoUserInfo.plist", comment.as_bytes(), "no record for the owner 92C97846");
+        let value = format!(
+            "<plist><dict><key>user</key><dict><key>RealName</key><string>{OWNER}</string>\
+             <key>GeneratedUID</key><string>{OLD}</string></dict></dict></plist>"
+        );
+        refused("AllUsersInfo.plist", value.as_bytes(), "no record for the owner");
+        // An entry keyed by the UUID is not a GeneratedUID record, and a
+        // UUID key without a record is not a CryptoUserInfo user.
+        let keyed = format!("<plist><dict><key>{OWNER}</key><dict/></dict></plist>");
+        refused("AdminUserRecoveryInfo.plist", keyed.as_bytes(), "no record for the owner");
+        let bare = format!("<plist><dict><key>{OWNER}</key><string>x</string></dict></plist>");
+        refused("CryptoUserInfo.plist", bare.as_bytes(), "no record for the owner");
+        // Not a dictionary, truncated XML, truncated or damaged binary.
+        refused("AllUsersInfo.plist", b"<plist><array/></plist>", "not a dictionary");
+        let xml = super::test_owner_plist("AllUsersInfo.plist", &[OWNER]);
+        refused("AllUsersInfo.plist", &xml[..xml.len() / 2], "not a property list");
+        let bin = hex(BINARY_ADMIN);
+        refused("AdminUserRecoveryInfo.plist", &bin[..bin.len() - 20], "not a property list");
+        let mut bad = bin.clone();
+        let n = bad.len();
+        bad[n - 9] = 0xFF; // offset table pointer past the end
+        refused("AdminUserRecoveryInfo.plist", &bad, "not a property list");
+    }
+
+    const BINARY_ADMIN: &str = "62706c6973743030d101025475736572d30304050608095f101741757468656e7469636174696f6e417574686f726974795c47656e657261746564554944585265616c4e616d65a1075c3b536861646f77486173683b5f102439324339373834362d303030302d343030302d383030302d3030303030303030303030315455736572080b1017313e4749567d0000000000000101000000000000000a00000000000000000000000000000082";
+    const BINARY_CRYPTO: &str = "62706c6973743030d101025f102439324339373834362d303030302d343030302d383030302d303030303030303030303031d2030405065953686f72744e616d655855736572547970655475736572554f776e6572080b3237414a4f0000000000000101000000000000000700000000000000000000000000000055";
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
@@ -433,11 +562,15 @@ mod tests {
         // The owner missing from one file (AdminUserRecoveryInfo still names
         // an older user): copying it would not fix bputil.
         let mut src = source(&[OWNER]);
-        src[0].1 = plist_with(&[OLD]);
-        let e = sync_ops("VG", (true, true), &src, &none, &owner).err().unwrap();
-        assert!(e.to_string().contains("AdminUserRecoveryInfo.plist does not list the owner 92C97846"), "{e}");
+        src[0].1 = super::test_owner_plist(OWNER_FILES[0], &[OLD]);
+        let e = sync_ops("VG", (true, true), &src, &none, &[], &owner).err().unwrap();
+        assert!(
+            e.to_string()
+                .contains("AdminUserRecoveryInfo.plist has no record for the owner 92C97846"),
+            "{e}"
+        );
         // A file missing from the source.
-        let e = sync_ops("VG", (true, true), &source(&[OWNER])[..2], &none, &owner)
+        let e = sync_ops("VG", (true, true), &source(&[OWNER])[..2], &none, &[], &owner)
             .err()
             .unwrap();
         assert!(e.to_string().contains("has no var/db/CryptoUserInfo.plist"), "{e}");

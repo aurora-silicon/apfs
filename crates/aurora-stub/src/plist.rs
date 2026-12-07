@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
-//! XML property lists: the subset Apple's manifests and version files use.
+//! XML property lists: the subset Apple's manifests and version files use;
+//! binary ones (`bplist00`) are read too.
 //!
 //! The writer produces exactly what Python's `plistlib.dump` does (sorted keys,
 //! tab indentation, base64 wrapped to the indent), which is how the Asahi
@@ -415,6 +416,189 @@ fn write_value(out: &mut String, value: &Value, depth: usize) {
                 line(out, depth, &base64_encode(chunk));
             }
             line(out, depth, "</data>");
+        }
+    }
+}
+
+/// A property list in either form macOS writes: XML, or binary (`bplist00`).
+pub fn parse_any(bytes: &[u8]) -> Result<Value, Error> {
+    if bytes.starts_with(b"bplist00") {
+        binary::parse(bytes)
+    } else {
+        parse(bytes)
+    }
+}
+
+/// Binary property lists (`bplist00`), read only, with every offset and
+/// count bounds-checked and nesting limited, so a damaged file is refused.
+mod binary {
+    use super::{Error, Value, bad};
+
+    const MAX_DEPTH: usize = 32;
+
+    struct Reader<'a> {
+        buf: &'a [u8],
+        offsets: Vec<usize>,
+        ref_size: usize,
+    }
+
+    fn be(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0, |n, &b| (n << 8) | u64::from(b))
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<Value, Error> {
+        if buf.len() < 8 + 32 {
+            return Err(bad("binary plist too short"));
+        }
+        let t = &buf[buf.len() - 32..];
+        let off_size = usize::from(t[6]);
+        let ref_size = usize::from(t[7]);
+        let count = be(&t[8..16]);
+        let top = be(&t[16..24]);
+        let table = be(&t[24..32]);
+        if !(1..=8).contains(&off_size) || !(1..=8).contains(&ref_size) {
+            return Err(bad("binary plist trailer sizes"));
+        }
+        let end = buf.len() - 32;
+        let table_len = count
+            .checked_mul(off_size as u64)
+            .ok_or_else(|| bad("binary plist offset table"))?;
+        if table < 8 || table.checked_add(table_len).is_none_or(|e| e > end as u64) {
+            return Err(bad("binary plist offset table"));
+        }
+        let table = table as usize;
+        let mut offsets = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let at = table + i * off_size;
+            let o = be(&buf[at..at + off_size]);
+            if o < 8 || o >= table as u64 {
+                return Err(bad("binary plist object offset"));
+            }
+            offsets.push(o as usize);
+        }
+        if top >= count {
+            return Err(bad("binary plist top object"));
+        }
+        let r = Reader {
+            buf: &buf[..table],
+            offsets,
+            ref_size,
+        };
+        r.object(top as usize, 0)
+    }
+
+    impl Reader<'_> {
+        fn bytes(&self, at: usize, len: usize) -> Result<&[u8], Error> {
+            at.checked_add(len)
+                .and_then(|e| self.buf.get(at..e))
+                .ok_or_else(|| bad("binary plist object runs past its table"))
+        }
+
+        /// The length in a marker's low nibble, or the integer after it.
+        fn count(&self, at: usize, info: u8) -> Result<(usize, usize), Error> {
+            if info != 0x0F {
+                return Ok((usize::from(info), at + 1));
+            }
+            let m = self.bytes(at + 1, 1)?[0];
+            if m >> 4 != 0x1 || m & 0x0F > 3 {
+                return Err(bad("binary plist length"));
+            }
+            let n = 1usize << (m & 0x0F);
+            let v = be(self.bytes(at + 2, n)?);
+            let v = usize::try_from(v).map_err(|_| bad("binary plist length"))?;
+            if v > self.buf.len() {
+                return Err(bad("binary plist length"));
+            }
+            Ok((v, at + 2 + n))
+        }
+
+        fn refs(&self, at: usize, n: usize) -> Result<Vec<usize>, Error> {
+            let raw = self.bytes(at, n.checked_mul(self.ref_size).ok_or_else(|| bad("binary plist refs"))?)?;
+            Ok(raw.chunks(self.ref_size).map(|c| be(c) as usize).collect())
+        }
+
+        fn object(&self, index: usize, depth: usize) -> Result<Value, Error> {
+            if depth > MAX_DEPTH {
+                return Err(bad("binary plist nests too deeply"));
+            }
+            let at = *self
+                .offsets
+                .get(index)
+                .ok_or_else(|| bad("binary plist object reference"))?;
+            let marker = self.bytes(at, 1)?[0];
+            let info = marker & 0x0F;
+            match marker >> 4 {
+                0x0 => match marker {
+                    0x08 => Ok(Value::Bool(false)),
+                    0x09 => Ok(Value::Bool(true)),
+                    _ => Err(bad("binary plist null or fill")),
+                },
+                0x1 if info <= 4 => {
+                    let n = 1usize << info;
+                    let b = self.bytes(at + 1, n)?;
+                    let v = match n {
+                        8 => i128::from(i64::from_be_bytes(b.try_into().unwrap())),
+                        16 => i128::from_be_bytes(b.try_into().unwrap()),
+                        _ => i128::from(be(b)),
+                    };
+                    Ok(Value::Integer(v))
+                }
+                0x2 if info == 2 || info == 3 => {
+                    let b = self.bytes(at + 1, 1 << info)?;
+                    let v = if info == 2 {
+                        f64::from(f32::from_be_bytes(b.try_into().unwrap()))
+                    } else {
+                        f64::from_be_bytes(b.try_into().unwrap())
+                    };
+                    Ok(Value::Real(v.to_string()))
+                }
+                0x3 if marker == 0x33 => {
+                    let b = self.bytes(at + 1, 8)?;
+                    Ok(Value::Date(f64::from_be_bytes(b.try_into().unwrap()).to_string()))
+                }
+                0x4 => {
+                    let (n, start) = self.count(at, info)?;
+                    Ok(Value::Data(self.bytes(start, n)?.to_vec()))
+                }
+                0x5 => {
+                    let (n, start) = self.count(at, info)?;
+                    let b = self.bytes(start, n)?;
+                    if !b.is_ascii() {
+                        return Err(bad("binary plist ASCII string"));
+                    }
+                    Ok(Value::String(String::from_utf8(b.to_vec()).unwrap()))
+                }
+                0x6 => {
+                    let (n, start) = self.count(at, info)?;
+                    let b = self.bytes(start, n.checked_mul(2).ok_or_else(|| bad("binary plist string"))?)?;
+                    let units: Vec<u16> = b.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                    String::from_utf16(&units)
+                        .map(Value::String)
+                        .map_err(|_| bad("binary plist UTF-16 string"))
+                }
+                0xA => {
+                    let (n, start) = self.count(at, info)?;
+                    self.refs(start, n)?
+                        .into_iter()
+                        .map(|r| self.object(r, depth + 1))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(Value::Array)
+                }
+                0xD => {
+                    let (n, start) = self.count(at, info)?;
+                    let keys = self.refs(start, n)?;
+                    let values = self.refs(start + n * self.ref_size, n)?;
+                    let mut entries = Vec::with_capacity(n);
+                    for (k, v) in keys.into_iter().zip(values) {
+                        let Value::String(key) = self.object(k, depth + 1)? else {
+                            return Err(bad("binary plist dictionary key"));
+                        };
+                        entries.push((key, self.object(v, depth + 1)?));
+                    }
+                    Ok(Value::Dict(entries))
+                }
+                _ => Err(bad("binary plist object type")),
+            }
         }
     }
 }
