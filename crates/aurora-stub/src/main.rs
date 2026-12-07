@@ -76,7 +76,9 @@ commands:
       --data encrypted|plain   the Data volume: encrypted under new Secure Enclave
                                keys as macOS makes it (default on a partition;
                                needs the APFS module's /dev/apfs-keys), or plain
-                               (default for an image; iBoot cannot use it)
+                               (image files only: iBoot will not boot a stub
+                               whose Data volume is unencrypted or missing, so
+                               a partition always gets an encrypted one)
       --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
       --esp-uuid <uuid>        ESP partition UUID for Stage 1 STACKBOT variables
@@ -462,12 +464,15 @@ fn run(a: Args) -> Result<(), Error> {
         isc: a.isc,
         commit: a.commit,
     };
+    let partition = std::fs::metadata(&opts.device)
+        .map(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()))
+        .unwrap_or(false);
     let mut s = Session::open(opts, writes)?;
     if writes && !s.commit {
         println!("plan only: nothing is written without --commit");
     }
     match a.command.as_str() {
-        "inspect" => inspect::run(&s),
+        "inspect" => inspect::run(&s, partition),
         "stage-stage1" => {
             let format = match a.format.as_deref() {
                 None => m1n1::Format::Raw,
@@ -550,6 +555,13 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         },
         false,
     )?;
+    // iBoot does not boot a volume group whose Data volume is unencrypted:
+    // a LocalPolicy for one would only arm an unbootable stub.
+    if !s.stub.vol(stub::Role::Data).encrypted {
+        return Err(Error::Refused(
+            "the stub's Data volume is unencrypted, so iBoot will not boot it; recreate it with `create --data encrypted` before a policy".into(),
+        ));
+    }
     // The stub must not be newer than the Mac's system firmware: checked
     // before the enclave or iSCPreboot is touched.
     let manifest = firmware::policy_preflight(&s.stub, &isc_path)?;
