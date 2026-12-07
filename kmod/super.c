@@ -665,10 +665,15 @@ static int __init apfs_init(void)
 	err = apfs_crypto_init();
 	if (err)
 		goto inodes;
-	err = register_filesystem(&apfs_fs_type);
+	err = apfs_keys_init();
 	if (err)
 		goto crypto;
+	err = register_filesystem(&apfs_fs_type);
+	if (err)
+		goto keys;
 	return 0;
+keys:
+	apfs_keys_exit();
 crypto:
 	apfs_crypto_exit();
 inodes:
@@ -679,6 +684,7 @@ inodes:
 static void __exit apfs_exit(void)
 {
 	unregister_filesystem(&apfs_fs_type);
+	apfs_keys_exit();
 	apfs_crypto_exit();
 	apfs_destroy_inode_cache();
 }

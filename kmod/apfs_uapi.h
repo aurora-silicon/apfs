@@ -76,4 +76,54 @@ struct apfs_ioctl_owner_records {
 
 #define APFS_IOC_OWNER_RECORDS	_IOWR(APFS_IOCTL_MAGIC, 4, struct apfs_ioctl_owner_records)
 
+/*
+ * /dev/apfs-keys: the Secure Enclave steps of giving a container made on
+ * Linux an encrypted volume. The APFS structures are the caller's to build;
+ * this device only makes keys and moves whole blocks through them. Root only
+ * (CAP_SYS_ADMIN).
+ *
+ * APFS_IOC_KEYS_NEW makes a key: kind VOLUME, the key of a new volume with
+ * no FileVault user, bound to uuid (the volume's), returned as the record its
+ * container keybag keeps (tag 2); kind MEDIA, the media key of a new
+ * container (uuid = the container's), returned wrapped as its media keybag
+ * keeps it (40 bytes). APFS_IOC_KEYS_RETIRE retires a volume key that was
+ * made and is not used after all (kind VOLUME, key/len as made).
+ *
+ * APFS_IOC_KEYS_READ and APFS_IOC_KEYS_WRITE read or write len bytes at
+ * offset of the block device fd through a key: kind MEDIA (key = the 40-byte
+ * wrapped media key) or VOLUME (key = the volume key record, uuid = the
+ * volume's). Every 4096-byte block is ciphered under its own block number,
+ * as APFS does for keybags and nodes. offset and len are multiples of 4096,
+ * len at most 1 MiB. fd must hold the device exclusively (opened with
+ * O_EXCL), so that nothing has it mounted. flags must be 0.
+ */
+#define APFS_KEYS_VOLUME	1
+#define APFS_KEYS_MEDIA		2
+#define APFS_KEYS_KEY_MAX	528U
+#define APFS_KEYS_IO_MAX	(1U << 20)
+
+struct apfs_ioctl_keys_new {
+	__u32 kind;
+	__u32 len;		/* out for NEW, in for RETIRE */
+	__u8 uuid[16];
+	__u8 key[APFS_KEYS_KEY_MAX];
+};
+
+struct apfs_ioctl_keys_io {
+	__s32 fd;
+	__u32 kind;
+	__u32 key_len;
+	__u32 flags;		/* must be 0 */
+	__u8 uuid[16];
+	__u64 key;		/* user pointer */
+	__u64 offset;		/* bytes */
+	__u64 len;		/* bytes */
+	__u64 buf;		/* user pointer */
+};
+
+#define APFS_IOC_KEYS_NEW	_IOWR(APFS_IOCTL_MAGIC, 0x20, struct apfs_ioctl_keys_new)
+#define APFS_IOC_KEYS_RETIRE	_IOW(APFS_IOCTL_MAGIC, 0x21, struct apfs_ioctl_keys_new)
+#define APFS_IOC_KEYS_READ	_IOW(APFS_IOCTL_MAGIC, 0x22, struct apfs_ioctl_keys_io)
+#define APFS_IOC_KEYS_WRITE	_IOW(APFS_IOCTL_MAGIC, 0x23, struct apfs_ioctl_keys_io)
+
 #endif /* _APFS_UAPI_H */

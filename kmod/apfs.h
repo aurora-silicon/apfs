@@ -211,6 +211,8 @@ struct iomap_writepage_ctx;
 struct iomap_ops;
 
 int apfs_crypto_init(void);
+int apfs_keys_init(void);
+void apfs_keys_exit(void);
 void apfs_crypto_exit(void);
 int apfs_key_decrypt(const struct apfs_key *key, void *buf, size_t len,
 		     u64 dun);
