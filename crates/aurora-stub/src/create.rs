@@ -2643,6 +2643,16 @@ mod tests {
             SystemState::read(&disarm_s.stub).unwrap().markers(),
             Markers::Installed
         );
+        // The existence-only reader the policy gate uses agrees, and so does
+        // the listing-only enrolment check.
+        assert_eq!(
+            crate::system::read_markers(&disarm_s.stub).unwrap(),
+            Markers::Installed
+        );
+        assert_eq!(
+            crate::boot::has_enrolled(&disarm_s.stub).unwrap(),
+            crate::boot::enrolled(&disarm_s.stub).unwrap().is_some()
+        );
         drop(disarm_s);
 
         refresh_inode(&img);
@@ -2660,6 +2670,10 @@ mod tests {
         stage1::arm(&mut arm_s).expect("arm-finish works on newly created stub");
         assert_eq!(
             SystemState::read(&arm_s.stub).unwrap().markers(),
+            Markers::Armed
+        );
+        assert_eq!(
+            crate::system::read_markers(&arm_s.stub).unwrap(),
             Markers::Armed
         );
 

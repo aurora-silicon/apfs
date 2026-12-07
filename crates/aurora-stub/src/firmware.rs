@@ -169,6 +169,13 @@ struct Installed {
 /// [`booted_ticket`]).
 pub fn policy_preflight(stub: &Stub, isc: &Path) -> Result<Vec<u8>> {
     let inst = installed(stub)?;
+    // A policy makes the stub bootable; one iBoot would boot as full macOS
+    // must be armed first. Only the marker files and the boot directory
+    // listing are read here, so a large or odd boot object can't block it.
+    crate::system::check_bootable(
+        crate::system::read_markers(stub)?,
+        boot::has_enrolled(stub)?,
+    )?;
     let Some(sfr) = system_firmware_from_isc_only(isc)? else {
         refuse!(
             "iSCPreboot has no SFR/current/SystemVersion.plist: cannot check the stub against the Mac's system firmware"
