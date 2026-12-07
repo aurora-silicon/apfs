@@ -2252,6 +2252,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(restore_ticket, parsed_dcp.im4m);
+        // The global ticket stays at the class name, the ECID one beside it.
+        assert_eq!(
+            crate::firmware::ticket_layout(&stub).unwrap(),
+            Vec::<String>::new()
+        );
 
         let rec_vol = stub.volume(Role::Recovery).unwrap();
         let bs_link = stub
@@ -3266,6 +3271,35 @@ mod tests {
             "error should show redacted path: {err_text}"
         );
         assert_no_ecid("edit error", &err_text);
+
+        // 5. Ticket layout on the image: right as created; the personalized
+        // ticket at the global name, then no global ticket at all, are
+        // reported without the ECID (inspect needs no global ticket for it).
+        assert_eq!(crate::firmware::ticket_layout(&stub).unwrap(), Vec::<String>::new());
+        let global = format!("{vgid_str}/Restore/apticket.j413ap.im4m");
+        let personal = format!("{vgid_str}/Restore/apticket.j413ap.{TEST_ECID:X}.im4m");
+        let swap = vec![
+            Op::Rename {
+                from: global.clone(),
+                to: format!("{global}.orig"),
+            },
+            Op::Rename {
+                from: personal.clone(),
+                to: global.clone(),
+            },
+        ];
+        edit::apply(&mut stub, Role::Preboot, &swap, |_| Ok(())).unwrap();
+        let p = crate::firmware::ticket_layout(&stub).unwrap();
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("apticket.j413ap.im4m is personalized"), "{p:?}");
+        assert_no_ecid("swapped layout", &p.join("\n"));
+        let drop_global = vec![Op::Rename {
+            from: global.clone(),
+            to: personal.clone(),
+        }];
+        edit::apply(&mut stub, Role::Preboot, &drop_global, |_| Ok(())).unwrap();
+        let p = crate::firmware::ticket_layout(&stub).unwrap();
+        assert_eq!(p, vec!["apticket.j413ap.im4m (the global ticket) is missing".to_string()]);
     }
 
     #[test]

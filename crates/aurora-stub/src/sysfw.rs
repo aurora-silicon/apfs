@@ -44,6 +44,8 @@ pub struct Args {
     pub target: Option<String>,
     pub route: Option<String>,
     pub ipsw: Option<String>,
+    /// Whole disk (block device) or GPT disk image, read only.
+    pub disk: Option<PathBuf>,
 }
 
 /// A release record: `ProductVersion` and `ProductBuildVersion`.
@@ -76,6 +78,101 @@ pub struct Facts {
     pub nor: Vec<Mtd>,
     /// Why iSCPreboot could not be read, when it was named but failed.
     pub isc_error: Option<String>,
+    /// The system recoveryOS container, when a disk was named (`--disk`).
+    pub recovery_container: Option<RecoveryContainer>,
+    /// Why the disk's GPT could not be read, when it was named but failed.
+    pub disk_error: Option<String>,
+}
+
+/// Whether the disk has the partition Apple's restore writes the system
+/// recoveryOS into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryContainer {
+    Present { number: u32, bytes: u64 },
+    Absent,
+}
+
+/// GPT type of the system recoveryOS container (`Apple_APFS_Recovery`,
+/// 52637672-7900-11AA-AA11-00306543ECAC), in GPT wire byte order.
+const RECOVERY_CONTAINER_TYPE: [u8; 16] = [
+    0x72, 0x76, 0x63, 0x52, 0x00, 0x79, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+];
+
+/// Find the recoveryOS container in the GPT of `disk`: a regular file is
+/// scanned as a disk image, a block device with its logical sector size from
+/// sysfs. Opened read only.
+pub fn read_recovery_container(disk: &Path) -> Result<RecoveryContainer> {
+    let dev = Arc::new(apfuse_fs::FileDevice::open(disk, true)?);
+    let map = if std::fs::metadata(disk)?.is_file() {
+        apfuse_fs::partition::Gpt::read_image(dev)?
+    } else {
+        read_block_gpt(dev, disk)?
+    };
+    let Some(map) = map else {
+        refuse!(
+            "{} has no GPT; name the whole disk, not a partition",
+            disk.display()
+        );
+    };
+    Ok(recovery_container_of(
+        map.partitions()
+            .iter()
+            .map(|p| (p.number, p.type_guid, p.length)),
+    ))
+}
+
+/// The first `(number, type GUID, length in bytes)` entry of the
+/// recoveryOS container type.
+pub fn recovery_container_of(
+    entries: impl IntoIterator<Item = (u32, [u8; 16], u64)>,
+) -> RecoveryContainer {
+    entries
+        .into_iter()
+        .find(|(_, ty, _)| *ty == RECOVERY_CONTAINER_TYPE)
+        .map_or(RecoveryContainer::Absent, |(number, _, bytes)| {
+            RecoveryContainer::Present { number, bytes }
+        })
+}
+
+#[cfg(target_os = "linux")]
+fn read_block_gpt(
+    dev: Arc<apfuse_fs::FileDevice>,
+    disk: &Path,
+) -> Result<Option<apfuse_fs::partition::Gpt>> {
+    Ok(apfuse_fs::partition::Gpt::read_disk(
+        dev,
+        logical_sector_size(disk)?,
+    )?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_block_gpt(
+    _dev: Arc<apfuse_fs::FileDevice>,
+    disk: &Path,
+) -> Result<Option<apfuse_fs::partition::Gpt>> {
+    refuse!(
+        "{}: block devices are read on Linux only; give a disk image",
+        disk.display()
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn logical_sector_size(disk: &Path) -> Result<usize> {
+    let canon = std::fs::canonicalize(disk)?;
+    let name = canon.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        crate::error::Error::Usage(format!("{}: not a disk name", disk.display()))
+    })?;
+    let sysfs = Path::new("/sys/class/block").join(name);
+    if sysfs.join("partition").exists() {
+        refuse!(
+            "{} is a partition; name the whole disk (e.g. /dev/nvme0n1)",
+            disk.display()
+        );
+    }
+    match read_string(&sysfs.join("queue"), "logical_block_size").and_then(|s| s.parse().ok()) {
+        Some(n) => Ok(n),
+        None => refuse!("{}: no logical sector size in sysfs", disk.display()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,6 +397,17 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
             r.version, r.build
         );
     }
+    match (&f.recovery_container, &f.disk_error) {
+        (Some(RecoveryContainer::Present { number, bytes }), _) => println!(
+            "  recoveryOS container (GPT): partition {number}, {:.1} GB",
+            *bytes as f64 / 1e9
+        ),
+        (Some(RecoveryContainer::Absent), _) => {
+            println!("  recoveryOS container (GPT): ABSENT (no Apple_APFS_Recovery partition)")
+        }
+        (None, Some(e)) => println!("  recoveryOS container: disk unreadable: {e}"),
+        (None, None) => println!("  recoveryOS container: not checked (--disk)"),
+    }
     if let Some((board, chip)) = f.identity {
         println!("  identity (SFR apticket): board {board:#x} chip {chip:#x}");
     }
@@ -391,8 +499,8 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                 "target: record `aurora-stub sysfw status --isc <iSCPreboot>`, the default boot entry and a GPT backup",
             ),
             s(
-                "target: the disk must have a RecoveryOSContainer (Apple_APFS_Recovery) partition; without one the \
-                 update writes NOR and SEP firmware, then stops before the SFR records (INCONSISTENT)",
+                "target: the disk must have a RecoveryOSContainer (Apple_APFS_Recovery) partition (`--disk` checks it); \
+                 without one the update writes NOR and SEP firmware, then stops before the SFR records (INCONSISTENT)",
             ),
             s("host: put the target in DFU (VDM over the tether, or the key combination)"),
             s(
@@ -400,6 +508,10 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
             ),
             s(
                 "target: boots its default OS by itself; run `sysfw status` again: SFR/current must name the new release",
+            ),
+            s(
+                "target: the raise also replaced the sepOS: check that aurora-sep.service is active before relying on \
+                 SEP keys or Touch ID",
             ),
         ],
         Route::RecoveryInstall => vec![
@@ -495,6 +607,13 @@ pub fn run(a: &Args) -> Result<Verdict> {
         Path::new("/proc/device-tree/chosen"),
         Path::new("/sys/class/mtd"),
     );
+    let mut facts = facts;
+    if let Some(disk) = a.disk.as_deref() {
+        match read_recovery_container(disk) {
+            Ok(rc) => facts.recovery_container = Some(rc),
+            Err(e) => facts.disk_error = Some(e.to_string()),
+        }
+    }
     let verdict = print_status(&facts, target);
     if a.action == "status" {
         return Ok(verdict);
@@ -506,6 +625,27 @@ pub fn run(a: &Args) -> Result<Verdict> {
         a.ipsw.as_deref(),
         target,
     )
+}
+
+/// An update restore writes the NOR and SEP firmware, then the system
+/// recoveryOS into the `Apple_APFS_Recovery` partition, and only then the SFR
+/// records. On a disk without that partition it stops in between and leaves
+/// the Mac INCONSISTENT, so the plan refuses such a disk. A disk that was not
+/// named (or not readable) is reported, not refused: the step list says what
+/// to check.
+fn check_recovery_container(facts: &Facts) -> Result<()> {
+    match (&facts.recovery_container, &facts.disk_error) {
+        (Some(RecoveryContainer::Absent), _) => refuse!(
+            "the disk has no recoveryOS container (Apple_APFS_Recovery): an update restore would write the NOR and \
+             SEP firmware, then stop before the SFR records; make room for the container first"
+        ),
+        (Some(RecoveryContainer::Present { .. }), _) => {
+            println!("  recoveryOS container: present, the update restore can finish");
+        }
+        (None, Some(_)) => println!("  recoveryOS container: NOT checked, the disk was unreadable"),
+        (None, None) => println!("  recoveryOS container: NOT checked (give --disk <whole disk>)"),
+    }
+    Ok(())
 }
 
 /// The `plan` half of `run`, after the status report.
@@ -530,6 +670,9 @@ pub fn plan(
     let steps = route_steps(route, target)?;
     if let Some(ipsw) = ipsw {
         check_ipsw(ipsw, facts, target)?;
+    }
+    if route == Route::DfuUpdate {
+        check_recovery_container(facts)?;
     }
     if verdict == Verdict::Meets {
         println!("  nothing to do: the system firmware already meets {target}");
@@ -660,6 +803,117 @@ mod tests {
             plan(&below, Verdict::Below, Some("dfu-update"), None, "27.2").unwrap(),
             Verdict::Below
         );
+    }
+
+    /// A 64-sector GPT image with 4 KiB sectors (the internal NVMe's
+    /// logical size), one partition per `(type GUID, first, last)`.
+    fn gpt_image(tag: &str, parts: &[([u8; 16], u64, u64)]) -> PathBuf {
+        use apfuse_core::gpt::crc32;
+        const BS: usize = 4096;
+        const SECTORS: u64 = 64;
+        let mut img = vec![0u8; BS * SECTORS as usize];
+        // Protective MBR.
+        img[446 + 4] = 0xee;
+        img[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&((SECTORS - 1) as u32).to_le_bytes());
+        img[510] = 0x55;
+        img[511] = 0xaa;
+        let mut array = vec![0u8; 128 * 128];
+        for (n, (ty, first, last)) in parts.iter().enumerate() {
+            let e = &mut array[n * 128..(n + 1) * 128];
+            e[..16].copy_from_slice(ty);
+            e[16] = 0x10 + n as u8; // unique, nonzero partition GUID
+            e[31] = 0x5a;
+            e[32..40].copy_from_slice(&first.to_le_bytes());
+            e[40..48].copy_from_slice(&last.to_le_bytes());
+        }
+        let array_crc = crc32(0, &array);
+        let (first_usable, last_usable) = (6u64, SECTORS - 6);
+        for (lba, other, array_lba) in [(1u64, SECTORS - 1, 2u64), (SECTORS - 1, 1, SECTORS - 5)] {
+            let mut h = [0u8; 92];
+            h[..8].copy_from_slice(b"EFI PART");
+            h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            h[12..16].copy_from_slice(&92u32.to_le_bytes());
+            h[24..32].copy_from_slice(&lba.to_le_bytes());
+            h[32..40].copy_from_slice(&other.to_le_bytes());
+            h[40..48].copy_from_slice(&first_usable.to_le_bytes());
+            h[48..56].copy_from_slice(&last_usable.to_le_bytes());
+            h[56] = 0xd1; // nonzero disk GUID
+            h[72..80].copy_from_slice(&array_lba.to_le_bytes());
+            h[80..84].copy_from_slice(&128u32.to_le_bytes());
+            h[84..88].copy_from_slice(&128u32.to_le_bytes());
+            h[88..92].copy_from_slice(&array_crc.to_le_bytes());
+            let crc = crc32(0, &h);
+            h[16..20].copy_from_slice(&crc.to_le_bytes());
+            let at = lba as usize * BS;
+            img[at..at + 92].copy_from_slice(&h);
+            let at = array_lba as usize * BS;
+            img[at..at + array.len()].copy_from_slice(&array);
+        }
+        let path = tmp(tag).join("disk.img");
+        std::fs::write(&path, img).unwrap();
+        path
+    }
+
+    /// Apple APFS container type (7C3457EF-0000-11AA-AA11-00306543ECAC).
+    const APFS_TYPE: [u8; 16] = [
+        0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec,
+        0xac,
+    ];
+
+    #[test]
+    fn recovery_container_from_gpt() {
+        let with = gpt_image(
+            "rc-with",
+            &[(APFS_TYPE, 6, 40), (RECOVERY_CONTAINER_TYPE, 41, 58)],
+        );
+        assert_eq!(
+            read_recovery_container(&with).unwrap(),
+            RecoveryContainer::Present {
+                number: 2,
+                bytes: 18 * 4096
+            }
+        );
+        // The j316s shape: containers, but no Apple_APFS_Recovery.
+        let without = gpt_image("rc-without", &[(APFS_TYPE, 6, 40), (APFS_TYPE, 41, 58)]);
+        assert_eq!(
+            read_recovery_container(&without).unwrap(),
+            RecoveryContainer::Absent
+        );
+        // A file with no GPT is refused, not reported as Absent.
+        let blank = tmp("rc-blank").join("blank.img");
+        std::fs::write(&blank, vec![0u8; 64 * 4096]).unwrap();
+        assert!(read_recovery_container(&blank).is_err());
+    }
+
+    #[test]
+    fn dfu_update_plan_refuses_a_disk_without_recovery_container() {
+        let below = Facts {
+            chosen_system_fw: Some("26.2".into()),
+            ..Default::default()
+        };
+        assert_eq!(below.verdict("27.2"), Verdict::Below);
+        let mut f = below.clone();
+        f.recovery_container = Some(RecoveryContainer::Absent);
+        assert!(plan(&f, Verdict::Below, None, None, "27.2").is_err());
+        assert!(plan(&f, Verdict::Below, Some("dfu-update"), None, "27.2").is_err());
+        // Other routes do not go through the update restore.
+        assert!(plan(&f, Verdict::Below, Some("recovery-install"), None, "27.2").is_ok());
+        // Refused even when the target is met: same rule as the IPSW check.
+        assert!(plan(&f, Verdict::Meets, None, None, "27.2").is_err());
+        f.recovery_container = Some(RecoveryContainer::Present {
+            number: 7,
+            bytes: 5_000_000_000,
+        });
+        assert_eq!(
+            plan(&f, Verdict::Below, None, None, "27.2").unwrap(),
+            Verdict::Below
+        );
+        // Not named or unreadable: reported, not refused.
+        assert!(plan(&below, Verdict::Below, None, None, "27.2").is_ok());
+        let mut unreadable = below.clone();
+        unreadable.disk_error = Some("permission denied".into());
+        assert!(plan(&unreadable, Verdict::Below, None, None, "27.2").is_ok());
     }
 
     #[test]
