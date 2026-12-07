@@ -186,6 +186,51 @@ impl apfuse_fs::device::KeyedIo for KeyedBlocks<'_> {
     }
 }
 
+/// Where `create` gets the keys of an encrypted Data volume and ciphers
+/// blocks through them: the key device on one held block device
+/// ([`KeysOn`]), or a stand-in in tests.
+pub trait KeySource {
+    fn new_volume_key(&self, uuid: &[u8; 16]) -> Result<Vec<u8>, Error>;
+    fn new_media_key(&self, uuid: &[u8; 16]) -> Result<[u8; MEDIA_KEY_LEN], Error>;
+    fn retire_volume_key(&self, uuid: &[u8; 16], record: &[u8]) -> Result<(), Error>;
+    /// Blocks through the container media key `wrapped`.
+    fn media_io<'a>(&'a self, wrapped: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a>;
+    /// Blocks through the key `record` of volume `uuid`.
+    fn volume_io<'a>(
+        &'a self,
+        uuid: [u8; 16],
+        record: &[u8],
+    ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a>;
+}
+
+/// The key device, ciphering blocks of the device held by `fd`.
+pub struct KeysOn<'a> {
+    pub keys: &'a Keys,
+    pub fd: RawFd,
+}
+
+impl KeySource for KeysOn<'_> {
+    fn new_volume_key(&self, uuid: &[u8; 16]) -> Result<Vec<u8>, Error> {
+        self.keys.new_volume_key(uuid)
+    }
+    fn new_media_key(&self, uuid: &[u8; 16]) -> Result<[u8; MEDIA_KEY_LEN], Error> {
+        self.keys.new_media_key(uuid)
+    }
+    fn retire_volume_key(&self, uuid: &[u8; 16], record: &[u8]) -> Result<(), Error> {
+        self.keys.retire_volume_key(uuid, record)
+    }
+    fn media_io<'a>(&'a self, wrapped: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+        Box::new(KeyedBlocks::media(self.keys, self.fd, wrapped))
+    }
+    fn volume_io<'a>(
+        &'a self,
+        uuid: [u8; 16],
+        record: &[u8],
+    ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+        Box::new(KeyedBlocks::volume(self.keys, self.fd, uuid, record))
+    }
+}
+
 /// `key_os_version` of a build such as `26B123`: major, letter, number.
 pub fn key_os_version(build: &str) -> Option<u32> {
     let letter = build.find(|c: char| c.is_ascii_uppercase())?;

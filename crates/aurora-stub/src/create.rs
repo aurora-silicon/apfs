@@ -688,8 +688,7 @@ type OldKey = ([u8; 16], Vec<u8>);
 /// says that they stay registered in the Secure Enclave.
 fn old_volume_keys(
     dev: &Arc<dyn Device>,
-    keys: Option<&keys::Keys>,
-    fd: i32,
+    keys: Option<&dyn keys::KeySource>,
 ) -> Result<Vec<OldKey>> {
     let Ok(cx) = Container::open(Arc::clone(dev)) else {
         return Ok(Vec::new());
@@ -717,15 +716,10 @@ fn old_volume_keys(
         let Some(wrapped) = media.all(keybag::tag::MEDIA_KEY).next() else {
             return Ok(Vec::new());
         };
-        let io = keys::KeyedBlocks::media(keys, fd, &wrapped.data);
+        let io = keys.media_io(&wrapped.data);
         let mut bag = vec![0u8; nx.keylocker.len() as usize * bs];
         for (i, chunk) in bag.chunks_mut(bs).enumerate() {
-            apfuse_fs::device::KeyedIo::read_block(
-                &io,
-                nx.keylocker.start() as u64 + i as u64,
-                bs,
-                chunk,
-            )?;
+            io.read_block(nx.keylocker.start() as u64 + i as u64, bs, chunk)?;
         }
         Ok(Keybag::from_blocks(&bag, bs)?
             .all(keybag::tag::VOLUME_KEY)
@@ -743,7 +737,7 @@ fn old_volume_keys(
 
 /// Retire the volume key records of the container that was just replaced,
 /// saying how many there were and how many the Secure Enclave let go.
-fn retire_old_volume_keys(keys: &keys::Keys, records: &[OldKey]) {
+fn retire_old_volume_keys(keys: &dyn keys::KeySource, records: &[OldKey]) {
     if records.is_empty() {
         return;
     }
@@ -766,17 +760,19 @@ fn retire_old_volume_keys(keys: &keys::Keys, records: &[OldKey]) {
 /// a new media key, a new key for the Data volume, both from the Secure
 /// Enclave.
 ///
-/// Before anything is written, one block of `dev` is read through the new
-/// media key, so a disk the inline engine cannot serve is refused untouched.
-/// The replaced container's volume keys (`old_keys`) are retired right after
-/// the format and before the new volume key is made, so a new Data volume
-/// that reuses an old volume's UUID never meets that volume's record. A
-/// volume key made for a volume that does not come about is retired again.
+/// Everything that can be refused is done before `dev` is written: one block
+/// is read through the new media key (a disk the inline engine cannot serve),
+/// and the Data volume's key is made (the kernel refuses it, for instance,
+/// under `xart_guard=2`). When the new Data volume reuses the UUID of a
+/// replaced volume that has a key record, that record is retired first, so
+/// the new record never meets it; a refused retire stops here too. The
+/// replaced container's other records (`old_keys`) are retired right after
+/// the format. A volume key made for a volume that does not come about is
+/// retired again.
 #[allow(clippy::too_many_arguments)]
 fn format_encrypted(
     dev: &Arc<dyn Device>,
-    keys: &keys::Keys,
-    fd: i32,
+    keys: &dyn keys::KeySource,
     mut data: VolumeOptions,
     max_volumes: u32,
     container_uuid: Option<[u8; 16]>,
@@ -798,49 +794,64 @@ fn format_encrypted(
     data.volume_group_id = Some(vgid);
     // The media key leaves no record in the enclave: nothing to retire.
     let media = keys.new_media_key(&container_uuid)?;
-    let media_io = keys::KeyedBlocks::media(keys, fd, &media);
+    let media_io = keys.media_io(&media);
     let mut probe = vec![0u8; NX_DEFAULT_BLOCK_SIZE as usize];
-    if let Err(e) = apfuse_fs::device::KeyedIo::read_block(
-        &media_io,
-        0,
-        NX_DEFAULT_BLOCK_SIZE as usize,
-        &mut probe,
-    ) {
+    if let Err(e) = media_io.read_block(0, NX_DEFAULT_BLOCK_SIZE as usize, &mut probe) {
         refuse!("cannot read the target through a new media key ({e}); nothing written");
     }
-    let cx = format_container(
-        Arc::clone(dev),
-        FormatOptions {
-            block_size: NX_DEFAULT_BLOCK_SIZE,
-            block_count: None,
-            uuid: Some(container_uuid),
-            max_file_systems: Some(max_volumes),
-            initial_volume: None,
-        },
-    )?;
-    retire_old_volume_keys(keys, old_keys);
-    let record = keys.new_volume_key(&vgid)?;
-    let volume_io = keys::KeyedBlocks::volume(keys, fd, vgid, &record);
-    let made = create_encrypted_volume(
-        &cx,
-        data,
-        &VolumeEncryption {
-            volume_key: &record,
-            volume_io: &volume_io,
-            media_io: &media_io,
-            new_media_key: Some(&media),
-            key_os_version,
-        },
-    );
-    match made {
-        Ok((_, cx)) => Ok(cx),
-        Err(e) => {
-            if let Err(r) = keys.retire_volume_key(&vgid, &record) {
-                eprintln!("warning: retiring the unused Data volume key failed: {r}");
-            }
-            Err(e.into())
+    let (same, others): (Vec<&OldKey>, Vec<&OldKey>) =
+        old_keys.iter().partition(|(uuid, _)| *uuid == vgid);
+    for (uuid, record) in &same {
+        match keys.retire_volume_key(uuid, record) {
+            Ok(()) => println!("Retired the replaced volume's key under the reused Data UUID"),
+            Err(crate::Error::Io(e)) if e.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => refuse!(
+                "cannot retire the replaced volume's key under the reused Data UUID ({e}); nothing written"
+            ),
         }
     }
+    let record = match keys.new_volume_key(&vgid) {
+        Ok(r) => r,
+        Err(e) if same.is_empty() => {
+            refuse!("the Secure Enclave made no Data volume key ({e}); nothing written")
+        }
+        Err(e) => refuse!(
+            "the Secure Enclave made no Data volume key ({e}); nothing written, but the replaced Data volume's key is already retired"
+        ),
+    };
+    let made = (|| -> Result<Arc<Container>> {
+        let cx = format_container(
+            Arc::clone(dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: Some(container_uuid),
+                max_file_systems: Some(max_volumes),
+                initial_volume: None,
+            },
+        )?;
+        let others: Vec<OldKey> = others.into_iter().cloned().collect();
+        retire_old_volume_keys(keys, &others);
+        let volume_io = keys.volume_io(vgid, &record);
+        let (_, cx) = create_encrypted_volume(
+            &cx,
+            data,
+            &VolumeEncryption {
+                volume_key: &record,
+                volume_io: &*volume_io,
+                media_io: &*media_io,
+                new_media_key: Some(&media),
+                key_os_version,
+            },
+        )?;
+        Ok(cx)
+    })();
+    if made.is_err()
+        && let Err(r) = keys.retire_volume_key(&vgid, &record)
+    {
+        eprintln!("warning: retiring the unused Data volume key failed: {r}");
+    }
+    made
 }
 
 /// A random (version 4) UUID.
@@ -1288,8 +1299,12 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             // is there (a partition only; keyed reads need one).
             let partition = fs::metadata(&args.device)?.file_type().is_block_device();
             let key_dev = if partition { keys::Keys::open()? } else { None };
+            let key_src = key_dev.as_ref().map(|keys| keys::KeysOn {
+                keys,
+                fd: file_dev.as_raw_fd(),
+            });
             let old_keys = if partition {
-                old_volume_keys(&dev, key_dev.as_ref(), file_dev.as_raw_fd())?
+                old_volume_keys(&dev, key_src.as_ref().map(|k| k as &dyn keys::KeySource))?
             } else {
                 Vec::new()
             };
@@ -1303,19 +1318,22 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                     initial_volume: Some(data_opts),
                 },
             )?;
-            if let Some(k) = &key_dev {
+            if let Some(k) = &key_src {
                 retire_old_volume_keys(k, &old_keys);
             }
             cx
         }
         Some(keys) => {
-            // Read before the format; retired by format_encrypted right after
-            // it, before the new Data volume's key is made.
-            let old_keys = old_volume_keys(&dev, Some(keys), file_dev.as_raw_fd())?;
+            // Read before the format; format_encrypted retires them (the one
+            // under a reused Data UUID before its new key is made).
+            let src = keys::KeysOn {
+                keys,
+                fd: file_dev.as_raw_fd(),
+            };
+            let old_keys = old_volume_keys(&dev, Some(&src))?;
             format_encrypted(
                 &dev,
-                keys,
-                file_dev.as_raw_fd(),
+                &src,
                 data_opts,
                 max_volumes,
                 args.container_uuid,
@@ -3971,6 +3989,200 @@ mod tests {
 
     /// Mark the volume in `slot` encrypted the way its superblock says it:
     /// clear APFS_FS_UNENCRYPTED and reseal the block in place.
+    /// A key source with no enclave: blocks are XORed under their number,
+    /// records are made up, and every call is logged. `refuse_new` and
+    /// `refuse_retire` answer EPERM, as the kernel does under xart_guard=2.
+    struct StandInKeys {
+        dev: Arc<dyn Device>,
+        refuse_new: bool,
+        refuse_retire: bool,
+        log: std::sync::Mutex<Vec<String>>,
+    }
+
+    struct StandInIo {
+        dev: Arc<dyn Device>,
+        key: u8,
+    }
+
+    impl StandInIo {
+        fn cipher(&self, block: u64, buf: &mut [u8]) {
+            for (i, chunk) in buf.chunks_mut(4096).enumerate() {
+                let t = (block + i as u64).to_le_bytes();
+                for (j, b) in chunk.iter_mut().enumerate() {
+                    *b ^= self.key ^ t[j % 8] ^ (j as u8);
+                }
+            }
+        }
+    }
+
+    impl apfuse_fs::device::KeyedIo for StandInIo {
+        fn read_block(&self, paddr: u64, bs: usize, buf: &mut [u8]) -> std::io::Result<()> {
+            self.dev.read_at(paddr * bs as u64, buf)?;
+            self.cipher(paddr, buf);
+            Ok(())
+        }
+        fn writes(&self) -> bool {
+            true
+        }
+        fn write_volume_blocks(&self, paddr: u64, tweak: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut sealed = buf.to_vec();
+            self.cipher(tweak, &mut sealed);
+            self.dev.write_at(paddr * 4096, &sealed)
+        }
+    }
+
+    impl StandInKeys {
+        fn new(dev: &Arc<dyn Device>) -> Self {
+            StandInKeys {
+                dev: Arc::clone(dev),
+                refuse_new: false,
+                refuse_retire: false,
+                log: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn note(&self, what: &str) {
+            self.log.lock().unwrap().push(what.to_string());
+        }
+        fn calls(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    fn eperm() -> crate::Error {
+        crate::Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))
+    }
+
+    impl keys::KeySource for StandInKeys {
+        fn new_volume_key(&self, _uuid: &[u8; 16]) -> Result<Vec<u8>> {
+            self.note("new_volume_key");
+            if self.refuse_new {
+                return Err(eperm());
+            }
+            Ok(vec![0x30; 346])
+        }
+        fn new_media_key(&self, _uuid: &[u8; 16]) -> Result<[u8; keys::MEDIA_KEY_LEN]> {
+            self.note("new_media_key");
+            Ok([0x77; keys::MEDIA_KEY_LEN])
+        }
+        fn retire_volume_key(&self, _uuid: &[u8; 16], _record: &[u8]) -> Result<()> {
+            self.note("retire_volume_key");
+            if self.refuse_retire {
+                return Err(eperm());
+            }
+            Ok(())
+        }
+        fn media_io<'a>(&'a self, _w: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+            Box::new(StandInIo {
+                dev: Arc::clone(&self.dev),
+                key: 0x5a,
+            })
+        }
+        fn volume_io<'a>(
+            &'a self,
+            _uuid: [u8; 16],
+            _record: &[u8],
+        ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
+            Box::new(StandInIo {
+                dev: Arc::clone(&self.dev),
+                key: 0xc3,
+            })
+        }
+    }
+
+    /// A one-volume container on a fresh image: the device, its UUID and the
+    /// UUID of its volume.
+    fn container_to_replace(tmp: &TempDir) -> (Arc<dyn Device>, [u8; 16], [u8; 16]) {
+        let img = tmp.path().join("old.img");
+        blank_image(&img, 64 << 20);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let mut data = VolumeOptions::new("Old - Data");
+        data.role = VolumeRole::DATA;
+        let cx = format_container(
+            Arc::clone(&dev),
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: None,
+                max_file_systems: Some(4),
+                initial_volume: Some(data),
+            },
+        )
+        .unwrap();
+        let vol = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap().vol_uuid;
+        (dev, cx.superblock().uuid, vol)
+    }
+
+    fn data_opts(uuid: Option<[u8; 16]>) -> VolumeOptions {
+        let mut o = VolumeOptions::new("Aurora - Data");
+        o.role = VolumeRole::DATA;
+        o.uuid = uuid;
+        o
+    }
+
+    fn still_the_old_container(dev: &Arc<dyn Device>, uuid: [u8; 16]) {
+        let cx = Container::open(Arc::clone(dev)).expect("the old container is still there");
+        assert_eq!(cx.superblock().uuid, uuid);
+        assert_eq!(cx.volume_slots().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_volume_key_leaves_the_old_container_unchanged() {
+        let tmp = TempDir::new("refused-volume-key");
+        let (dev, old, _) = container_to_replace(&tmp);
+        let mut keys = StandInKeys::new(&dev);
+        keys.refuse_new = true;
+        let err = format_encrypted(&dev, &keys, data_opts(None), 4, None, "26B131", &[])
+            .expect_err("EPERM for the volume key is refused");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        still_the_old_container(&dev, old);
+        assert_eq!(keys.calls(), ["new_media_key", "new_volume_key"]);
+    }
+
+    #[test]
+    fn a_reused_data_uuid_retires_the_old_record_before_the_new_key() {
+        let tmp = TempDir::new("reused-data-uuid");
+        let (dev, old, vol) = container_to_replace(&tmp);
+        let old_keys: Vec<OldKey> = vec![(vol, vec![0x31; 346]), ([0x42; 16], vec![0x32; 346])];
+
+        // The retire refused (xart_guard=2): nothing written, no new key.
+        let mut keys = StandInKeys::new(&dev);
+        keys.refuse_retire = true;
+        let err = format_encrypted(
+            &dev,
+            &keys,
+            data_opts(Some(vol)),
+            4,
+            None,
+            "26B131",
+            &old_keys,
+        )
+        .expect_err("a refused retire stops before the format");
+        assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+        still_the_old_container(&dev, old);
+        assert_eq!(keys.calls(), ["new_media_key", "retire_volume_key"]);
+
+        // Allowed: the reused UUID's record goes first, the others after.
+        let keys = StandInKeys::new(&dev);
+        let cx = format_encrypted(
+            &dev,
+            &keys,
+            data_opts(Some(vol)),
+            4,
+            None,
+            "26B131",
+            &old_keys,
+        )
+        .expect("replaced");
+        assert_ne!(cx.superblock().uuid, old);
+        let data = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap();
+        assert_eq!(data.vol_uuid, vol);
+        assert!(data.is_encrypted());
+        assert_eq!(
+            keys.calls(),
+            ["new_media_key", "retire_volume_key", "new_volume_key", "retire_volume_key"]
+        );
+    }
+
     fn mark_volume_encrypted(img: &Path, slot: usize) {
         use apfuse_core::checksum;
         use apfuse_core::pod;

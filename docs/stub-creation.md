@@ -140,7 +140,7 @@ any bytes to `--device`:
   replaced container's volume key records (only those under its own volumes'
   UUIDs) are read through its media key before anything is written (an
   unreadable keybag is refused) and retired in the enclave right after the
-  format; `create` prints how many it found and retired. Without
+  format (the one under a reused Data UUID just before the new key is made); `create` prints how many it found and retired. Without
   `/dev/apfs-keys` (a `--data plain` replace) it says that they stay
   registered.
   Arbitrary non-zero scratch bytes in the first 128 KiB require `--force`.
@@ -249,10 +249,14 @@ calls `apple_sep_fv_new_volume_key()` and `apple_sep_fv_new_media_key()`):
 1. The enclave makes a media key for the new container (a 40-byte key wrapped
    for protection class 14), and one block of the target is read through it,
    so a disk the inline engine cannot serve is refused untouched.
-2. The container is formatted, and the keys of a container it replaces are
-   retired. Only then does the enclave make the volume key bound to the Data
-   volume's UUID (a key record of about 346 bytes, registered in the enclave),
-   so a Data volume that reuses an old one's UUID never meets the old record.
+2. Still before anything is written, the enclave makes the volume key bound
+   to the Data volume's UUID (a key record of about 346 bytes, registered in
+   the enclave), so a kernel that refuses it (for instance under
+   `xart_guard=2`) leaves the old container as it was. When the new Data
+   volume reuses the UUID of a replaced volume, that volume's record is
+   retired first, so the new record never meets it; a refused retire also
+   stops here. Then the container is formatted and the replaced container's
+   other records are retired.
    The new container's media keybag (plain, one tag-7 entry
    under the container UUID) and container keybag (one tag-2 entry with the
    volume key record, under the Data UUID, ciphered under the media key) are
