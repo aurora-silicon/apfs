@@ -496,7 +496,10 @@ impl Route {
 }
 
 /// The ordered steps of a route; every step names who acts and where.
-pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
+/// `board` is this Mac's BuildManifest device class (`j700ap`) from its
+/// devicetree, when known: the installer-usb recipe names it for a separate
+/// Linux computer.
+pub fn route_steps(route: Route, target: &str, board: Option<&str>) -> Result<Vec<String>> {
     let s = |x: &str| x.to_string();
     Ok(match route {
         Route::DfuUpdate => vec![
@@ -577,10 +580,17 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                  no USB disk. Write down the startup disk and `sysfw status` first",
             ),
             format!(
-                "any Linux machine: `sudo aurora-restore media <version >= {target}> --device /dev/sdX` \
-                 (aurora-installer) builds the HFS+ 'Install macOS' volume from Apple's public InstallAssistant \
-                 package (installer app + SharedSupport, checked against the package's SHA-1s) and writes it to \
-                 an erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
+                "this Mac in Linux: `sudo aurora-restore media <version >= {target}> --device /dev/sdX` \
+                 (aurora-installer; it reads the board from this Mac's devicetree); on a separate Linux \
+                 computer name the board: `sudo aurora-restore media <version >= {target}> --for {board} \
+                 --device /dev/sdX`. It builds the HFS+ 'Install macOS' volume from Apple's public \
+                 InstallAssistant package (installer app + SharedSupport, checked against the package's \
+                 SHA-1s) and writes it to an erasable EXTERNAL USB disk of 32 GB or more; the internal disk \
+                 is not touched",
+                board = board.map_or_else(
+                    || "<BOARD, e.g. J700AP: `apple,j700` in this Mac's /proc/device-tree/compatible>".to_string(),
+                    str::to_ascii_uppercase,
+                ),
             ),
             s(
                 "owner: plug the USB disk into the Mac, shut down, hold the power button, pick the \
@@ -735,7 +745,7 @@ pub fn plan(
     println!("plan ({}), dry run: this tool writes nothing", route.name());
     // The route and the IPSW are checked whatever the verdict, so a Mac that
     // already meets the target gets the same refusals as one below it.
-    let steps = route_steps(route, target)?;
+    let steps = route_steps(route, target, crate::create::detect_device_class().as_deref())?;
     if let Some(ipsw) = ipsw {
         check_ipsw(ipsw, facts, target)?;
     }
@@ -986,11 +996,11 @@ mod tests {
 
     #[test]
     fn routes() {
-        assert!(route_steps(Route::DfuUpdate, "27.2").unwrap().len() > 3);
-        assert!(route_steps(Route::LinuxNative, "27.2").is_err());
-        assert!(route_steps(Route::StubFinish, "27.2").is_err());
+        assert!(route_steps(Route::DfuUpdate, "27.2", None).unwrap().len() > 3);
+        assert!(route_steps(Route::LinuxNative, "27.2", None).is_err());
+        assert!(route_steps(Route::StubFinish, "27.2", None).is_err());
         assert!(
-            route_steps(Route::MacosUpdate, "27.2")
+            route_steps(Route::MacosUpdate, "27.2", None)
                 .unwrap()
                 .iter()
                 .any(|l| l.contains("27.2"))
@@ -1006,7 +1016,10 @@ mod tests {
             assert_eq!(Route::parse(r).unwrap().name(), r);
         }
         assert!(Route::parse("nor").is_none());
-        let usb = route_steps(Route::InstallerUsb, "27.2").unwrap();
+        let usb = route_steps(Route::InstallerUsb, "27.2", Some("j700ap")).unwrap();
+        assert!(usb.iter().any(|l| l.contains("--for J700AP --device /dev/sdX")));
+        let usb_unknown = route_steps(Route::InstallerUsb, "27.2", None).unwrap();
+        assert!(usb_unknown.iter().any(|l| l.contains("--for <BOARD")));
         assert!(
             usb.iter()
                 .any(|l| l.contains("EXTERNAL") && l.contains("27.2"))

@@ -138,7 +138,7 @@ pub(crate) fn device_class_from_compatible(raw: &[u8]) -> Option<String> {
     None
 }
 
-fn detect_device_class() -> Option<String> {
+pub(crate) fn detect_device_class() -> Option<String> {
     let raw = fs::read("/proc/device-tree/compatible").ok()?;
     device_class_from_compatible(&raw)
 }
