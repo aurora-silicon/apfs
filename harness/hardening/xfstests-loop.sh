@@ -209,9 +209,9 @@ device=\${!#}
 $safe_target_q "\$device" || { echo "unsafe mkfs target: \$device" >&2; exit 2; }
 cuuid=\$(cat /proc/sys/kernel/random/uuid)
 vuuid=\$(cat /proc/sys/kernel/random/uuid)
-force=
-for a in "\$@"; do [ "\$a" = -f ] && force=-f; done
-$mkapfs_q \$force -L APFS-XFSTEST -U "\$cuuid" -u "\$vuuid" "\$device"
+# xfstests passes -f (MKFS_OPTIONS and its own force); apfsprogs' mkapfs has no
+# such option and always writes a new container, so options are not forwarded.
+$mkapfs_q -L APFS-XFSTEST -U "\$cuuid" -u "\$vuuid" "\$device"
 EOF
 
 cat > "$private_bin/fsck.apfs" <<EOF
