@@ -179,21 +179,27 @@ safe_loop() {
         *) return 1;;
     esac
 }
+# A device-mapper target is safe when every device under it, through any
+# depth of stacking (a thin volume on a pool on linear targets, as
+# generic/347 builds), ends in one of this run's two loops.
+safe_block() {
+    local block=\$1 depth=\$2 found=false slave
+    [ "\$depth" -le 8 ] || return 1
+    case "\$block" in
+        loop[0-9]*) safe_loop "\$block" ;;
+        dm-[0-9]*)
+            for slave in "/sys/class/block/\$block/slaves/"*; do
+                test -e "\$slave" || return 1
+                found=true
+                safe_block "\${slave##*/}" \$((depth + 1)) || return 1
+            done
+            \$found
+            ;;
+        *) return 1 ;;
+    esac
+}
 device=\$(readlink -f -- "\$1")
-block=\${device##*/}
-case "\$block" in
-    loop[0-9]*) safe_loop "\$block" ;;
-    dm-[0-9]*)
-        found=false
-        for slave in "/sys/class/block/\$block/slaves/"*; do
-            test -e "\$slave" || exit 1
-            found=true
-            safe_loop "\${slave##*/}" || exit 1
-        done
-        \$found
-        ;;
-    *) exit 1 ;;
-esac
+safe_block "\${device##*/}" 0
 EOF
 
 cat > "$private_bin/mkfs.apfs" <<EOF
