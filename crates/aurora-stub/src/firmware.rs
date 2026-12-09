@@ -747,6 +747,20 @@ pub(crate) fn plan_ipsw(
     let mut checked = 0usize;
     let mut unstitched = 0usize;
     let mut target_iboot: Option<String> = None;
+    // A file that a `ManifestRule = 0` BootObject copies raw may also be named
+    // by identity members that are not BootObjects (T6050's `Wireless1,*`
+    // keys all name the one `ftab.bin` that `Wireless1,RTKitOS` declares).
+    // Those members share the BootObject's rule: the file is copied once, raw.
+    let rule0_paths: std::collections::BTreeSet<&str> = members
+        .iter()
+        .filter(|(k, _)| {
+            boot_objects
+                .and_then(|bo| bo.iter().find(|(bk, _)| bk == k).map(|(_, v)| v))
+                .and_then(|spec| spec.get("ManifestRule").and_then(Value::as_int))
+                == Some(0)
+        })
+        .filter_map(|(_, e)| e.string_at(&["Info", "Path"]))
+        .collect();
     for (key, entry) in members {
         if NOT_COPIED.contains(&key.as_str()) || key.starts_with("Cryptex") {
             continue;
@@ -760,7 +774,8 @@ pub(crate) fn plan_ipsw(
                 spec.get("ManifestRule")
                     .and_then(Value::as_int)
                     .unwrap_or(1)
-            });
+            })
+            .or_else(|| rule0_paths.contains(path).then_some(0));
         if let Some(other) = manifest_rule
             && other != 0
             && other != 1
