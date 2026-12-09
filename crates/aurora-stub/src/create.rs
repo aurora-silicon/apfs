@@ -1661,10 +1661,21 @@ mod tests {
         /// Include a non-IM4P `Ap,ExclaveOS` (`.dmg.aea`, `ManifestRule = 0`) plus
         /// its three IM4P sidecars (`.integrity_catalog`, `.trustcache`, `.root_hash`).
         include_exclave_os: bool,
+        /// Include T6050-style `Wireless1,*` members that all name one raw,
+        /// non-IM4P `ftab.bin` (`WIRELESS_FTAB`). Only `Wireless1,RTKitOS`
+        /// can be a BootObject; see `wireless_rtkitos_boot_object`.
+        wireless_ftab_members: bool,
+        /// With `wireless_ftab_members`: declare `Wireless1,RTKitOS` as a
+        /// `ManifestRule = 0` BootObject, as the T6050 `bootcaches.plist` does.
+        wireless_rtkitos_boot_object: bool,
         product_version: Option<&'static str>,
         build_version: Option<&'static str>,
         iboot_desc: Option<&'static [u8]>,
     }
+
+    /// The one raw file every T6050 `Wireless1,*` identity member names.
+    const WIRELESS_FTAB: &str = "Firmware/t2026macG1/Release/ftab.bin";
+    const WIRELESS_FTAB_BYTES: &[u8] = b"rkosftab\x00\x00\x00\x00synthetic-wireless-ftab";
 
     struct SyntheticDigests {
         ibss: [u8; 48],
@@ -1840,6 +1851,23 @@ mod tests {
                 ),
             ]);
         }
+        if opts.wireless_ftab_members {
+            // As in the T6050 identities: every `Wireless1,*` member names the
+            // same raw ftab, and `Wireless1,RTKitOS` is the only BootObject.
+            for key in ["Wireless1,ACIBT", "Wireless1,RTKitOS", "Wireless1,ACIWIFI"] {
+                manifest_entries.push((
+                    key.into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(vec![0xbb; 48])),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![("Path".into(), Value::String(WIRELESS_FTAB.into()))]),
+                        ),
+                    ]),
+                ));
+            }
+        }
         let manifest = Value::Dict(vec![
             ("ProductVersion".into(), Value::String(prod_ver.into())),
             ("ProductBuildVersion".into(), Value::String(build_ver.into())),
@@ -1931,6 +1959,18 @@ mod tests {
                 Value::Dict(vec![
                     ("DestinationPath".into(), Value::String(dest_path.into())),
                     ("ManifestRule".into(), Value::Integer(rule)),
+                ]),
+            ));
+        }
+        if opts.wireless_ftab_members && opts.wireless_rtkitos_boot_object {
+            boot_objects.push((
+                "Wireless1,RTKitOS".into(),
+                Value::Dict(vec![
+                    (
+                        "DestinationPath".into(),
+                        Value::String("./usr/standalone/firmware/Centauri/ftab.bin".into()),
+                    ),
+                    ("ManifestRule".into(), Value::Integer(0)),
                 ]),
             ));
         }
@@ -2065,6 +2105,9 @@ mod tests {
                     0o100644,
                 ),
             ]);
+        }
+        if opts.wireless_ftab_members {
+            members.push((WIRELESS_FTAB, WIRELESS_FTAB_BYTES, 0o100644));
         }
         if opts.ota_marker {
             members.push(("AssetData/boot/BuildManifest.plist", &manifest_xml, 0o100644));
@@ -3533,6 +3576,122 @@ mod tests {
         assert!(
             fs::read(&bad_img).unwrap().iter().all(|&b| b == 0),
             "unsupported ManifestRule must fail before formatting"
+        );
+    }
+
+    #[test]
+    fn create_gives_members_sharing_a_rule_zero_path_the_same_rule() {
+        let tmp = TempDir::new("shared-rule0-path");
+
+        // 1. T6050: `Wireless1,ACIBT` and `Wireless1,ACIWIFI` are not
+        //    BootObjects but name the raw ftab that the `Wireless1,RTKitOS`
+        //    ManifestRule 0 BootObject copies. They take that rule: the ftab
+        //    is copied once, raw, and the boot directories pass the final
+        //    check and inspect.
+        let ipsw = tmp.path().join("shared-ftab.ipsw");
+        let digests = write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                wireless_ftab_members: true,
+                wireless_rtkitos_boot_object: true,
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("shared-ftab.img");
+        blank_image(&img, 32 << 20);
+
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        run(&args)
+            .expect("members sharing a ManifestRule 0 BootObject's raw path must be accepted");
+        server.join();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        assert_eq!(
+            stub.read(
+                Role::Preboot,
+                &format!("{vgid_str}/Restore/{WIRELESS_FTAB}"),
+                1 << 20
+            )
+            .unwrap(),
+            WIRELESS_FTAB_BYTES
+        );
+        let active = boot::active(&stub, Role::Preboot)
+            .unwrap()
+            .expect("boot/active present");
+        for role in [Role::Preboot, Role::Recovery] {
+            let raw_path =
+                format!("{vgid_str}/boot/{active}/usr/standalone/firmware/Centauri/ftab.bin");
+            let got = stub.read(role, &raw_path, 1 << 20).unwrap();
+            assert_eq!(
+                got,
+                WIRELESS_FTAB_BYTES,
+                "{}:/{raw_path} raw bytes mismatch",
+                role.name()
+            );
+            let check = boot::check_dir(&stub, role, &active).unwrap();
+            assert!(check.named_by_ticket);
+            assert!(
+                check.mismatched.is_empty(),
+                "mismatched: {:?}",
+                check.mismatched
+            );
+            assert_eq!(
+                check.objects, 2,
+                "only ManifestRule 1 objects count as IMG4"
+            );
+            assert_eq!(
+                check.raw_objects, 1,
+                "the shared ftab is one raw BootObject"
+            );
+        }
+        drop(stub);
+
+        let inspect_s = Session::open(
+            Options {
+                device: img,
+                container: None,
+                journal: Some(tmp.path().join("shared-ftab.journal")),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s, false).expect("inspect succeeds with the shared raw ftab");
+        drop(inspect_s);
+
+        // 2. Without a ManifestRule 0 BootObject for that path, the same raw
+        //    members are still refused, before anything is formatted.
+        let bare_ipsw = tmp.path().join("bare-ftab.ipsw");
+        write_synthetic_ipsw(
+            &bare_ipsw,
+            &FixtureOpts {
+                wireless_ftab_members: true,
+                ..Default::default()
+            },
+        );
+        let bare_img = tmp.path().join("bare-ftab.img");
+        blank_image(&bare_img, 32 << 20);
+        let mut bare_args = base_args(bare_img.clone(), &bare_ipsw);
+        bare_args.no_personalize = true;
+        bare_args.commit = true;
+        let err = run(&bare_args).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("{WIRELESS_FTAB} is not an Image4 payload")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::read(&bare_img).unwrap().iter().all(|&b| b == 0),
+            "a raw member with no ManifestRule 0 BootObject must fail before formatting"
         );
     }
 
