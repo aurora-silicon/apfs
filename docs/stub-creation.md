@@ -197,9 +197,25 @@ any bytes to `--device`:
    macOS lists more than one user. The files are checked for the owner's record
    before anything is written; a bad source stops `create` with the target
    untouched. Without these flags, run `aurora-stub owner-sync` with the same
-   two flags before Finish Installation. The files are a snapshot: if the macOS
-   owner changes (user added, removed or renamed) before Finish Installation,
-   re-run `aurora-stub owner-sync`; it keeps any file it replaces as
+   two flags before Finish Installation.
+
+   If the macOS container holds more than one macOS install (two volume groups
+   with a Data volume each, such as a second macOS installed beside the
+   first), also add `--owner-volume-group <uuid>`: the volume group UUID of the
+   install whose owner will authorize the stub's 1TR. Without it, `create` and
+   `owner-sync` refuse before anything is written, listing each install as its
+   volume group UUID followed by the role and name of each of its volumes; they
+   never guess. A run without `--commit` only reads, so it is a safe way to get
+   that list (`diskutil apfs listVolumeGroups` in macOS shows the same UUIDs).
+   A UUID that names no install is refused the same way. With a single install
+   the flag is optional; if given, it must name that install. The installs share
+   the container's Preboot volume, so `--owner-mount` is the same for every
+   install. The owner files come from `Preboot/<that group>/var/db`, and
+   `--owner` picks among the users that install lists.
+
+   The files are a snapshot: if the macOS owner changes (user added, removed or
+   renamed) before Finish Installation, re-run `aurora-stub owner-sync` (with the
+   same `--owner-volume-group`, if any); it keeps any file it replaces as
    `<name>.prev-<sha>`.
 
 2. Format, personalize, and populate the stub partition:
@@ -242,6 +258,10 @@ any bytes to `--device`:
    commits the nonce and checks it is in force. A declined commit undoes the
    files; a commit with no answer leaves everything for a person to look at.
    Every owner-password attempt counts against that user in the enclave.
+   On a container with more than one macOS install, the phases past `plan`
+   also need `--owner-volume-group <uuid>` (see step 1). `policy` hides UUIDs in
+   its messages, so get the list from `create` or `owner-sync` without
+   `--commit`.
 
 5. Complete the remaining handoff step printed at the end of `aurora-stub create`:
    - **1TR enrollment** (once the stub has a paired-recovery LocalPolicy): shut

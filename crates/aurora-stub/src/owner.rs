@@ -29,32 +29,112 @@ const RECORD_MAX: usize = 4096;
 
 /// The macOS Data volume of the container at `path` and its volume group,
 /// read without writing anything (the container may be mounted).
-pub fn macos_data_volume(path: &Path) -> Result<([u8; 16], [u8; 16])> {
+///
+/// A container with one macOS install needs no `group`. One with several
+/// (two volume groups with a Data volume each, as with a second macOS
+/// installed beside the first) needs the install named by its volume-group
+/// UUID in `group` (`--owner-volume-group`); without it the installs are
+/// listed and refused, never guessed. A `group` naming no install is refused.
+pub fn macos_data_volume(path: &Path, group: Option<[u8; 16]>) -> Result<([u8; 16], [u8; 16])> {
     let dev = Arc::new(FileDevice::open(path, true)?);
     let cx = Container::open(dev)?;
-    let mut found = Vec::new();
+    let mut grouped = Vec::new();
     for (_, oid) in cx.volume_slots() {
         let sb = Volume::superblock_of(&cx, oid, cx.xid())?;
-        if sb.role() == VolumeRole::DATA
-            && let Some(group) = sb.group_id()
-        {
-            found.push((sb.vol_uuid, *group));
+        if let Some(g) = sb.group_id() {
+            grouped.push(GroupedVolume {
+                group: *g,
+                uuid: sb.vol_uuid,
+                role: sb.role(),
+                name: String::from_utf8_lossy(sb.name()).into_owned(),
+            });
         }
     }
-    if let [(_, group)] = found.as_slice() {
-        refuse_stub_system(&cx, group, path)?;
-    }
-    match found.as_slice() {
-        [one] => Ok(*one),
-        [] => refuse!(
+    let (volume, group) = pick_install(path, &grouped, group)?;
+    refuse_stub_system(&cx, &group, path)?;
+    Ok((volume, group))
+}
+
+/// A volume in a volume group, as [`pick_install`] chooses among them.
+struct GroupedVolume {
+    group: [u8; 16],
+    uuid: [u8; 16],
+    role: VolumeRole,
+    name: String,
+}
+
+/// The Data volume and volume group of the macOS install `want` names, or of
+/// the only one in `grouped` when `want` is None.
+fn pick_install(
+    path: &Path,
+    grouped: &[GroupedVolume],
+    want: Option<[u8; 16]>,
+) -> Result<([u8; 16], [u8; 16])> {
+    let data: Vec<&GroupedVolume> = grouped
+        .iter()
+        .filter(|v| v.role == VolumeRole::DATA)
+        .collect();
+    let Some(first) = data.first() else {
+        refuse!(
             "{} holds no grouped Data volume: not a macOS container",
             path.display()
+        );
+    };
+    let installs = install_groups(&data);
+    let group = match want {
+        Some(g) => g,
+        None if installs.len() == 1 => first.group,
+        None => refuse!(
+            "{} holds {} macOS installs; name the one whose owner to use with \
+             --owner-volume-group <its volume group UUID>:\n{}",
+            path.display(),
+            installs.len(),
+            list_installs(grouped, &installs)
         ),
-        _ => refuse!(
-            "{} holds more than one macOS install; not supported",
-            path.display()
+    };
+    let mut hits = data.iter().filter(|v| v.group == group);
+    match (hits.next(), hits.next()) {
+        (Some(v), None) => Ok((v.uuid, v.group)),
+        (None, _) => refuse!(
+            "{} has no macOS install in volume group {}; its installs:\n{}",
+            path.display(),
+            uuid_text(&group),
+            list_installs(grouped, &installs)
+        ),
+        (Some(_), Some(_)) => refuse!(
+            "{} holds more than one Data volume in volume group {}; not supported",
+            path.display(),
+            uuid_text(&group)
         ),
     }
+}
+
+/// The volume groups of `data`, once each, in slot order.
+fn install_groups(data: &[&GroupedVolume]) -> Vec<[u8; 16]> {
+    let mut groups: Vec<[u8; 16]> = Vec::new();
+    for v in data {
+        if !groups.contains(&v.group) {
+            groups.push(v.group);
+        }
+    }
+    groups
+}
+
+/// One line per install: its volume group UUID, then the role and name of
+/// each of its volumes (names quoted and escaped: they come from the disk).
+fn list_installs(grouped: &[GroupedVolume], installs: &[[u8; 16]]) -> String {
+    installs
+        .iter()
+        .map(|g| {
+            let vols: Vec<String> = grouped
+                .iter()
+                .filter(|v| v.group == *g)
+                .map(|v| format!("{} {:?}", v.role.label(), v.name))
+                .collect();
+            format!("  {}  {}", uuid_text(g), vols.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Refuse a container whose System volume in `group` carries an Aurora
@@ -165,9 +245,15 @@ impl OwnerFiles {
     }
 
     /// The macOS install on `container` (its Preboot mounted read only at
-    /// `mount`), for the owner `explicit` or the only one it lists.
-    pub fn from_macos(container: &Path, mount: &Path, explicit: Option<[u8; 16]>) -> Result<Self> {
-        let (_, group) = macos_data_volume(container)?;
+    /// `mount`) in volume group `group`, or the only one there, for the owner
+    /// `explicit` or the only one it lists.
+    pub fn from_macos(
+        container: &Path,
+        mount: &Path,
+        explicit: Option<[u8; 16]>,
+        group: Option<[u8; 16]>,
+    ) -> Result<Self> {
+        let (_, group) = macos_data_volume(container, group)?;
         let user = choose_owner(mount, &group, explicit)?;
         Self::read(&mount.join(uuid_text(&group)).join("var/db"), user)
     }
@@ -327,6 +413,89 @@ pub(crate) fn test_owner_plist(name: &str, users: &[&str]) -> Vec<u8> {
         .collect();
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>{body}</dict></plist>\n")
         .into_bytes()
+}
+
+/// A macOS container image at `path`: for each `(name, data, group)` an
+/// install with its Data volume `<name> - Data` (UUID `data`) and System
+/// volume `<name>` in volume group `group`, then a Preboot.
+#[cfg(test)]
+pub(crate) fn test_macos_container(path: &Path, installs: &[(&str, [u8; 16], [u8; 16])]) {
+    use apfuse_core::nx::NX_DEFAULT_BLOCK_SIZE;
+    use apfuse_fs::Device;
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let staging = path.with_extension("staging");
+    File::create(&staging).unwrap().set_len(64 << 20).unwrap();
+    {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&staging, false).unwrap());
+        let mut cx = format_container(
+            dev,
+            FormatOptions {
+                block_size: NX_DEFAULT_BLOCK_SIZE,
+                block_count: None,
+                uuid: None,
+                max_file_systems: Some(8),
+                initial_volume: None,
+            },
+        )
+        .unwrap();
+        for (name, data, group) in installs {
+            for (vol_name, role, uuid) in [
+                (format!("{name} - Data"), VolumeRole::DATA, Some(*data)),
+                (name.to_string(), VolumeRole::SYSTEM, None),
+            ] {
+                let mut opts = VolumeOptions::new(vol_name);
+                opts.role = role;
+                opts.uuid = uuid;
+                opts.volume_group_id = Some(*group);
+                cx = create_volume(&cx, opts).unwrap().1;
+            }
+        }
+        let mut opts = VolumeOptions::new("Preboot");
+        opts.role = VolumeRole::PREBOOT;
+        create_volume(&cx, opts).unwrap();
+    }
+    // A fresh inode: no descriptor that held the writer's lock (one a
+    // concurrent test's fork may have inherited) refers to the image.
+    std::fs::copy(&staging, path).unwrap();
+    std::fs::remove_file(&staging).unwrap();
+}
+
+/// A fresh directory under the system temp dir, removed on drop.
+#[cfg(test)]
+pub(crate) struct TestDir(pub std::path::PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-stub-owner-test-{}-{id}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A macOS Preboot "mount" at `preboot` (a plain directory): `group`'s
+/// `var/db` with the owner files listing `users`.
+#[cfg(test)]
+pub(crate) fn test_preboot_owner_files(preboot: &Path, group: &[u8; 16], users: &[&str]) {
+    let db = preboot.join(uuid_text(group)).join("var/db");
+    std::fs::create_dir_all(&db).unwrap();
+    for name in OWNER_FILES {
+        std::fs::write(db.join(name), test_owner_plist(name, users)).unwrap();
+    }
 }
 
 /// Every UUID written out as text in `bytes`, once each, in order: the keys of
@@ -639,6 +808,163 @@ mod tests {
         src.pop();
         let e = OwnerFiles::new(owner, src).err().unwrap();
         assert!(e.to_string().contains("has no var/db/CryptoUserInfo.plist"), "{e}");
+    }
+
+    const HD_DATA: &str = "D0000000-0000-4000-8000-0000000000A1";
+    const HD_GROUP: &str = "C0000000-0000-4000-8000-0000000000A2";
+    const HV_DATA: &str = "D0000000-0000-4000-8000-0000000000B1";
+    const HV_GROUP: &str = "C0000000-0000-4000-8000-0000000000B2";
+
+    #[test]
+    fn the_owner_volume_group_picks_one_of_several_macos_installs() {
+        let dir = TestDir::new("two-installs");
+        let img = dir.0.join("macos.img");
+        let u = |s: &str| parse_uuid(s).unwrap();
+        test_macos_container(
+            &img,
+            &[
+                ("Macintosh HD", u(HD_DATA), u(HD_GROUP)),
+                ("macOS-HV", u(HV_DATA), u(HV_GROUP)),
+            ],
+        );
+        // Each install lists its own owner, in its own group's Preboot var/db.
+        let mnt = dir.0.join("preboot");
+        let installs = [(HD_DATA, HD_GROUP, OLD), (HV_DATA, HV_GROUP, OWNER)];
+        for (_, group, user) in installs {
+            test_preboot_owner_files(&mnt, &u(group), &[user]);
+        }
+
+        // The selector picks that install's Data volume and Preboot var/db,
+        // and its only user, whichever comes first on the disk.
+        for (data, group, user) in installs {
+            assert_eq!(
+                macos_data_volume(&img, Some(u(group))).unwrap(),
+                (u(data), u(group))
+            );
+            let files = OwnerFiles::from_macos(&img, &mnt, None, Some(u(group))).unwrap();
+            assert_eq!(files.user, u(user));
+            let db = mnt.join(group).join("var/db");
+            for (name, bytes) in &files.files {
+                assert_eq!(
+                    bytes,
+                    &std::fs::read(db.join(name)).unwrap(),
+                    "{group} {name}"
+                );
+            }
+        }
+        // One install's owner is not taken from the other's files.
+        let e = OwnerFiles::from_macos(&img, &mnt, Some(u(OWNER)), Some(u(HD_GROUP)))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("has no record for the owner 92C97846"), "{e}");
+
+        // Without the selector: refused, with every install listed and the
+        // flag named, even when the owner is given.
+        let listed = |e: &str| {
+            for want in [
+                format!("  {HD_GROUP}  data \"Macintosh HD - Data\", system \"Macintosh HD\""),
+                format!("  {HV_GROUP}  data \"macOS-HV - Data\", system \"macOS-HV\""),
+            ] {
+                assert!(e.contains(&want), "{want:?} not in {e}");
+            }
+        };
+        for owner in [None, Some(u(OWNER))] {
+            let e = OwnerFiles::from_macos(&img, &mnt, owner, None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("holds 2 macOS installs"), "{e}");
+            assert!(
+                e.contains("--owner-volume-group <its volume group UUID>"),
+                "{e}"
+            );
+            listed(&e);
+        }
+        // A volume group with no install, or the Data volume's UUID in place
+        // of its group's: refused, with the installs listed.
+        for bad in ["C0000000-0000-4000-8000-0000000000FF", HV_DATA] {
+            let e = macos_data_volume(&img, Some(u(bad)))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(&format!("has no macOS install in volume group {bad}")),
+                "{e}"
+            );
+            listed(&e);
+        }
+    }
+
+    #[test]
+    fn a_single_macos_install_needs_no_volume_group() {
+        let dir = TestDir::new("one-install");
+        let img = dir.0.join("macos.img");
+        let u = |s: &str| parse_uuid(s).unwrap();
+        test_macos_container(&img, &[("Macintosh HD", u(HD_DATA), u(HD_GROUP))]);
+        let mnt = dir.0.join("preboot");
+        test_preboot_owner_files(&mnt, &u(HD_GROUP), &[OWNER]);
+        // As before the selector: the only install, and its only user.
+        assert_eq!(
+            macos_data_volume(&img, None).unwrap(),
+            (u(HD_DATA), u(HD_GROUP))
+        );
+        let files = OwnerFiles::from_macos(&img, &mnt, None, None).unwrap();
+        assert_eq!(files.user, u(OWNER));
+        // Naming it gives the same; naming another group is refused.
+        let named = OwnerFiles::from_macos(&img, &mnt, None, Some(u(HD_GROUP))).unwrap();
+        assert_eq!((named.user, named.files), (files.user, files.files));
+        let e = macos_data_volume(&img, Some(u(HV_GROUP)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("has no macOS install in volume group {HV_GROUP}")),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("  {HD_GROUP}  data \"Macintosh HD - Data\"")),
+            "{e}"
+        );
+        // A container with no grouped Data volume is still not a macOS one.
+        let empty = dir.0.join("empty.img");
+        test_macos_container(&empty, &[]);
+        for group in [None, Some(u(HD_GROUP))] {
+            let e = macos_data_volume(&empty, group).unwrap_err().to_string();
+            assert!(e.contains("holds no grouped Data volume"), "{e}");
+        }
+    }
+
+    #[test]
+    fn two_data_volumes_in_one_group_are_refused() {
+        // The engine will not make this, so the choice is tested on its own.
+        let u = |s: &str| parse_uuid(s).unwrap();
+        let vol = |uuid: &str, role, name: &str| GroupedVolume {
+            group: u(HD_GROUP),
+            uuid: u(uuid),
+            role,
+            name: name.into(),
+        };
+        let grouped = [
+            vol(HD_DATA, VolumeRole::DATA, "A - Data"),
+            vol(HV_DATA, VolumeRole::DATA, "B - Data"),
+        ];
+        for want in [None, Some(u(HD_GROUP))] {
+            let e = pick_install(Path::new("x.img"), &grouped, want)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("more than one Data volume in volume group"),
+                "{e}"
+            );
+        }
+        // Names from the disk are escaped in the list.
+        let odd = [GroupedVolume {
+            name: "evil\n\u{1b}[2J".into(),
+            ..vol(HD_DATA, VolumeRole::DATA, "")
+        }];
+        let e = pick_install(Path::new("x.img"), &odd, Some(u(HV_GROUP)))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(r#"data "evil\n\u{1b}[2J""#), "{e}");
     }
 
     #[test]
