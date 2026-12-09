@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Code generation matching the kernel's own Rust flags (KBUILD_RUSTFLAGS for
 # arm64): static relocations the module loader understands, frame pointers
-# for the unwinder, no unwind tables, branch target identification, pointer authentication on returns, and
-# no floating point or SIMD registers (the softfloat target).
+# for the unwinder, no unwind tables, branch target identification, signed
+# returns, and no floating point or SIMD registers (the softfloat target).
 [build]
 target = "aarch64-unknown-none-softfloat"
 rustflags = [
