@@ -3904,6 +3904,7 @@ mod tests {
                 ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::DryRun,
+                personalize: None,
             },
         )
         .unwrap_err();
@@ -3933,6 +3934,7 @@ mod tests {
                 ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::Stage,
+                personalize: None,
             },
         )
         .unwrap_err();
@@ -3970,6 +3972,7 @@ mod tests {
                 ipsw: Some(ipsw_v1.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::DryRun,
+                personalize: None,
             },
         )
         .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
@@ -4134,6 +4137,7 @@ mod tests {
             ipsw: Some(incoming.to_string_lossy().into_owned()),
             basesystem: None,
             mode,
+            personalize: None,
         };
         firmware::run(&mut dry, &fw_args(firmware::Mode::DryRun)).unwrap();
         assert_image_unchanged(&img, &before);
@@ -4235,6 +4239,81 @@ mod tests {
     }
 
     #[test]
+    fn firmware_upgrade_personalizes_from_linux_and_rolls_back() {
+        let tmp = TempDir::new("firmware-personalize");
+        let (img, _, isc) = upgrade_fixture(&tmp, 1200 << 20);
+        let incoming = tmp.path().join("new.ipsw");
+        let digests = write_synthetic_ipsw(
+            &incoming,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                iboot_desc: Some(b"iBoot-999.1"),
+                ..Default::default()
+            },
+        );
+        let saved = tmp.path().join("new.im4m");
+        fs::write(
+            &saved,
+            im4m(
+                &[
+                    (b"ECID", int_u64(TEST_ECID)),
+                    (b"BORD", int_u64(TEST_BOARD_ID)),
+                    (b"CHIP", int_u64(TEST_CHIP_ID)),
+                    (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+                ],
+                &[
+                    (b"ibss", digests.ibss),
+                    (b"ibot", digests.ibot),
+                    (b"dcp2", digests.dcp2),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        fs::remove_file(tmp.path().join("firmware.journal")).unwrap();
+        drop(s);
+        refresh_inode(&img);
+        let args = |mode| firmware::Args {
+            ipsw: Some(incoming.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode,
+            personalize: Some(firmware::Personalize {
+                apticket: Some(saved.clone()),
+                tss_url: None,
+                tss_cacert: None,
+            }),
+        };
+        let mut dry = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        let old = boot::active(&dry.stub, Role::Preboot).unwrap().unwrap();
+        firmware::run(&mut dry, &args(firmware::Mode::DryRun)).unwrap();
+        assert_image_unchanged(&img, &before);
+        drop(dry);
+        refresh_inode(&img);
+
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        firmware::run(&mut s, &args(firmware::Mode::Stage)).unwrap();
+        for role in [Role::Preboot, Role::Recovery] {
+            let new = boot::active(&s.stub, role).unwrap().unwrap();
+            assert_ne!(new, old);
+            let dirs = boot::dirs(&s.stub, role).unwrap();
+            // What the policy in force names is still there, whole.
+            assert!(dirs.contains(&old) && dirs.contains(&new), "{dirs:?}");
+            assert!(boot::check_dir(&s.stub, role, &old).unwrap().mismatched.is_empty());
+        }
+        firmware::verify_staged_boot(&s.stub).unwrap();
+        // Staging moved boot/active; 1TR has not run, so this is undoable.
+        assert!(s.baseline_unchanged().unwrap());
+        stage1::rollback(&mut s).unwrap();
+        for role in [Role::Preboot, Role::Recovery] {
+            assert_eq!(boot::active(&s.stub, role).unwrap().as_deref(), Some(&*old));
+            assert_eq!(boot::dirs(&s.stub, role).unwrap(), [old.clone()]);
+        }
+        assert!(s.journal.is_empty());
+    }
+
+    #[test]
     fn firmware_dry_run_refuses_armed_or_staged_stage1_without_writes() {
         let tmp = TempDir::new("firmware-preconditions");
         let (img, ipsw, isc) = upgrade_fixture(&tmp, 64 << 20);
@@ -4242,6 +4321,7 @@ mod tests {
             ipsw: Some(ipsw.to_string_lossy().into_owned()),
             basesystem: None,
             mode: firmware::Mode::DryRun,
+            personalize: None,
         };
         let mut s = upgrade_session(&tmp, &img, &isc, false);
         let before = snapshot_image(&img);
@@ -4273,6 +4353,7 @@ mod tests {
                 ipsw: args.ipsw.clone(),
                 basesystem: None,
                 mode,
+                personalize: None,
             };
             assert!(
                 firmware::run(&mut s, &args)

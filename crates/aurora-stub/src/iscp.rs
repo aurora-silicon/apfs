@@ -25,6 +25,9 @@ use crate::stub::{self, Kind, Role, parse_uuid, uuid_text};
 /// The manifest the boot-policy check (0x50) is given: the Mac's own.
 pub const APTICKET: &str = "SFR/current/apticket.der";
 
+/// What a set-aside LocalPolicy directory's name ends in.
+pub const RETIRED: &str = ".before-upgrade";
+
 /// The three files of one generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Part {
@@ -202,6 +205,33 @@ impl Isc {
                 .filter(|p| !tops.iter().any(|d| under(p, d))),
         );
         Ok(undo)
+    }
+
+    /// Set aside, or put back, a group's LocalPolicy directory in one
+    /// transaction: a rename, so nothing is lost and either undoes the other.
+    /// No nonce moves and no other group's files are touched.
+    pub fn rename_policies(&mut self, vgid: &[u8; 16], retire: bool) -> Result<()> {
+        let live = format!("{}/LocalPolicy", uuid_text(vgid));
+        let aside = format!("{live}{RETIRED}");
+        let (from, to) = if retire { (live, aside) } else { (aside, live) };
+        let vol = self.volume()?;
+        if !stub::find(&vol, &from)?.is_some_and(|n| n.is_dir()) {
+            refuse!("iSCPreboot:/{from} does not exist");
+        }
+        if stub::find(&vol, &to)?.is_some() {
+            refuse!("iSCPreboot:/{to} already exists");
+        }
+        drop(vol);
+        let (_, cx, _) = edit::apply_volume_as(
+            &self.dev,
+            &self.cx,
+            Role::Preboot,
+            self.oid,
+            &[Op::Rename { from, to }],
+            ROOT_WHEEL,
+        )?;
+        self.cx = cx;
+        Ok(())
     }
 
     /// Remove `paths` (what [`Isc::write_new`] returned) in one transaction.

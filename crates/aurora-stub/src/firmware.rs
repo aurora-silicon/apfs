@@ -36,8 +36,32 @@ use crate::zip::{Archive, Entry};
 /// any other firmware would leave Linux without a working GPU.
 const KERNEL_OS_FIRMWARE: [&str; 3] = ["12.3", "12.3.1", "13.5"];
 
-/// Free space that must remain after staging.
+/// Newer OS firmware the Aurora kernel has been run on, by chip: the GPU,
+/// display and codec drivers for that chip speak it. A chip is added here
+/// with a hardware row, never by analogy.
+const CHIP_OS_FIRMWARE: [(u64, &str); 1] = [
+    // M4 Pro (J616s): GPU, display, HDCP, s2idle and deep sleep on 27.2.
+    (0x6040, "27.2"),
+];
+
+fn kernel_supports(release: &Release) -> bool {
+    KERNEL_OS_FIRMWARE.contains(&release.version.as_str())
+        || crate::tss::parse_u64(&release.chip, "ApChipID").is_ok_and(|chip| {
+            CHIP_OS_FIRMWARE
+                .iter()
+                .any(|(c, v)| *c == chip && *v == release.version)
+        })
+}
+
+/// Free space that must remain after staging for macOS to personalize into.
 const HEADROOM: u64 = 1 << 30;
+
+/// The same when Linux has personalized the firmware already: what is left is
+/// the boot directories 1TR may write again (about 0.1 GB on each volume).
+const HEADROOM_PERSONALIZED: u64 = 256 << 20;
+
+/// The journal step that writes the personalized boot directory to Preboot.
+pub(crate) const BOOT_STEP: &str = "firmware-boot";
 
 /// Identity members the installer leaves out of the bundle: disk images and
 /// what only a full restore uses.
@@ -62,6 +86,17 @@ pub struct Args {
     pub ipsw: Option<String>,
     pub basesystem: Option<PathBuf>,
     pub mode: Mode,
+    /// Personalize the new firmware from Linux and make it the stub's active
+    /// boot directory, so that no macOS step is needed before 1TR.
+    pub personalize: Option<Personalize>,
+}
+
+/// Where the personalized ticket comes from.
+pub struct Personalize {
+    /// A ticket fetched earlier, instead of asking Apple's signing server.
+    pub apticket: Option<PathBuf>,
+    pub tss_url: Option<String>,
+    pub tss_cacert: Option<PathBuf>,
 }
 
 /// The release a bundle was built from, read from its reduced manifest.
@@ -705,7 +740,7 @@ pub(crate) fn plan_ipsw(
         }
         None => println!("  system firmware version unknown (pass --isc or --system-firmware)"),
     }
-    if policy.check_kernel_os_firmware && !KERNEL_OS_FIRMWARE.contains(&release.version.as_str()) {
+    if policy.check_kernel_os_firmware && !kernel_supports(&release) {
         let msg = format!(
             "the kernel's GPU driver supports OS firmware {}, not {}",
             KERNEL_OS_FIRMWARE.join(", "),
@@ -1090,6 +1125,10 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     let vgid = s.stub.vgid_text();
     let bundle = format!("{vgid}/{}", current.bundle);
     let old = current.release.build.clone();
+    let old_active = boot::active(&s.stub, Role::Preboot)?.unwrap_or_default();
+    if args.personalize.is_some() && old_active.is_empty() {
+        refuse!("Preboot has no boot/active: there is no installed firmware to replace");
+    }
     // A dry run must describe operations applicable to this image, including
     // the same marker and journal preconditions as staging.
     {
@@ -1128,7 +1167,7 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         }
     }
     println!("{}", recipe_report(&s.stub, &sys)?);
-    let plan = plan(s, &current, args)?;
+    let mut plan = plan(s, &current, args)?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
             "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
@@ -1138,18 +1177,29 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         );
     }
 
+    let block = s.stub.cx.block_size() as u64;
+    let personalized = match &args.personalize {
+        Some(p) => Some(personalize(s, &mut plan, p)?),
+        None => None,
+    };
+    let headroom = if personalized.is_some() {
+        HEADROOM_PERSONALIZED
+    } else {
+        HEADROOM
+    };
     let free = s.stub.free_bytes()?;
-    let need = needed(&plan, s.stub.cx.block_size() as u64);
+    let need =
+        needed(&plan, block) + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
     println!(
         "  space: {} MB needed, {} MB free, {} MB must remain",
         need >> 20,
         free >> 20,
-        HEADROOM >> 20
+        headroom >> 20
     );
     if args.mode == Mode::DryRun {
         println!("dry run: nothing written. --stage plans and, with --commit, writes:");
     }
-    if free < need + HEADROOM {
+    if free < need + headroom {
         if args.mode == Mode::Stage {
             refuse!("not enough free space in the stub container");
         }
@@ -1211,8 +1261,16 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         if let Some((_, r2)) = &recovery {
             crate::edit::print_plan(Role::Recovery, "swap the BaseSystem", r2);
         }
+        if let Some(pb) = &personalized {
+            let (write, swap) = boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active);
+            crate::edit::print_plan(Role::Preboot, "write the personalized boot directory", &write);
+            let (write_r, swap_r) = boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active);
+            crate::edit::print_plan(Role::Recovery, "write the personalized boot directory", &write_r);
+            crate::edit::print_plan(Role::Recovery, "make it the active one", &swap_r);
+            crate::edit::print_plan(Role::Preboot, "make it the active one", &swap);
+        }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
-        println!("{}", FIRMWARE_HANDOFF);
+        println!("{}", handoff(personalized.is_some()));
         return Ok(());
     }
     s.step(Role::Preboot, "firmware-bundle", c)?;
@@ -1228,18 +1286,132 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     if let Some(r2) = recovery {
         s.step(Role::Recovery, "basesystem-swap", r2)?;
     }
+    if let Some(pb) = &personalized {
+        // The old boot directory, which the LocalPolicy in force names, is
+        // left alone: the stub goes on booting what it booted until 1TR
+        // signs a policy for the new one.
+        let (write, swap) = boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active);
+        let (write_r, swap_r) = boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active);
+        s.step(Role::Preboot, BOOT_STEP, write)?;
+        s.step(Role::Recovery, BOOT_STEP, write_r)?;
+        s.step(Role::Recovery, "firmware-active", swap_r)?;
+        s.step(Role::Preboot, "firmware-active", swap)?;
+    }
     s.step(Role::System, "arm-finish", b)?;
     if !s.commit {
         return Ok(());
+    }
+    if personalized.is_some() {
+        verify_staged_boot(&s.stub)?;
     }
     check_bundle(&s.stub, &bundle, &plan)?;
     println!(
         "Staged macOS {} ({}); new nsih {}.",
         plan.release.version, plan.release.build, plan.nsih
     );
-    println!("{}", FIRMWARE_HANDOFF);
+    println!("{}", handoff(personalized.is_some()));
     Ok(())
 }
+
+/// Ask Apple's signing server (or a saved ticket) to personalize `plan` for
+/// this Mac, and add the ticket to its Restore bundle under its ECID name.
+fn personalize(
+    s: &Session,
+    plan: &mut Plan,
+    args: &Personalize,
+) -> Result<crate::tss::PersonalizedBoot> {
+    let Some(isc) = &s.isc else {
+        refuse!("personalizing needs the Mac's identity: pass --isc <iSCPreboot partition>");
+    };
+    let id = crate::tss::identity_from_isc(isc)?;
+    let target = crate::tss::TargetIdentity {
+        ecid: id.ecid,
+        board_id: Some(id.board_id),
+        chip_id: Some(id.chip_id),
+        security_domain: Some(id.security_domain),
+        production_mode: id.production_mode,
+        security_mode: id.security_mode,
+        ap_nonce: crate::tss::random_bytes()?,
+        sep_nonce: crate::tss::random_bytes()?,
+    };
+    let saved = match &args.apticket {
+        Some(path) => Some(std::fs::read(path)?),
+        None => None,
+    };
+    let pb = crate::tss::personalize(
+        plan,
+        Some(&target),
+        saved.as_deref(),
+        args.tss_url.as_deref().unwrap_or(crate::tss::DEFAULT_TSS_URL),
+        args.tss_cacert.as_deref(),
+    )?;
+    println!(
+        "  personalized boot/{}…: {} stitched IMG4 objects + {} unstitched (Preboot + Recovery)",
+        short(&pb.nsih),
+        pb.stitched_count,
+        pb.raw_count
+    );
+    plan.bundle.push(Item::File(
+        pb.restore_ticket_name(&plan.release.device_class),
+        pb.ticket.clone(),
+    ));
+    Ok(pb)
+}
+
+/// Split the operations that fill a new stub's `boot/` into those that add
+/// the new boot directory to an existing one, and the renames that then make
+/// it the active one.
+fn boot_swap(ops: Vec<Op>, vgid: &str, old_active: &str) -> (Vec<Op>, Vec<Op>) {
+    let root = format!("{vgid}/boot");
+    let active = format!("{root}/active");
+    let next = format!("{active}{NEXT}");
+    let write = ops
+        .into_iter()
+        .filter(|op| !matches!(op, Op::Mkdir { path } if *path == root))
+        .map(|op| match op {
+            Op::Write {
+                path,
+                content,
+                mode,
+            } if path == active => Op::Write {
+                path: next.clone(),
+                content,
+                mode,
+            },
+            op => op,
+        })
+        .collect();
+    let swap = vec![
+        Op::Rename {
+            from: active.clone(),
+            to: format!("{active}.prev-{}", short(old_active)),
+        },
+        Op::Rename {
+            from: next,
+            to: active,
+        },
+    ];
+    (write, swap)
+}
+
+fn handoff(personalized: bool) -> &'static str {
+    if personalized {
+        PERSONALIZED_HANDOFF
+    } else {
+        FIRMWARE_HANDOFF
+    }
+}
+
+const PERSONALIZED_HANDOFF: &str = "\nRemaining steps (not performed by update-firmware):
+  Linux still boots from this stub, with the old firmware, until step 1.
+  1. From Linux started by another stub: aurora-stub policy-retire. The old boot
+     policy does not pair with the new recoveryOS, so macOS has to make a new one.
+     This stub cannot start Linux again until step 3; policy-restore undoes it.
+  2. Open this stub's own recoveryOS. Startup Options ('Options') opens the
+     recoveryOS of the default startup volume.
+  3. There, run bputil -nc and kmutil for Stage 1 with no reboot between them, and
+     put the previous default startup volume back.
+  4. Boot Linux from the stub once and check its OS firmware version.";
 
 // No default-disk change is authorized by staging. Selecting the paired 1TR
 // and executing the enrol runner belong to the installer; never prescribe an
@@ -1258,7 +1430,7 @@ const FIRMWARE_HANDOFF: &str = "\nRemaining steps (not performed by update-firmw
   Verify the existing on-disk Stage 1 supports the target; preserve its padding.
   Do not download repeated copies to the recoveryOS RAM disk.
   After booting Linux, run update-firmware --finalize to verify before cleanup.
-  Linux-only firmware personalization is not implemented by this update command.";
+  With --personalize, Linux personalizes the firmware and macOS is not needed.";
 
 /// A non-secret audit of the seven upgrade invariants. Presence of an owner
 /// file is deliberately not a claim that it still names the current owner.

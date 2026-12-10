@@ -75,9 +75,29 @@ impl Session {
     /// Whether the stub still boots what it booted when the update began.
     pub fn baseline_unchanged(&self) -> Result<bool> {
         match &self.journal.baseline {
-            Some(b) => Ok(*b == self.baseline()?),
+            Some(b) => {
+                let now = self.baseline()?;
+                Ok(*b == now || self.is_staged_boot(&now))
+            }
             None => Ok(true),
         }
+    }
+
+    /// Whether `now` is the boot directory this update's journal says Linux
+    /// personalized, with no Stage 1 enrolled in it yet: the stub's policy
+    /// still names the old one.
+    fn is_staged_boot(&self, now: &Baseline) -> bool {
+        let dir = format!("{}/boot/{}", self.stub.vgid_text(), now.active);
+        now.enrolled.is_empty()
+            && !now.active.is_empty()
+            && self.journal.steps.iter().any(|st| {
+                st.role == Role::Preboot
+                    && st.name == crate::firmware::BOOT_STEP
+                    && st
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, edit::Done::Mkdir { path } if *path == dir))
+            })
     }
 
     /// Refuse to add to an update whose 1TR step has already run.
