@@ -4,12 +4,13 @@
 //! raise it. Both only read; this module has no write path.
 //!
 //! System firmware is what the Mac boots before any OS: LLB and the system
-//! iBoot (iBoot1) on the SPI NOR, plus the records iSCPreboot keeps about the
-//! release that wrote them (`SFR/current`) and about the system recoveryOS
-//! (`SystemRecovery/<nsih>`). A stub's macOS must not be newer than it
-//! (`create` and `policy` refuse that). Only Apple's restore/update flow
-//! writes it today; `plan` lays out the routes we know and which of them is
-//! proven.
+//! iBoot (iBoot1) on SPI NOR or PCIe NAND (ANS namespace type `0x0e`),
+//! auxiliary boot/FDR firmware in ANS EAN (namespace type `0x0d`), plus the
+//! records iSCPreboot keeps about the release that wrote them (`SFR/current`)
+//! and about the system recoveryOS (`SystemRecovery/<nsih>`). A stub's macOS
+//! must not be newer than it (`create` and `policy` refuse that). Only Apple's
+//! restore/update flow writes it today; `plan` lays out the routes we know and
+//! which of them are proven.
 //!
 //! Sources, most trusted first: iSCPreboot `SFR/current/SystemVersion.plist`
 //! (what the last firmware update recorded), then the running system's
@@ -46,6 +47,98 @@ pub struct Args {
     pub ipsw: Option<String>,
     /// Whole disk (block device) or GPT disk image, read only.
     pub disk: Option<PathBuf>,
+    /// Apple Device Tree binary (defaults to `/sys/firmware/apple/adt`).
+    pub adt: Option<PathBuf>,
+}
+
+/// Default read-only ADT path exported by `drivers/soc/apple/adt-sysfs.c`.
+pub const DEFAULT_ADT_PATH: &str = "/sys/firmware/apple/adt";
+
+/// ANS NVMe namespace kind from ADT `/arm-io/ans/namespaces`.
+pub const ANS_NS_EAN: u32 = 0x0d;
+pub const ANS_NS_FW_BOOT: u32 = 0x0e;
+
+/// One entry from ADT `/arm-io/ans/namespaces` (12-byte LE tuple).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnsNamespace {
+    pub nsid: u32,
+    pub kind: u32,
+    /// Namespace size in 4 KiB blocks (0 for the main storage namespace).
+    pub blocks_4k: u32,
+}
+
+impl AnsNamespace {
+    pub fn bytes(self) -> u64 {
+        u64::from(self.blocks_4k) * 4096
+    }
+}
+
+/// Boot-firmware storage backend selected purely from ADT properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootBackend {
+    /// `/defaults/pcie-nand-boot-supported` is present; iBoot1/LLB lives in
+    /// the ANS `0x0e` namespace rather than SPI NOR.
+    PcieNand {
+        fw_nsid: Option<u32>,
+        fw_bytes: Option<u64>,
+        combined_images: bool,
+    },
+    /// `/defaults/pcie-nand-boot-supported` is absent and `spinor/firmware`
+    /// defines one or more slot regions.
+    SpiNor { slot_regions: usize },
+    /// ADT did not expose enough properties to classify the backend.
+    Unknown,
+}
+
+/// Boot-firmware storage facts parsed from a binary Apple Device Tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdtStorage {
+    pub pcie_nand_boot: bool,
+    pub snap_has_combined_images: bool,
+    pub ean_storage_present: bool,
+    pub spinor_firmware_slots: usize,
+    pub ans_namespaces: Vec<AnsNamespace>,
+}
+
+impl AdtStorage {
+    pub fn boot_backend(&self) -> BootBackend {
+        if self.pcie_nand_boot {
+            let fw = self.namespace_by_kind(ANS_NS_FW_BOOT);
+            BootBackend::PcieNand {
+                fw_nsid: fw.map(|n| n.nsid),
+                fw_bytes: fw.map(|n| n.bytes()),
+                combined_images: self.snap_has_combined_images,
+            }
+        } else if self.spinor_firmware_slots > 0 {
+            BootBackend::SpiNor {
+                slot_regions: self.spinor_firmware_slots,
+            }
+        } else {
+            BootBackend::Unknown
+        }
+    }
+
+    pub fn namespace_by_kind(&self, kind: u32) -> Option<AnsNamespace> {
+        self.ans_namespaces.iter().copied().find(|n| n.kind == kind)
+    }
+}
+
+/// One key directory entry from an ANS EAN (`0x0d`) namespace header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EanEntry {
+    pub key: String,
+    pub offset: u32,
+    pub size: u32,
+    pub generation: u32,
+}
+
+/// Read-only summary of an ANS EAN (`0x0d`) superblock and key directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EanSummary {
+    pub version: u32,
+    pub total_bytes: u32,
+    pub used_bytes: u32,
+    pub entries: Vec<EanEntry>,
 }
 
 /// A release record: `ProductVersion` and `ProductBuildVersion`.
@@ -82,6 +175,18 @@ pub struct Facts {
     pub recovery_container: Option<RecoveryContainer>,
     /// Why the disk's GPT could not be read, when it was named but failed.
     pub disk_error: Option<String>,
+    /// Boot-firmware storage backend and ANS namespaces from the ADT.
+    pub adt_storage: Option<AdtStorage>,
+    /// Why an explicitly named `--adt` could not be read or parsed.
+    pub adt_error: Option<String>,
+    /// Matched Linux block device name for the ANS `0x0e` FW/Boot namespace.
+    pub fw_block_dev: Option<String>,
+    /// Matched Linux block device name for the ANS `0x0d` EAN namespace.
+    pub ean_block_dev: Option<String>,
+    /// Read-only EAN superblock + key summary from `ean_block_dev`.
+    pub ean_summary: Option<EanSummary>,
+    /// Why EAN header read/parse failed when the block device was found.
+    pub ean_error: Option<String>,
 }
 
 /// Whether the disk has the partition Apple's restore writes the system
@@ -258,6 +363,263 @@ pub fn read_chosen(facts: &mut Facts, chosen: &Path) {
     facts.chosen_iboot2 = read_string(chosen, "asahi,iboot2-version");
 }
 
+const ADT_MAX_DEPTH: usize = 32;
+const ADT_MAX_NODES: usize = 16_384;
+const ADT_PROP_NAME_LEN: usize = 32;
+const ADT_PROP_HDR_LEN: usize = ADT_PROP_NAME_LEN + 4;
+const ADT_LEN_MASK: u32 = 0x7fff_ffff;
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let slice = data.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn cstr_prefix(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).unwrap_or("")
+}
+
+fn walk_adt_node(
+    data: &[u8],
+    mut off: usize,
+    parent_path: &str,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut AdtStorage,
+) -> Result<usize> {
+    if depth > ADT_MAX_DEPTH {
+        refuse!("ADT nesting exceeds {ADT_MAX_DEPTH} levels");
+    }
+    *visited += 1;
+    if *visited > ADT_MAX_NODES {
+        refuse!("ADT node count exceeds {ADT_MAX_NODES}");
+    }
+    let Some(nprops) = read_u32_le(data, off) else {
+        refuse!("truncated ADT node header at offset {off:#x}");
+    };
+    let Some(nchildren) = read_u32_le(data, off + 4) else {
+        refuse!("truncated ADT node header at offset {off:#x}");
+    };
+    off += 8;
+
+    let mut node_name: Option<&str> = None;
+    let mut pcie_nand_prop = false;
+    let mut snap_combined_prop = false;
+    let mut ean_present_prop = false;
+    let mut reg_val: Option<&[u8]> = None;
+    let mut ns_val: Option<&[u8]> = None;
+
+    for _ in 0..nprops {
+        let Some(hdr) = data.get(off..off.saturating_add(ADT_PROP_HDR_LEN)) else {
+            refuse!("truncated ADT property header at offset {off:#x}");
+        };
+        let prop_name = cstr_prefix(&hdr[..ADT_PROP_NAME_LEN]);
+        let plen = (u32::from_le_bytes(hdr[ADT_PROP_NAME_LEN..ADT_PROP_HDR_LEN].try_into().unwrap())
+            & ADT_LEN_MASK) as usize;
+        off += ADT_PROP_HDR_LEN;
+        let Some(val) = data.get(off..off.saturating_add(plen)) else {
+            refuse!("truncated ADT property value for {prop_name:?} at offset {off:#x}");
+        };
+        let pad = (4 - (plen & 3)) & 3;
+        let Some(next) = off.checked_add(plen).and_then(|n| n.checked_add(pad)) else {
+            refuse!("ADT property offset overflow");
+        };
+        if next > data.len() {
+            refuse!("truncated ADT property padding for {prop_name:?}");
+        }
+        off = next;
+
+        match prop_name {
+            "name" => node_name = Some(cstr_prefix(val)),
+            "pcie-nand-boot-supported" => pcie_nand_prop = true,
+            "snap-has-combined-images" => snap_combined_prop = true,
+            "ean-storage-present" => ean_present_prop = true,
+            "reg" => reg_val = Some(val),
+            "namespaces" => ns_val = Some(val),
+            _ => {}
+        }
+    }
+
+    let cur_path = if parent_path.is_empty() {
+        "/".to_string()
+    } else {
+        let seg = node_name.unwrap_or("");
+        if parent_path == "/" {
+            format!("/{seg}")
+        } else {
+            format!("{parent_path}/{seg}")
+        }
+    };
+
+    if cur_path == "/defaults" {
+        out.pcie_nand_boot |= pcie_nand_prop;
+        out.snap_has_combined_images |= snap_combined_prop;
+        out.ean_storage_present |= ean_present_prop;
+    } else if cur_path.ends_with("/spinor/firmware") {
+        if let Some(reg) = reg_val
+            && !reg.is_empty()
+            && reg.len() % 8 == 0
+        {
+            out.spinor_firmware_slots = reg.len() / 8;
+        }
+    } else if cur_path.ends_with("/ans")
+        && out.ans_namespaces.is_empty()
+        && let Some(raw) = ns_val
+    {
+        for chunk in raw.chunks_exact(12) {
+            let nsid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let kind = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let blocks_4k = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            out.ans_namespaces.push(AnsNamespace {
+                nsid,
+                kind,
+                blocks_4k,
+            });
+        }
+    }
+
+    for _ in 0..nchildren {
+        off = walk_adt_node(data, off, &cur_path, depth + 1, visited, out)?;
+    }
+    Ok(off)
+}
+
+/// Parse boot-firmware storage properties from a raw binary Apple Device Tree.
+pub fn parse_adt_storage(data: &[u8]) -> Result<AdtStorage> {
+    if data.len() < 8 {
+        refuse!("ADT image is smaller than the 8-byte root header");
+    }
+    let mut out = AdtStorage::default();
+    let mut visited = 0usize;
+    walk_adt_node(data, 0, "", 0, &mut visited, &mut out)?;
+    Ok(out)
+}
+
+/// Read and parse a binary ADT file (at most 16 MiB).
+pub fn read_adt_storage(path: &Path) -> Result<AdtStorage> {
+    const MAX_ADT: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_ADT {
+        refuse!("{}: ADT exceeds 16 MiB", path.display());
+    }
+    let bytes = std::fs::read(path)?;
+    parse_adt_storage(&bytes)
+}
+
+/// Match an ADT ANS namespace (`0x0d` EAN or `0x0e` FW/Boot) against a Linux
+/// `/sys/class/block`-shaped directory by `(nsid, byte_size)`.
+///
+/// When the NVMe controller exposes a `device/device/driver` symlink (real
+/// Linux sysfs), require the Apple ANS driver (`nvme-apple`) so an external
+/// PCIe/Thunderbolt NVMe drive is never matched.
+pub fn find_ans_block_dev(sys_block: &Path, ns: AnsNamespace) -> Option<String> {
+    if ns.blocks_4k == 0 {
+        return None;
+    }
+    let expected_sectors_512 = u64::from(ns.blocks_4k) * 8;
+    let Ok(dir) = std::fs::read_dir(sys_block) else {
+        return None;
+    };
+    let mut matches: Vec<String> = dir
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("nvme") || !name.contains('n') {
+                return None;
+            }
+            let p = e.path();
+            if p.join("partition").exists() {
+                return None;
+            }
+            let nsid: u32 = read_string(&p, "nsid")?.parse().ok()?;
+            if nsid != ns.nsid {
+                return None;
+            }
+            let sectors: u64 = read_string(&p, "size")?.parse().ok()?;
+            if sectors != expected_sectors_512 {
+                return None;
+            }
+            let ctrl_driver = p.join("device").join("device").join("driver");
+            if let Ok(target) = std::fs::read_link(&ctrl_driver)
+                && target.file_name().and_then(|f| f.to_str()) != Some("nvme-apple")
+            {
+                return None;
+            }
+            Some(name)
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
+}
+
+const EAN_MAGIC: u32 = 0xeaea_eaea;
+const EAN_DIR_OFFSET: usize = 0x1ec;
+const EAN_ENTRY_LEN: usize = 24;
+const EAN_MAX_ENTRIES: usize = 64;
+
+/// Parse an ANS EAN (`0x0d`) superblock and key directory from its first
+/// 4 KiB block (read only).
+pub fn parse_ean_header(buf: &[u8]) -> Option<EanSummary> {
+    if buf.len() < EAN_DIR_OFFSET {
+        return None;
+    }
+    let version = read_u32_le(buf, 0)?;
+    let magic = read_u32_le(buf, 4)?;
+    let count = read_u32_le(buf, 8)? as usize;
+    let total_bytes = read_u32_le(buf, 12)?;
+    let used_bytes = read_u32_le(buf, 16)?;
+    if version != 1 || magic != EAN_MAGIC || total_bytes == 0 || used_bytes > total_bytes {
+        return None;
+    }
+    if count > EAN_MAX_ENTRIES {
+        return None;
+    }
+    let dir_end = EAN_DIR_OFFSET.checked_add(count.checked_mul(EAN_ENTRY_LEN)?)?;
+    if dir_end > buf.len() {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = EAN_DIR_OFFSET + i * EAN_ENTRY_LEN;
+        let raw_key = [buf[off + 3], buf[off + 2], buf[off + 1], buf[off]];
+        if !raw_key.iter().all(|b| b.is_ascii_graphic()) {
+            return None;
+        }
+        let key = String::from_utf8(raw_key.to_vec()).ok()?;
+        let offset = read_u32_le(buf, off + 4)?;
+        let size = read_u32_le(buf, off + 8)?;
+        let generation = read_u32_le(buf, off + 12)?;
+        if u64::from(offset) + u64::from(size) > u64::from(total_bytes) {
+            return None;
+        }
+        entries.push(EanEntry {
+            key,
+            offset,
+            size,
+            generation,
+        });
+    }
+    Some(EanSummary {
+        version,
+        total_bytes,
+        used_bytes,
+        entries,
+    })
+}
+
+/// Read the first 4 KiB of an EAN block device (read only) and parse its
+/// directory header.
+pub fn read_ean_summary(dev: &Path) -> Result<EanSummary> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(dev)?;
+    let mut buf = [0u8; 4096];
+    f.read_exact(&mut buf)?;
+    match parse_ean_header(&buf) {
+        Some(s) => Ok(s),
+        None => refuse!("{}: unrecognized EAN superblock header", dev.display()),
+    }
+}
+
 /// MTD_WRITEABLE in `include/uapi/mtd/mtd-abi.h`.
 const MTD_WRITEABLE: u64 = 0x400;
 
@@ -411,6 +773,63 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
     if let Some((board, chip)) = f.identity {
         println!("  identity (SFR apticket): board {board:#x} chip {chip:#x}");
     }
+    if let Some(adt) = &f.adt_storage {
+        match adt.boot_backend() {
+            BootBackend::PcieNand {
+                fw_nsid,
+                fw_bytes,
+                combined_images,
+            } => {
+                let ns_desc = match (fw_nsid, &f.fw_block_dev, fw_bytes) {
+                    (Some(nsid), Some(dev), Some(b)) => format!(
+                        "ANS nsid {nsid} -> /dev/{dev}, {:.1} MiB",
+                        b as f64 / (1024.0 * 1024.0)
+                    ),
+                    (Some(nsid), None, Some(b)) => {
+                        format!("ANS nsid {nsid}, {:.1} MiB", b as f64 / (1024.0 * 1024.0))
+                    }
+                    _ => "ANS FW/Boot namespace not listed".to_string(),
+                };
+                let comb = if combined_images {
+                    ", combined-images"
+                } else {
+                    ""
+                };
+                println!("  boot firmware storage (ADT): pcie-nand ({ns_desc}{comb})");
+            }
+            BootBackend::SpiNor { slot_regions } => {
+                println!("  boot firmware storage (ADT): spi-nor ({slot_regions} slot regions)");
+            }
+            BootBackend::Unknown => {
+                println!("  boot firmware storage (ADT): unknown");
+            }
+        }
+        if let Some(ean_ns) = adt.namespace_by_kind(ANS_NS_EAN) {
+            let dev_str = match &f.ean_block_dev {
+                Some(dev) => format!("ANS nsid {} -> /dev/{dev}", ean_ns.nsid),
+                None => format!("ANS nsid {}", ean_ns.nsid),
+            };
+            match (&f.ean_summary, &f.ean_error) {
+                (Some(ean), _) => {
+                    let keys: Vec<&str> = ean.entries.iter().map(|e| e.key.as_str()).collect();
+                    println!(
+                        "  EAN storage (ADT): {dev_str} ({:.0} MiB, {} keys, {:.1} MiB used: {})",
+                        ean.total_bytes as f64 / (1024.0 * 1024.0),
+                        ean.entries.len(),
+                        ean.used_bytes as f64 / (1024.0 * 1024.0),
+                        keys.join(", ")
+                    );
+                }
+                (None, Some(e)) => println!("  EAN storage (ADT): {dev_str} (unreadable: {e})"),
+                (None, None) => println!(
+                    "  EAN storage (ADT): {dev_str} ({:.0} MiB)",
+                    ean_ns.bytes() as f64 / (1024.0 * 1024.0)
+                ),
+            }
+        }
+    } else if let Some(e) = &f.adt_error {
+        println!("  boot firmware storage (ADT): unreadable: {e}");
+    }
     match f.nor_firmware_writable() {
         Some(true) => println!("  NOR firmware partition: WRITABLE from Linux (unexpected)"),
         Some(false) => println!("  NOR firmware partition: read only from Linux"),
@@ -459,14 +878,15 @@ pub enum Route {
     RecoveryInstall,
     /// Software Update inside a macOS that is still installed on this Mac.
     MacosUpdate,
-    /// Apple's installer app on an external USB disk built from Linux; its
-    /// firmware-only update raises a Mac with no macOS left. Not yet proven
-    /// on hardware.
+    /// Apple's installer app on an external USB disk built from Linux.
+    /// Runs a full macOS install onto a target volume (no standalone
+    /// firmware-only prompt; tested on T8140 2026-12-10).
     InstallerUsb,
     /// A Linux-made stub whose own recoveryOS installs the update.
     /// Refused: it does not work on hardware (see `route_steps`).
     StubFinish,
-    /// Linux writes the NOR and iSCPreboot itself. Refused by design.
+    /// Linux writes system firmware (SPI NOR or PCIe NAND + EAN) and
+    /// iSCPreboot itself. Refused until protocol and fallback milestones pass.
     LinuxNative,
 }
 
@@ -558,8 +978,9 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
                  (an upgrade, not a smaller update of the current major version), owner password"
             ),
             s(
-                "Apple's updater raises the system firmware and system recoveryOS with the macOS; \
-                 Linux and the Aurora stubs stay untouched",
+                "Apple's updater commits iBoot/EAN/SEP firmware from the running macOS, updates system \
+                 recoveryOS, and re-signs all volume groups' LocalPolicies; Aurora Linux stubs stay \
+                 bootable (custom-kernel macOS volumes need `kmutil configure-boot` in 1TR afterwards)",
             ),
             s(
                 "owner: the update leaves the updated macOS as the startup disk; to put back the one that was \
@@ -573,21 +994,22 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
         ],
         Route::InstallerUsb => vec![
             s(
-                "target: for a Mac with no macOS left (whole-disk Aurora); with a macOS, macos-update needs \
-                 no USB disk. Write down the startup disk and `sysfw status` first",
+                "target: note that a macOS installer USB runs a FULL macOS install onto a target volume \
+                 (there is no standalone firmware-only prompt; verified on T8140 2026-12-10). If a macOS \
+                 install is already present, use macos-update instead",
             ),
             format!(
                 "any Linux machine: build an HFS+ 'Install macOS' volume (>= {target}) from Apple's public \
-                 InstallAssistant package (installer app + SharedSupport, checked against Apple's catalog) and \
-                 write it to an erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
+                 InstallAssistant package (full polyglot pkgdmg, checked against Apple's catalog) on an \
+                 erasable EXTERNAL USB disk of 32 GB or more; the internal disk is not touched"
             ),
             s(
                 "owner: plug the USB disk into the Mac, shut down, hold the power button, pick the \
                  'Install macOS' volume in Startup Options",
             ),
             s(
-                "Apple's installer checks the system firmware: when it is too old for the new macOS it offers \
-                 a firmware-only update; take that (not a full install), owner password; the Mac restarts by itself",
+                "recoveryOS: install macOS onto a throwaway APFS volume (owner password); system firmware \
+                 and system recoveryOS rise as part of the install while Aurora Linux stays untouched",
             ),
             s(
                 "owner: shut down, hold the power button, pick the volume that was the startup disk before, \
@@ -595,17 +1017,18 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
             ),
             s(
                 "target: back in Linux, `sysfw status` must name the new release; check that aurora-sep.service \
-                 is active (new sepOS); then the USB disk can be erased",
+                 is active (new sepOS); then delete the throwaway volume and reuse the USB disk",
             ),
         ],
         Route::StubFinish => refuse!(
             "stub-finish does not work: a stub newer than the system firmware, picked in Startup Options, \
              stalls at the Apple logo and never offers the update (T8140 on 26.6.2 system firmware with a 27.2 stub, \
-             2026-12-07, with and without a Data volume); use macos-update, installer-usb or recovery-install"
+             2026-12-07, with and without a Data volume); use macos-update, recovery-install or dfu-update"
         ),
         Route::LinuxNative => refuse!(
-            "linux-native is not implemented and is refused by design: the NOR firmware region is read only \
-             to Linux, and a firmware update also re-personalizes the SEP and peripheral firmware (DESIGN.md)"
+            "linux-native is not implemented and stays refused: while ADT exposes SPI NOR vs PCIe NAND (0x0e) \
+             and EAN (0x0d) storage, the ANS/NOR write contracts, TSS nonce slot acquisition, and SEP/SFR commit \
+             semantics are not yet closed and verified (DESIGN.md)"
         ),
     })
 }
@@ -668,12 +1091,44 @@ pub fn run(a: &Args) -> Result<Verdict> {
     if parse_version_parts(target).is_none() {
         refuse!("--target {target:?} is not a version such as 27.2");
     }
-    let facts = gather(
+    let mut facts = gather(
         a.isc.as_deref(),
         Path::new("/proc/device-tree/chosen"),
         Path::new("/sys/class/mtd"),
     );
-    let mut facts = facts;
+    let default_adt = Path::new(DEFAULT_ADT_PATH);
+    let adt_source = match a.adt.as_deref() {
+        Some(p) => Some((p, true)),
+        None if default_adt.exists() => Some((default_adt, false)),
+        None => None,
+    };
+    if let Some((adt_path, explicit)) = adt_source {
+        match read_adt_storage(adt_path) {
+            Ok(storage) => {
+                // Only probe live Linux NVMe block devices when reading the live
+                // host ADT (never probe host /dev when inspecting an offline --adt).
+                if !explicit {
+                    let sys_block = Path::new("/sys/class/block");
+                    if let Some(fw_ns) = storage.namespace_by_kind(ANS_NS_FW_BOOT) {
+                        facts.fw_block_dev = find_ans_block_dev(sys_block, fw_ns);
+                    }
+                    if let Some(ean_ns) = storage.namespace_by_kind(ANS_NS_EAN) {
+                        facts.ean_block_dev = find_ans_block_dev(sys_block, ean_ns);
+                        if let Some(dev) = &facts.ean_block_dev {
+                            let dev_path = Path::new("/dev").join(dev);
+                            match read_ean_summary(&dev_path) {
+                                Ok(summary) => facts.ean_summary = Some(summary),
+                                Err(e) => facts.ean_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                facts.adt_storage = Some(storage);
+            }
+            Err(e) if explicit => facts.adt_error = Some(e.to_string()),
+            Err(_) => {}
+        }
+    }
     if let Some(disk) = a.disk.as_deref() {
         match read_recovery_container(disk) {
             Ok(rc) => facts.recovery_container = Some(rc),
@@ -1010,7 +1465,231 @@ mod tests {
             usb.iter()
                 .any(|l| l.contains("EXTERNAL") && l.contains("27.2"))
         );
-        assert!(usb.iter().any(|l| l.contains("firmware-only")));
+        assert!(usb.iter().any(|l| l.contains("no standalone firmware-only")));
+    }
+
+    fn build_adt_node(name: &str, props: &[(&str, &[u8])], children: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let nprops = (props.len() + 1) as u32;
+        out.extend_from_slice(&nprops.to_le_bytes());
+        out.extend_from_slice(&(children.len() as u32).to_le_bytes());
+        let push_prop = |buf: &mut Vec<u8>, k: &str, v: &[u8]| {
+            let mut key = [0u8; 32];
+            let kb = k.as_bytes();
+            key[..kb.len()].copy_from_slice(kb);
+            buf.extend_from_slice(&key);
+            buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            buf.extend_from_slice(v);
+            let pad = (4 - (v.len() & 3)) & 3;
+            buf.extend_from_slice(&vec![0u8; pad]);
+        };
+        let mut nval = name.as_bytes().to_vec();
+        nval.push(0);
+        push_prop(&mut out, "name", &nval);
+        for (k, v) in props {
+            push_prop(&mut out, k, v);
+        }
+        for c in children {
+            out.extend_from_slice(c);
+        }
+        out
+    }
+
+    fn ns_bytes(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(nsid, kind, blocks) in entries {
+            out.extend_from_slice(&nsid.to_le_bytes());
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&blocks.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn adt_storage_selects_nor_vs_pcie_nand_by_properties() {
+        const ANS_NS_MAIN: u32 = 0x01;
+        const ANS_NS_PANIC: u32 = 0x08;
+        // SPI NOR Mac (M2/M4/M5 Pro shape): 3 NOR slot pairs, ANS n3=EAN.
+        let nor_reg = vec![0u8; 24];
+        let nor_ns = ns_bytes(&[(1, ANS_NS_MAIN, 0), (2, ANS_NS_PANIC, 0x300), (3, ANS_NS_EAN, 0x8000)]);
+        let nor_adt = build_adt_node(
+            "device-tree",
+            &[],
+            &[
+                build_adt_node("defaults", &[("ean-storage-present", &[])], &[]),
+                build_adt_node(
+                    "arm-io",
+                    &[],
+                    &[
+                        build_adt_node("ans", &[("namespaces", &nor_ns)], &[]),
+                        build_adt_node(
+                            "spi0",
+                            &[],
+                            &[build_adt_node(
+                                "spinor",
+                                &[],
+                                &[build_adt_node("firmware", &[("reg", &nor_reg)], &[])],
+                            )],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        let parsed = parse_adt_storage(&nor_adt).unwrap();
+        assert_eq!(parsed.boot_backend(), BootBackend::SpiNor { slot_regions: 3 });
+        assert_eq!(parsed.namespace_by_kind(ANS_NS_EAN).unwrap().nsid, 3);
+        assert_eq!(parsed.namespace_by_kind(ANS_NS_FW_BOOT), None);
+
+        // PCIe NAND Mac (Neo T8140 shape): n2=FW/Boot(0x0e), n4=EAN(0x0d).
+        let neo_ns = ns_bytes(&[
+            (1, ANS_NS_MAIN, 0),
+            (2, ANS_NS_FW_BOOT, 0x800),
+            (3, ANS_NS_PANIC, 0x300),
+            (4, ANS_NS_EAN, 0x8000),
+        ]);
+        let neo_adt = build_adt_node(
+            "device-tree",
+            &[],
+            &[
+                build_adt_node(
+                    "defaults",
+                    &[
+                        ("pcie-nand-boot-supported", &[]),
+                        ("snap-has-combined-images", &[]),
+                        ("ean-storage-present", &[]),
+                    ],
+                    &[],
+                ),
+                build_adt_node("arm-io", &[], &[build_adt_node("ans", &[("namespaces", &neo_ns)], &[])]),
+            ],
+        );
+        let parsed = parse_adt_storage(&neo_adt).unwrap();
+        assert_eq!(
+            parsed.boot_backend(),
+            BootBackend::PcieNand {
+                fw_nsid: Some(2),
+                fw_bytes: Some(8 * 1024 * 1024),
+                combined_images: true,
+            }
+        );
+        assert_eq!(parsed.namespace_by_kind(ANS_NS_EAN).unwrap().nsid, 4);
+
+        // PCIe NAND Mac (M5 T8152 shape): swapped NSIDs n3=EAN(0x0d), n4=FW/Boot(0x0e).
+        let m5_ns = ns_bytes(&[
+            (1, ANS_NS_MAIN, 0),
+            (2, ANS_NS_PANIC, 0x300),
+            (3, ANS_NS_EAN, 0x8000),
+            (4, ANS_NS_FW_BOOT, 0x800),
+        ]);
+        let m5_adt = build_adt_node(
+            "device-tree",
+            &[],
+            &[
+                build_adt_node(
+                    "defaults",
+                    &[("pcie-nand-boot-supported", &[]), ("ean-storage-present", &[])],
+                    &[],
+                ),
+                build_adt_node(
+                    "arm-io",
+                    &[],
+                    &[
+                        build_adt_node("ans", &[("namespaces", &m5_ns)], &[]),
+                        build_adt_node(
+                            "spinor",
+                            &[],
+                            &[build_adt_node("firmware", &[("reg", &[])], &[])],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        let parsed = parse_adt_storage(&m5_adt).unwrap();
+        assert_eq!(
+            parsed.boot_backend(),
+            BootBackend::PcieNand {
+                fw_nsid: Some(4),
+                fw_bytes: Some(8 * 1024 * 1024),
+                combined_images: false,
+            }
+        );
+        assert_eq!(parsed.namespace_by_kind(ANS_NS_EAN).unwrap().nsid, 3);
+
+        // Malformed / truncated ADT is rejected cleanly.
+        assert!(parse_adt_storage(&[]).is_err());
+        assert!(parse_adt_storage(&[1, 0, 0, 0, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn ean_header_parse_and_validation() {
+        let mut buf = vec![0u8; 4096];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&EAN_MAGIC.to_le_bytes());
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+        buf[16..20].copy_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+        // Entry 0: "ifw1" stored reversed as "1wfi"
+        let e0 = EAN_DIR_OFFSET;
+        buf[e0..e0 + 4].copy_from_slice(b"1wfi");
+        buf[e0 + 4..e0 + 8].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[e0 + 8..e0 + 12].copy_from_slice(&0x30_0000u32.to_le_bytes());
+        buf[e0 + 12..e0 + 16].copy_from_slice(&5u32.to_le_bytes());
+        // Entry 1: "nefw" stored reversed as "wfen"
+        let e1 = EAN_DIR_OFFSET + EAN_ENTRY_LEN;
+        buf[e1..e1 + 4].copy_from_slice(b"wfen");
+        buf[e1 + 4..e1 + 8].copy_from_slice(&0x30_1000u32.to_le_bytes());
+        buf[e1 + 8..e1 + 12].copy_from_slice(&0x0b_e000u32.to_le_bytes());
+        buf[e1 + 12..e1 + 16].copy_from_slice(&8u32.to_le_bytes());
+
+        let s = parse_ean_header(&buf).unwrap();
+        assert_eq!(s.entries.len(), 2);
+        assert_eq!(s.entries[0].key, "ifw1");
+        assert_eq!(s.entries[0].size, 0x30_0000);
+        assert_eq!(s.entries[0].generation, 5);
+        assert_eq!(s.entries[1].key, "nefw");
+
+        // Bad magic rejected.
+        let mut bad = buf.clone();
+        bad[4] = 0;
+        assert!(parse_ean_header(&bad).is_none());
+
+        // Out-of-bounds entry rejected.
+        let mut oob = buf.clone();
+        oob[e0 + 4..e0 + 8].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+        assert!(parse_ean_header(&oob).is_none());
+    }
+
+    #[test]
+    fn find_ans_block_dev_matches_by_nsid_and_size() {
+        let d = tmp("ans-sysfs");
+        let n2 = d.join("nvme0n2");
+        std::fs::create_dir_all(&n2).unwrap();
+        std::fs::write(n2.join("nsid"), "2\n").unwrap();
+        std::fs::write(n2.join("size"), format!("{}\n", 0x800u64 * 8)).unwrap();
+        // Partition must be ignored.
+        let n2p1 = d.join("nvme0n2p1");
+        std::fs::create_dir_all(&n2p1).unwrap();
+        std::fs::write(n2p1.join("nsid"), "2\n").unwrap();
+        std::fs::write(n2p1.join("size"), format!("{}\n", 0x800u64 * 8)).unwrap();
+        std::fs::write(n2p1.join("partition"), "1\n").unwrap();
+        // External drive with same nsid=4 but wrong size must be ignored.
+        let ext = d.join("nvme1n4");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("nsid"), "4\n").unwrap();
+        std::fs::write(ext.join("size"), "999999\n").unwrap();
+
+        let fw_ns = AnsNamespace {
+            nsid: 2,
+            kind: ANS_NS_FW_BOOT,
+            blocks_4k: 0x800,
+        };
+        assert_eq!(find_ans_block_dev(&d, fw_ns).as_deref(), Some("nvme0n2"));
+        let ean_ns = AnsNamespace {
+            nsid: 4,
+            kind: ANS_NS_EAN,
+            blocks_4k: 0x8000,
+        };
+        assert_eq!(find_ans_block_dev(&d, ean_ns), None);
     }
 
     #[test]
