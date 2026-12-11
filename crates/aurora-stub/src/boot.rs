@@ -111,15 +111,16 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         description: String::from_utf8_lossy(img.im4p.description).into_owned(),
         payload_sha256: sha256(img.im4p.payload),
         payload_len: img.im4p.payload.len(),
-        uncompressed_len: img.im4p.uncompressed_len,
+        uncompressed_len: img.im4p.compression.map(|c| c.uncompressed_size),
     }))
 }
 
 impl Enrolled {
-    /// Effective payload length for alignment checks: the uncompressed size
-    /// when compressed, otherwise the raw IM4P payload length.
+    /// Logical Stage 1 length (uncompressed size when compressed, raw payload length otherwise).
     pub fn effective_payload_len(&self) -> u64 {
-        self.uncompressed_len.unwrap_or(self.payload_len as u64)
+        self.uncompressed_len
+            .filter(|&n| n > 0)
+            .unwrap_or(self.payload_len as u64)
     }
 
     /// The object is bound to its own manifest and named by it.
@@ -276,6 +277,65 @@ pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
         return Ok(Some(out));
     }
     Ok(None)
+}
+
+/// All LocalPolicy manifests present in `<vgid>/LocalPolicy`, across every
+/// generation file in that directory.
+pub struct AllPolicies {
+    pub boots: Vec<(String, Manifest)>,
+    pub recoveries: Vec<(String, Manifest)>,
+}
+
+/// Read every `.img4` and `.recovery.img4` policy manifest in `<vgid>/LocalPolicy`
+/// from `path` (read only). Returns `Ok(None)` if `<vgid>/LocalPolicy` does not
+/// exist.
+pub fn all_policies_opt(path: &Path, vgid: &str) -> Result<Option<AllPolicies>> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy");
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        let Some(node) = stub::find(&vol, &dir)? else {
+            continue;
+        };
+        let mut out = AllPolicies {
+            boots: Vec::new(),
+            recoveries: Vec::new(),
+        };
+        for (name, file) in stub::list(&vol, &node)? {
+            if file.kind != Kind::File {
+                continue;
+            }
+            let bytes = stub::read(&vol, &file, 1 << 20)?;
+            if name.ends_with(".recovery.img4") {
+                out.recoveries
+                    .push((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            } else if name.ends_with(".img4") {
+                out.boots
+                    .push((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Whether `<vgid>/LocalPolicy.before-upgrade` exists in `path` (read only).
+pub fn has_retired_policy(path: &Path, vgid: &str) -> Result<bool> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy{}", crate::iscp::RETIRED);
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        if stub::find(&vol, &dir)?.is_some_and(|n| n.is_dir()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read the policies for volume group `vgid` from the iSCPreboot container at

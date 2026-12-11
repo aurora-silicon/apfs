@@ -1077,24 +1077,33 @@ pub(crate) fn bundle_ops(base_dir: &str, bundle: &[Item]) -> Vec<Op> {
 
 /// Refuse a Stage 1 `fuos` or `boot.bin` payload that is not 16 KiB aligned
 /// when upgrading to OS firmware >= 26 (iBoot 26+ rejects non-16 KiB-aligned
-/// custom boot objects). Adopted from `malik-na/apfs@b367c142` (Naeem Malik),
-/// using the IM4P uncompressed length when compressed (`kmutil --compress`).
+/// custom boot objects). Ported from `malik-na/apfs@57d2a18c` (Naeem Malik),
+/// evaluating `uncompressed_len` when present and falling back to raw
+/// `payload_len` otherwise.
 pub(crate) fn check_fuos_alignment(
-    effective_len: u64,
+    payload_len: usize,
+    uncompressed_len: Option<u64>,
     target_version: &str,
     label: &str,
 ) -> Result<()> {
     let major = parse_version_parts(target_version)
         .and_then(|p| p.first().copied())
         .unwrap_or(0);
+    let effective_len = uncompressed_len
+        .filter(|&n| n > 0)
+        .unwrap_or(payload_len as u64);
     let page = crate::m1n1::PAGE as u64;
     if major >= 26 && !effective_len.is_multiple_of(page) {
         let rem = effective_len % page;
+        let size_desc = match uncompressed_len.filter(|&n| n > 0) {
+            Some(u) => format!("{u} bytes uncompressed ({payload_len} bytes compressed), rem {rem}"),
+            None => format!("{payload_len} bytes, rem {rem}"),
+        };
         refuse!(
-            "{label} ({effective_len} bytes, rem {rem}) is not 16 KiB aligned; \
+            "{label} ({size_desc}) is not 16 KiB aligned; \
              target firmware {target_version} refuses non-16 KiB-aligned Stage 1 boot objects. \
              Stage and enroll a 16 KiB-aligned Stage 1 (`aurora-stub stage-stage1` + 1TR \
-             `kmutil configure-boot --raw`, or a padded Mach-O) before upgrading to {target_version}"
+             `kmutil configure-boot`) before upgrading to {target_version}"
         );
     }
     Ok(())
@@ -1203,14 +1212,16 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     }
     if let Some(enrolled) = boot::enrolled(&s.stub)? {
         check_fuos_alignment(
-            enrolled.effective_payload_len(),
+            enrolled.payload_len,
+            enrolled.uncompressed_len,
             &plan.release.version,
             &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
         )?;
     }
     if let Some(boot_bin) = &sys.boot_bin {
         check_fuos_alignment(
-            boot_bin.len() as u64,
+            boot_bin.len(),
+            None,
             &plan.release.version,
             "staged Finish Installation boot.bin",
         )?;
@@ -1603,14 +1614,14 @@ fn finalize(s: &mut Session) -> Result<()> {
             s.journal.path().display()
         );
     }
+    let Some(isc) = s.isc.clone() else {
+        refuse!("--finalize checks the LocalPolicy: pass --isc <iSCPreboot partition>");
+    };
     if s.baseline_unchanged()? {
         refuse!(
             "Finish Installation has not run yet: the stub still boots what it booted before the update"
         );
     }
-    let Some(isc) = s.isc.clone() else {
-        refuse!("--finalize checks the LocalPolicy: pass --isc <iSCPreboot partition>");
-    };
     let sys = SystemState::read(&s.stub)?;
     if sys.markers() != Markers::Installed {
         refuse!(
@@ -1755,6 +1766,112 @@ pub(crate) fn verify_staged_boot(stub: &Stub) -> Result<()> {
     Ok(())
 }
 
+/// Require a completed personalized firmware stage in `s.journal` for this
+/// stub's volume group before `policy-retire` may set aside its LocalPolicy.
+pub(crate) fn check_staged_for_retire(s: &Session) -> Result<()> {
+    if s.journal.is_empty() {
+        refuse!(
+            "no firmware update is staged for this stub ({} is empty); \
+             run `update-firmware --stage --personalize --commit` first",
+            s.journal.path().display()
+        );
+    }
+    for step in &s.journal.steps {
+        if step.xid.is_none() {
+            refuse!(
+                "staged firmware update has an unsettled step ({}); \
+                 settle or roll it back before retiring LocalPolicy",
+                step.name
+            );
+        }
+        if step.name.starts_with(crate::journal::UNDO) {
+            refuse!(
+                "journal contains an incomplete rollback step ({})",
+                step.name
+            );
+        }
+        if s.stub.vol(step.role).uuid != step.volume {
+            refuse!("journal step {} names another volume", step.name);
+        }
+    }
+    let Some(baseline) = &s.journal.baseline else {
+        refuse!("journal has no pre-update baseline; cannot verify staged update");
+    };
+    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    if baseline.active.is_empty() || active == baseline.active {
+        refuse!(
+            "no personalized firmware update is staged (Preboot boot/active is still the pre-update generation)"
+        );
+    }
+    let vgid = s.stub.vgid_text();
+    let group_prefix = format!("{vgid}/");
+    let boot_dir = format!("{vgid}/boot/{active}");
+    let active_path = format!("{vgid}/boot/active");
+
+    let has_swap = s.journal.steps.iter().any(|st| {
+        st.role == Role::Preboot
+            && st.name == "firmware-swap"
+            && st
+                .ops
+                .iter()
+                .any(|op| matches!(op, Done::Rename { to, .. } if to.starts_with(&group_prefix)))
+    });
+    let has_boot = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == BOOT_STEP
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Mkdir { path } if *path == boot_dir))
+        })
+    };
+    let has_active = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "firmware-active"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Rename { to, .. } if *to == active_path))
+        })
+    };
+    let has_arm = s
+        .journal
+        .steps
+        .last()
+        .is_some_and(|st| st.role == Role::System && st.name == "arm-finish");
+
+    if !(has_swap
+        && has_boot(Role::Preboot)
+        && has_boot(Role::Recovery)
+        && has_active(Role::Preboot)
+        && has_active(Role::Recovery)
+        && has_arm)
+    {
+        refuse!(
+            "no completed personalized firmware stage is recorded for volume group {vgid}; \
+             run `update-firmware --stage --personalize --commit` first"
+        );
+    }
+    let sys = SystemState::read(&s.stub)?;
+    if sys.markers() != Markers::Armed {
+        refuse!(
+            "the stub is not armed for 1TR ({:?}); cannot retire LocalPolicy",
+            sys.markers()
+        );
+    }
+    if !s.baseline_unchanged()? {
+        refuse!(
+            "the stub's LocalPolicy no longer matches the pre-update firmware; \
+             cannot retire a replacement policy"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod ticket_board_chip_tests {
     use super::*;
@@ -1851,22 +1968,47 @@ mod ticket_board_chip_tests {
 
     #[test]
     fn check_fuos_alignment_refuses_unaligned_for_26_plus_and_allows_aligned_or_pre_26() {
-        let err = check_fuos_alignment(1_163_400, "27.2", "enrolled Stage 1 fuos (AA11BB22)")
+        let err = check_fuos_alignment(1_163_400, None, "27.2", "enrolled Stage 1 fuos (AA11BB22)")
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("not 16 KiB aligned"), "{msg}");
         assert!(msg.contains("1163400 bytes, rem 136"), "{msg}");
-        assert!(msg.contains("kmutil configure-boot --raw"), "{msg}");
+        assert!(msg.contains("kmutil configure-boot"), "{msg}");
 
-        assert!(check_fuos_alignment(1_163_400, "26.2", "enrolled Stage 1 fuos (AA11BB22)").is_err());
-        assert!(check_fuos_alignment(702_738, "27.2", "raw payload").is_err());
+        assert!(
+            check_fuos_alignment(1_163_400, None, "26.2", "enrolled Stage 1 fuos (AA11BB22)")
+                .is_err()
+        );
+        assert!(check_fuos_alignment(702_738, None, "27.2", "raw payload").is_err());
+
+        let comp_err = check_fuos_alignment(
+            702_738,
+            Some(1_163_400),
+            "27.2",
+            "enrolled Stage 1 fuos (AA11BB22)",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            comp_err.contains("1163400 bytes uncompressed (702738 bytes compressed), rem 136"),
+            "{comp_err}"
+        );
+
+        // Zero uncompressed_len falls back to raw payload_len (refused if unaligned).
+        assert!(check_fuos_alignment(702_738, Some(0), "27.2", "zero uncomp").is_err());
 
         // Aligned raw (1,474,560 B) and compressed-Mach-O uncompressed size (153,190,400 B).
-        check_fuos_alignment(1_474_560, "27.2", "enrolled Stage 1 fuos (CC33DD44)").unwrap();
-        check_fuos_alignment(153_190_400, "27.2", "enrolled Stage 1 fuos (CD98FDEC)").unwrap();
+        check_fuos_alignment(1_474_560, None, "27.2", "enrolled Stage 1 fuos (CC33DD44)").unwrap();
+        check_fuos_alignment(
+            702_738,
+            Some(153_190_400),
+            "27.2",
+            "enrolled Stage 1 fuos (CD98FDEC)",
+        )
+        .unwrap();
         // Pre-26 firmware does not require 16 KiB alignment.
-        check_fuos_alignment(1_163_400, "14.8.3", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
-        check_fuos_alignment(1_163_400, "13.5", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
+        check_fuos_alignment(1_163_400, None, "14.8.3", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
+        check_fuos_alignment(1_163_400, None, "13.5", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
     }
 
     #[test]

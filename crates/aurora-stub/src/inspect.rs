@@ -175,7 +175,7 @@ fn report(s: &Session) -> Result<()> {
         Some(e) => {
             let eff = e.effective_payload_len();
             let aligned = eff.is_multiple_of(crate::m1n1::PAGE as u64);
-            let size_desc = match e.uncompressed_len {
+            let size_desc = match e.uncompressed_len.filter(|&n| n > 0) {
                 Some(u) => format!(
                     "{} bytes ({u} bytes uncompressed, 16 KiB aligned: {})",
                     e.payload_len,
@@ -334,7 +334,11 @@ fn report(s: &Session) -> Result<()> {
                 step.ops.len()
             );
         }
-        if !s.baseline_unchanged()? {
+        if s.isc.is_none() && s.is_staged_boot_now()? {
+            println!(
+                "  pass --isc to check whether LocalPolicy still matches the pre-update firmware"
+            );
+        } else if !s.baseline_unchanged()? {
             println!(
                 "  Finish Installation has run since: `update-firmware --finalize` completes it"
             );

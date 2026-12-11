@@ -628,15 +628,17 @@ fn rename_policies(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Res
             device,
             container: Some(container),
             journal: a.journal,
-            isc: None,
+            isc: Some(isc_path.clone()),
             commit: false,
         },
         false,
     )?;
     let vgid = s.stub.vgid_text();
     if retire {
-        // The stub can't be started after this until macOS has made it a new
-        // policy, so it must hold firmware that macOS will accept.
+        // Require a completed personalized firmware stage for this group before
+        // setting aside its live policy, and verify the staged boot files and
+        // fallback startup default.
+        firmware::check_staged_for_retire(&s)?;
         firmware::policy_preflight(&s.stub, &isc_path)?;
         firmware::verify_staged_boot(&s.stub)?;
         let default = boot::startup_default()?;

@@ -4238,6 +4238,85 @@ mod tests {
         assert!(s.journal.is_empty());
     }
 
+    fn synthetic_policy_img4(nsih_hex: &str, coih_hex: Option<&str>) -> Vec<u8> {
+        let nsih: [u8; 48] = crate::hash::parse_hex(nsih_hex).expect("nsih hex");
+        let mut manp = vec![(b"nsih", octets(&nsih))];
+        let coih_bytes: [u8; 48];
+        if let Some(c) = coih_hex {
+            coih_bytes = crate::hash::parse_hex(c).expect("coih hex");
+            manp.push((b"coih", octets(&coih_bytes)));
+        }
+        let manifest = im4m(&manp, &[]);
+        crate::image4::tests::img4(&im4p(b"lpol", b"policy"), &manifest)
+    }
+
+    fn write_synthetic_policies(
+        isc: &Path,
+        vgid: &str,
+        lpnh: &str,
+        nsih_hex: &str,
+        coih_hex: Option<&str>,
+    ) {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
+        let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
+        let oid = cx.volume_slots()[0].1;
+        let vol = apfuse_fs::Volume::open(&cx, oid).unwrap();
+        let lp_dir = format!("{vgid}/LocalPolicy");
+        let mut ops = Vec::new();
+        if crate::stub::find(&vol, vgid).unwrap().is_none() {
+            ops.push(crate::edit::Op::Mkdir {
+                path: vgid.to_string(),
+            });
+        }
+        if crate::stub::find(&vol, &lp_dir).unwrap().is_none() {
+            ops.push(crate::edit::Op::Mkdir {
+                path: lp_dir.clone(),
+            });
+        }
+        drop(vol);
+        let boot_bytes = synthetic_policy_img4(nsih_hex, coih_hex);
+        let rec_bytes = synthetic_policy_img4(nsih_hex, None);
+        ops.push(crate::edit::Op::Write {
+            path: format!("{lp_dir}/{lpnh}.img4"),
+            content: crate::edit::Content::Bytes(boot_bytes),
+            mode: 0o644,
+        });
+        ops.push(crate::edit::Op::Write {
+            path: format!("{lp_dir}/{lpnh}.recovery.img4"),
+            content: crate::edit::Content::Bytes(rec_bytes),
+            mode: 0o644,
+        });
+        crate::edit::apply_volume_as(
+            &dev,
+            &cx,
+            Role::Preboot,
+            oid,
+            &ops,
+            crate::edit::ROOT_WHEEL,
+        )
+        .unwrap();
+        refresh_inode(isc);
+    }
+
+    fn rename_synthetic_policy_dir(isc: &Path, from: &str, to: &str) {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
+        let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
+        let oid = cx.volume_slots()[0].1;
+        crate::edit::apply_volume_as(
+            &dev,
+            &cx,
+            Role::Preboot,
+            oid,
+            &[crate::edit::Op::Rename {
+                from: from.to_string(),
+                to: to.to_string(),
+            }],
+            crate::edit::ROOT_WHEEL,
+        )
+        .unwrap();
+        refresh_inode(isc);
+    }
+
     #[test]
     fn firmware_upgrade_personalizes_from_linux_and_rolls_back() {
         let tmp = TempDir::new("firmware-personalize");
@@ -4272,8 +4351,24 @@ mod tests {
         let mut s = upgrade_session(&tmp, &img, &isc, true);
         stage1::disarm(&mut s).unwrap();
         fs::remove_file(tmp.path().join("firmware.journal")).unwrap();
+        let vgid = s.stub.vgid_text();
+        let old = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
         drop(s);
         refresh_inode(&img);
+
+        // Populate the live pre-update LocalPolicy naming `old`.
+        let old_lpnh = "11".repeat(48);
+        write_synthetic_policies(&isc, &vgid, &old_lpnh, &old, None);
+
+        // A normally installed stub with no staged update must be refused by policy-retire.
+        let installed_s = upgrade_session(&tmp, &img, &isc, false);
+        let err = firmware::check_staged_for_retire(&installed_s)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no firmware update is staged"), "{err}");
+        drop(installed_s);
+        refresh_inode(&img);
+
         let args = |mode| firmware::Args {
             ipsw: Some(incoming.to_string_lossy().into_owned()),
             basesystem: None,
@@ -4286,7 +4381,6 @@ mod tests {
         };
         let mut dry = upgrade_session(&tmp, &img, &isc, false);
         let before = snapshot_image(&img);
-        let old = boot::active(&dry.stub, Role::Preboot).unwrap().unwrap();
         firmware::run(&mut dry, &args(firmware::Mode::DryRun)).unwrap();
         assert_image_unchanged(&img, &before);
         drop(dry);
@@ -4294,8 +4388,9 @@ mod tests {
 
         let mut s = upgrade_session(&tmp, &img, &isc, true);
         firmware::run(&mut s, &args(firmware::Mode::Stage)).unwrap();
+        let new = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
         for role in [Role::Preboot, Role::Recovery] {
-            let new = boot::active(&s.stub, role).unwrap().unwrap();
+            assert_eq!(boot::active(&s.stub, role).unwrap().as_deref(), Some(&*new));
             assert_ne!(new, old);
             let dirs = boot::dirs(&s.stub, role).unwrap();
             // What the policy in force names is still there, whole.
@@ -4303,7 +4398,56 @@ mod tests {
             assert!(boot::check_dir(&s.stub, role, &old).unwrap().mismatched.is_empty());
         }
         firmware::verify_staged_boot(&s.stub).unwrap();
-        // Staging moved boot/active; 1TR has not run, so this is undoable.
+        // Completed personalized stage passes policy-retire's stage gate.
+        firmware::check_staged_for_retire(&s).unwrap();
+
+        // An unsettled pending step or incomplete stage (missing arm-finish) must be refused.
+        let saved_xid = s.journal.steps.last_mut().unwrap().xid.take();
+        let pending_err = firmware::check_staged_for_retire(&s).unwrap_err().to_string();
+        assert!(pending_err.contains("unsettled step"), "{pending_err}");
+        s.journal.steps.last_mut().unwrap().xid = saved_xid;
+
+        let arm_step = s.journal.steps.pop().unwrap();
+        let partial_err = firmware::check_staged_for_retire(&s).unwrap_err().to_string();
+        assert!(
+            partial_err.contains("no completed personalized firmware stage"),
+            "{partial_err}"
+        );
+        s.journal.steps.push(arm_step);
+
+        // Rollback without --isc must refuse because LocalPolicy cannot be verified.
+        let saved_isc = s.isc.take();
+        let no_isc_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(no_isc_err.contains("pass --isc"), "{no_isc_err}");
+        s.isc = saved_isc;
+
+        // If LocalPolicy was retired (set aside) and not yet restored, rollback refuses.
+        let live_lp = format!("{vgid}/LocalPolicy");
+        let retired_lp = format!("{live_lp}{}", crate::iscp::RETIRED);
+        rename_synthetic_policy_dir(&isc, &live_lp, &retired_lp);
+        let retired_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(retired_err.contains("policy-restore"), "{retired_err}");
+
+        // Interrupted Recovery visit: Recovery created a replacement LocalPolicy
+        // naming `new` but stopped before enrolling Stage 1 (enrolled is still empty).
+        // Both rollback and policy-retire must refuse, leaving `boot/new` intact.
+        let new_lpnh = "22".repeat(48);
+        write_synthetic_policies(&isc, &vgid, &new_lpnh, &new, None);
+        assert!(!s.baseline_unchanged().unwrap());
+        let interrupted_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(interrupted_err.contains("LocalPolicy names"), "{interrupted_err}");
+        assert!(firmware::check_staged_for_retire(&s).is_err());
+        assert!(boot::dirs(&s.stub, Role::Preboot).unwrap().contains(&new));
+
+        // Even if the old policy sits beside a newer generation policy in LocalPolicy,
+        // rollback must still refuse.
+        write_synthetic_policies(&isc, &vgid, &old_lpnh, &old, None);
+        assert!(!s.baseline_unchanged().unwrap());
+        assert!(stage1::rollback(&mut s).is_err());
+
+        // Restoring the original pre-update LocalPolicy (only `old`) permits rollback.
+        rename_synthetic_policy_dir(&isc, &live_lp, &format!("{vgid}/LocalPolicy.interrupted"));
+        rename_synthetic_policy_dir(&isc, &retired_lp, &live_lp);
         assert!(s.baseline_unchanged().unwrap());
         stage1::rollback(&mut s).unwrap();
         for role in [Role::Preboot, Role::Recovery] {
