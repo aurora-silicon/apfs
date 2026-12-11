@@ -1075,6 +1075,31 @@ pub(crate) fn bundle_ops(base_dir: &str, bundle: &[Item]) -> Vec<Op> {
     ops
 }
 
+/// Refuse a Stage 1 `fuos` or `boot.bin` payload that is not 16 KiB aligned
+/// when upgrading to OS firmware >= 26 (iBoot 26+ rejects non-16 KiB-aligned
+/// custom boot objects). Adopted from `malik-na/apfs@b367c142` (Naeem Malik),
+/// using the IM4P uncompressed length when compressed (`kmutil --compress`).
+pub(crate) fn check_fuos_alignment(
+    effective_len: u64,
+    target_version: &str,
+    label: &str,
+) -> Result<()> {
+    let major = parse_version_parts(target_version)
+        .and_then(|p| p.first().copied())
+        .unwrap_or(0);
+    let page = crate::m1n1::PAGE as u64;
+    if major >= 26 && !effective_len.is_multiple_of(page) {
+        let rem = effective_len % page;
+        refuse!(
+            "{label} ({effective_len} bytes, rem {rem}) is not 16 KiB aligned; \
+             target firmware {target_version} refuses non-16 KiB-aligned Stage 1 boot objects. \
+             Stage and enroll a 16 KiB-aligned Stage 1 (`aurora-stub stage-stage1` + 1TR \
+             `kmutil configure-boot --raw`, or a padded Mach-O) before upgrading to {target_version}"
+        );
+    }
+    Ok(())
+}
+
 fn read_tail(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
     let f = std::fs::File::open(file)?;
@@ -1175,6 +1200,20 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             current.bundle,
             plan.restore_path
         );
+    }
+    if let Some(enrolled) = boot::enrolled(&s.stub)? {
+        check_fuos_alignment(
+            enrolled.effective_payload_len(),
+            &plan.release.version,
+            &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
+        )?;
+    }
+    if let Some(boot_bin) = &sys.boot_bin {
+        check_fuos_alignment(
+            boot_bin.len() as u64,
+            &plan.release.version,
+            "staged Finish Installation boot.bin",
+        )?;
     }
 
     let block = s.stub.cx.block_size() as u64;
@@ -1808,6 +1847,26 @@ mod ticket_board_chip_tests {
         assert!(is_ticket_name("APTicket.j616sap.1A2B3C.im4m"));
         assert!(!is_ticket_name("BuildManifest.plist"));
         assert!(!is_ticket_name("apticket.der"));
+    }
+
+    #[test]
+    fn check_fuos_alignment_refuses_unaligned_for_26_plus_and_allows_aligned_or_pre_26() {
+        let err = check_fuos_alignment(1_163_400, "27.2", "enrolled Stage 1 fuos (AA11BB22)")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("not 16 KiB aligned"), "{msg}");
+        assert!(msg.contains("1163400 bytes, rem 136"), "{msg}");
+        assert!(msg.contains("kmutil configure-boot --raw"), "{msg}");
+
+        assert!(check_fuos_alignment(1_163_400, "26.2", "enrolled Stage 1 fuos (AA11BB22)").is_err());
+        assert!(check_fuos_alignment(702_738, "27.2", "raw payload").is_err());
+
+        // Aligned raw (1,474,560 B) and compressed-Mach-O uncompressed size (153,190,400 B).
+        check_fuos_alignment(1_474_560, "27.2", "enrolled Stage 1 fuos (CC33DD44)").unwrap();
+        check_fuos_alignment(153_190_400, "27.2", "enrolled Stage 1 fuos (CD98FDEC)").unwrap();
+        // Pre-26 firmware does not require 16 KiB alignment.
+        check_fuos_alignment(1_163_400, "14.8.3", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
+        check_fuos_alignment(1_163_400, "13.5", "enrolled Stage 1 fuos (AA11BB22)").unwrap();
     }
 
     #[test]

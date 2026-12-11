@@ -173,10 +173,23 @@ fn report(s: &Session) -> Result<()> {
     )?;
     match &enrolled {
         Some(e) => {
+            let eff = e.effective_payload_len();
+            let aligned = eff.is_multiple_of(crate::m1n1::PAGE as u64);
+            let size_desc = match e.uncompressed_len {
+                Some(u) => format!(
+                    "{} bytes ({u} bytes uncompressed, 16 KiB aligned: {})",
+                    e.payload_len,
+                    yes(aligned)
+                ),
+                None => format!(
+                    "{} bytes (16 KiB aligned: {})",
+                    e.payload_len,
+                    yes(aligned)
+                ),
+            };
             println!(
-                "  enrolled Stage 1: kernelcache.custom.{}…, {} bytes, \"{}\", bound to its manifest: {}",
+                "  enrolled Stage 1: kernelcache.custom.{}…, {size_desc}, \"{}\", bound to its manifest: {}",
                 short(&e.coih),
-                e.payload_len,
                 e.description,
                 yes(e.consistent()?)
             );

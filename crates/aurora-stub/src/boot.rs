@@ -58,6 +58,9 @@ pub struct Enrolled {
     pub description: String,
     pub payload_sha256: [u8; 32],
     pub payload_len: usize,
+    /// Uncompressed payload length when the `fuos` IM4P carries compression
+    /// info (for example `kmutil configure-boot --compress`).
+    pub uncompressed_len: Option<u64>,
 }
 
 /// The enrolled object in Preboot's active boot directory, if there is one.
@@ -108,10 +111,17 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         description: String::from_utf8_lossy(img.im4p.description).into_owned(),
         payload_sha256: sha256(img.im4p.payload),
         payload_len: img.im4p.payload.len(),
+        uncompressed_len: img.im4p.uncompressed_len,
     }))
 }
 
 impl Enrolled {
+    /// Effective payload length for alignment checks: the uncompressed size
+    /// when compressed, otherwise the raw IM4P payload length.
+    pub fn effective_payload_len(&self) -> u64 {
+        self.uncompressed_len.unwrap_or(self.payload_len as u64)
+    }
+
     /// The object is bound to its own manifest and named by it.
     pub fn consistent(&self) -> Result<bool> {
         let m = Manifest::parse(&self.manifest)?;

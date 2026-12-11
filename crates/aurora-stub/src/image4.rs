@@ -128,6 +128,21 @@ fn tagged_sequence<'a>(input: &'a [u8], magic: &[u8]) -> Result<Vec<Tlv<'a>>, Er
     }
 }
 
+fn der_u64(tlv: &Tlv<'_>) -> Result<u64, Error> {
+    if tlv.class != UNIVERSAL || tlv.constructed || tlv.tag != INTEGER {
+        return Err(malformed("expected an integer"));
+    }
+    let digits = tlv.value;
+    if digits.is_empty()
+        || digits[0] & 0x80 != 0
+        || digits.len() > 9
+        || (digits.len() == 9 && digits[0] != 0)
+    {
+        return Err(malformed("unsupported DER integer"));
+    }
+    Ok(digits.iter().fold(0, |acc, &b| acc << 8 | u64::from(b)))
+}
+
 /// An Image4 payload.
 #[derive(Debug)]
 pub struct Im4p<'a> {
@@ -138,12 +153,15 @@ pub struct Im4p<'a> {
     kind_at: usize,
     pub description: &'a [u8],
     pub payload: &'a [u8],
+    /// Uncompressed payload size from the optional IM4P compression info
+    /// sequence (`SEQUENCE { algorithm, uncompressed_size }`), when present.
+    pub uncompressed_len: Option<u64>,
 }
 
 impl<'a> Im4p<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, Error> {
         let items = tagged_sequence(input, b"IM4P")?;
-        let [_, kind, description, payload, ..] = items.as_slice() else {
+        let [_, kind, description, payload, rest @ ..] = items.as_slice() else {
             return Err(malformed("short IM4P"));
         };
         let kind = ia5(kind)?;
@@ -154,12 +172,24 @@ impl<'a> Im4p<'a> {
         if payload.class != UNIVERSAL || payload.tag != OCTET_STRING {
             return Err(malformed("IM4P payload is not an octet string"));
         }
+        let mut uncompressed_len = None;
+        for extra in rest {
+            if extra.class == UNIVERSAL && extra.constructed && extra.tag == SEQUENCE {
+                let comp = children(extra.value)?;
+                if let [algo, size] = comp.as_slice() {
+                    let _ = der_u64(algo)?;
+                    uncompressed_len = Some(der_u64(size)?);
+                    break;
+                }
+            }
+        }
         Ok(Self {
             raw: input,
             kind,
             kind_at,
             description: ia5(description)?,
             payload: payload.value,
+            uncompressed_len,
         })
     }
 
@@ -538,6 +568,37 @@ pub(crate) mod tests {
         assert_eq!(m.property("CHIP"), Some(&Value::Int(0x8112)));
         assert_eq!(m.property("CPRO").and_then(Value::bool), Some(true));
         assert_eq!(m.digest("dcp2"), Some(&crate::hash::sha384(img.im4p.raw)[..]));
+    }
+
+    #[test]
+    fn parses_im4p_compression_uncompressed_len() {
+        let plain = im4p(b"fuos", &[0u8; 100]);
+        let parsed = Im4p::parse(&plain).unwrap();
+        assert_eq!(parsed.uncompressed_len, None);
+        assert_eq!(parsed.payload.len(), 100);
+
+        let compressed = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"KernelManagement_executables-487.100.11"),
+            tlv(&[0x04], &[0u8; 702_738]),
+            seq(&[int(1), int_u64(153_190_400)]),
+            tlv(&[0xa0], b"payp"),
+        ]);
+        let parsed = Im4p::parse(&compressed).unwrap();
+        assert_eq!(parsed.payload.len(), 702_738);
+        assert_eq!(parsed.uncompressed_len, Some(153_190_400));
+
+        let with_payp_only = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"raw"),
+            tlv(&[0x04], &[0u8; 16_384]),
+            tlv(&[0xa0], b"payp"),
+        ]);
+        let parsed = Im4p::parse(&with_payp_only).unwrap();
+        assert_eq!(parsed.uncompressed_len, None);
+        assert_eq!(parsed.payload.len(), 16_384);
     }
 
     #[test]
