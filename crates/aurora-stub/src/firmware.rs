@@ -1404,7 +1404,8 @@ fn handoff(personalized: bool) -> &'static str {
 
 const PERSONALIZED_HANDOFF: &str = "\nRemaining steps (not performed by update-firmware):
   Linux still boots from this stub, with the old firmware, until step 1.
-  1. From Linux started by another stub: aurora-stub policy-retire. The old boot
+  1. Make macOS or another stub the startup default, then: aurora-stub
+     policy-retire (--from-this-stub if this is the only stub). The old boot
      policy does not pair with the new recoveryOS, so macOS has to make a new one.
      This stub cannot start Linux again until step 3; policy-restore undoes it.
   2. Open this stub's own recoveryOS. Startup Options ('Options') opens the

@@ -139,7 +139,9 @@ commands:
   policy-retire     set the stub's LocalPolicy aside on iSCPreboot (a rename),
                     so that choosing the stub in Startup Options has macOS make
                     a new one for the firmware update-firmware staged; needs
-                    --isc. Not while running from that stub.
+                    --isc. Not while that stub is the Mac's startup default.
+      --from-this-stub         allow it while running from that stub: Linux
+                               cannot start again until Stage 1 is enrolled
   policy-restore    put it back
   owner-sync        copy the Mac owner's user lists (AdminUserRecoveryInfo,
                     AllUsersInfo, CryptoUserInfo) from the macOS install's
@@ -200,6 +202,7 @@ struct Args {
     owner: Option<String>,
     uid: Option<String>,
     personalize: bool,
+    from_this_stub: bool,
     password_fd: Option<String>,
     sysfw_action: Option<String>,
     target: Option<String>,
@@ -254,7 +257,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
         ],
-        "inspect" | "policy-retire" | "policy-restore" => &[],
+        "inspect" | "policy-restore" => &[],
+        "policy-retire" => &["--from-this-stub"],
         "policy" => &[
             "--phase",
             "--owner-container",
@@ -298,7 +302,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         if matches!(
             flag.as_str(),
             "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
-                | "--personalize"
+                | "--personalize" | "--from-this-stub"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -325,6 +329,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--personalize" => {
                     if std::mem::replace(&mut a.personalize, true) {
                         return Err(usage("--personalize given twice".into()));
+                    }
+                    continue;
+                }
+                "--from-this-stub" => {
+                    if std::mem::replace(&mut a.from_this_stub, true) {
+                        return Err(usage("--from-this-stub given twice".into()));
                     }
                     continue;
                 }
@@ -629,11 +639,15 @@ fn rename_policies(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Res
         // policy, so it must hold firmware that macOS will accept.
         firmware::policy_preflight(&s.stub, &isc_path)?;
         firmware::verify_staged_boot(&s.stub)?;
-        if boot::chosen(&vgid).is_some() {
-            return Err(Error::Refused(
-                "this system was started from that stub; start another one first".into(),
-            ));
-        }
+        let default = boot::startup_default()?;
+        let fallback = boot::policies_opt(&isc_path, &stub::uuid_text(&default))?;
+        boot::check_retire(
+            &s.stub.vgid,
+            &default,
+            fallback.as_ref(),
+            boot::chosen(&vgid).is_some(),
+            a.from_this_stub,
+        )?;
     }
     let what = if retire { "set aside" } else { "put back" };
     println!("iSCPreboot: the stub's LocalPolicy is to be {what}");
