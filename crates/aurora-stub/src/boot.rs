@@ -81,6 +81,18 @@ pub fn has_enrolled(stub: &Stub) -> Result<bool> {
 }
 
 pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
+    enrolled_for(stub, None)
+}
+
+/// Read the enrolled custom Stage 1 object from Preboot's active boot
+/// directory.
+///
+/// Repeated `kmutil configure-boot` runs leave historical
+/// `kernelcache.custom.<coih>` files behind in the same boot directory. When
+/// `preferred_coih` (from a live `LocalPolicy`) is supplied and matches one of
+/// those files, that exact object is selected; otherwise the most recently
+/// created object (highest APFS inode ID) is selected.
+pub fn enrolled_for(stub: &Stub, preferred_coih: Option<&str>) -> Result<Option<Enrolled>> {
     let Some(active) = active(stub, Role::Preboot)? else {
         return Ok(None);
     };
@@ -93,12 +105,21 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         .into_iter()
         .filter(|(name, n)| name.starts_with(CUSTOM) && n.kind == Kind::File)
         .collect();
-    let [(name, node)] = customs.as_slice() else {
-        if customs.is_empty() {
-            return Ok(None);
-        }
-        refuse!("{} enrolled objects in {caches}", customs.len());
-    };
+    if customs.is_empty() {
+        return Ok(None);
+    }
+    let (name, node) = preferred_coih
+        .and_then(|want| {
+            customs
+                .iter()
+                .find(|(n, _)| n[CUSTOM.len()..].eq_ignore_ascii_case(want))
+        })
+        .unwrap_or_else(|| {
+            customs
+                .iter()
+                .max_by_key(|(_, n)| n.id)
+                .expect("non-empty")
+        });
     let bytes = stub::read(&vol, node, OBJECT_LIMIT)?;
     let img = Img4::parse(&bytes)?;
     if &img.im4p.kind != b"fuos" {
@@ -347,6 +368,15 @@ pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
 
 pub fn policy_hash(m: &Manifest, field: &str) -> Option<String> {
     m.property(field)?.bytes().map(hex_upper)
+}
+
+/// Best-effort read of the live boot `LocalPolicy`'s `coih` hex string for
+/// `vgid` from `iSCPreboot`. Returns `None` if `iSCPreboot` has no live boot
+/// policy or no `coih` property.
+pub fn boot_policy_coih(path: &Path, vgid: &str) -> Option<String> {
+    let policies = policies_opt(path, vgid).ok()??;
+    let (_, boot) = policies.boot?;
+    policy_hash(&boot, "coih")
 }
 
 /// The firmware the running system booted with, from `/proc/device-tree`,

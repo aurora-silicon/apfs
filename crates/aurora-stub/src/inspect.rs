@@ -72,7 +72,11 @@ fn report(s: &Session) -> Result<()> {
     }
 
     let sys = SystemState::read(stub)?;
-    let enrolled = boot::enrolled(stub)?;
+    let policy_coih = s
+        .isc
+        .as_deref()
+        .and_then(|isc| boot::boot_policy_coih(isc, &vgid));
+    let enrolled = boot::enrolled_for(stub, policy_coih.as_deref())?;
     let preboot_active = boot::active(stub, Role::Preboot)?;
     let state = match (sys.markers(), &enrolled, &preboot_active) {
         (Markers::Inconsistent, _, _) => {

@@ -521,8 +521,28 @@ impl Stub {
         let cx = Arc::new(Container::open(Arc::clone(&dev))?);
         let uuid = cx.superblock().uuid;
         let mut volumes: Vec<Vol> = Vec::new();
+        let mut saw_update = false;
         for (slot, oid) in cx.volume_slots() {
             let sb = Volume::superblock_of(&cx, oid, cx.xid())?;
+            if sb.role() == VolumeRole::UPDATE {
+                if saw_update {
+                    refuse!("more than one Update volume");
+                }
+                if sb.is_encrypted()
+                    || sb.is_sealed()
+                    || sb.integrity_meta_oid.get() != 0
+                    || sb.num_snapshots.get() != 0
+                {
+                    refuse!(
+                        "Update volume slot {slot} is encrypted, sealed, or has snapshots; refusing"
+                    );
+                }
+                // macOS 27.2.1 system firmware updates add a single ungrouped
+                // Update volume to existing stub containers; ignore it cleanly
+                // and never write to it.
+                saw_update = true;
+                continue;
+            }
             let Some(role) = Role::of(sb.role()) else {
                 refuse!(
                     "volume slot {slot} has role {:?}, which a stub does not have",
