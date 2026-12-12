@@ -73,11 +73,86 @@ impl Session {
     }
 
     /// Whether the stub still boots what it booted when the update began.
+    ///
+    /// When Linux itself staged and activated a personalized boot directory
+    /// (`firmware-boot`), an empty enrolled Stage 1 in that directory is not
+    /// enough to prove the startup policy is unchanged: an interrupted 1TR
+    /// Recovery visit may already have created a replacement LocalPolicy naming
+    /// the staged directory before enrolling Stage 1. In that case we verify
+    /// that every live LocalPolicy in `iSCPreboot` still matches the journal's
+    /// pre-update baseline.
     pub fn baseline_unchanged(&self) -> Result<bool> {
-        match &self.journal.baseline {
-            Some(b) => Ok(*b == self.baseline()?),
-            None => Ok(true),
+        let Some(b) = &self.journal.baseline else {
+            return Ok(true);
+        };
+        let now = self.baseline()?;
+        if *b == now {
+            return Ok(true);
         }
+        if !self.is_staged_boot(&now) {
+            return Ok(false);
+        }
+        let Some(isc) = &self.isc else {
+            refuse!(
+                "cannot verify whether LocalPolicy still names the pre-update firmware \
+                 for a staged personalized boot directory: pass --isc <iSCPreboot partition>"
+            );
+        };
+        self.policy_matches_baseline(isc, b)
+    }
+
+    /// Whether the current active boot directory is a Linux-staged personalized
+    /// boot directory from this update's journal (different from baseline).
+    pub fn is_staged_boot_now(&self) -> Result<bool> {
+        let Some(b) = &self.journal.baseline else {
+            return Ok(false);
+        };
+        let now = self.baseline()?;
+        Ok(*b != now && self.is_staged_boot(&now))
+    }
+
+    /// Whether `now` is the boot directory this update's journal says Linux
+    /// personalized, with no Stage 1 enrolled in it yet.
+    fn is_staged_boot(&self, now: &Baseline) -> bool {
+        let dir = format!("{}/boot/{}", self.stub.vgid_text(), now.active);
+        now.enrolled.is_empty()
+            && !now.active.is_empty()
+            && self.journal.steps.iter().any(|st| {
+                st.role == Role::Preboot
+                    && st.name == crate::firmware::BOOT_STEP
+                    && st
+                        .ops
+                        .iter()
+                        .any(|op| matches!(op, edit::Done::Mkdir { path } if *path == dir))
+            })
+    }
+
+    /// Verify that the live LocalPolicy in `isc` for this volume group still
+    /// matches `b` (pre-update `active` and, when present, `enrolled`), and
+    /// that no replacement or extra generation policy names another boot dir.
+    fn policy_matches_baseline(&self, isc: &std::path::Path, b: &Baseline) -> Result<bool> {
+        let vgid = self.stub.vgid_text();
+        let Some(all) = boot::all_policies_opt(isc, &vgid)? else {
+            if boot::has_retired_policy(isc, &vgid)? {
+                refuse!(
+                    "LocalPolicy for {vgid} is currently set aside; \
+                     run `policy-restore --commit` before rolling back"
+                );
+            }
+            return Ok(false);
+        };
+        let boots_ok = !all.boots.is_empty()
+            && all.boots.iter().all(|(_, m)| {
+                boot::policy_hash(m, "nsih").as_deref() == Some(b.active.as_str())
+                    && (b.enrolled.is_empty()
+                        || boot::policy_hash(m, "coih").as_deref() == Some(b.enrolled.as_str()))
+            });
+        let recs_ok = !all.recoveries.is_empty()
+            && all
+                .recoveries
+                .iter()
+                .all(|(_, m)| boot::policy_hash(m, "nsih").as_deref() == Some(b.active.as_str()));
+        Ok(boots_ok && recs_ok)
     }
 
     /// Refuse to add to an update whose 1TR step has already run.

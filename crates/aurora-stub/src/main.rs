@@ -108,6 +108,8 @@ commands:
       --dry-run | --stage | --finalize
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
+      --personalize            have Apple's signing server personalize the new
+                               firmware for this Mac, from Linux (needs --isc)
   rollback          undo every step of the update in progress
   sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
                     /chosen versions, NOR exposure) against a target macOS;
@@ -134,6 +136,13 @@ commands:
       --owner <uuid>           the owner (default: the only user macOS lists)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
+  policy-retire     set the stub's LocalPolicy aside on iSCPreboot (a rename),
+                    so that choosing the stub in Startup Options has macOS make
+                    a new one for the firmware update-firmware staged; needs
+                    --isc. Not while that stub is the Mac's startup default.
+      --from-this-stub         allow it while running from that stub: Linux
+                               cannot start again until Stage 1 is enrolled
+  policy-restore    put it back
   owner-sync        copy the Mac owner's user lists (AdminUserRecoveryInfo,
                     AllUsersInfo, CryptoUserInfo) from the macOS install's
                     Preboot var/db into the stub's, so bputil in the stub's 1TR
@@ -192,6 +201,8 @@ struct Args {
     owner_mount: Option<PathBuf>,
     owner: Option<String>,
     uid: Option<String>,
+    personalize: bool,
+    from_this_stub: bool,
     password_fd: Option<String>,
     sysfw_action: Option<String>,
     target: Option<String>,
@@ -246,7 +257,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
         ],
-        "inspect" => &[],
+        "inspect" | "policy-restore" => &[],
+        "policy-retire" => &["--from-this-stub"],
         "policy" => &[
             "--phase",
             "--owner-container",
@@ -264,6 +276,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--dry-run",
             "--stage",
             "--finalize",
+            "--personalize",
+            "--apticket",
+            "--tss-url",
+            "--tss-cacert",
         ],
         "-h" | "--help" | "help" => return Err(Error::Usage(USAGE.into())),
         other => return Err(usage(format!("unknown command {other:?}"))),
@@ -286,6 +302,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         if matches!(
             flag.as_str(),
             "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
+                | "--personalize" | "--from-this-stub"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -306,6 +323,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--no-personalize" => {
                     if std::mem::replace(&mut a.no_personalize, true) {
                         return Err(usage("--no-personalize given twice".into()));
+                    }
+                    continue;
+                }
+                "--personalize" => {
+                    if std::mem::replace(&mut a.personalize, true) {
+                        return Err(usage("--personalize given twice".into()));
+                    }
+                    continue;
+                }
+                "--from-this-stub" => {
+                    if std::mem::replace(&mut a.from_this_stub, true) {
+                        return Err(usage("--from-this-stub given twice".into()));
                     }
                     continue;
                 }
@@ -493,6 +522,9 @@ fn run(a: Args) -> Result<(), Error> {
     if a.command == "policy" {
         return policy_command(a, device, container);
     }
+    if matches!(a.command.as_str(), "policy-retire" | "policy-restore") {
+        return rename_policies(a, device, container);
+    }
     let writes = match a.command.as_str() {
         "inspect" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
@@ -556,17 +588,78 @@ fn run(a: Args) -> Result<(), Error> {
                     "update-firmware needs --dry-run, --stage or --finalize",
                 ));
             };
+            if !a.personalize
+                && (a.apticket.is_some() || a.tss_url.is_some() || a.tss_cacert.is_some())
+            {
+                return Err(usage(
+                    "--apticket, --tss-url and --tss-cacert go with --personalize",
+                ));
+            }
             firmware::run(
                 &mut s,
                 &firmware::Args {
                     ipsw: a.ipsw,
                     basesystem: a.basesystem,
                     mode,
+                    personalize: a.personalize.then_some(firmware::Personalize {
+                        apticket: a.apticket,
+                        tss_url: a.tss_url,
+                        tss_cacert: a.tss_cacert,
+                    }),
                 },
             )
         }
         _ => unreachable!("command checked by parse"),
     }
+}
+
+/// `policy-retire` and `policy-restore`: the stub is only read; its group's
+/// LocalPolicy directory on iSCPreboot is renamed.
+fn rename_policies(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result<(), Error> {
+    let retire = a.command == "policy-retire";
+    let Some(isc_path) = a.isc else {
+        return Err(Error::Usage(format!("{} needs --isc\n\n{USAGE}", a.command)));
+    };
+    let Some(container) = container else {
+        return Err(Error::Refused("name the container with --container-uuid".into()));
+    };
+    let s = Session::open(
+        Options {
+            device,
+            container: Some(container),
+            journal: a.journal,
+            isc: Some(isc_path.clone()),
+            commit: false,
+        },
+        false,
+    )?;
+    let vgid = s.stub.vgid_text();
+    if retire {
+        // Require a completed personalized firmware stage for this group before
+        // setting aside its live policy, and verify the staged boot files and
+        // fallback startup default.
+        firmware::check_staged_for_retire(&s)?;
+        firmware::policy_preflight(&s.stub, &isc_path)?;
+        firmware::verify_staged_boot(&s.stub)?;
+        let default = boot::startup_default()?;
+        let fallback = boot::policies_opt(&isc_path, &stub::uuid_text(&default))?;
+        boot::check_retire(
+            &s.stub.vgid,
+            &default,
+            fallback.as_ref(),
+            boot::chosen(&vgid).is_some(),
+            a.from_this_stub,
+        )?;
+    }
+    let what = if retire { "set aside" } else { "put back" };
+    println!("iSCPreboot: the stub's LocalPolicy is to be {what}");
+    if !a.commit {
+        println!("plan only: nothing is written without --commit");
+        return Ok(());
+    }
+    iscp::Isc::open(&isc_path, true)?.rename_policies(&s.stub.vgid, retire)?;
+    println!("  {what} and read back");
+    Ok(())
 }
 
 /// `policy`: the stub is only read; iSCPreboot is written from the write

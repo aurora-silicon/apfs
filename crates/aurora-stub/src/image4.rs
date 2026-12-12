@@ -128,6 +128,32 @@ fn tagged_sequence<'a>(input: &'a [u8], magic: &[u8]) -> Result<Vec<Tlv<'a>>, Er
     }
 }
 
+fn uint(tlv: &Tlv<'_>) -> Result<u64, Error> {
+    if tlv.class != UNIVERSAL || tlv.constructed || tlv.tag != INTEGER {
+        return Err(malformed("expected an integer"));
+    }
+    let bytes = tlv.value;
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(malformed("expected a non-negative integer"));
+    }
+    let trimmed = match bytes {
+        [0, rest @ ..] if !rest.is_empty() => rest,
+        _ => bytes,
+    };
+    if trimmed.len() > 8 {
+        return Err(malformed("integer exceeds u64"));
+    }
+    Ok(trimmed.iter().fold(0u64, |acc, &b| acc << 8 | u64::from(b)))
+}
+
+/// Optional compression metadata following an IM4P payload octet string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compression {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub algorithm: u64,
+    pub uncompressed_size: u64,
+}
+
 /// An Image4 payload.
 #[derive(Debug)]
 pub struct Im4p<'a> {
@@ -138,12 +164,13 @@ pub struct Im4p<'a> {
     kind_at: usize,
     pub description: &'a [u8],
     pub payload: &'a [u8],
+    pub compression: Option<Compression>,
 }
 
 impl<'a> Im4p<'a> {
     pub fn parse(input: &'a [u8]) -> Result<Self, Error> {
         let items = tagged_sequence(input, b"IM4P")?;
-        let [_, kind, description, payload, ..] = items.as_slice() else {
+        let [_, kind, description, payload, tail @ ..] = items.as_slice() else {
             return Err(malformed("short IM4P"));
         };
         let kind = ia5(kind)?;
@@ -154,13 +181,40 @@ impl<'a> Im4p<'a> {
         if payload.class != UNIVERSAL || payload.tag != OCTET_STRING {
             return Err(malformed("IM4P payload is not an octet string"));
         }
+        let mut compression = None;
+        for extra in tail {
+            if extra.class == UNIVERSAL && extra.constructed && extra.tag == SEQUENCE {
+                let parts = children(extra.value)?;
+                let [algo, uncomp] = parts.as_slice() else {
+                    return Err(malformed("malformed IM4P compression info"));
+                };
+                compression = Some(Compression {
+                    algorithm: uint(algo)
+                        .map_err(|_| malformed("malformed IM4P compression info"))?,
+                    uncompressed_size: uint(uncomp)
+                        .map_err(|_| malformed("malformed IM4P compression info"))?,
+                });
+                break;
+            }
+        }
         Ok(Self {
             raw: input,
             kind,
             kind_at,
             description: ia5(description)?,
             payload: payload.value,
+            compression,
         })
+    }
+
+    /// Return the logical payload size: uncompressed size when compressed, or
+    /// raw octet-string length otherwise.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn effective_payload_len(&self) -> u64 {
+        self.compression
+            .map(|c| c.uncompressed_size)
+            .filter(|&n| n > 0)
+            .unwrap_or(self.payload.len() as u64)
     }
 
     /// Return the raw IM4P bytes with its four-character type rewritten to `tag`
@@ -538,6 +592,72 @@ pub(crate) mod tests {
         assert_eq!(m.property("CHIP"), Some(&Value::Int(0x8112)));
         assert_eq!(m.property("CPRO").and_then(Value::bool), Some(true));
         assert_eq!(m.digest("dcp2"), Some(&crate::hash::sha384(img.im4p.raw)[..]));
+    }
+
+    #[test]
+    fn parses_im4p_compression_tuple_with_and_without_keybag() {
+        let raw = im4p(b"fuos", b"raw-bytes");
+        let parsed_raw = Im4p::parse(&raw).unwrap();
+        assert_eq!(parsed_raw.compression, None);
+        assert_eq!(parsed_raw.effective_payload_len(), 9);
+
+        let comp = seq(&[int(1), int_u64(153_190_400)]);
+        let without_kbag = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"KernelManagement_executables-487.100.11"),
+            octets(&[0x5au8; 702]),
+            comp.clone(),
+            tlv(&[0xa0], b"payp"),
+        ]);
+        let parsed = Im4p::parse(&without_kbag).unwrap();
+        assert_eq!(
+            parsed.compression,
+            Some(Compression {
+                algorithm: 1,
+                uncompressed_size: 153_190_400,
+            })
+        );
+        assert_eq!(parsed.payload.len(), 702);
+        assert_eq!(parsed.effective_payload_len(), 153_190_400);
+
+        let with_kbag = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"comp"),
+            octets(&[0x5au8; 702]),
+            octets(b"kbag"),
+            comp,
+        ]);
+        let parsed_kbag = Im4p::parse(&with_kbag).unwrap();
+        assert_eq!(
+            parsed_kbag.compression,
+            Some(Compression {
+                algorithm: 1,
+                uncompressed_size: 153_190_400,
+            })
+        );
+        assert_eq!(parsed_kbag.effective_payload_len(), 153_190_400);
+
+        let with_payp_only = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"raw"),
+            octets(&[0u8; 16_384]),
+            tlv(&[0xa0], b"payp"),
+        ]);
+        let parsed_payp = Im4p::parse(&with_payp_only).unwrap();
+        assert_eq!(parsed_payp.compression, None);
+        assert_eq!(parsed_payp.effective_payload_len(), 16_384);
+
+        let bad_comp = seq(&[
+            ia5s(b"IM4P"),
+            ia5s(b"fuos"),
+            ia5s(b"comp"),
+            octets(b"x"),
+            seq(&[int(1)]),
+        ]);
+        assert!(Im4p::parse(&bad_comp).is_err());
     }
 
     #[test]
