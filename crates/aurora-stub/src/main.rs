@@ -1405,7 +1405,7 @@ fn rename_policies(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Res
         firmware::policy_preflight(&s.stub, &isc_path)?;
         firmware::verify_staged_boot(&s.stub)?;
         let default = boot::startup_default()?;
-        let fallback = boot::policies_opt(&isc_path, &stub::uuid_text(&default))?;
+        let fallback = boot::policy_generations_opt(&isc_path, &stub::uuid_text(&default))?;
         boot::check_retire(
             &s.stub.vgid,
             &default,

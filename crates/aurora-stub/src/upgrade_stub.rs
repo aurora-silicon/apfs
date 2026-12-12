@@ -2400,7 +2400,7 @@ where
         )?;
         startup.verify_picker(if need_default_swap { &stub_name } else { &plan.fallback })?;
         startup.check_name(&plan.fallback)?;
-        let policies = boot::policies_opt(&args.isc, &uuid_text(&plan.group))?;
+        let policies = boot::policy_generations_opt(&args.isc, &uuid_text(&plan.group))?;
         boot::check_retire(&vgid, &plan.group, policies.as_ref(), boot::chosen(&vgid_str).is_some(), args.from_this_stub)?;
         println!("  fallback:        {:?} ({})", plan.fallback,
             if need_default_swap { "temporary startup selection" } else { "current default" });
@@ -2435,7 +2435,8 @@ where
         prepare_stage1_replacement(&ro, &sys, args)?;
 
     // Legacy stubs may have a different enrolled object. The new object replaces both.
-    let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str);
+    let preboot_active = boot::active(&ro.stub, Role::Preboot)?;
+    let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str, preboot_active.as_deref());
     if let Some(enrolled) = boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
         && let Some(b) = &sys.boot_bin
         && sha256(b) != enrolled.payload_sha256
@@ -2771,7 +2772,7 @@ where
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
-        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&fb_vgid)) {
+        let fb_policies = match boot::policy_generations_opt(&args.isc, &uuid_text(&fb_vgid)) {
             Ok(p) => p,
             Err(e) => {
                 unwind_precommit(args, startup, &mut state, &state_path, &e);
@@ -2792,7 +2793,7 @@ where
         // Record and verify the current non-target default as complete fallback.
         state.fallback_vgid = Some(uuid_text(&current_default));
         state.save(&state_path)?;
-        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&current_default)) {
+        let fb_policies = match boot::policy_generations_opt(&args.isc, &uuid_text(&current_default)) {
             Ok(p) => p,
             Err(e) => {
                 unwind_precommit(args, startup, &mut state, &state_path, &e);
