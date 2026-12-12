@@ -18,6 +18,7 @@
 //! the ADT at this boot). A disagreement is reported, never resolved
 //! silently.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -363,6 +364,7 @@ pub fn read_chosen(facts: &mut Facts, chosen: &Path) {
     facts.chosen_iboot2 = read_string(chosen, "asahi,iboot2-version");
 }
 
+const MAX_ADT: u64 = 16 * 1024 * 1024;
 const ADT_MAX_DEPTH: usize = 32;
 const ADT_MAX_NODES: usize = 16_384;
 const ADT_PROP_NAME_LEN: usize = 32;
@@ -497,21 +499,29 @@ pub fn parse_adt_storage(data: &[u8]) -> Result<AdtStorage> {
 
 /// Read and parse a binary ADT file (at most 16 MiB).
 pub fn read_adt_storage(path: &Path) -> Result<AdtStorage> {
-    const MAX_ADT: u64 = 16 * 1024 * 1024;
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_ADT {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_ADT {
         refuse!("{}: ADT exceeds 16 MiB", path.display());
     }
-    let bytes = std::fs::read(path)?;
+    read_adt_stream(file, path)
+}
+
+fn read_adt_stream(reader: impl Read, path: &Path) -> Result<AdtStorage> {
+    // A sysfs file can report a short size and an offline image can grow.
+    // Read one byte past the limit to distinguish overflow from an exact fit.
+    let mut bytes = Vec::new();
+    reader.take(MAX_ADT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ADT {
+        refuse!("{}: ADT exceeds 16 MiB", path.display());
+    }
     parse_adt_storage(&bytes)
 }
 
 /// Match an ADT ANS namespace (`0x0d` EAN or `0x0e` FW/Boot) against a Linux
 /// `/sys/class/block`-shaped directory by `(nsid, byte_size)`.
 ///
-/// When the NVMe controller exposes a `device/device/driver` symlink (real
-/// Linux sysfs), require the Apple ANS driver (`nvme-apple`) so an external
-/// PCIe/Thunderbolt NVMe drive is never matched.
+/// Require the controller's `device/device/driver` link to identify
+/// `nvme-apple`. An external drive can have the same namespace ID and size.
 pub fn find_ans_block_dev(sys_block: &Path, ns: AnsNamespace) -> Option<String> {
     if ns.blocks_4k == 0 {
         return None;
@@ -540,9 +550,8 @@ pub fn find_ans_block_dev(sys_block: &Path, ns: AnsNamespace) -> Option<String> 
                 return None;
             }
             let ctrl_driver = p.join("device").join("device").join("driver");
-            if let Ok(target) = std::fs::read_link(&ctrl_driver)
-                && target.file_name().and_then(|f| f.to_str()) != Some("nvme-apple")
-            {
+            let target = std::fs::read_link(ctrl_driver).ok()?;
+            if target.file_name()? != "nvme-apple" {
                 return None;
             }
             Some(name)
@@ -610,7 +619,6 @@ pub fn parse_ean_header(buf: &[u8]) -> Option<EanSummary> {
 /// Read the first 4 KiB of an EAN block device (read only) and parse its
 /// directory header.
 pub fn read_ean_summary(dev: &Path) -> Result<EanSummary> {
-    use std::io::Read;
     let mut f = std::fs::File::open(dev)?;
     let mut buf = [0u8; 4096];
     f.read_exact(&mut buf)?;
@@ -1660,36 +1668,49 @@ mod tests {
     }
 
     #[test]
-    fn find_ans_block_dev_matches_by_nsid_and_size() {
+    fn adt_read_bounds_the_stream_even_without_a_reported_length() {
+        // An empty root node followed by padding would parse even if truncated.
+        let path = Path::new("stream");
+        assert!(read_adt_stream(std::io::repeat(0).take(MAX_ADT), path).is_ok());
+        let mut oversized = std::io::repeat(0).take(MAX_ADT + 2);
+        let err = read_adt_stream(&mut oversized, path).unwrap_err();
+        assert!(err.to_string().contains("ADT exceeds 16 MiB"));
+        assert_eq!(oversized.limit(), 1);
+    }
+
+    #[test]
+    fn find_ans_block_dev_requires_driver_nsid_and_size() {
+        use std::os::unix::fs::symlink;
+
         let d = tmp("ans-sysfs");
         let n2 = d.join("nvme0n2");
-        std::fs::create_dir_all(&n2).unwrap();
+        std::fs::create_dir_all(n2.join("device/device")).unwrap();
         std::fs::write(n2.join("nsid"), "2\n").unwrap();
         std::fs::write(n2.join("size"), format!("{}\n", 0x800u64 * 8)).unwrap();
-        // Partition must be ignored.
-        let n2p1 = d.join("nvme0n2p1");
-        std::fs::create_dir_all(&n2p1).unwrap();
-        std::fs::write(n2p1.join("nsid"), "2\n").unwrap();
-        std::fs::write(n2p1.join("size"), format!("{}\n", 0x800u64 * 8)).unwrap();
-        std::fs::write(n2p1.join("partition"), "1\n").unwrap();
-        // External drive with same nsid=4 but wrong size must be ignored.
-        let ext = d.join("nvme1n4");
-        std::fs::create_dir_all(&ext).unwrap();
-        std::fs::write(ext.join("nsid"), "4\n").unwrap();
-        std::fs::write(ext.join("size"), "999999\n").unwrap();
-
         let fw_ns = AnsNamespace {
             nsid: 2,
             kind: ANS_NS_FW_BOOT,
             blocks_4k: 0x800,
         };
+        let driver = n2.join("device/device/driver");
+        assert_eq!(find_ans_block_dev(&d, fw_ns), None);
+        std::fs::write(&driver, "nvme-apple").unwrap();
+        assert_eq!(find_ans_block_dev(&d, fw_ns), None);
+        std::fs::remove_file(&driver).unwrap();
+        symlink("../../../drivers/nvme", &driver).unwrap();
+        assert_eq!(find_ans_block_dev(&d, fw_ns), None);
+        std::fs::remove_file(&driver).unwrap();
+        symlink("../../../drivers/nvme-apple", &driver).unwrap();
         assert_eq!(find_ans_block_dev(&d, fw_ns).as_deref(), Some("nvme0n2"));
-        let ean_ns = AnsNamespace {
-            nsid: 4,
-            kind: ANS_NS_EAN,
+        let wrong_id = AnsNamespace { nsid: 4, ..fw_ns };
+        let wrong_size = AnsNamespace {
             blocks_4k: 0x8000,
+            ..fw_ns
         };
-        assert_eq!(find_ans_block_dev(&d, ean_ns), None);
+        assert_eq!(find_ans_block_dev(&d, wrong_id), None);
+        assert_eq!(find_ans_block_dev(&d, wrong_size), None);
+        std::fs::write(n2.join("partition"), "1\n").unwrap();
+        assert_eq!(find_ans_block_dev(&d, fw_ns), None);
     }
 
     #[test]
