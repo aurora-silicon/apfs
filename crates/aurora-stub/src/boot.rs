@@ -10,10 +10,11 @@
 //! wrapping `boot.bin`, and kmutil stores that pair as
 //! `kernelcache.custom.<coih>` in the boot directory.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use apfuse_fs::{Container, Volume};
+use apfuse_fs::{Container, Device, Volume};
 
 use crate::error::{Result, refuse};
 use crate::hash::{hex, hex_upper, sha256, sha384};
@@ -255,19 +256,47 @@ pub(crate) fn check_dir_with_layout(
     Ok(check)
 }
 
-/// The stub's LocalPolicy files in iSCPreboot.
+/// One generation of the stub's LocalPolicy files in iSCPreboot, grouped by
+/// `<lpnh>` prefix.
 pub struct Policies {
+    pub lpnh: String,
     pub boot: Option<(String, Manifest)>,
     pub recovery: Option<(String, Manifest)>,
     /// The `.fuos.im4m` the policy's `coih` hashes.
     pub fuos: Option<(String, Vec<u8>)>,
 }
 
-/// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, which is opened read only. Returns `Ok(None)` if `vgid/LocalPolicy`
-/// does not exist yet (e.g., on a newly created stub awaiting 1TR).
-pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
-    let dev = stub::open_device(path, false)?;
+fn split_policy_name(name: &str) -> Option<(String, PolicyKind)> {
+    if let Some(stem) = name.strip_suffix(".fuos.im4m")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Fuos));
+    }
+    if let Some(stem) = name.strip_suffix(".recovery.img4")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Recovery));
+    }
+    if let Some(stem) = name.strip_suffix(".img4")
+        && !stem.is_empty()
+    {
+        return Some((stem.to_ascii_uppercase(), PolicyKind::Boot));
+    }
+    None
+}
+
+enum PolicyKind {
+    Boot,
+    Recovery,
+    Fuos,
+}
+
+/// Read every LocalPolicy generation for volume group `vgid` from an already
+/// opened iSCPreboot container device.
+pub fn policy_generations_in_device(
+    dev: Arc<dyn Device>,
+    vgid: &str,
+) -> Result<Option<Vec<Policies>>> {
     let cx = Arc::new(Container::open(dev)?);
     let dir = format!("{vgid}/LocalPolicy");
     for (_, oid) in cx.volume_slots() {
@@ -277,25 +306,32 @@ pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
         let Some(node) = stub::find(&vol, &dir)? else {
             continue;
         };
-        let mut out = Policies {
-            boot: None,
-            recovery: None,
-            fuos: None,
-        };
+        let mut by_gen: BTreeMap<String, Policies> = BTreeMap::new();
         for (name, file) in stub::list(&vol, &node)? {
             if file.kind != Kind::File {
                 continue;
             }
+            let Some((lpnh, kind)) = split_policy_name(&name) else {
+                continue;
+            };
             let bytes = stub::read(&vol, &file, 1 << 20)?;
-            if name.ends_with(".fuos.im4m") {
-                out.fuos = Some((name, bytes));
-            } else if name.ends_with(".recovery.img4") {
-                out.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
-            } else if name.ends_with(".img4") {
-                out.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            let entry = by_gen.entry(lpnh.clone()).or_insert_with(|| Policies {
+                lpnh,
+                boot: None,
+                recovery: None,
+                fuos: None,
+            });
+            match kind {
+                PolicyKind::Fuos => entry.fuos = Some((name, bytes)),
+                PolicyKind::Recovery => {
+                    entry.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+                }
+                PolicyKind::Boot => {
+                    entry.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+                }
             }
         }
-        return Ok(Some(out));
+        return Ok(Some(by_gen.into_values().collect()));
     }
     Ok(None)
 }
@@ -359,24 +395,51 @@ pub fn has_retired_policy(path: &Path, vgid: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// Read the policies for volume group `vgid` from the iSCPreboot container at
-/// `path`, refusing if `vgid/LocalPolicy` does not exist.
-pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
-    policies_opt(path, vgid)?
-        .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))
+/// Read all LocalPolicy generations for volume group `vgid` from the iSCPreboot
+/// container at `path`, which is opened read only. Returns `Ok(None)` if
+/// `vgid/LocalPolicy` does not exist yet (e.g., on a newly created stub
+/// awaiting 1TR).
+pub fn policy_generations_opt(path: &Path, vgid: &str) -> Result<Option<Vec<Policies>>> {
+    let dev = stub::open_device(path, false)?;
+    policy_generations_in_device(dev, vgid)
+}
+
+/// Read all LocalPolicy generations for volume group `vgid` from the iSCPreboot
+/// container at `path`, refusing if `vgid/LocalPolicy` does not exist.
+pub fn policy_generations(path: &Path, vgid: &str) -> Result<Vec<Policies>> {
+    policy_generations_opt(path, vgid)?.ok_or_else(|| {
+        crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display()))
+    })
 }
 
 pub fn policy_hash(m: &Manifest, field: &str) -> Option<String> {
     m.property(field)?.bytes().map(hex_upper)
 }
 
+/// The `coih` of the boot LocalPolicy that names Preboot's `active` boot
+/// directory, among `generations`. With `active` unknown every generation with
+/// a boot policy counts. Returns `None` when none counts or when those that do
+/// name different objects.
+pub fn live_policy_coih(generations: &[Policies], active: Option<&str>) -> Option<String> {
+    let mut coihs = generations.iter().filter_map(|p| {
+        let (_, boot) = p.boot.as_ref()?;
+        if let Some(active) = active
+            && policy_hash(boot, "nsih").as_deref() != Some(active)
+        {
+            return None;
+        }
+        policy_hash(boot, "coih")
+    });
+    let first = coihs.next()?;
+    coihs.all(|c| c == first).then_some(first)
+}
+
 /// Best-effort read of the live boot `LocalPolicy`'s `coih` hex string for
-/// `vgid` from `iSCPreboot`. Returns `None` if `iSCPreboot` has no live boot
-/// policy or no `coih` property.
-pub fn boot_policy_coih(path: &Path, vgid: &str) -> Option<String> {
-    let policies = policies_opt(path, vgid).ok()??;
-    let (_, boot) = policies.boot?;
-    policy_hash(&boot, "coih")
+/// `vgid` from `iSCPreboot`, as [`live_policy_coih`] picks it. Returns `None`
+/// if `iSCPreboot` has no such boot policy or no `coih` property.
+pub fn boot_policy_coih(path: &Path, vgid: &str, active: Option<&str>) -> Option<String> {
+    let generations = policy_generations_opt(path, vgid).ok()??;
+    live_policy_coih(&generations, active)
 }
 
 /// The firmware the running system booted with, from `/proc/device-tree`,
@@ -435,18 +498,22 @@ pub fn startup_default() -> Result<[u8; 16]> {
 }
 
 /// Refuse to set aside `vgid`'s policy unless the Mac's startup default is
-/// another group with both its policies: a default without one does not start.
+/// another group with a LocalPolicy generation holding both its policies: a
+/// default without one does not start.
 pub fn check_retire(
     vgid: &[u8; 16],
     default: &[u8; 16],
-    policies: Option<&Policies>,
+    generations: &[Policies],
     started_from_it: bool,
     from_this_stub: bool,
 ) -> Result<()> {
     if default == vgid {
         refuse!("this stub is the Mac's startup default; choose macOS or another stub first");
     }
-    if !policies.is_some_and(|p| p.boot.is_some() && p.recovery.is_some()) {
+    if !generations
+        .iter()
+        .any(|p| p.boot.is_some() && p.recovery.is_some())
+    {
         refuse!("the Mac's startup default has no complete LocalPolicy to fall back on");
     }
     if started_from_it && !from_this_stub {
@@ -472,15 +539,9 @@ pub fn sha8(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn short_never_panics_on_multibyte_utf8_at_byte_16() {
-        let s = "\u{FFFD}".repeat(6); // 18 bytes, byte 16 is mid-char
-        let out = short(&s);
-        assert_eq!(out.len(), 15);
-        assert_eq!(out, "\u{FFFD}".repeat(5));
-        assert_eq!(short("0123456789ABCDEF0123"), "0123456789ABCDEF");
-    }
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+    use std::io;
+    use std::sync::Mutex;
 
     #[test]
     fn startup_group_is_the_last_field() {
@@ -496,25 +557,219 @@ mod tests {
 
     #[test]
     fn retire_needs_another_startable_default() {
-        let empty = || Policies {
+        let empty = |lpnh: &str| Policies {
+            lpnh: lpnh.to_string(),
             boot: None,
             recovery: None,
             fuos: None,
         };
         let (me, other) = ([1; 16], [2; 16]);
-        let err = |d: &[u8; 16], p: Option<&Policies>| {
-            check_retire(&me, d, p, false, true).unwrap_err().to_string()
+        let err = |d: &[u8; 16], p: &[Policies]| {
+            check_retire(&me, d, p, false, true)
+                .unwrap_err()
+                .to_string()
         };
-        assert!(err(&me, None).contains("startup default; choose"));
-        assert!(err(&other, None).contains("no complete LocalPolicy"));
-        assert!(err(&other, Some(&empty())).contains("no complete LocalPolicy"));
+        assert!(err(&me, &[]).contains("startup default; choose"));
+        assert!(err(&other, &[]).contains("no complete LocalPolicy"));
+        assert!(err(&other, &[empty("A")]).contains("no complete LocalPolicy"));
         let m = || ("x".to_string(), Manifest::default());
-        let mut p = empty();
+        // A boot policy in one generation and a recovery policy in another do
+        // not make a complete fallback.
+        let mut a = empty("A");
+        a.boot = Some(m());
+        let mut b = empty("B");
+        b.recovery = Some(m());
+        assert!(err(&other, &[a, b]).contains("no complete LocalPolicy"));
+        let mut p = empty("A");
         p.boot = Some(m());
-        assert!(err(&other, Some(&p)).contains("no complete LocalPolicy"));
         p.recovery = Some(m());
-        assert!(check_retire(&me, &other, Some(&p), false, false).is_ok());
-        assert!(check_retire(&me, &other, Some(&p), true, false).is_err());
-        assert!(check_retire(&me, &other, Some(&p), true, true).is_ok());
+        let gens = [empty("0"), p];
+        assert!(check_retire(&me, &other, &gens, false, false).is_ok());
+        assert!(check_retire(&me, &other, &gens, true, false).is_err());
+        assert!(check_retire(&me, &other, &gens, true, true).is_ok());
+    }
+
+    #[test]
+    fn live_coih_follows_the_generation_naming_active() {
+        let generation = |lpnh: &str, nsih: u8, coih: u8| {
+            let img = fake_policy_img4(&[nsih; 48], &[coih; 48]);
+            Policies {
+                lpnh: lpnh.to_string(),
+                boot: Some((
+                    format!("{lpnh}.img4"),
+                    Manifest::parse(Img4::parse(&img).unwrap().im4m).unwrap(),
+                )),
+                recovery: None,
+                fuos: None,
+            }
+        };
+        let active = hex_upper(&[0x11; 48]);
+        let gens = [generation("0", 0x11, 0xAA), generation("F", 0xFF, 0xBB)];
+        assert_eq!(
+            live_policy_coih(&gens, Some(&active)),
+            Some(hex_upper(&[0xAA; 48]))
+        );
+        // Without a boot directory to match, two generations naming different
+        // objects are ambiguous.
+        assert_eq!(live_policy_coih(&gens, None), None);
+        assert_eq!(
+            live_policy_coih(&gens[1..], None),
+            Some(hex_upper(&[0xBB; 48]))
+        );
+        // Two generations naming the active directory but different objects.
+        let both = [generation("0", 0x11, 0xAA), generation("1", 0x11, 0xBB)];
+        assert_eq!(live_policy_coih(&both, Some(&active)), None);
+        assert_eq!(live_policy_coih(&gens, Some(&hex_upper(&[0x22; 48]))), None);
+    }
+
+    struct Mem(Mutex<Vec<u8>>);
+    impl Device for Mem {
+        fn size(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            let g = self.0.lock().unwrap();
+            buf.copy_from_slice(&g[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+            let mut g = self.0.lock().unwrap();
+            g[offset as usize..offset as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn der(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() < 0x100 {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn fake_policy_img4(nsih: &[u8], coih: &[u8]) -> Vec<u8> {
+        let prop = |name: &str, val: &[u8]| {
+            let mut seq = Vec::new();
+            seq.extend_from_slice(&der(0x16, name.as_bytes()));
+            seq.extend_from_slice(&der(0x04, val));
+            der(0xe0, &der(0x30, &seq))
+        };
+        let mut manp_body = Vec::new();
+        manp_body.extend_from_slice(&prop("nsih", nsih));
+        manp_body.extend_from_slice(&prop("coih", coih));
+        let mut manp_seq = Vec::new();
+        manp_seq.extend_from_slice(&der(0x16, b"MANP"));
+        manp_seq.extend_from_slice(&der(0x31, &manp_body));
+        let manp_entry = der(0xe0, &der(0x30, &manp_seq));
+
+        let mut manb_seq = Vec::new();
+        manb_seq.extend_from_slice(&der(0x16, b"MANB"));
+        manb_seq.extend_from_slice(&der(0x31, &manp_entry));
+        let manb = der(0x31, &der(0xe0, &der(0x30, &manb_seq)));
+
+        let mut im4m_body = Vec::new();
+        im4m_body.extend_from_slice(&der(0x16, b"IM4M"));
+        im4m_body.extend_from_slice(&der(0x02, &[0]));
+        im4m_body.extend_from_slice(&manb);
+        let im4m = der(0x30, &im4m_body);
+
+        let mut im4p_body = Vec::new();
+        im4p_body.extend_from_slice(&der(0x16, b"IM4P"));
+        im4p_body.extend_from_slice(&der(0x16, b"lpol"));
+        im4p_body.extend_from_slice(&der(0x16, b"desc"));
+        im4p_body.extend_from_slice(&der(0x04, b"payload"));
+        let im4p = der(0x30, &im4p_body);
+
+        let mut img4_body = Vec::new();
+        img4_body.extend_from_slice(&der(0x16, b"IMG4"));
+        img4_body.extend_from_slice(&im4p);
+        img4_body.extend_from_slice(&der(0xa0, &im4m));
+        der(0x30, &img4_body)
+    }
+
+    #[test]
+    fn short_never_panics_on_multibyte_utf8_at_byte_16() {
+        let s = "\u{FFFD}".repeat(6); // 18 bytes, byte 16 is mid-char
+        let out = short(&s);
+        assert_eq!(out.len(), 15);
+        assert_eq!(out, "\u{FFFD}".repeat(5));
+        assert_eq!(short("0123456789ABCDEF0123"), "0123456789ABCDEF");
+    }
+
+    #[test]
+    fn policy_generations_keep_each_lpnh_distinct_and_unmixed() {
+        let dev: Arc<dyn Device> = Arc::new(Mem(Mutex::new(vec![0u8; 8 * 1024 * 1024])));
+        let cx = Arc::new(
+            format_container(
+                Arc::clone(&dev),
+                FormatOptions {
+                    initial_volume: Some(VolumeOptions::new("iSCPreboot")),
+                    ..FormatOptions::default()
+                },
+            )
+            .expect("format"),
+        );
+        let oid = cx.volume_slots()[0].1;
+        let vgid = "11111111-2222-3333-4444-555555555555";
+        let gen_new = "0".repeat(96);
+        let gen_old = "F".repeat(96);
+        let fuos_new = b"new-fuos-manifest".to_vec();
+        let coih_new = sha384(&fuos_new);
+        let img_new = fake_policy_img4(&[0x11; 48], &coih_new);
+        let img_old = fake_policy_img4(&[0xFF; 48], &[0xEE; 48]);
+
+        let ops = vec![
+            crate::edit::Op::Mkdir {
+                path: vgid.to_string(),
+            },
+            crate::edit::Op::Mkdir {
+                path: format!("{vgid}/LocalPolicy"),
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_new}.img4"),
+                content: crate::edit::Content::Bytes(img_new),
+                mode: 0o644,
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_new}.fuos.im4m"),
+                content: crate::edit::Content::Bytes(fuos_new.clone()),
+                mode: 0o644,
+            },
+            crate::edit::Op::Write {
+                path: format!("{vgid}/LocalPolicy/{gen_old}.img4"),
+                content: crate::edit::Content::Bytes(img_old),
+                mode: 0o644,
+            },
+        ];
+        crate::edit::apply_volume(&dev, &cx, Role::Preboot, oid, &ops).expect("seed policies");
+
+        let gens = policy_generations_in_device(dev, vgid)
+            .expect("read policies")
+            .expect("LocalPolicy dir present");
+        assert_eq!(gens.len(), 2);
+        assert_eq!(gens[0].lpnh, gen_new);
+        assert_eq!(
+            policy_hash(&gens[0].boot.as_ref().unwrap().1, "nsih").as_deref(),
+            Some(hex_upper(&[0x11; 48]).as_str())
+        );
+        assert_eq!(gens[0].fuos.as_ref().unwrap().1, fuos_new);
+
+        // Old generation stays separate and does not inherit gen_new's fuos.
+        assert_eq!(gens[1].lpnh, gen_old);
+        assert_eq!(
+            policy_hash(&gens[1].boot.as_ref().unwrap().1, "nsih").as_deref(),
+            Some(hex_upper(&[0xFF; 48]).as_str())
+        );
+        assert!(gens[1].fuos.is_none());
     }
 }

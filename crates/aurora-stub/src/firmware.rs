@@ -1210,10 +1210,11 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             plan.restore_path
         );
     }
+    let active = boot::active(&s.stub, Role::Preboot)?;
     let policy_coih = s
         .isc
         .as_deref()
-        .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
+        .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text(), active.as_deref()));
     if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
         check_fuos_alignment(
             enrolled.payload_len,
@@ -1644,11 +1645,11 @@ fn finalize(s: &mut Session) -> Result<()> {
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return fail("Preboot has no boot/active".into());
     };
-    let policies = boot::policies(&isc, &vgid)?;
-    let Some((_, policy)) = &policies.boot else {
+    let generations = boot::policy_generations(&isc, &vgid)?;
+    if !generations.iter().any(|p| p.boot.is_some()) {
         return fail("no LocalPolicy for this volume group".into());
-    };
-    let policy_coih = boot::policy_hash(policy, "coih");
+    }
+    let policy_coih = boot::live_policy_coih(&generations, Some(&active));
     let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
         return fail("no Stage 1 is enrolled".into());
     };
@@ -1659,23 +1660,18 @@ fn finalize(s: &mut Session) -> Result<()> {
         Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
         _ => return fail("the enrolled Stage 1 is not boot.bin".into()),
     }
-    if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
-        return fail("the LocalPolicy's nsih is not Preboot's active boot directory".into());
-    }
-    if policy_coih.as_deref() != Some(&enrolled.coih) {
-        return fail("the LocalPolicy's coih is not the enrolled object".into());
-    }
-    match &policies.fuos {
-        Some((_, m)) if hex_upper(&sha384(m)) == enrolled.coih => {}
-        _ => return fail("the policy's fuOS manifest does not hash to its coih".into()),
-    }
+    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
+    let policies = match select_finalize_policy(&generations, &active, &enrolled.coih, firmware) {
+        Ok(p) => p,
+        Err(msg) => return fail(msg),
+    };
     println!(
-        "LocalPolicy: nsih {} and coih {} match Preboot",
+        "LocalPolicy: nsih {} and coih {} match Preboot (generation {}…)",
         short(&active),
-        short(&enrolled.coih)
+        short(&enrolled.coih),
+        short(&policies.lpnh)
     );
 
-    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
     if firmware {
         let current = installed(&s.stub)?;
         verify_staged_boot(&s.stub)?;
@@ -2036,5 +2032,143 @@ mod ticket_board_chip_tests {
         let empty = Manifest::default();
         assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "0X0A", "0X8112").is_err());
         assert!(verify_ticket_board_chip(&empty, "apticket.j413ap.im4m", "not-hex", "0x8112").is_err());
+    }
+}
+
+fn select_finalize_policy<'a>(
+    generations: &'a [boot::Policies],
+    active: &str,
+    enrolled_coih: &str,
+    check_recovery: bool,
+) -> std::result::Result<&'a boot::Policies, String> {
+    if generations.is_empty() {
+        return Err("no LocalPolicy for this volume group".into());
+    }
+    let check_one = |p: &'a boot::Policies| -> std::result::Result<&'a boot::Policies, String> {
+        let Some((_, policy)) = &p.boot else {
+            return Err("no LocalPolicy for this volume group".into());
+        };
+        if boot::policy_hash(policy, "nsih").as_deref() != Some(active) {
+            return Err("the LocalPolicy's nsih is not Preboot's active boot directory".into());
+        }
+        if boot::policy_hash(policy, "coih").as_deref() != Some(enrolled_coih) {
+            return Err("the LocalPolicy's coih is not the enrolled object".into());
+        }
+        match &p.fuos {
+            Some((_, m)) if hex_upper(&sha384(m)) == enrolled_coih => {}
+            _ => return Err("the policy's fuOS manifest does not hash to its coih".into()),
+        }
+        if check_recovery
+            && p.recovery
+                .as_ref()
+                .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
+                .as_deref()
+                != Some(active)
+        {
+            return Err("the recovery LocalPolicy does not name the new firmware".into());
+        }
+        Ok(p)
+    };
+    if generations.len() == 1 {
+        return check_one(&generations[0]);
+    }
+    let mut best_err: Option<(u8, String)> = None;
+    for p in generations {
+        match check_one(p) {
+            Ok(matched) => return Ok(matched),
+            Err(err) => {
+                // Prefer reporting the error from the generation that progressed furthest.
+                let rank = match err.as_str() {
+                    "the recovery LocalPolicy does not name the new firmware" => 4,
+                    "the policy's fuOS manifest does not hash to its coih" => 3,
+                    "the LocalPolicy's coih is not the enrolled object" => 2,
+                    "the LocalPolicy's nsih is not Preboot's active boot directory" => 1,
+                    _ => 0,
+                };
+                if best_err.as_ref().is_none_or(|(best, _)| rank > *best) {
+                    best_err = Some((rank, err));
+                }
+            }
+        }
+    }
+    Err(best_err.map_or_else(
+        || "no LocalPolicy for this volume group".into(),
+        |(_, err)| err,
+    ))
+}
+
+#[cfg(test)]
+mod finalize_policy_tests {
+    use super::*;
+    use crate::image4::{Manifest, Value};
+    use std::collections::BTreeMap;
+
+    fn manifest(nsih: &[u8], coih: Option<&[u8]>) -> Manifest {
+        let mut properties = BTreeMap::new();
+        properties.insert("nsih".into(), Value::Bytes(nsih.to_vec()));
+        if let Some(c) = coih {
+            properties.insert("coih".into(), Value::Bytes(c.to_vec()));
+        }
+        Manifest {
+            properties,
+            objects: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn selects_matching_generation_even_when_stale_generation_sorts_later() {
+        let active_bytes = [0x11u8; 48];
+        let stale_bytes = [0xFFu8; 48];
+        let active = hex_upper(&active_bytes);
+        let fuos = b"current-fuos-manifest".to_vec();
+        let coih_bytes = sha384(&fuos);
+        let coih = hex_upper(&coih_bytes);
+
+        let gen_new = boot::Policies {
+            lpnh: "0".repeat(96),
+            boot: Some((
+                format!("{}.img4", "0".repeat(96)),
+                manifest(&active_bytes, Some(&coih_bytes)),
+            )),
+            recovery: Some((
+                format!("{}.recovery.img4", "0".repeat(96)),
+                manifest(&active_bytes, None),
+            )),
+            fuos: Some((format!("{}.fuos.im4m", "0".repeat(96)), fuos)),
+        };
+        let gen_old = boot::Policies {
+            lpnh: "F".repeat(96),
+            boot: Some((
+                format!("{}.img4", "F".repeat(96)),
+                manifest(&stale_bytes, Some(&[0xEE; 48])),
+            )),
+            recovery: Some((
+                format!("{}.recovery.img4", "F".repeat(96)),
+                manifest(&stale_bytes, None),
+            )),
+            fuos: None,
+        };
+
+        let gens = vec![gen_new, gen_old];
+        let picked = select_finalize_policy(&gens, &active, &coih, true).expect("select new gen");
+        assert_eq!(picked.lpnh, "0".repeat(96));
+
+        // If recovery nsih lags behind on the otherwise-matching generation, firmware finalize rejects it.
+        let mut bad_rec = gens;
+        bad_rec[0].recovery = Some((
+            format!("{}.recovery.img4", "0".repeat(96)),
+            manifest(&stale_bytes, None),
+        ));
+        let err = select_finalize_policy(&bad_rec, &active, &coih, true)
+            .err()
+            .expect("must reject stale recovery policy");
+        assert!(err.contains("recovery LocalPolicy"));
+
+        // A firmware finalize also needs the recovery policy to be there.
+        bad_rec[0].recovery = None;
+        let err = select_finalize_policy(&bad_rec, &active, &coih, true)
+            .err()
+            .expect("must reject a generation without a recovery policy");
+        assert!(err.contains("recovery LocalPolicy"));
     }
 }
