@@ -281,6 +281,31 @@ fn prepare_stage1(args: &CreateArgs) -> Result<Option<Vec<u8>>> {
     Ok(Some(prepared))
 }
 
+fn check_stage1_alignment(
+    stage1_bytes: Option<&[u8]>,
+    app_entries: &[AppEntry],
+    app_name: &str,
+    target_version: &str,
+) -> Result<()> {
+    if let Some(bytes) = stage1_bytes {
+        return firmware::check_fuos_alignment(bytes.len(), None, target_version, "Stage 1 object");
+    }
+    let app_boot_bin = format!("{app_name}/Contents/Resources/boot.bin");
+    for entry in app_entries {
+        if let AppEntry::File(path, bytes, _) = entry
+            && (path.eq_ignore_ascii_case(BOOT_BIN) || path.eq_ignore_ascii_case(&app_boot_bin))
+        {
+            firmware::check_fuos_alignment(
+                bytes.len(),
+                None,
+                target_version,
+                &format!("staged app {path}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn push_parent_dirs(path: &str, created: &mut BTreeSet<String>, ops: &mut Vec<Op>) {
     let mut at = 0;
     while let Some(i) = path[at..].find('/') {
@@ -1153,6 +1178,12 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     if let Some(app_dir) = &args.app_dir {
         collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
     }
+    check_stage1_alignment(
+        stage1_bytes.as_deref(),
+        &app_entries,
+        &args.app_name,
+        &plan.release.version,
+    )?;
 
     let block = u64::from(NX_DEFAULT_BLOCK_SIZE);
     let need = firmware::needed(&plan, block)
@@ -5525,5 +5556,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fallback.coih, coih_new);
+    }
+
+    #[test]
+    fn check_stage1_alignment_refuses_unaligned_object_or_app_boot_bin_for_26_plus() {
+        let unaligned = vec![0u8; 1_163_400]; // rem 136 of 16 KiB (APFS #100)
+        let aligned = vec![0u8; 1_474_560];
+        let app_with_unaligned = vec![AppEntry::File(
+            BOOT_BIN.to_string(),
+            unaligned.clone(),
+            0o644,
+        )];
+        let custom_app_with_unaligned = vec![AppEntry::File(
+            "Aurora Installer.app/Contents/Resources/boot.bin".to_string(),
+            unaligned.clone(),
+            0o644,
+        )];
+
+        // Explicit --object unaligned is refused for >= 26 and allowed for pre-26.
+        let err = check_stage1_alignment(Some(&unaligned), &[], "Finish Installation.app", "27.2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not 16 KiB aligned"), "{err}");
+        assert!(err.contains("1163400 bytes, rem 136"), "{err}");
+        check_stage1_alignment(Some(&unaligned), &[], "Finish Installation.app", "13.5").unwrap();
+        check_stage1_alignment(Some(&aligned), &[], "Finish Installation.app", "27.2").unwrap();
+
+        // Unaligned boot.bin inside --app is refused for >= 26 when --object is omitted.
+        let app_err =
+            check_stage1_alignment(None, &app_with_unaligned, "Finish Installation.app", "27.2")
+                .unwrap_err()
+                .to_string();
+        assert!(app_err.contains("not 16 KiB aligned"), "{app_err}");
+        assert!(
+            check_stage1_alignment(
+                None,
+                &custom_app_with_unaligned,
+                "Aurora Installer.app",
+                "27.2",
+            )
+            .is_err()
+        );
+        // Allowed for pre-26 or when --object overrides boot.bin with an aligned payload.
+        check_stage1_alignment(None, &app_with_unaligned, "Finish Installation.app", "13.5")
+            .unwrap();
+        check_stage1_alignment(
+            Some(&aligned),
+            &app_with_unaligned,
+            "Finish Installation.app",
+            "27.2",
+        )
+        .unwrap();
     }
 }

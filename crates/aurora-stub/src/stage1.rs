@@ -59,6 +59,9 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         );
     }
     let new = m1n1::prepare(&object, args.format, &vars)?;
+    if let Some((ver, _)) = &sys.version {
+        crate::firmware::check_fuos_alignment(new.len(), None, ver, "Stage 1 object")?;
+    }
     check_stage2(&vars, args.esp.as_deref())?;
 
     let step2 = match &args.step2 {
