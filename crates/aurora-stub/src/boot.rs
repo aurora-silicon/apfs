@@ -458,7 +458,11 @@ pub fn check_retire(
 }
 
 pub fn short(h: &str) -> &str {
-    &h[..h.len().min(16)]
+    let mut end = h.len().min(16);
+    while !h.is_char_boundary(end) {
+        end -= 1;
+    }
+    &h[..end]
 }
 
 pub fn sha8(bytes: &[u8]) -> String {
@@ -468,6 +472,15 @@ pub fn sha8(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_never_panics_on_multibyte_utf8_at_byte_16() {
+        let s = "\u{FFFD}".repeat(6); // 18 bytes, byte 16 is mid-char
+        let out = short(&s);
+        assert_eq!(out.len(), 15);
+        assert_eq!(out, "\u{FFFD}".repeat(5));
+        assert_eq!(short("0123456789ABCDEF0123"), "0123456789ABCDEF");
+    }
 
     #[test]
     fn startup_group_is_the_last_field() {

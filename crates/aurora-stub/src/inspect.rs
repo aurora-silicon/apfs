@@ -226,7 +226,7 @@ fn report(s: &Session) -> Result<()> {
     if stub.find(Role::Recovery, &format!("{dmg}.next"))?.is_some() {
         println!("  staged:          arm64eBaseSystem.dmg.next");
     }
-    boot_dirs(s, Role::Recovery, active.as_deref(), None)?;
+    boot_dirs(s, Role::Recovery, recovery.as_deref(), None)?;
 
     match &s.isc {
         Some(isc) => {
