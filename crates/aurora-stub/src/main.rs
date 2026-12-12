@@ -96,6 +96,10 @@ commands:
                                the Mac owner's files into the new group (as owner-sync)
       --owner-mount <dir>      its Preboot volume, mounted read only
       --owner <uuid>           the owner (default: the only user macOS lists)
+      --owner-volume-group <uuid>
+                               the macOS install to take them from, by its volume
+                               group UUID (needed when the container holds more
+                               than one; default: the only one)
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -137,6 +141,9 @@ commands:
       --owner-container <path> the macOS container (read only)
       --owner-mount <dir>      its Preboot volume, mounted read only with apfs.ko
       --owner <uuid>           the owner (default: the only user macOS lists)
+      --owner-volume-group <uuid>
+                               the macOS install, by volume group UUID (default:
+                               the only one in the container)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
   policy-retire     set the stub's LocalPolicy aside on iSCPreboot (a rename),
@@ -153,6 +160,9 @@ commands:
       --owner-container <path> the macOS container (read only)
       --owner-mount <dir>      its Preboot volume, mounted read only
       --owner <uuid>           the owner (default: the only user macOS lists)
+      --owner-volume-group <uuid>
+                               the macOS install, by volume group UUID (default:
+                               the only one in the container)
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -203,6 +213,7 @@ struct Args {
     owner_container: Option<PathBuf>,
     owner_mount: Option<PathBuf>,
     owner: Option<String>,
+    owner_volume_group: Option<String>,
     uid: Option<String>,
     personalize: bool,
     from_this_stub: bool,
@@ -260,6 +271,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-container",
             "--owner-mount",
             "--owner",
+            "--owner-volume-group",
         ],
         "inspect" | "policy-restore" => &[],
         "policy-retire" => &["--from-this-stub"],
@@ -268,10 +280,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-container",
             "--owner-mount",
             "--owner",
+            "--owner-volume-group",
             "--uid",
             "--password-fd",
         ],
-        "owner-sync" => &["--owner-container", "--owner-mount", "--owner"],
+        "owner-sync" => &[
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
+            "--owner-volume-group",
+        ],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "update-firmware" => &[
@@ -393,6 +411,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-container" => a.owner_container.replace(value.into()).map(drop),
             "--owner-mount" => a.owner_mount.replace(value.into()).map(drop),
             "--owner" => a.owner.replace(value).map(drop),
+            "--owner-volume-group" => a.owner_volume_group.replace(value).map(drop),
             "--uid" => a.uid.replace(value).map(drop),
             "--password-fd" => a.password_fd.replace(value).map(drop),
             "--target" => a.target.replace(value).map(drop),
@@ -408,21 +427,32 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     Ok(a)
 }
 
+/// The UUID given as `flag` (--owner, --owner-volume-group), if any.
+fn uuid_arg(flag: &str, value: Option<&str>) -> Result<Option<[u8; 16]>, Error> {
+    match value {
+        Some(u) => stub::parse_uuid(u)
+            .map(Some)
+            .ok_or_else(|| Error::Usage(format!("{flag} is not a UUID\n\n{USAGE}"))),
+        None => Ok(None),
+    }
+}
+
 /// The Mac owner's files for `create`: both of --owner-container and
-/// --owner-mount, or neither (and --owner only with them).
+/// --owner-mount, or neither (and --owner and --owner-volume-group only with
+/// them).
 fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     match (&a.owner_container, &a.owner_mount) {
         (Some(cont), Some(mount)) => {
-            let explicit = match &a.owner {
-                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
-                None => None,
-            };
-            Ok(Some(owner::OwnerFiles::from_macos(cont, mount, explicit)?))
+            let explicit = uuid_arg("--owner", a.owner.as_deref())?;
+            let group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
+            let files = owner::OwnerFiles::from_macos(cont, mount, explicit, group)?;
+            Ok(Some(files))
         }
-        (None, None) if a.owner.is_none() => Ok(None),
+        (None, None) if a.owner.is_none() && a.owner_volume_group.is_none() => Ok(None),
         _ => Err(usage(
-            "create needs --owner-container and --owner-mount together (and --owner only with them)",
+            "create needs --owner-container and --owner-mount together \
+             (and --owner and --owner-volume-group only with them)",
         )),
     }
 }
@@ -578,14 +608,15 @@ fn run(a: Args) -> Result<(), Error> {
             )
         }
         "owner-sync" => {
+            let explicit = uuid_arg("--owner", a.owner.as_deref())?;
+            let group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
             let (Some(cont), Some(mount)) = (a.owner_container, a.owner_mount) else {
                 return Err(usage("owner-sync needs --owner-container and --owner-mount"));
             };
-            let explicit = match &a.owner {
-                Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
-                None => None,
-            };
-            owner::sync(&mut s, &owner::OwnerFiles::from_macos(&cont, &mount, explicit)?)
+            owner::sync(
+                &mut s,
+                &owner::OwnerFiles::from_macos(&cont, &mount, explicit, group)?,
+            )
         }
         "arm-finish" => stage1::arm(&mut s),
         "disarm" => stage1::disarm(&mut s),
@@ -733,17 +764,15 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         None => 501,
     };
     let (password, unlock, volume_key) = if phase > policy::Phase::Plan {
+        let explicit = uuid_arg("--owner", a.owner.as_deref())?;
+        let group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
         let (Some(cont), Some(mount), Some(fd)) = (a.owner_container, a.owner_mount, a.password_fd)
         else {
             return Err(usage(
                 "past plan, policy needs --owner-container, --owner-mount and --password-fd",
             ));
         };
-        let (volume, group) = owner::macos_data_volume(&cont)?;
-        let explicit = match &a.owner {
-            Some(u) => Some(stub::parse_uuid(u).ok_or_else(|| usage("--owner is not a UUID"))?),
-            None => None,
-        };
+        let (volume, group) = owner::macos_data_volume(&cont, group)?;
         let user = owner::choose_owner(&mount, &group, explicit)?;
         let (unlock, key) = owner::records(&mount, &volume, &group, &user)?;
         let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
@@ -897,9 +926,99 @@ mod tests {
             &["--owner-mount=/run/macos-preboot"][..],
             &["--owner=11111111-2222-4333-8444-555555555555"][..],
             &["--owner-mount=/run/macos-preboot", "--owner=11111111-2222-4333-8444-555555555555"][..],
+            &["--owner-volume-group=11111111-2222-4333-8444-555555555555"][..],
+            &[
+                "--owner-container=/dev/nvme0n1p2",
+                "--owner-volume-group=11111111-2222-4333-8444-555555555555",
+            ][..],
         ] {
             let e = create_owner(&with(extra)).err().expect("refused");
             assert!(e.to_string().contains("--owner-container and --owner-mount together"), "{extra:?}: {e}");
         }
+    }
+
+    #[test]
+    fn owner_volume_group_is_an_owner_flag() {
+        let vg = "--owner-volume-group=11111111-2222-4333-8444-555555555555";
+        for cmd in ["create", "policy", "owner-sync"] {
+            let a = parse_args(&[cmd, "--device=/tmp/x", vg]).unwrap();
+            let group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref());
+            assert_eq!(group.unwrap(), stub::parse_uuid(&vg[21..]));
+            assert!(
+                parse_args(&[cmd, "--device=/tmp/x", vg, vg]).is_err(),
+                "{cmd}: given twice"
+            );
+        }
+        for cmd in ["inspect", "stage-stage1", "arm-finish", "update-firmware"] {
+            assert!(parse_args(&[cmd, "--device=/tmp/x", vg]).is_err(), "{cmd}");
+        }
+        let a = parse_args(&[
+            "owner-sync",
+            "--device=/tmp/x",
+            "--owner-volume-group=macOS-HV",
+        ])
+        .unwrap();
+        let e = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("--owner-volume-group is not a UUID"), "{e}");
+    }
+
+    #[test]
+    fn create_takes_the_owner_from_the_chosen_macos_install() {
+        let dir = owner::TestDir::new("create-owner-vg");
+        let img = dir.0.join("macos.img");
+        let mnt = dir.0.join("preboot");
+        let u = |s: &str| stub::parse_uuid(s).unwrap();
+        let (hd, hv) = (
+            "C0000000-0000-4000-8000-0000000000A2",
+            "C0000000-0000-4000-8000-0000000000B2",
+        );
+        let (hd_user, hv_user) = (
+            "0AA8170B-0000-4000-8000-000000000002",
+            "92C97846-0000-4000-8000-000000000001",
+        );
+        owner::test_macos_container(
+            &img,
+            &[
+                (
+                    "Macintosh HD",
+                    u("D0000000-0000-4000-8000-0000000000A1"),
+                    u(hd),
+                ),
+                ("macOS-HV", u("D0000000-0000-4000-8000-0000000000B1"), u(hv)),
+            ],
+        );
+        owner::test_preboot_owner_files(&mnt, &u(hd), &[hd_user]);
+        owner::test_preboot_owner_files(&mnt, &u(hv), &[hv_user]);
+        let base = [
+            "create".to_string(),
+            "--device=/tmp/stub.img".into(),
+            "--ipsw=/tmp/macOS.ipsw".into(),
+            format!("--owner-container={}", img.display()),
+            format!("--owner-mount={}", mnt.display()),
+        ];
+        let with = |extra: &[String]| parse(base.iter().chain(extra).cloned()).unwrap();
+        let e = create_owner(&with(&[]))
+            .err()
+            .expect("two installs, none named")
+            .to_string();
+        assert!(
+            e.contains("holds 2 macOS installs") && e.contains(hd) && e.contains(hv),
+            "{e}"
+        );
+        for (group, user) in [(hd, hd_user), (hv, hv_user)] {
+            let files = create_owner(&with(&[format!("--owner-volume-group={group}")]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(files.user, u(user));
+        }
+        let e = create_owner(&with(&[
+            "--owner-volume-group=C0000000-0000-4000-8000-0000000000FF".into(),
+        ]))
+        .err()
+        .expect("no such install")
+        .to_string();
+        assert!(e.contains("no macOS install in volume group"), "{e}");
     }
 }
