@@ -64,9 +64,14 @@ impl Session {
 
     /// The boot directory and enrolled object the stub boots now.
     pub fn baseline(&self) -> Result<Baseline> {
+        let vgid = self.stub.vgid_text();
+        let policy_coih = self
+            .isc
+            .as_deref()
+            .and_then(|isc| boot::boot_policy_coih(isc, &vgid));
         Ok(Baseline {
             active: boot::active(&self.stub, Role::Preboot)?.unwrap_or_default(),
-            enrolled: boot::enrolled(&self.stub)?
+            enrolled: boot::enrolled_for(&self.stub, policy_coih.as_deref())?
                 .map(|e| e.coih)
                 .unwrap_or_default(),
         })

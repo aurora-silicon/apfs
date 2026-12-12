@@ -5293,4 +5293,237 @@ mod tests {
         assert!(err.to_string().contains("protected encrypted"), "unexpected error: {err}");
         assert_eq!(uuid_of(&img), old);
     }
+
+    #[test]
+    fn stub_open_ignores_single_update_volume_and_refuses_invalid_update_volumes() {
+        use apfuse_fs::ops::NewFile;
+        use apfuse_fs::write::VolumeWriter;
+
+        let tmp = TempDir::new("update-vol-stub");
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 16 << 20);
+        let vgid = [0x42u8; 16];
+        let vgid_text = crate::stub::uuid_text(&vgid);
+
+        let build_stub_with_update = |path: &Path| -> usize {
+            let upd_slot = {
+                let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
+                let mut data_opts = VolumeOptions::new("Aurora - Data");
+                data_opts.role = VolumeRole::DATA;
+                data_opts.uuid = Some(vgid);
+                data_opts.volume_group_id = Some(vgid);
+                let cx = format_container(
+                    dev,
+                    FormatOptions {
+                        block_size: NX_DEFAULT_BLOCK_SIZE,
+                        block_count: None,
+                        uuid: None,
+                        max_file_systems: Some(8),
+                        initial_volume: Some(data_opts),
+                    },
+                )
+                .unwrap();
+
+                let mut sys_opts = VolumeOptions::new("Aurora");
+                sys_opts.role = VolumeRole::SYSTEM;
+                sys_opts.volume_group_id = Some(vgid);
+                let cx = create_volume(&cx, sys_opts).unwrap().1;
+
+                let mut pre_opts = VolumeOptions::new("Preboot");
+                pre_opts.role = VolumeRole::PREBOOT;
+                let cx = create_volume(&cx, pre_opts).unwrap().1;
+
+                let mut rec_opts = VolumeOptions::new("Recovery");
+                rec_opts.role = VolumeRole::RECOVERY;
+                let cx = create_volume(&cx, rec_opts).unwrap().1;
+
+                let mut upd_opts = VolumeOptions::new("Update");
+                upd_opts.role = VolumeRole::UPDATE;
+                let (upd_oid, cx) = create_volume(&cx, upd_opts).unwrap();
+                cx.volume_slots()
+                    .into_iter()
+                    .find(|&(_, oid)| oid == upd_oid)
+                    .unwrap()
+                    .0
+            };
+
+            // Create Preboot/<vgid> and Recovery/<vgid> markers required by Stub::open.
+            let dir_attrs = NewFile {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            for role in [VolumeRole::PREBOOT, VolumeRole::RECOVERY] {
+                let dev_r: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
+                let cx_r = Arc::new(Container::open(dev_r).unwrap());
+                let vol_oid = cx_r
+                    .volume_slots()
+                    .into_iter()
+                    .find(|&(_, oid)| {
+                        Volume::superblock_of(&cx_r, oid, cx_r.xid()).unwrap().role() == role
+                    })
+                    .unwrap()
+                    .1;
+                let (mut w, mut txn) = VolumeWriter::begin(&cx_r, vol_oid).unwrap();
+                w.create(&mut txn, ino::ROOT_DIR, vgid_text.as_bytes(), dir_attrs)
+                    .unwrap();
+                let (oid, paddr) = w.finish(&mut txn).unwrap();
+                txn.container_omap_put(oid, paddr).unwrap();
+                txn.commit().unwrap();
+            }
+            refresh_inode(path);
+            upd_slot
+        };
+
+        let _upd_slot = build_stub_with_update(&img);
+
+        // Single unencrypted Update volume (as added by macOS 27.2.1 sysfw) is ignored cleanly.
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).expect("single Update volume is tolerated");
+        assert_eq!(stub.vgid_text(), vgid_text);
+        drop(stub);
+
+        // A second Update volume is refused.
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let cx = Arc::new(Container::open(dev).unwrap());
+        let mut upd2_opts = VolumeOptions::new("Update 2");
+        upd2_opts.role = VolumeRole::UPDATE;
+        create_volume(&cx, upd2_opts).unwrap();
+        drop(cx);
+        refresh_inode(&img);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let err = Stub::open(dev).err().unwrap().to_string();
+        assert!(
+            err.contains("more than one Update volume"),
+            "unexpected: {err}"
+        );
+
+        // Encrypted Update volume on a fresh container is refused.
+        let img2 = tmp.path().join("enc-update.img");
+        blank_image(&img2, 16 << 20);
+        let slot2 = build_stub_with_update(&img2);
+        mark_volume_encrypted(&img2, slot2);
+        let dev2: Arc<dyn Device> = Arc::new(FileDevice::open(&img2, true).unwrap());
+        let err = Stub::open(dev2).err().unwrap().to_string();
+        assert!(
+            err.contains("encrypted, sealed, or has snapshots"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn enrolled_for_prefers_policy_coih_and_falls_back_to_newest_inode() {
+        use apfuse_fs::ops::NewFile;
+        use apfuse_fs::write::VolumeWriter;
+        use crate::hash::{hex_upper, sha384};
+        use crate::image4::tests::{im4m, im4p, img4};
+        use crate::stub::Role;
+
+        let tmp = TempDir::new("multi-enrolled");
+        let ipsw = tmp.path().join("good.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.no_personalize = true;
+        args.commit = true;
+        run(&args).expect("create stub");
+        refresh_inode(&img);
+
+        let make_fuos = |payload: &[u8]| -> (String, Vec<u8>) {
+            let p = im4p(b"fuos", payload);
+            let m = im4m(&[], &[(b"fuos", sha384(&p))]);
+            let coih = hex_upper(&sha384(&m));
+            (coih, img4(&p, &m))
+        };
+        let (coih_old, img_old) = make_fuos(b"stage1-older");
+        let (coih_new, img_new) = make_fuos(b"stage1-newer");
+        assert_ne!(coih_old, coih_new);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let stub = Stub::open(Arc::clone(&dev)).unwrap();
+        let vgid = stub.vgid_text();
+        let pre_oid = stub.vol(Role::Preboot).oid;
+        let vgid_id = stub.find(Role::Preboot, &vgid).unwrap().unwrap().id;
+        let cx = Arc::clone(&stub.cx);
+        let active = "A".repeat(96);
+
+        {
+            let dir_attrs = NewFile {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let file_attrs = NewFile {
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let (mut w, mut txn) = VolumeWriter::begin(&cx, pre_oid).unwrap();
+            let boot_id = w.create(&mut txn, vgid_id, b"boot", dir_attrs).unwrap();
+            let act_file = w.create(&mut txn, boot_id, b"active", file_attrs).unwrap();
+            w.write_at(&mut txn, act_file, 0, active.as_bytes()).unwrap();
+            let act_dir = w
+                .create(&mut txn, boot_id, active.as_bytes(), dir_attrs)
+                .unwrap();
+            let sys_dir = w.create(&mut txn, act_dir, b"System", dir_attrs).unwrap();
+            let lib_dir = w.create(&mut txn, sys_dir, b"Library", dir_attrs).unwrap();
+            let caches_dir = w.create(&mut txn, lib_dir, b"Caches", dir_attrs).unwrap();
+            let kc_dir = w
+                .create(&mut txn, caches_dir, b"com.apple.kernelcaches", dir_attrs)
+                .unwrap();
+
+            let f1 = w
+                .create(
+                    &mut txn,
+                    kc_dir,
+                    format!("kernelcache.custom.{coih_old}").as_bytes(),
+                    file_attrs,
+                )
+                .unwrap();
+            w.write_at(&mut txn, f1, 0, &img_old).unwrap();
+            let f2 = w
+                .create(
+                    &mut txn,
+                    kc_dir,
+                    format!("kernelcache.custom.{coih_new}").as_bytes(),
+                    file_attrs,
+                )
+                .unwrap();
+            w.write_at(&mut txn, f2, 0, &img_new).unwrap();
+            let (oid, paddr) = w.finish(&mut txn).unwrap();
+            txn.container_omap_put(oid, paddr).unwrap();
+            txn.commit().unwrap();
+        }
+        drop(cx);
+        drop(stub);
+        drop(dev);
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+
+        // Without policy coih, picks the most recently created custom object (highest inode ID).
+        let picked = crate::boot::enrolled(&stub).unwrap().unwrap();
+        assert_eq!(picked.coih, coih_new);
+        assert!(picked.consistent().unwrap());
+
+        // With a policy coih (case-insensitive), picks that exact object even if older.
+        let lower = coih_old.to_lowercase();
+        let exact = crate::boot::enrolled_for(&stub, Some(&lower))
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.coih, coih_old);
+        assert!(exact.consistent().unwrap());
+
+        // With an unmatched policy coih, falls back to the newest object so inspect/finalize
+        // can report the mismatch clearly instead of hiding the enrolled object.
+        let fallback = crate::boot::enrolled_for(&stub, Some("DEADBEEF"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.coih, coih_new);
+    }
 }

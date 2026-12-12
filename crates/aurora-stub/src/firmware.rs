@@ -1210,7 +1210,11 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             plan.restore_path
         );
     }
-    if let Some(enrolled) = boot::enrolled(&s.stub)? {
+    let policy_coih = s
+        .isc
+        .as_deref()
+        .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
+    if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
         check_fuos_alignment(
             enrolled.payload_len,
             enrolled.uncompressed_len,
@@ -1457,12 +1461,17 @@ const PERSONALIZED_HANDOFF: &str = "\nRemaining steps (not performed by update-f
   1. Make macOS or another stub the startup default, then: aurora-stub
      policy-retire (--from-this-stub if this is the only stub). The old boot
      policy does not pair with the new recoveryOS, so macOS has to make a new one.
-     This stub cannot start Linux again until step 3; policy-restore undoes it.
-  2. Open this stub's own recoveryOS. Startup Options ('Options') opens the
-     recoveryOS of the default startup volume.
-  3. There, run bputil -nc and kmutil for Stage 1 with no reboot between them, and
-     put the previous default startup volume back.
-  4. Boot Linux from the stub once and check its OS firmware version.";
+     This stub cannot start Linux again until step 4; policy-restore undoes it.
+  2. Create the stub's new LocalPolicy before expecting paired 1TR: while
+     LocalPolicy is retired, no recovery.img4 exists for the new firmware, so
+     holding power and picking the stub falls back to System Fallback Recovery
+     (unpaired). Run `bless --mount /Volumes/<stub> --setBoot` from macOS or
+     recoveryOS first to generate the new LocalPolicy and make the stub default.
+  3. Shut down, hold power until Startup Options, and select this stub (now
+     with its new LocalPolicy as default) to enter its paired 1TR.
+  4. There, run bputil -nc and kmutil for Stage 1 with no reboot between them,
+     and put the previous default startup volume back if desired.
+  5. Boot Linux from the stub once and check its OS firmware version.";
 
 // No default-disk change is authorized by staging. Selecting the paired 1TR
 // and executing the enrol runner belong to the installer; never prescribe an
@@ -1635,7 +1644,12 @@ fn finalize(s: &mut Session) -> Result<()> {
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return fail("Preboot has no boot/active".into());
     };
-    let Some(enrolled) = boot::enrolled(&s.stub)? else {
+    let policies = boot::policies(&isc, &vgid)?;
+    let Some((_, policy)) = &policies.boot else {
+        return fail("no LocalPolicy for this volume group".into());
+    };
+    let policy_coih = boot::policy_hash(policy, "coih");
+    let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
         return fail("no Stage 1 is enrolled".into());
     };
     if !enrolled.consistent()? {
@@ -1645,14 +1659,10 @@ fn finalize(s: &mut Session) -> Result<()> {
         Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
         _ => return fail("the enrolled Stage 1 is not boot.bin".into()),
     }
-    let policies = boot::policies(&isc, &vgid)?;
-    let Some((_, policy)) = &policies.boot else {
-        return fail("no LocalPolicy for this volume group".into());
-    };
     if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
         return fail("the LocalPolicy's nsih is not Preboot's active boot directory".into());
     }
-    if boot::policy_hash(policy, "coih").as_deref() != Some(&enrolled.coih) {
+    if policy_coih.as_deref() != Some(&enrolled.coih) {
         return fail("the LocalPolicy's coih is not the enrolled object".into());
     }
     match &policies.fuos {
