@@ -202,6 +202,20 @@ impl Journal {
         Ok(step)
     }
 
+    /// Atomically remove a landed undo step and the step it undid in a single
+    /// journal save.
+    pub fn finish_undo(&mut self) -> Result<()> {
+        if self.steps.len() < 2 {
+            refuse!("journal has an undo step without a prior step to clear");
+        }
+        self.steps.pop();
+        self.steps.pop();
+        if self.steps.is_empty() {
+            self.baseline = None;
+        }
+        self.save()
+    }
+
     /// End the update: keep the record beside the journal under a dated name
     /// and start the next update afresh.
     pub fn close(&mut self) -> Result<PathBuf> {
@@ -231,8 +245,7 @@ impl Journal {
         if crate::edit::landed(stub, step.role, &step.ops)? {
             if step.name.starts_with(UNDO) {
                 println!("journal: interrupted {} had landed", step.name);
-                self.pop()?;
-                return self.pop().map(|_| ());
+                return self.finish_undo();
             }
             println!(
                 "journal: interrupted step {} had landed; keeping it",
@@ -382,5 +395,45 @@ mod tests {
         assert_eq!(back.baseline, j.baseline);
         assert!(Journal::load(&path, [8; 16]).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finish_undo_refuses_orphan_undo_and_pops_pair_atomically() {
+        let dir =
+            std::env::temp_dir().join(format!("aurora-stub-journal-undo-{}", std::process::id()));
+        let path = dir.join("j.journal");
+        let container = [3; 16];
+        let mut j = Journal::load(&path, container).unwrap();
+        let make_step = |name: &str, xid: Option<u64>| Step {
+            name: name.into(),
+            role: Role::System,
+            volume: [9; 16],
+            xid,
+            ops: vec![],
+        };
+
+        // Sole undo step must return Err instead of panicking.
+        j.steps.push(make_step("undo stage-stage1", None));
+        assert!(j.finish_undo().is_err());
+        assert_eq!(j.steps.len(), 1);
+
+        // Normal pair (committed step + undo step) clears both and baseline in one save.
+        j.steps.clear();
+        j.baseline = Some(Baseline {
+            active: "AB".into(),
+            enrolled: "CD".into(),
+        });
+        j.steps.push(make_step("stage-stage1", Some(10)));
+        j.steps.push(make_step("undo stage-stage1", None));
+        j.save().unwrap();
+        j.finish_undo().unwrap();
+        assert!(j.is_empty());
+        assert!(j.baseline.is_none());
+        let reloaded = Journal::load(&path, container).unwrap();
+        assert!(reloaded.is_empty());
+        assert!(reloaded.baseline.is_none());
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
