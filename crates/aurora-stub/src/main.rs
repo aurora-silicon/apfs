@@ -112,21 +112,24 @@ commands:
                                firmware for this Mac, from Linux (needs --isc)
   rollback          undo every step of the update in progress
   sysfw status      report the Mac's system firmware (iSCPreboot SFR record,
-                    /chosen versions, NOR exposure) against a target macOS;
-                    reads only; exit 3 when below the target, 4 when unknown,
-                    5 when iSCPreboot and the running firmware disagree
+                    /chosen versions, ADT boot-firmware storage backend, NOR/ANS
+                    EAN inventory) against a target macOS; reads only; exit 3
+                    when below the target, 4 when unknown, 5 when iSCPreboot and
+                    the running firmware disagree
   sysfw plan        status, then the steps that would raise the system
                     firmware by one route (dry run; there is no write path)
       --target <version>       the stub macOS it must carry (default 27.2)
       --route <route>          dfu-update (default, proven) | recovery-install |
-                               macos-update | installer-usb (unproven) |
-                               stub-finish (refused) |
+                               macos-update (proven) | installer-usb (full
+                               install only) | stub-finish (refused) |
                                linux-native (refused)
       --ipsw <file|https URL>  check the IPSW has an Update identity for this Mac
       --isc <path>             the iSCPreboot partition (strongly recommended)
       --disk <path>            the whole internal disk (or a GPT image), read
                                only: is there a recoveryOS container? dfu-update
                                refuses a disk without one
+      --adt <path>             Apple Device Tree binary (default
+                               /sys/firmware/apple/adt when present)
   policy            create the stub's first LocalPolicy from Linux, through the
                     Secure Enclave (/dev/sep-pnon); needs --isc
       --phase plan|txn|write|commit  how far to go (default plan; past plan
@@ -208,6 +211,7 @@ struct Args {
     target: Option<String>,
     route: Option<String>,
     disk: Option<PathBuf>,
+    adt: Option<PathBuf>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -224,7 +228,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     }
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
-        "sysfw" => &["--target", "--route", "--ipsw", "--disk"],
+        "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -394,6 +398,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--target" => a.target.replace(value).map(drop),
             "--route" => a.route.replace(value).map(drop),
             "--disk" => a.disk.replace(value.into()).map(drop),
+            "--adt" => a.adt.replace(value.into()).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -426,7 +431,9 @@ fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
-            return Err(usage("sysfw takes only --isc, --disk, --target, --route and --ipsw"));
+            return Err(usage(
+                "sysfw takes only --isc, --disk, --adt, --target, --route and --ipsw",
+            ));
         }
         if a.sysfw_action.as_deref() == Some("status") && (a.route.is_some() || a.ipsw.is_some()) {
             return Err(usage("--route and --ipsw belong to sysfw plan"));
@@ -438,6 +445,7 @@ fn run(a: Args) -> Result<(), Error> {
             route: a.route,
             ipsw: a.ipsw,
             disk: a.disk,
+            adt: a.adt,
         })?;
         return Err(Error::Exit(match verdict {
             sysfw::Verdict::Meets => 0,
