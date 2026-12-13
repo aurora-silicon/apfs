@@ -24,6 +24,8 @@ use crate::stage1::OBJECT_LIMIT;
 use crate::zip::Archive;
 
 const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+/// Maximum Stage 1 release archive size read into memory (64 MiB).
+const ARCHIVE_LIMIT: u64 = 64 << 20;
 
 /// A resolved and cryptographically verified Stage 1 payload ready to prepare
 /// with the target stub's variables.
@@ -167,7 +169,27 @@ fn resolve_zip_or_raw_with_member(
     expected_outer: Option<[u8; 32]>,
     expected_member: Option<(&str, [u8; 32], Option<usize>)>,
 ) -> Result<ResolvedStage1> {
-    let raw = std::fs::read(path)?;
+    use std::io::Read;
+
+    // Open once, check metadata size, and read bounded bytes from that single
+    // file descriptor so a concurrent file swap cannot bypass SHA-256 checks
+    // (TOCTOU) and oversized inputs are rejected before unbounded allocation.
+    let file = std::fs::File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > ARCHIVE_LIMIT {
+        refuse!(
+            "Stage 1 file {} is {meta_len} bytes; maximum is {ARCHIVE_LIMIT}",
+            path.display()
+        );
+    }
+    let mut raw = Vec::with_capacity(meta_len as usize);
+    file.take(ARCHIVE_LIMIT + 1).read_to_end(&mut raw)?;
+    if raw.len() as u64 > ARCHIVE_LIMIT {
+        refuse!(
+            "Stage 1 file {} exceeds maximum size {ARCHIVE_LIMIT}",
+            path.display()
+        );
+    }
     let is_zip = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
@@ -184,8 +206,10 @@ fn resolve_zip_or_raw_with_member(
                 );
             }
         }
-        extract_from_zip_source(
-            &path.to_string_lossy(),
+        let zip = Archive::open(Box::new(MemSource(raw)))?;
+        extract_from_archive(
+            &zip,
+            &path.display().to_string(),
             format_override,
             expected_member,
             expected_outer.is_some(),
@@ -288,16 +312,6 @@ fn resolve_remote_url(
             verified_digest: verified,
         })
     }
-}
-
-fn extract_from_zip_source(
-    location: &str,
-    format_override: Option<Format>,
-    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
-    outer_verified: bool,
-) -> Result<ResolvedStage1> {
-    let zip = Archive::open(source::open(location)?)?;
-    extract_from_archive(&zip, location, format_override, expected_member, outer_verified)
 }
 
 fn extract_from_archive(
@@ -808,6 +822,118 @@ mod tests {
         .unwrap();
         assert!(from_manifest.verified_digest);
         assert_eq!(from_manifest.bytes, raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn stored_zip(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let name_b = name.as_bytes();
+        let crc = crc32(data);
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // stored
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(data);
+        let cd_off = out.len() as u32;
+        // Central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_b);
+        let cd_size = (out.len() as u32) - cd_off;
+        // End of central directory
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn local_zip_verified_in_memory_and_bounded() {
+        let dir = std::env::temp_dir().join(format!("aurora-stage1-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut payload = b"m1n1_ver=1.0.0b20-179-gb8c198bd\0".to_vec();
+        payload.resize(4096, 0);
+        let zip_bytes = stored_zip("aura.bin", &payload);
+        let zip_sha = sha256(&zip_bytes);
+
+        let zip_path = dir.join("aura-stage1.zip");
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+        let ok = resolve_zip_or_raw_with_member(&zip_path, None, Some(zip_sha), None).unwrap();
+        assert!(ok.verified_digest);
+        assert_eq!(ok.bytes, payload);
+
+        // Wrong outer SHA-256 is refused.
+        assert!(
+            resolve_zip_or_raw_with_member(&zip_path, None, Some([0u8; 32]), None).is_err()
+        );
+
+        // Oversized sparse file is rejected before unbounded read.
+        let huge = dir.join("huge.zip");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(ARCHIVE_LIMIT + 4096).unwrap();
+        drop(f);
+        let err = resolve_zip_or_raw_with_member(&huge, None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("maximum is"), "{err}");
+
+        // Non-UTF-8 path works natively without to_string_lossy().
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let raw_name = OsStr::from_bytes(b"stage1-\xff.zip");
+            let non_utf8 = dir.join(raw_name);
+            std::fs::write(&non_utf8, &zip_bytes).unwrap();
+            let got =
+                resolve_zip_or_raw_with_member(&non_utf8, None, Some(zip_sha), None).unwrap();
+            assert!(got.verified_digest);
+            assert_eq!(got.bytes, payload);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -334,6 +334,9 @@ impl<'a> Parser<'a> {
             .bytes
             .get(self.pos..self.pos + 4)
             .ok_or_else(|| self.err("short \\u escape"))?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.err("invalid hex in \\u"));
+        }
         let text = std::str::from_utf8(slice).map_err(|_| self.err("invalid \\u escape"))?;
         let val = u16::from_str_radix(text, 16).map_err(|_| self.err("invalid hex in \\u"))?;
         self.pos += 4;
@@ -405,5 +408,6 @@ mod tests {
     fn decodes_unicode_escapes_and_surrogates() {
         let v = parse(r#"{"s": "\u0041\uD83D\uDE80"}"#).unwrap();
         assert_eq!(v.str_field("s"), Some("A\u{1F680}"));
+        assert!(parse(r#"{"s": "\u+041"}"#).is_err());
     }
 }

@@ -1029,9 +1029,44 @@ pub fn run_verify(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Ignore `SIGPIPE` before mutating disk, NVRAM, or Secure Enclave policy so a
+/// closed stdout/stderr pipe (e.g. disconnected SSH or `| head`) never kills
+/// `upgrade-stub` mid-transaction.
+pub(crate) fn ignore_sigpipe() {
+    // SAFETY: setting a signal disposition takes integer arguments only.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+/// Write a line best-effort without panicking on `EPIPE` / closed pipes.
+fn emit_line(mut out: impl Write, args: std::fmt::Arguments<'_>) {
+    let _ = out.write_fmt(args);
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        emit_line(std::io::stdout().lock(), format_args!($($arg)*));
+    }};
+}
+
+macro_rules! warn_line {
+    ($($arg:tt)*) => {{
+        emit_line(std::io::stderr().lock(), format_args!($($arg)*));
+    }};
+}
+
 /// `--finalize`: post-boot verification + cleanup of `.prev-*` + close journal
 /// + mark upgrade state `Finalized`.
 pub fn run_finalize(args: &Args) -> Result<()> {
+    if args.commit {
+        if args.container.is_none() {
+            refuse!("name the container with --container-uuid when passing --commit");
+        }
+        ignore_sigpipe();
+    }
     let mut s = Session::open_checked(
         Options {
             device: args.device.clone(),
@@ -1104,7 +1139,7 @@ fn complete_close(s: &mut Session, mut st: UpgradeState, state_path: &Path, arch
         refuse!("both active and archived journals match, keep both records");
     }
     if !s.commit {
-        println!("Verified cleanup. Only the completion record remains.");
+        say!("Verified cleanup. Only the completion record remains.");
         return Ok(());
     }
     if !archived {
@@ -1118,10 +1153,10 @@ fn complete_close(s: &mut Session, mut st: UpgradeState, state_path: &Path, arch
     }
     st.phase = Phase::Finalized;
     if let Err(e) = st.save(state_path) {
-        eprintln!("Cleanup is complete. Keep the upgrade records and check `--status` before retrying `--finalize --commit`.");
+        warn_line!("Cleanup is complete. Keep the upgrade records and check `--status` before retrying `--finalize --commit`.");
         return Err(e);
     }
-    println!("upgrade-stub: finalized; regenerate ESP vendorfw with your distro firmware tool.");
+    say!("upgrade-stub: finalized; regenerate ESP vendorfw with your distro firmware tool.");
     Ok(())
 }
 
@@ -1238,6 +1273,12 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
 /// `--rollback`: strictly pre-commit rollback. Permanently refuses if a SEP
 /// nonce commit was sent, completed, or left ambiguous.
 pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
+    if args.commit {
+        if args.container.is_none() {
+            refuse!("name the container with --container-uuid when passing --commit");
+        }
+        ignore_sigpipe();
+    }
     let ro = Session::open(
         Options {
             device: args.device.clone(),
@@ -1292,29 +1333,29 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     let planned = ro.journal;
     drop(ro.stub);
 
-    println!("upgrade-stub rollback plan:");
+    say!("upgrade-stub rollback plan:");
     let mut step_no = 1usize;
     if has_retired {
-        println!(
+        say!(
             "  {step_no}. restore iSCPreboot {vgid_str}/LocalPolicy.before-upgrade -> LocalPolicy"
         );
         step_no += 1;
     }
-    println!("  {step_no}. roll back staged stub container transactions via journal");
+    say!("  {step_no}. roll back staged stub container transactions via journal");
     step_no += 1;
     if restore_default {
-        println!("  {step_no}. restore original NVRAM startup default");
+        say!("  {step_no}. restore original NVRAM startup default");
     }
 
     if !args.commit {
-        println!("plan only: nothing is written without --commit");
+        say!("plan only: nothing is written without --commit");
         return Ok(());
     }
 
     // 1. Restore retired policy directory first (only safe because no SEP commit occurred).
     if has_retired {
         Isc::open(&args.isc, true)?.rename_policies(&vgid, false)?;
-        println!("  restored iSCPreboot LocalPolicy for {vgid_str}");
+        say!("  restored iSCPreboot LocalPolicy for {vgid_str}");
         if let Some(mut st) = state.clone() {
             st.retired_policy = false;
             st.phase = Phase::DefaultSwapped;
@@ -1364,10 +1405,10 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         if check_selection(st, startup)? {
             refuse!("original startup selection was not restored");
         }
-        println!("  restored original NVRAM startup default");
+        say!("  restored original NVRAM startup default");
     }
     fs::remove_file(&state_path)?;
-    println!("upgrade-stub rollback complete: pre-upgrade state restored.");
+    say!("upgrade-stub rollback complete: pre-upgrade state restored.");
     Ok(())
 }
 
@@ -1379,6 +1420,12 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     mut enclave: Option<&mut E>,
     injected_owner_secret: Option<(SecretBytes, Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
+    if args.commit {
+        if args.container.is_none() {
+            refuse!("name the container with --container-uuid when passing --commit");
+        }
+        ignore_sigpipe();
+    }
     let Some(ipsw_loc) = args.ipsw.as_deref() else {
         refuse!("upgrade-stub needs --ipsw <file or https URL>");
     };
@@ -1798,7 +1845,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         let mut sync_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
-                container: Some(container_uuid),
+                container: args.container,
                 journal: args.journal.clone(),
                 isc: Some(args.isc.clone()),
                 commit: true,
@@ -1824,7 +1871,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         let mut stage_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
-                container: Some(container_uuid),
+                container: args.container,
                 journal: args.journal.clone(),
                 isc: Some(args.isc.clone()),
                 commit: true,
@@ -1887,7 +1934,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     // ---- 6. Temporary NVRAM default swap (if target stub is default) ----
     if need_default_swap {
         let fb_name = args.fallback.as_deref().expect("checked in preflight");
-        println!("Switching NVRAM default temporarily to fallback {fb_name:?} ...");
+        say!("Switching NVRAM default temporarily to fallback {fb_name:?} ...");
         // Persist intent before writing NVRAM so interruption knows to restore.
         state.switched_default = true;
         state.phase = Phase::DefaultSwapped;
@@ -1899,6 +1946,11 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                 return Err(e);
             }
         };
+        // Persist the resolved fallback group immediately after NVRAM changes so
+        // unwind_precommit / run_rollback recognizes the active fallback default
+        // if any subsequent check (policies_opt / check_retire) fails.
+        state.fallback_vgid = Some(uuid_text(&fb_vgid));
+        state.save(&state_path)?;
         if fb_vgid == vgid {
             let e = Error::Refused(format!(
                 "fallback {fb_name:?} resolved to the target stub itself; refusing policy-retire"
@@ -1906,7 +1958,13 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
-        let fb_policies = boot::policies_opt(&args.isc, &uuid_text(&fb_vgid))?;
+        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&fb_vgid)) {
+            Ok(p) => p,
+            Err(e) => {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        };
         if let Err(e) = boot::check_retire(
             &vgid,
             &fb_vgid,
@@ -1917,11 +1975,17 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
-        state.fallback_vgid = Some(uuid_text(&fb_vgid));
-        state.save(&state_path)?;
     } else {
-        // Verify current non-target default is still a complete fallback.
-        let fb_policies = boot::policies_opt(&args.isc, &uuid_text(&current_default))?;
+        // Record and verify the current non-target default as complete fallback.
+        state.fallback_vgid = Some(uuid_text(&current_default));
+        state.save(&state_path)?;
+        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&current_default)) {
+            Ok(p) => p,
+            Err(e) => {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        };
         if let Err(e) = boot::check_retire(
             &vgid,
             &current_default,
@@ -1932,14 +1996,12 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
-        state.fallback_vgid = Some(uuid_text(&current_default));
-        state.save(&state_path)?;
     }
 
     // ---- 7. Retire entire target LocalPolicy directory ----
     // Record retirement intent BEFORE renaming so an interrupted or lost reply
     // still informs unwind/rollback to check live iSCPreboot state safely.
-    println!("Retiring old LocalPolicy directory for {vgid_str} -> LocalPolicy.before-upgrade ...");
+    say!("Retiring old LocalPolicy directory for {vgid_str} -> LocalPolicy.before-upgrade ...");
     state.retired_policy = true;
     state.phase = Phase::PolicyRetired;
     state.save(&state_path)?;
@@ -1979,7 +2041,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             },
             policy::Phase::Commit,
             &mut |line| {
-                println!("  policy: {line}");
+                say!("  policy: {line}");
             },
         );
         drop(isc);
@@ -2011,7 +2073,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                     Error::Verify(m) => Error::Verify(policy::redact(&m)),
                     other => other,
                 };
-                eprintln!(
+                warn_line!(
                     "CRITICAL: Secure Enclave policy commit outcome is unknown or post-commit \
                      verification failed. DO NOT reboot and DO NOT blindly restore pre-commit \
                      iSCPreboot backups. Inspect SEP nonces and iSCPreboot first."
@@ -2023,10 +2085,10 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         // Restore target stub as NVRAM default unless --fallback-default was requested.
         if state.switched_default && !args.fallback_default {
             if let Some(raw) = &state.original_boot_volume_raw {
-                println!("Restoring {stub_name:?} as NVRAM startup default ...");
+                say!("Restoring {stub_name:?} as NVRAM startup default ...");
                 if let Err(error) = startup.restore_boot_volume_raw(raw) {
                     if let Some(warning) = handoff_warning(&state) {
-                        eprintln!("{warning}");
+                        warn_line!("{warning}");
                     }
                     return Err(error);
                 }
@@ -2036,10 +2098,10 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     } else if state.switched_default && !args.fallback_default {
         // Two-trip mode (Neo step 8): restore target stub default if requested.
         if let Some(raw) = &state.original_boot_volume_raw {
-            println!("Restoring {stub_name:?} as NVRAM startup default (two-trip Neo step 8) ...");
+            say!("Restoring {stub_name:?} as NVRAM startup default (two-trip Neo step 8) ...");
             if let Err(error) = startup.restore_boot_volume_raw(raw) {
                 if let Some(warning) = handoff_warning(&state) {
-                    eprintln!("{warning}");
+                    warn_line!("{warning}");
                 }
                 return Err(error);
             }
@@ -2053,7 +2115,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     print_user_steps(&state, args);
 
     if args.poweroff {
-        println!("Powering off now (--poweroff) ...");
+        say!("Powering off now (--poweroff) ...");
         let status = Command::new("systemctl").arg("poweroff").status()?;
         if !status.success() {
             refuse!("systemctl poweroff exited with status {status}");
@@ -2078,14 +2140,14 @@ fn unwind_precommit<S: StartupControl>(
     if !state.rollback_permitted() {
         return;
     }
-    eprintln!("upgrade-stub: step failed ({cause}); unwinding pre-commit changes ...");
+    warn_line!("upgrade-stub: step failed ({cause}); unwinding pre-commit changes ...");
     // Use exactly the same checks as an explicit rollback. Never undo a
     // different transaction if the recorded state changed or went missing.
     let (Some(cid), Some(group)) = (
         parse_uuid(&state.container_uuid),
         parse_uuid(&state.vgid),
     ) else {
-        eprintln!("  cannot confirm the original volume group, keeping upgrade records");
+        warn_line!("  cannot confirm the original volume group, keeping upgrade records");
         return;
     };
     if !matches!(
@@ -2094,18 +2156,18 @@ fn unwind_precommit<S: StartupControl>(
     ) || args.container != Some(cid)
         || !args.commit
     {
-        eprintln!("  upgrade state changed, keeping the fallback and upgrade records");
+        warn_line!("  upgrade state changed, keeping the fallback and upgrade records");
         return;
     }
     if let Err(e) = run_rollback(args, startup) {
-        eprintln!("  rollback stopped ({e}), keeping upgrade records");
+        warn_line!("  rollback stopped ({e}), keeping upgrade records");
     }
 }
 
 fn print_user_steps(state: &UpgradeState, args: &Args) {
     match state.policy_mode {
         PolicyMode::OneTrip => {
-            println!(
+            say!(
                 "\nREADY FOR RECOVERY (one-trip upgrade staged and Recovery policy committed):\n  \
                  1. Shut down this Mac (`sudo poweroff`) and wait 25 seconds.\n  \
                  2. Press and hold the power button until \"Loading startup options...\" appears,\n     \
@@ -2123,7 +2185,7 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
             );
         }
         PolicyMode::TwoTrip => {
-            println!(
+            say!(
                 "\nREADY FOR RECOVERY (two-trip fallback staged, old policy retired):\n  \
                  1. Shut down this Mac (`sudo poweroff`) and wait 25 seconds.\n  \
                  2. Hold the power button until \"Loading startup options...\" appears and select {:?}.\n     \
@@ -2143,14 +2205,14 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
         }
     }
     if args.state_path.is_some() || args.journal.is_some() {
-        println!("For verification, finalization or rollback, add the original overrides to each command.");
+        say!("For verification, finalization or rollback, add the original overrides to each command.");
         if let Some(p) = &args.state_path {
-            println!("  State file (--state) {p:?}");
+            say!("  State file (--state) {p:?}");
         }
         if let Some(p) = &args.journal {
-            println!("  Journal (--journal) {p:?}");
+            say!("  Journal (--journal) {p:?}");
         }
-        println!("Resolve relative paths from the original working directory.");
+        say!("Resolve relative paths from the original working directory.");
     }
 }
 
@@ -2571,16 +2633,16 @@ fn create_verified_backups(
         );
     }
 
-    println!("Creating SHA-256 verified backups in {} ...", dir.display());
+    say!("Creating SHA-256 verified backups in {} ...", dir.display());
     let (isc_size, isc_sha) = copy_and_verify(isc, &dir.join("iscpreboot.img"), None)?;
-    println!("  iscpreboot.img:     {} MB, sha256 {}", isc_size >> 20, &isc_sha[..16]);
+    say!("  iscpreboot.img:     {} MB, sha256 {}", isc_size >> 20, &isc_sha[..16]);
 
     let mut files = BTreeMap::new();
     files.insert("iscpreboot.img".into(), backup_entry(isc_size, &isc_sha));
 
     if !skip_device_copy {
         let (dev_size, dev_sha) = copy_and_verify(device, &dir.join("stub-container.img"), None)?;
-        println!(
+        say!(
             "  stub-container.img: {} MB, sha256 {}",
             dev_size >> 20,
             &dev_sha[..16]
@@ -2591,7 +2653,7 @@ fn create_verified_backups(
     if let Some(disk_path) = disk {
         let (gpt_size, gpt_sha) =
             copy_and_verify(disk_path, &dir.join("gpt-primary.bin"), Some(1 << 20))?;
-        println!("  gpt-primary.bin:    {} KB, sha256 {}", gpt_size >> 10, &gpt_sha[..16]);
+        say!("  gpt-primary.bin:    {} KB, sha256 {}", gpt_size >> 10, &gpt_sha[..16]);
         files.insert("gpt-primary.bin".into(), backup_entry(gpt_size, &gpt_sha));
     }
 
@@ -2616,9 +2678,20 @@ fn backup_entry(size: u64, sha: &str) -> Value {
     Value::Object(m)
 }
 
+fn create_private_new_file(path: &Path) -> Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    Ok(opts.open(path)?)
+}
+
 fn copy_and_verify(src: &Path, dst: &Path, limit: Option<u64>) -> Result<(u64, String)> {
     let mut inp = File::open(src)?;
-    let mut out = File::create_new(dst)?;
+    let mut out = create_private_new_file(dst)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; BACKUP_CHUNK];
     let mut total = 0u64;
@@ -2715,7 +2788,7 @@ pub fn grow_stub_in_place(
     }
     let next_cx = apfuse_fs::manage::resize_container(&cx, new_blocks)?;
     let grown_bytes = next_cx.block_count() * bs;
-    println!(
+    say!(
         "  grew stub container in place to {} MB (checkpoint {})",
         grown_bytes >> 20,
         next_cx.xid()
@@ -2847,56 +2920,77 @@ fn prompt_password_no_echo(prompt: &str) -> Result<SecretBytes> {
                 "cannot open /dev/tty for interactive owner password ({e}); pass --password-fd <n>"
             ))
         })?;
+    prompt_password_from_tty(&tty, prompt)
+}
+
+fn prompt_password_from_tty(tty: &File, prompt: &str) -> Result<SecretBytes> {
     let fd = tty.as_raw_fd();
     let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: valid open tty fd and writable termios struct.
+    // SAFETY: `tty` is a live open descriptor and `orig` is valid writable storage.
     if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    struct EchoGuard {
-        fd: i32,
+    // Borrowing `&File` ensures `tty` remains open until after `EchoGuard::drop`
+    // restores the saved termios flags (preventing `EBADF`).
+    struct EchoGuard<'a> {
+        tty: &'a File,
         orig: libc::termios,
     }
-    impl Drop for EchoGuard {
+    impl Drop for EchoGuard<'_> {
         fn drop(&mut self) {
-            // SAFETY: restoring previously saved termios on still-open fd.
+            // SAFETY: `self.tty` is still open while borrowed by `EchoGuard`.
             unsafe {
-                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                let _ = libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.orig);
             }
         }
     }
     let mut no_echo = orig;
     no_echo.c_lflag &= !libc::ECHO;
-    // SAFETY: valid open tty fd and initialized termios struct.
+    // SAFETY: `tty` is a live open descriptor and `no_echo` is initialized.
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let _guard = EchoGuard { fd, orig };
+    let _guard = EchoGuard { tty, orig };
 
-    let mut writer = tty.try_clone()?;
-    writer.write_all(prompt.as_bytes())?;
-    writer.flush()?;
+    (&*tty).write_all(prompt.as_bytes())?;
+    (&*tty).flush()?;
 
-    let mut raw = Vec::new();
+    // Pre-allocate full capacity inside `SecretBytes` so secret bytes never
+    // reallocate onto abandoned heap buffers and are zeroized on every exit path.
+    let mut raw = SecretBytes::with_capacity(owner::PASSWORD_MAX + 1);
     let mut byte = [0u8; 1];
-    let mut reader = tty;
+    let mut too_long = false;
     loop {
-        match reader.read(&mut byte)? {
-            0 | _ if byte[0] == b'\n' || byte[0] == b'\r' => break,
-            _ => {
-                if raw.len() >= 1024 {
+        match (&*tty).read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                let b = byte[0];
+                // SAFETY: `byte[0]` is a valid local stack byte.
+                unsafe { core::ptr::write_volatile(&mut byte[0], 0) };
+                if b == b'\n' || b == b'\r' {
                     break;
                 }
-                raw.push(byte[0]);
+                if raw.len() >= owner::PASSWORD_MAX || !raw.push_byte(b) {
+                    too_long = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                // SAFETY: zeroize scratch byte before returning error.
+                unsafe { core::ptr::write_volatile(&mut byte[0], 0) };
+                return Err(e.into());
             }
         }
     }
-    let _ = writer.write_all(b"\n");
-    let _ = writer.flush();
+    let _ = (&*tty).write_all(b"\n");
+    let _ = (&*tty).flush();
+    if too_long {
+        refuse!("owner password exceeds {} bytes", owner::PASSWORD_MAX);
+    }
     if raw.is_empty() {
         refuse!("empty owner password");
     }
-    Ok(SecretBytes::from_vec(raw))
+    Ok(raw)
 }
 
 fn yes(b: bool) -> &'static str {
@@ -5482,5 +5576,198 @@ mod tests {
             SystemState::read(&stub).unwrap().markers(),
             Markers::Installed
         );
+    }
+
+    #[test]
+    fn sigpipe_ignored_and_closed_pipe_writer_never_panics_mid_commit() {
+        use std::os::fd::FromRawFd;
+
+        // 1. Create a real pipe, close the read end so writes trigger SIGPIPE / EPIPE,
+        //    enable `ignore_sigpipe()`, and verify `emit_line` never terminates or panics.
+        let mut fds = [-1i32; 2];
+        // SAFETY: valid 2-element fd array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: closing the freshly created read end.
+        unsafe { libc::close(fds[0]) };
+        // SAFETY: taking ownership of the freshly created write end.
+        let write_end = unsafe { File::from_raw_fd(fds[1]) };
+
+        ignore_sigpipe();
+        emit_line(&write_end, format_args!("  policy: committed"));
+        drop(write_end);
+
+        // 2. Verify `run_upgrade_with_backends --commit` sets SIGPIPE to SIG_IGN.
+        let env = build_env("sigpipe-commit", "27.2", false);
+        let args = base_upgrade_args(&env);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), Some(auth)).unwrap();
+        let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: querying current SIGPIPE disposition.
+        assert_eq!(
+            unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut act) },
+            0
+        );
+        assert_eq!(act.sa_sigaction, libc::SIG_IGN);
+    }
+
+    #[test]
+    fn failed_check_retire_after_default_swap_unwinds_and_restores_nvram() {
+        let env = build_env("unwind-after-swap", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        // Fallback name resolves to a group that has NO complete policy on iSCPreboot:
+        // `set_default_by_name` mutates NVRAM, then `boot::check_retire` fails.
+        let bad_fb: [u8; 16] = [0xBB; 16];
+        args.fallback = Some("IncompleteFallback".into());
+        let mut startup = MockStartup::new(env.vgid, "IncompleteFallback", bad_fb);
+
+        let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.is_empty());
+
+        // Must have unwound cleanly: original NVRAM default restored, stub back to
+        // baseline Installed markers + old active boot dir, state & journal removed.
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        assert_eq!(
+            SystemState::read(&stub).unwrap().markers(),
+            Markers::Installed
+        );
+        assert_eq!(
+            boot::active(&stub, Role::Preboot).unwrap().as_deref(),
+            Some(env.old_active.as_str())
+        );
+    }
+
+    #[test]
+    fn commit_without_container_uuid_refuses_upfront_without_mutations() {
+        // 1. Upgrade --commit with container: None refuses before creating backups/state/journal.
+        let env = build_env("no-cid-upgrade", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.container = None;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let isc_before = sha256(&fs::read(&env.isc_img).unwrap());
+        let xid_before = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+            .unwrap()
+            .cx
+            .xid();
+        let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--container-uuid"), "{err}");
+        assert!(!args.backup_dir.as_ref().unwrap().exists());
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc_before);
+        assert_eq!(
+            Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+                .unwrap()
+                .cx
+                .xid(),
+            xid_before
+        );
+        assert!(startup.history.is_empty());
+
+        // 2. Rollback --commit with container: None refuses BEFORE mutating iSCPreboot!
+        let (env_rb, mut rb_args, mut rb_startup) = staged_pair("no-cid-rollback", true);
+        let group = uuid_text(&env_rb.vgid);
+        let isc_rb_before = sha256(&fs::read(&env_rb.isc_img).unwrap());
+        let state_rb_before = fs::read(rb_args.state_path.as_ref().unwrap()).unwrap();
+        rb_args.container = None;
+        rb_args.commit = true;
+        let err_rb = run_rollback(&rb_args, &mut rb_startup)
+            .unwrap_err()
+            .to_string();
+        assert!(err_rb.contains("--container-uuid"), "{err_rb}");
+        assert!(boot::has_retired_policy(&env_rb.isc_img, &group).unwrap());
+        assert_eq!(sha256(&fs::read(&env_rb.isc_img).unwrap()), isc_rb_before);
+        assert_eq!(
+            fs::read(rb_args.state_path.as_ref().unwrap()).unwrap(),
+            state_rb_before
+        );
+
+        // 3. Finalize --commit with container: None refuses upfront.
+        let mut fin_args = base_upgrade_args(&env_rb);
+        fin_args.action = Action::Finalize;
+        fin_args.container = None;
+        fin_args.commit = true;
+        let err_fin = run_finalize(&fin_args).unwrap_err().to_string();
+        assert!(err_fin.contains("--container-uuid"), "{err_fin}");
+    }
+
+    #[test]
+    fn prompt_password_from_tty_restores_echo_handles_eof_and_bounds_length() {
+        use std::ffi::CStr;
+        use std::os::fd::FromRawFd;
+
+        fn open_pty() -> (File, File) {
+            // SAFETY: standard POSIX PTY creation sequence with checked return values.
+            unsafe {
+                let mfd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(mfd >= 0, "posix_openpt failed");
+                assert_eq!(libc::grantpt(mfd), 0, "grantpt failed");
+                assert_eq!(libc::unlockpt(mfd), 0, "unlockpt failed");
+                let name_ptr = libc::ptsname(mfd);
+                assert!(!name_ptr.is_null(), "ptsname failed");
+                let name = CStr::from_ptr(name_ptr).to_str().unwrap().to_string();
+                let master = File::from_raw_fd(mfd);
+                let slave = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&name)
+                    .unwrap();
+                (master, slave)
+            }
+        }
+
+        fn echo_enabled(tty: &File) -> bool {
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: valid open slave tty fd.
+            assert_eq!(unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut t) }, 0);
+            (t.c_lflag & libc::ECHO) != 0
+        }
+
+        // 1. Normal password + newline: returns exact bytes and restores ECHO!
+        let (mut master, slave) = open_pty();
+        assert!(echo_enabled(&slave));
+        master.write_all(b"s3cr3t-pw\n").unwrap();
+        let got = prompt_password_from_tty(&slave, "pw: ").unwrap();
+        assert_eq!(&*got, b"s3cr3t-pw");
+        assert!(echo_enabled(&slave), "ECHO must be restored after return");
+
+        // 2. Immediate Ctrl-D (EOF -> Ok(0)) returns empty error without spinning,
+        //    and restores ECHO.
+        let (mut master2, slave2) = open_pty();
+        master2.write_all(b"\x04").unwrap();
+        let err_eof = prompt_password_from_tty(&slave2, "pw: ").err().unwrap().to_string();
+        assert!(err_eof.contains("empty"), "{err_eof}");
+        assert!(echo_enabled(&slave2), "ECHO must be restored on EOF error");
+        drop(master2);
+
+        // 2b. Partial input terminated by Ctrl-D returns exact bytes without spinning.
+        let (mut master2b, slave2b) = open_pty();
+        master2b.write_all(b"part\x04\x04").unwrap();
+        let got_eof = prompt_password_from_tty(&slave2b, "pw: ").unwrap();
+        assert_eq!(&*got_eof, b"part");
+        assert!(echo_enabled(&slave2b), "ECHO must be restored on partial EOF");
+        drop(master2b);
+
+        // 3. Oversize password (> PASSWORD_MAX) is refused (never truncated) and restores ECHO.
+        let (mut master3, slave3) = open_pty();
+        let mut long = vec![b'x'; owner::PASSWORD_MAX + 5];
+        long.push(b'\n');
+        master3.write_all(&long).unwrap();
+        let err_long = prompt_password_from_tty(&slave3, "pw: ").err().unwrap().to_string();
+        assert!(err_long.contains("exceeds"), "{err_long}");
+        assert!(echo_enabled(&slave3), "ECHO must be restored on oversize error");
     }
 }
