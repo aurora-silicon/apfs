@@ -1,0 +1,754 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! Verified Stage 1 Aura release resolution, checksum verification, format
+//! detection, and anti-downgrade checks for `aurora-stub upgrade-stub`.
+//!
+//! Supports:
+//! - Direct local Stage 1 binaries (`aura.bin` / `aura-boot.macho`) with
+//!   optional `--stage1-sha256 <hex>` verification.
+//! - Local or HTTPS `.zip` release archives verified against an expected outer
+//!   archive SHA-256 and inner member SHA-256.
+//! - Named release channel versions (`latest` or a tag such as `v1.0.0b21`)
+//!   resolved from a JSON release manifest (`--stage1-manifest <path|url>`).
+//! - Anti-downgrade refusal: refuses to replace a newer already-enrolled Stage 1
+//!   (e.g., slim `1.0.0b20-179-gb8c198bd`) with an older release channel build
+//!   (e.g., `v1.0.0b18` or `v1.0.0b20`) unless `--dev-allow-unqualified`.
+
+use std::path::Path;
+
+use crate::error::{Error, Result, refuse};
+use crate::hash::{hex, parse_hex, sha256};
+use crate::json::{self, Value};
+use crate::m1n1::{self, Format};
+use crate::source;
+use crate::stage1::OBJECT_LIMIT;
+use crate::zip::Archive;
+
+const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+
+/// A resolved and cryptographically verified Stage 1 payload ready to prepare
+/// with the target stub's variables.
+#[derive(Clone, Debug)]
+pub struct ResolvedStage1 {
+    pub bytes: Vec<u8>,
+    pub format: Format,
+    #[allow(dead_code)]
+    pub sha256: [u8; 32],
+    pub version: Option<String>,
+    pub source_label: String,
+    pub verified_digest: bool,
+}
+
+/// Inputs describing where to obtain the Stage 1 Aura payload.
+#[derive(Clone, Debug, Default)]
+pub struct Stage1Spec {
+    /// Local path, HTTPS URL, or release tag / `"latest"`.
+    pub spec: String,
+    /// Optional explicit format override (`raw` or `macho`). Auto-detected if `None`.
+    pub format: Option<Format>,
+    /// Optional expected SHA-256 hex digest of the Stage 1 binary (or zip archive).
+    pub expected_sha256: Option<String>,
+    /// Optional release channel manifest JSON path (for tag / `"latest"` resolution).
+    pub manifest: Option<std::path::PathBuf>,
+    /// Allow unverified URLs or Stage 1 downgrades (dev override only).
+    pub allow_unqualified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChannelEntry {
+    tag: String,
+    url: String,
+    archive_sha256: Option<[u8; 32]>,
+    member: String,
+    member_sha256: [u8; 32],
+    member_size: Option<usize>,
+    format: Format,
+}
+
+/// Resolve and verify the Stage 1 Aura binary according to `spec`.
+pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
+    let target = spec.spec.trim();
+    if target.is_empty() {
+        refuse!("--stage1 must not be empty");
+    }
+
+    let expected_override = match &spec.expected_sha256 {
+        Some(h) => Some(parse_sha256_hex(h, "--stage1-sha256")?),
+        None => None,
+    };
+
+    // 1. Local path on disk (raw binary, Mach-O, or .zip release archive).
+    let local_path = Path::new(target);
+    if !target.starts_with("https://") && !target.contains("://") && local_path.exists() {
+        return resolve_local_path(local_path, spec.format, expected_override);
+    }
+
+    // 2. Direct HTTPS URL (must carry an expected SHA-256 unless dev override).
+    if target.starts_with("https://") {
+        if expected_override.is_none() && !spec.allow_unqualified {
+            refuse!(
+                "refusing unverified Stage 1 URL {target}: pass --stage1-sha256 <hex> or use --stage1-manifest"
+            );
+        }
+        return resolve_remote_url(target, spec.format, expected_override, None);
+    }
+
+    if target.contains("://") {
+        refuse!("unsupported Stage 1 URL scheme in {target:?} (only https:// is allowed)");
+    }
+
+    // 3. Release channel tag (`latest` or `v1.0.0bXX`) via `--stage1-manifest`.
+    let Some(manifest_path) = &spec.manifest else {
+        refuse!(
+            "Stage 1 {target:?} is not an existing local file; pass --stage1-manifest <path> to resolve a release channel version, or pass a local aura.bin/zip path"
+        );
+    };
+    let text = std::fs::read_to_string(manifest_path)?;
+    let entry = lookup_channel_entry(&text, target, spec.format)?;
+    let expected_member = expected_override.unwrap_or(entry.member_sha256);
+
+    let url = entry.url.trim();
+    if url.starts_with("https://") {
+        let mut resolved = resolve_remote_url(
+            url,
+            Some(entry.format),
+            entry.archive_sha256,
+            Some((&entry.member, expected_member, entry.member_size)),
+        )?;
+        resolved.source_label = format!("release {} ({})", entry.tag, entry.member);
+        if resolved.version.is_none() {
+            resolved.version = Some(entry.tag);
+        }
+        Ok(resolved)
+    } else {
+        // Manifest may reference a local path (relative to manifest dir or absolute)
+        // for offline/air-gapped channel testing.
+        let path = if Path::new(url).is_absolute() {
+            Path::new(url).to_path_buf()
+        } else {
+            manifest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(url)
+        };
+        let mut resolved = resolve_zip_or_raw_with_member(
+            &path,
+            Some(entry.format),
+            entry.archive_sha256,
+            Some((&entry.member, expected_member, entry.member_size)),
+        )?;
+        resolved.source_label = format!("release {} ({})", entry.tag, entry.member);
+        if resolved.version.is_none() {
+            resolved.version = Some(entry.tag);
+        }
+        Ok(resolved)
+    }
+}
+
+fn resolve_local_path(
+    path: &Path,
+    format_override: Option<Format>,
+    expected_sha256: Option<[u8; 32]>,
+) -> Result<ResolvedStage1> {
+    resolve_zip_or_raw_with_member(path, format_override, expected_sha256, None)
+}
+
+fn resolve_zip_or_raw_with_member(
+    path: &Path,
+    format_override: Option<Format>,
+    expected_outer: Option<[u8; 32]>,
+    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
+) -> Result<ResolvedStage1> {
+    let raw = std::fs::read(path)?;
+    let is_zip = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        || raw.starts_with(b"PK\x03\x04");
+    if is_zip {
+        if let Some(want) = expected_outer {
+            let got = sha256(&raw);
+            if got != want {
+                refuse!(
+                    "Stage 1 archive {} SHA-256 mismatch: expected {}, got {}",
+                    path.display(),
+                    hex(&want),
+                    hex(&got)
+                );
+            }
+        }
+        extract_from_zip_source(
+            &path.to_string_lossy(),
+            format_override,
+            expected_member,
+            expected_outer.is_some(),
+        )
+    } else {
+        if raw.len() > OBJECT_LIMIT {
+            refuse!(
+                "Stage 1 {} is {} bytes; maximum is {OBJECT_LIMIT}",
+                path.display(),
+                raw.len()
+            );
+        }
+        let got = sha256(&raw);
+        let verified = match expected_member.map(|(_, d, _)| d).or(expected_outer) {
+            Some(want) => {
+                if got != want {
+                    refuse!(
+                        "Stage 1 {} SHA-256 mismatch: expected {}, got {}",
+                        path.display(),
+                        hex(&want),
+                        hex(&got)
+                    );
+                }
+                true
+            }
+            None => false,
+        };
+        let format = resolve_format(&raw, format_override)?;
+        let version = m1n1::version(&raw);
+        Ok(ResolvedStage1 {
+            bytes: raw,
+            format,
+            sha256: got,
+            version,
+            source_label: path.display().to_string(),
+            verified_digest: verified,
+        })
+    }
+}
+
+fn resolve_remote_url(
+    url: &str,
+    format_override: Option<Format>,
+    expected_outer: Option<[u8; 32]>,
+    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
+) -> Result<ResolvedStage1> {
+    let src = source::open(url)?;
+    if src.len() > OBJECT_LIMIT as u64 {
+        refuse!(
+            "remote Stage 1 {url} is {} bytes; maximum is {OBJECT_LIMIT}",
+            src.len()
+        );
+    }
+    let mut raw = vec![0u8; src.len() as usize];
+    src.read_at(0, &mut raw)?;
+
+    if let Some(want) = expected_outer {
+        let got = sha256(&raw);
+        if got != want {
+            refuse!(
+                "remote Stage 1 {url} SHA-256 mismatch: expected {}, got {}",
+                hex(&want),
+                hex(&got)
+            );
+        }
+    }
+
+    if raw.starts_with(b"PK\x03\x04") || url.to_ascii_lowercase().ends_with(".zip") {
+        let zip = Archive::open(Box::new(MemSource(raw)))?;
+        extract_from_archive(
+            &zip,
+            url,
+            format_override,
+            expected_member,
+            expected_outer.is_some(),
+        )
+    } else {
+        let got = sha256(&raw);
+        let verified = match expected_member.map(|(_, d, _)| d).or(expected_outer) {
+            Some(want) => {
+                if got != want {
+                    refuse!(
+                        "remote Stage 1 {url} SHA-256 mismatch: expected {}, got {}",
+                        hex(&want),
+                        hex(&got)
+                    );
+                }
+                true
+            }
+            None => false,
+        };
+        let format = resolve_format(&raw, format_override)?;
+        let version = m1n1::version(&raw);
+        Ok(ResolvedStage1 {
+            bytes: raw,
+            format,
+            sha256: got,
+            version,
+            source_label: url.to_string(),
+            verified_digest: verified,
+        })
+    }
+}
+
+fn extract_from_zip_source(
+    location: &str,
+    format_override: Option<Format>,
+    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
+    outer_verified: bool,
+) -> Result<ResolvedStage1> {
+    let zip = Archive::open(source::open(location)?)?;
+    extract_from_archive(&zip, location, format_override, expected_member, outer_verified)
+}
+
+fn extract_from_archive(
+    zip: &Archive,
+    label: &str,
+    format_override: Option<Format>,
+    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
+    outer_verified: bool,
+) -> Result<ResolvedStage1> {
+    let candidates: Vec<&str> = match (expected_member.map(|(m, _, _)| m), format_override) {
+        (Some(m), _) => vec![m],
+        (None, Some(Format::MachO)) => vec!["aura-boot.macho", "aura.macho"],
+        (None, Some(Format::Raw)) | (None, None) => vec!["aura.bin", "m1n1.bin"],
+    };
+    let (member_name, entry) = candidates
+        .into_iter()
+        .find_map(|name| zip.entry(name).map(|e| (name, e)))
+        .ok_or_else(|| {
+            Error::Refused(format!(
+                "Stage 1 archive {label} contains no recognized Stage 1 member"
+            ))
+        })?;
+    if entry.size > OBJECT_LIMIT as u64 {
+        refuse!(
+            "Stage 1 archive member {member_name} is {} bytes; maximum is {OBJECT_LIMIT}",
+            entry.size
+        );
+    }
+    let bytes = zip.read(entry)?;
+    let got = sha256(&bytes);
+    let mut verified = outer_verified;
+    if let Some((_, want_sha, want_size)) = expected_member {
+        if let Some(sz) = want_size
+            && bytes.len() != sz
+        {
+            refuse!(
+                "Stage 1 member {member_name} size mismatch: expected {sz} bytes, got {}",
+                bytes.len()
+            );
+        }
+        if got != want_sha {
+            refuse!(
+                "Stage 1 member {member_name} SHA-256 mismatch: expected {}, got {}",
+                hex(&want_sha),
+                hex(&got)
+            );
+        }
+        verified = true;
+    }
+    let format = resolve_format(&bytes, format_override)?;
+    let version = m1n1::version(&bytes);
+    Ok(ResolvedStage1 {
+        bytes,
+        format,
+        sha256: got,
+        version,
+        source_label: format!("{label}#{member_name}"),
+        verified_digest: verified,
+    })
+}
+
+fn lookup_channel_entry(
+    manifest_json: &str,
+    want_tag: &str,
+    format_override: Option<Format>,
+) -> Result<ChannelEntry> {
+    let doc = json::parse(manifest_json)?;
+    let format = format_override.unwrap_or(Format::Raw);
+    let default_member = match format {
+        Format::Raw => "aura.bin",
+        Format::MachO => "aura-boot.macho",
+    };
+
+    // Format A: `releases` array (explicit channel manifest).
+    if let Some(arr) = doc.get("releases").and_then(Value::as_array) {
+        let pick = if want_tag.eq_ignore_ascii_case("latest") {
+            let latest_tag = doc.str_field("latest");
+            match latest_tag {
+                Some(t) => arr.iter().find(|r| r.str_field("tag") == Some(t)),
+                None => arr.first(),
+            }
+        } else {
+            arr.iter().find(|r| r.str_field("tag") == Some(want_tag))
+        };
+        let Some(entry) = pick else {
+            refuse!("Stage 1 manifest has no release matching {want_tag:?}");
+        };
+        return parse_release_object(entry, format, default_member);
+    }
+
+    // Format B: `RELEASE-STABLE` `stage-releases.json` (`latest` / `most_recent_versioned`).
+    let section = if want_tag.eq_ignore_ascii_case("latest") {
+        doc.get("latest")
+    } else {
+        ["latest", "most_recent_versioned"]
+            .into_iter()
+            .filter_map(|k| doc.get(k))
+            .find(|s| s.str_field("tag") == Some(want_tag))
+    };
+    let Some(sec) = section else {
+        refuse!("Stage 1 manifest has no release matching {want_tag:?}");
+    };
+    parse_release_object(sec, format, default_member)
+}
+
+fn parse_release_object(
+    obj: &Value,
+    format: Format,
+    default_member: &str,
+) -> Result<ChannelEntry> {
+    let tag = obj
+        .str_field("tag")
+        .ok_or_else(|| Error::Refused("Stage 1 manifest entry missing tag".into()))?
+        .to_string();
+    let stage1 = obj.get("stage1").unwrap_or(obj);
+    let member = stage1
+        .str_field("member")
+        .unwrap_or(default_member)
+        .to_string();
+
+    let url = if let Some(u) = stage1.str_field("url").or_else(|| obj.str_field("url")) {
+        // GitHub release page URL in `stage-releases.json` -> resolve direct asset URL
+        // only if `asset_url` / `archive_url` is explicitly present, otherwise use `url`.
+        if let Some(au) = stage1
+            .str_field("archive_url")
+            .or_else(|| obj.str_field("archive_url"))
+        {
+            au.to_string()
+        } else {
+            u.to_string()
+        }
+    } else {
+        refuse!("Stage 1 manifest entry {tag:?} missing url");
+    };
+
+    let archive_sha256 = match stage1.str_field("archive").or_else(|| stage1.str_field("archive_sha256")) {
+        Some(h) => Some(parse_sha256_hex(h, "manifest archive SHA-256")?),
+        None => None,
+    };
+
+    let (member_sha256, member_size) = if let Some(files) = stage1.get("files").and_then(Value::as_object)
+        && let Some(meta) = files.get(&member)
+    {
+        let h = meta
+            .str_field("sha256")
+            .ok_or_else(|| Error::Refused(format!("Stage 1 manifest {tag} files.{member} missing sha256")))?;
+        let sz = meta.get("size").and_then(Value::as_u64).map(|n| n as usize);
+        (parse_sha256_hex(h, "manifest member sha256")?, sz)
+    } else if let Some(h) = stage1.str_field("sha256").or_else(|| stage1.str_field("member_sha256")) {
+        let sz = stage1.get("size").and_then(Value::as_u64).map(|n| n as usize);
+        (parse_sha256_hex(h, "manifest sha256")?, sz)
+    } else {
+        refuse!("Stage 1 manifest entry {tag:?} missing verified SHA-256 for {member:?}");
+    };
+
+    Ok(ChannelEntry {
+        tag,
+        url,
+        archive_sha256,
+        member,
+        member_sha256,
+        member_size,
+        format,
+    })
+}
+
+fn resolve_format(bytes: &[u8], explicit: Option<Format>) -> Result<Format> {
+    let is_macho = bytes.starts_with(&MACHO_MAGIC);
+    match explicit {
+        Some(Format::MachO) => {
+            if !is_macho {
+                refuse!("--stage1-format macho given, but Stage 1 binary is not a 64-bit Mach-O");
+            }
+            Ok(Format::MachO)
+        }
+        Some(Format::Raw) => {
+            if is_macho {
+                refuse!("--stage1-format raw given, but Stage 1 binary is a Mach-O image");
+            }
+            Ok(Format::Raw)
+        }
+        None => Ok(if is_macho { Format::MachO } else { Format::Raw }),
+    }
+}
+
+fn parse_sha256_hex(raw: &str, label: &str) -> Result<[u8; 32]> {
+    let s = raw.trim();
+    if s.len() != 64 {
+        refuse!("{label} must be 64 hex characters");
+    }
+    parse_hex(s).ok_or_else(|| Error::Refused(format!("{label} is not valid hex")))
+}
+
+/// Parsed Aura/m1n1 semantic version for anti-downgrade comparison:
+/// e.g. `v1.0.0b18`, `v1.0.0b20`, `1.0.0b20-179-gb8c198bd`, `v1.0.0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AuraVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// `0` for beta (`bN`), `1` for final release (so `1.0.0` > `1.0.0b20`).
+    pub is_final: u8,
+    pub beta: u32,
+    pub commits_ahead: u32,
+}
+
+pub fn parse_aura_version(raw: &str) -> Option<AuraVersion> {
+    let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    if s.is_empty() {
+        return None;
+    }
+    // Split optional `-<commits>-g<sha>` suffix.
+    let (base, commits_ahead) = match s.split_once('-') {
+        Some((b, rest)) => {
+            let commits = rest
+                .split('-')
+                .next()
+                .and_then(|c| c.parse::<u32>().ok())
+                .unwrap_or(0);
+            (b, commits)
+        }
+        None => (s, 0),
+    };
+    let (nums, is_final, beta) = match base.split_once('b') {
+        Some((n, b)) => (n, 0u8, b.parse::<u32>().ok()?),
+        None => (base, 1u8, 0u32),
+    };
+    let mut parts = nums.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next().map(|p| p.parse::<u32>().ok()).unwrap_or(Some(0))?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(AuraVersion {
+        major,
+        minor,
+        patch,
+        is_final,
+        beta,
+        commits_ahead,
+    })
+}
+
+/// Distinguish Aura Stage 1 versions from legacy Asahi `m1n1` versions so
+/// migrating from `m1n1` (e.g. `v1.5.2`) to slim Aura (`1.0.0b20-179-gb8c198bd`)
+/// is never misclassified as a downgrade, while Aura-to-Aura downgrades and
+/// unknown candidates targeting an Aura install are refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stage1Identity {
+    Aura(AuraVersion),
+    LegacyM1n1(String),
+    Unknown,
+}
+
+pub fn classify_stage1_bytes(bytes: &[u8], fallback_version: Option<&str>) -> Stage1Identity {
+    let has_aura_marker = bytes
+        .windows(b"AURORA-S1-CFG01\0".len())
+        .any(|w| w == b"AURORA-S1-CFG01\0")
+        || bytes
+            .windows(b"chosen.aurora,aura-stage1-version=".len())
+            .any(|w| w == b"chosen.aurora,aura-stage1-version=");
+    let detected = m1n1::version(bytes).or_else(|| fallback_version.map(str::to_string));
+    classify_stage1_version(detected.as_deref(), has_aura_marker)
+}
+
+pub fn classify_stage1_version(raw: Option<&str>, force_aura: bool) -> Stage1Identity {
+    let Some(ver) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Stage1Identity::Unknown;
+    };
+    let lower = ver.to_ascii_lowercase();
+    let looks_aura = force_aura
+        || lower.contains("aura")
+        || parse_aura_version(ver).is_some_and(|v| v.is_final == 0);
+    if looks_aura {
+        if let Some(av) = parse_aura_version(ver) {
+            return Stage1Identity::Aura(av);
+        }
+    }
+    if ver.starts_with('v') || ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        // Explicit `aura` or `1.0.0bN` is Aura; plain `v1.5.2` without beta/aura
+        // marker is legacy m1n1 unless `force_aura` was set.
+        return Stage1Identity::LegacyM1n1(ver.to_string());
+    }
+    Stage1Identity::Unknown
+}
+
+/// Refuse to downgrade an already-enrolled Aura Stage 1 (such as slim
+/// `1.0.0b20-179-gb8c198bd`) to an older Aura build (such as `v1.0.0b18` or
+/// `v1.0.0b20`) or to an unversioned/unknown candidate, while allowing clean
+/// forward migration from legacy `m1n1` (e.g. `v1.5.2`) to Aura.
+pub fn check_no_downgrade_identity(
+    current: &Stage1Identity,
+    current_label: Option<&str>,
+    candidate: &Stage1Identity,
+    candidate_label: Option<&str>,
+    allow_unqualified: bool,
+) -> Result<()> {
+    match (current, candidate) {
+        (Stage1Identity::Aura(cur), Stage1Identity::Aura(cand)) if cand < cur => {
+            let cs = current_label.unwrap_or("installed Aura");
+            let ns = candidate_label.unwrap_or("candidate Aura");
+            if allow_unqualified {
+                println!(
+                    "WARNING: --dev-allow-unqualified permitting Stage 1 downgrade from {cs} to {ns}"
+                );
+                return Ok(());
+            }
+            refuse!(
+                "refusing Stage 1 downgrade: installed Aura Stage 1 is {cs}, candidate is {ns}; \
+                 pass a newer Stage 1 or --dev-allow-unqualified"
+            );
+        }
+        (Stage1Identity::Aura(_), Stage1Identity::Unknown | Stage1Identity::LegacyM1n1(_)) => {
+            let cs = current_label.unwrap_or("installed Aura");
+            let ns = candidate_label.unwrap_or("unknown");
+            if allow_unqualified {
+                println!(
+                    "WARNING: --dev-allow-unqualified permitting replacement of Aura Stage 1 ({cs}) with unverified/legacy candidate ({ns})"
+                );
+                return Ok(());
+            }
+            refuse!(
+                "refusing to replace Aura Stage 1 ({cs}) with candidate ({ns}) that has no newer Aura version; \
+                 pass a versioned Aura Stage 1 or --dev-allow-unqualified"
+            );
+        }
+        // Migrating from legacy Asahi m1n1 (e.g. v1.5.2) to Aura is a valid forward migration.
+        (Stage1Identity::LegacyM1n1(_), Stage1Identity::Aura(_)) => Ok(()),
+        _ => Ok(()),
+    }
+}
+
+/// Convenience wrapper for string-only version checks in tests.
+#[cfg(test)]
+pub fn check_no_downgrade(
+    current_version: Option<&str>,
+    candidate_version: Option<&str>,
+    allow_unqualified: bool,
+) -> Result<()> {
+    let cur = classify_stage1_version(current_version, false);
+    let cand = classify_stage1_version(candidate_version, false);
+    check_no_downgrade_identity(&cur, current_version, &cand, candidate_version, allow_unqualified)
+}
+
+struct MemSource(Vec<u8>);
+
+impl source::Source for MemSource {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = offset as usize;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        let slice = self
+            .0
+            .get(start..end)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        buf.copy_from_slice(slice);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_orders_aura_versions_for_anti_downgrade() {
+        let b18 = parse_aura_version("v1.0.0b18").unwrap();
+        let b20 = parse_aura_version("v1.0.0b20").unwrap();
+        let slim = parse_aura_version("1.0.0b20-179-gb8c198bd").unwrap();
+        let final_100 = parse_aura_version("v1.0.0").unwrap();
+        assert!(b18 < b20);
+        assert!(b20 < slim);
+        assert!(slim < final_100);
+
+        // Must refuse downgrading slim b8c198bd back to v1.0.0b18 or v1.0.0b20.
+        assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b18"), false).is_err());
+        assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), false).is_err());
+        assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), true).is_ok());
+        assert!(check_no_downgrade(Some("v1.0.0b18"), Some("1.0.0b20-179-gb8c198bd"), false).is_ok());
+    }
+
+    #[test]
+    fn verifies_local_stage1_digest_and_detects_format() {
+        let dir = std::env::temp_dir().join(format!("aurora-stage1-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = vec![0u8; m1n1::PAGE];
+        raw[..12].copy_from_slice(b"##m1n1_ver##");
+        raw[12..34].copy_from_slice(b"1.0.0b20-179-gb8c198bd");
+        let p = dir.join("aura.bin");
+        std::fs::write(&p, &raw).unwrap();
+        let digest = hex(&sha256(&raw));
+
+        let ok = resolve(&Stage1Spec {
+            spec: p.display().to_string(),
+            format: None,
+            expected_sha256: Some(digest.clone()),
+            manifest: None,
+            allow_unqualified: false,
+        })
+        .unwrap();
+        assert_eq!(ok.format, Format::Raw);
+        assert!(ok.verified_digest);
+        assert_eq!(ok.version.as_deref(), Some("1.0.0b20-179-gb8c198bd"));
+
+        // Tampered digest must be refused.
+        let bad = resolve(&Stage1Spec {
+            spec: p.display().to_string(),
+            format: None,
+            expected_sha256: Some("0".repeat(64)),
+            manifest: None,
+            allow_unqualified: false,
+        });
+        assert!(bad.is_err());
+
+        // Remote URL without digest is refused unless dev override.
+        let unverified_url = resolve(&Stage1Spec {
+            spec: "https://example.invalid/aura.bin".into(),
+            format: None,
+            expected_sha256: None,
+            manifest: None,
+            allow_unqualified: false,
+        });
+        assert!(unverified_url.is_err());
+
+        // Manifest resolution against local file path verifies SHA-256 cleanly.
+        let manifest_path = dir.join("stage1-manifest.json");
+        let manifest = format!(
+            r#"{{
+              "latest": "v1.0.0b21",
+              "releases": [
+                {{
+                  "tag": "v1.0.0b21",
+                  "url": "aura.bin",
+                  "sha256": "{digest}",
+                  "size": {}
+                }}
+              ]
+            }}"#,
+            raw.len()
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let from_manifest = resolve(&Stage1Spec {
+            spec: "latest".into(),
+            format: None,
+            expected_sha256: None,
+            manifest: Some(manifest_path),
+            allow_unqualified: false,
+        })
+        .unwrap();
+        assert!(from_manifest.verified_digest);
+        assert_eq!(from_manifest.bytes, raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
