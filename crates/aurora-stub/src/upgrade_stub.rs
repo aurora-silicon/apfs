@@ -1602,37 +1602,20 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         );
     }
 
-    // Resolve and verify optional Stage 1 replacement (with anti-downgrade guard).
-    let staged_boot_obj = prepare_stage1_replacement(&ro.stub, &sys, args)?;
+    // Every new upgrade includes a verified channel release or an explicit override.
+    let (staged_boot_obj, staged_sha, staged_version) =
+        prepare_stage1_replacement(&ro.stub, &sys, args)?;
 
-    // Check current enrolled Stage 1 vs boot.bin consistency on installed stub.
-    // On legacy Asahi 13.5 stubs with no open journal, Finish Installation's
-    // boot.bin often differs from the enrolled object; when `--stage1` is
-    // explicitly replacing boot.bin we note the migration and proceed, while
-    // preserving the strict check when keeping the existing boot.bin.
+    // Legacy stubs may have a different enrolled object. The new object replaces both.
     let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str);
     if let Some(enrolled) = boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
         && let Some(b) = &sys.boot_bin
         && sha256(b) != enrolled.payload_sha256
     {
-        if staged_boot_obj.is_some() {
-            println!(
-                "  Stage 1 migration: legacy boot.bin differs from enrolled Stage 1 ({}); \
-                 replacing boot.bin with incoming Stage 1",
-                boot::short(&enrolled.coih)
-            );
-        } else if !args.dev_allow_unqualified {
-            refuse!(
-                "installed stub boot.bin does not match enrolled Stage 1 ({}); \
-                 pass --stage1 <path|ver> to replace it, or reconcile the previous update first",
-                boot::short(&enrolled.coih)
-            );
-        } else {
-            println!(
-                "  WARNING: --dev-allow-unqualified continuing with boot.bin != enrolled Stage 1 ({})",
-                boot::short(&enrolled.coih)
-            );
-        }
+        println!(
+            "  Stage 1 migration: legacy boot.bin differs from enrolled Stage 1 ({}); replacing boot.bin with incoming Stage 1",
+            boot::short(&enrolled.coih)
+        );
     }
 
     // Validate 1-trip owner inputs early (before any disk write!).
@@ -1717,19 +1700,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                     tss_cacert: args.tss_cacert.clone(),
                 }),
             },
-            staged_boot_obj.as_ref().map(|(s, _, _)| StagedBootObject {
-                boot_bin: s.boot_bin.clone(),
-                step2: s.step2.clone(),
-                companions: s
-                    .companions
-                    .iter()
-                    .map(|c| firmware::LauncherFile {
-                        name: c.name.clone(),
-                        bytes: c.bytes.clone(),
-                        mode: c.mode,
-                    })
-                    .collect(),
-            }),
+            Some(staged_boot_obj),
         )?;
         println!("plan only: nothing was written without --commit.");
         return Ok(());
@@ -1788,8 +1759,8 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         policy_commit_sent: false,
         policy_committed: false,
         policy_commit_ambiguous: false,
-        staged_stage1_sha256: staged_boot_obj.as_ref().map(|(_, h, _)| h.clone()),
-        staged_stage1_version: staged_boot_obj.as_ref().and_then(|(_, _, v)| v.clone()),
+        staged_stage1_sha256: Some(staged_sha),
+        staged_stage1_version: staged_version,
     };
     state.save(&state_path)?;
 
@@ -1874,7 +1845,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                     tss_cacert: args.tss_cacert.clone(),
                 }),
             },
-            staged_boot_obj.map(|(s, _, _)| s),
+            Some(staged_boot_obj),
         )?;
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
@@ -2189,12 +2160,9 @@ fn prepare_stage1_replacement(
     stub: &Stub,
     sys: &SystemState,
     args: &Args,
-) -> Result<Option<(StagedBootObject, String, Option<String>)>> {
-    let Some(spec_str) = &args.stage1 else {
-        return Ok(None);
-    };
+) -> Result<(StagedBootObject, String, Option<String>)> {
     let resolved = stage1_release::resolve(&Stage1Spec {
-        spec: spec_str.clone(),
+        spec: args.stage1.clone().unwrap_or_else(|| "latest".into()),
         format: args.stage1_format,
         expected_sha256: args.stage1_sha256.clone(),
         manifest: args.stage1_manifest.clone(),
@@ -2315,7 +2283,7 @@ fn prepare_stage1_replacement(
             format!(", {} launcher companion(s)", companions.len())
         }
     );
-    Ok(Some((
+    Ok((
         StagedBootObject {
             boot_bin: prepared,
             step2,
@@ -2323,7 +2291,7 @@ fn prepare_stage1_replacement(
         },
         prepared_sha,
         resolved.version,
-    )))
+    ))
 }
 
 fn script_enrolls_format(text: &str, format: Format) -> bool {
@@ -3886,6 +3854,28 @@ mod tests {
     }
 
     fn base_upgrade_args(env: &Env) -> Args {
+        let new_s1_path = env.tmp.0.join("aura-slim.bin");
+        let new_s1_bytes = make_slim_stage1("1.0.0b20-179-gb8c198bd");
+        fs::write(&new_s1_path, &new_s1_bytes).unwrap();
+        let s1_sha = hex(&sha256(&new_s1_bytes));
+
+        let manifest_path = env.tmp.0.join("stage1-manifest.json");
+        fs::write(
+            &manifest_path,
+            format!(
+                r#"{{
+                  "latest": "v1.0.0b20-179-gb8c198bd",
+                  "releases": [{{
+                    "tag": "v1.0.0b20-179-gb8c198bd",
+                    "url": "aura-slim.bin",
+                    "sha256": "{s1_sha}",
+                    "size": {}
+                  }}]
+                }}"#,
+                new_s1_bytes.len()
+            ),
+        )
+        .unwrap();
         Args {
             action: Action::Upgrade,
             device: env.stub_img.clone(),
@@ -3898,6 +3888,7 @@ mod tests {
             ipsw: Some(env.ipsw_new.to_string_lossy().into_owned()),
             apticket: Some(env.ticket_new.clone()),
             qualified_data: Some(env.qual_file.clone()),
+            stage1_manifest: Some(manifest_path),
             soc: Some("t8112".into()),
             board: Some("j413".into()),
             esp: Some(env.esp_dir.clone()),
@@ -3961,35 +3952,37 @@ mod tests {
     }
 
     #[test]
+    fn default_stage1_requires_channel_before_writes() {
+        let env = build_env("channel-preflight", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        let manifest = args.stage1_manifest.take();
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let before = sha256(&fs::read(&env.isc_img).unwrap());
+        let xid = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+            .unwrap().cx.xid();
+        let start = xid();
+        for expected in ["--stage1-manifest", "SHA-256 mismatch"] {
+            let err = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None)
+                .unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(!args.backup_dir.as_ref().unwrap().exists());
+            assert!(!args.state_path.as_ref().unwrap().exists());
+            assert!(!args.journal.as_ref().unwrap().exists());
+            assert!(!sep.committed);
+            assert_eq!(xid(), start);
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+            args.stage1_manifest = manifest.clone();
+            fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
+        }
+    }
+
+    #[test]
     fn one_trip_end_to_end_with_simulated_enclave_and_stage1_upgrade() {
         let env = build_env("e2e-onetrip", "27.2", false);
-        let new_s1_path = env.tmp.0.join("aura-slim.bin");
-        let new_s1_bytes = make_slim_stage1("1.0.0b20-179-gb8c198bd");
-        fs::write(&new_s1_path, &new_s1_bytes).unwrap();
-        let s1_sha = hex(&sha256(&new_s1_bytes));
-
-        let manifest_path = env.tmp.0.join("stage1-manifest.json");
-        fs::write(
-            &manifest_path,
-            format!(
-                r#"{{
-                  "latest": "v1.0.0b20-179-gb8c198bd",
-                  "releases": [{{
-                    "tag": "v1.0.0b20-179-gb8c198bd",
-                    "url": "aura-slim.bin",
-                    "sha256": "{s1_sha}",
-                    "size": {}
-                  }}]
-                }}"#,
-                new_s1_bytes.len()
-            ),
-        )
-        .unwrap();
-
         let mut args = base_upgrade_args(&env);
         args.skip_container_backup_for_test = false; // exercise full stub+iSC backup verification
-        args.stage1 = Some("latest".into());
-        args.stage1_manifest = Some(manifest_path);
+        assert!(args.stage1.is_none());
 
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
@@ -4108,6 +4101,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(st.phase, Phase::ReadyForRecovery);
+        assert_eq!(st.staged_stage1_sha256, Some(hex(&sha256(&new_boot_bin))));
+        assert_eq!(st.staged_stage1_version, m1n1::version(&new_boot_bin));
         assert!(st.policy_committed);
         assert!(!st.rollback_permitted());
 

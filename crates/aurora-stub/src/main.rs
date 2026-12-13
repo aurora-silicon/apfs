@@ -180,7 +180,7 @@ commands:
                                (also accepted as --allow-missing-fwabi)
       --soc <soc>              override detected SoC (offline image runs)
       --board <board>          override detected board (offline image runs)
-      --stage1 <path|ver>      replacement Stage 1 Aura binary, .zip, or tag
+      --stage1 <path|ver>      Stage 1 binary, .zip, or tag (default latest)
       --stage1-format raw|macho Stage 1 format (auto-detected if omitted)
       --stage1-sha256 <hex>    expected SHA-256 of the Stage 1 artifact
       --stage1-manifest <path> release manifest JSON for tag / \"latest\" lookup

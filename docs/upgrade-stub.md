@@ -26,7 +26,11 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      `--dev-allow-unqualified` (or `--allow-missing-fwabi`) is passed.
    - Verifies AC power on battery-equipped laptops (`--skip-power-check` for
      offline image runs).
-   - Resolves and cryptographically verifies any replacement Stage 1 (`--stage1`
+   - Defaults to the latest Stage 1 in a trusted release manifest supplied
+     via `--stage1-manifest`. The caller must authenticate the manifest.
+     A missing manifest stops a default upgrade before changes. Status,
+     rollback, verification and finalization work without it.
+   - Resolves and cryptographically verifies the replacement Stage 1 (`--stage1`
      local binary, `.zip`, HTTPS URL with `--stage1-sha256`, or release channel
      tag via `--stage1-manifest`), checks 16 KiB page alignment for firmware
      `>= 26`, verifies the Stage 2 target on the ESP, allows clean forward

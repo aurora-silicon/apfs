@@ -78,7 +78,10 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
 
     // 1. Local path on disk (raw binary, Mach-O, or .zip release archive).
     let local_path = Path::new(target);
-    if !target.starts_with("https://") && !target.contains("://") && local_path.exists() {
+    // Reserve the channel selector even if the working directory has a file
+    // named latest. An explicit ./latest remains a local path.
+    let latest = target.eq_ignore_ascii_case("latest");
+    if !latest && !target.contains("://") && local_path.exists() {
         return resolve_local_path(local_path, spec.format, expected_override);
     }
 
@@ -98,13 +101,19 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
 
     // 3. Release channel tag (`latest` or `v1.0.0bXX`) via `--stage1-manifest`.
     let Some(manifest_path) = &spec.manifest else {
+        if latest {
+            refuse!("the latest Stage 1 needs a trusted --stage1-manifest <path> or an explicit --stage1 <path> override");
+        }
         refuse!(
             "Stage 1 {target:?} is not an existing local file; pass --stage1-manifest <path> to resolve a release channel version, or pass a local aura.bin/zip path"
         );
     };
     let text = std::fs::read_to_string(manifest_path)?;
     let entry = lookup_channel_entry(&text, target, spec.format)?;
-    let expected_member = expected_override.unwrap_or(entry.member_sha256);
+    let expected_member = entry.member_sha256;
+    if expected_override.is_some_and(|hash| hash != expected_member) {
+        refuse!("--stage1-sha256 disagrees with the Stage 1 release manifest");
+    }
 
     let url = entry.url.trim();
     if url.starts_with("https://") {
@@ -394,6 +403,30 @@ fn lookup_channel_entry(
     parse_release_object(sec, format, default_member)
 }
 
+/// A release page identifies the tag. Only the matching listed archive
+/// supplies Stage 1. Direct asset URLs and offline paths remain valid.
+fn release_asset_url(obj: &Value, tag: &str, location: &str, has_digest: bool) -> Result<String> {
+    const BASE: &str = "https://github.com/aurora-silicon/aura/releases";
+    let location = location.trim();
+    if !location.starts_with(&format!("{BASE}/tag/")) {
+        return Ok(location.to_string());
+    }
+    if location != format!("{BASE}/tag/{tag}")
+        || !tag.starts_with('v')
+        || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+        || parse_aura_version(tag).is_none()
+        || !has_digest
+    {
+        refuse!("expected a matching Aura release tag and a Stage 1 archive SHA-256");
+    }
+    let name = format!("aura-{}-stage1.zip", &tag[1..]);
+    let assets = obj.get("assets").and_then(Value::as_array).unwrap_or_default();
+    if assets.iter().filter(|a| a.as_str() == Some(name.as_str())).count() != 1 {
+        refuse!("expected exactly one {name} in the release assets");
+    }
+    Ok(format!("{BASE}/download/{tag}/{name}"))
+}
+
 fn parse_release_object(
     obj: &Value,
     format: Format,
@@ -409,25 +442,16 @@ fn parse_release_object(
         .unwrap_or(default_member)
         .to_string();
 
-    let url = if let Some(u) = stage1.str_field("url").or_else(|| obj.str_field("url")) {
-        // GitHub release page URL in `stage-releases.json` -> resolve direct asset URL
-        // only if `asset_url` / `archive_url` is explicitly present, otherwise use `url`.
-        if let Some(au) = stage1
-            .str_field("archive_url")
-            .or_else(|| obj.str_field("archive_url"))
-        {
-            au.to_string()
-        } else {
-            u.to_string()
-        }
-    } else {
-        refuse!("Stage 1 manifest entry {tag:?} missing url");
-    };
-
     let archive_sha256 = match stage1.str_field("archive").or_else(|| stage1.str_field("archive_sha256")) {
         Some(h) => Some(parse_sha256_hex(h, "manifest archive SHA-256")?),
         None => None,
     };
+    let location = stage1.str_field("archive_url")
+        .or_else(|| obj.str_field("archive_url"))
+        .or_else(|| stage1.str_field("url"))
+        .or_else(|| obj.str_field("url"))
+        .ok_or_else(|| Error::Refused(format!("Stage 1 manifest entry {tag:?} missing url")))?;
+    let url = release_asset_url(obj, &tag, location, archive_sha256.is_some())?;
 
     let (member_sha256, member_size) = if let Some(files) = stage1.get("files").and_then(Value::as_object)
         && let Some(meta) = files.get(&member)
@@ -674,6 +698,42 @@ mod tests {
         assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), false).is_err());
         assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), true).is_ok());
         assert!(check_no_downgrade(Some("v1.0.0b18"), Some("1.0.0b20-179-gb8c198bd"), false).is_ok());
+    }
+
+    #[test]
+    fn release_pages_select_one_digested_stage1_archive() {
+        let digest = "a".repeat(64);
+        for (key, selector) in [("latest", "latest"), ("most_recent_versioned", "v1.0.0b20")] {
+            let tag = "v1.0.0b20";
+            let name = "aura-1.0.0b20-stage1.zip";
+            let page = format!("https://github.com/aurora-silicon/aura/releases/tag/{tag}");
+            let doc = format!(r#"{{
+                "{key}": {{
+                    "tag":"{tag}", "url":"{page}",
+                    "assets":["aura-1.0.0b20-stage1-debug.zip","{name}"],
+                    "stage1":{{"archive":"{digest}","files":{{
+                        "aura.bin":{{"sha256":"{digest}"}},
+                        "aura-boot.macho":{{"sha256":"{digest}"}}
+                    }}}}
+                }}
+            }}"#);
+            for format in [Format::Raw, Format::MachO] {
+                let entry = lookup_channel_entry(&doc, selector, Some(format)).unwrap();
+                assert_eq!(entry.url, format!(
+                    "https://github.com/aurora-silicon/aura/releases/download/{tag}/{name}"
+                ));
+                let expected = if format == Format::Raw { "aura.bin" } else { "aura-boot.macho" };
+                assert_eq!(entry.member, expected);
+            }
+            for bad in [
+                doc.replace(name, "other.zip"),
+                doc.replace(name, &format!(r#"{name}","{name}"#)),
+                doc.replace(&page, &format!("{page}0")),
+                doc.replace("archive", "missing"),
+            ] {
+                assert!(lookup_channel_entry(&bad, selector, None).is_err());
+            }
+        }
     }
 
     #[test]
