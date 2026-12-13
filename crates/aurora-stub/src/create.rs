@@ -31,8 +31,8 @@ use apfuse_core::volume_select::VolumeSelector;
 use apfuse_fs::keybag::{self, Keybag};
 use apfuse_fs::{Container, Device, Volume};
 use apfuse_fs::manage::{
-    FormatOptions, VolumeEncryption, VolumeOptions, create_encrypted_volume, create_volume,
-    default_max_file_systems, format_container,
+    FormatOptions, InitialDir, VolumeEncryption, VolumeOptions, create_encrypted_volume,
+    create_volume, default_max_file_systems, format_container,
 };
 
 use crate::boot::{self, short};
@@ -790,6 +790,64 @@ fn retire_old_volume_keys(keys: &dyn keys::KeySource, records: &[OldKey]) {
     );
 }
 
+const DATA_INITIAL_DIR_PATHS: &[&str] = &[
+    "private",
+    "private/var",
+    "private/var/db",
+    "private/var/db/dslocal",
+];
+
+fn data_initial_dirs() -> Vec<InitialDir> {
+    DATA_INITIAL_DIR_PATHS
+        .iter()
+        .map(|&path| InitialDir {
+            path: path.to_string(),
+            uid: edit::STUB_OWNER.uid,
+            gid: edit::STUB_OWNER.gid,
+            mode: 0o755,
+        })
+        .collect()
+}
+
+/// Reopen the container from `dev` and verify every initial directory on the
+/// freshly formatted Data volume, unlocking the temporary container with
+/// `volume_io` when Data is encrypted.
+fn verify_data_initial_dirs(
+    dev: &Arc<dyn Device>,
+    data_oid: u64,
+    expected: &[InitialDir],
+    volume_io: Option<Arc<dyn apfuse_fs::device::KeyedIo>>,
+) -> Result<()> {
+    let mut reopened = Container::open(Arc::clone(dev))?;
+    if let Some(io) = volume_io {
+        reopened.unlock_external(io);
+    }
+    let vol = Volume::open(&reopened, data_oid)?;
+    for dir in expected {
+        let Some(node) = crate::stub::find(&vol, &dir.path)? else {
+            return Err(crate::Error::Verify(format!(
+                "Data:/{}: missing after format",
+                dir.path
+            )));
+        };
+        if node.kind != crate::stub::Kind::Dir {
+            return Err(crate::Error::Verify(format!(
+                "Data:/{}: expected directory, found {:?}",
+                dir.path, node.kind
+            )));
+        }
+        if (node.uid, node.gid, node.mode) != (dir.uid, dir.gid, dir.mode) {
+            return Err(crate::Error::Verify(format!(
+                "Data:/{}: expected {}:{} {:04o}, found {}:{} {:04o}",
+                dir.path, dir.uid, dir.gid, dir.mode, node.uid, node.gid, node.mode
+            )));
+        }
+    }
+    apfuse_fs::allocator::Allocator::check_allocation(&reopened)
+        .map_err(|e| crate::Error::Verify(format!("allocation maps: {e}")))?;
+    Ok(())
+}
+
 /// Format the container with an encrypted Data volume as its first volume:
 /// a new media key, a new key for the Data volume, both from the Secure
 /// Enclave.
@@ -866,8 +924,9 @@ fn format_encrypted(
         )?;
         let others: Vec<OldKey> = others.into_iter().cloned().collect();
         retire_old_volume_keys(keys, &others);
+        let expected_dirs = data.initial_dirs.clone();
         let volume_io = keys.volume_io(vgid, &record);
-        let (_, cx) = create_encrypted_volume(
+        let (data_oid, cx) = create_encrypted_volume(
             &cx,
             data,
             &VolumeEncryption {
@@ -878,6 +937,9 @@ fn format_encrypted(
                 key_os_version,
             },
         )?;
+        if !expected_dirs.is_empty() {
+            verify_data_initial_dirs(dev, data_oid, &expected_dirs, Some(Arc::clone(&volume_io)))?;
+        }
         Ok(cx)
     })();
     if made.is_err()
@@ -1225,15 +1287,10 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
 
     let max_volumes = max_file_systems_for_size(dev_size);
 
-    let data_ops = [
-        "private",
-        "private/var",
-        "private/var/db",
-        "private/var/db/dslocal",
-    ]
-    .into_iter()
-    .map(|path| Op::Mkdir { path: path.into() })
-    .collect::<Vec<_>>();
+    let data_ops = DATA_INITIAL_DIR_PATHS
+        .iter()
+        .map(|&path| Op::Mkdir { path: path.into() })
+        .collect::<Vec<_>>();
 
     let build_preboot_ops = |vgid_str: &str| -> Vec<Op> {
         let mut ops = vec![Op::Mkdir {
@@ -1346,10 +1403,16 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     }
 
     // 1. Format the APFS container with Data as the first volume so its UUID
-    //    becomes the volume group UUID (matching Apple's convention).
+    //    becomes the volume group UUID (matching Apple's convention). The empty
+    //    directory service path is written into Data's initial catalog tree so
+    //    both plain and encrypted Data volumes receive it and read it back
+    //    without relaxing the post-format refusal to edit Data.
+    let data_dirs = data_initial_dirs();
     let mut data_opts = VolumeOptions::new(&data_name);
     data_opts.role = VolumeRole::DATA;
     data_opts.uuid = args.vgid;
+    data_opts.initial_dirs = data_dirs.clone();
+    edit::write_plan(out, Role::Data, "create empty directory service path", &data_ops);
     let cx = match &keys {
         None => {
             // A plain Data volume still replaces a container whose volumes
@@ -1376,6 +1439,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                     initial_volume: Some(data_opts),
                 },
             )?;
+            let data_oid = apfuse_fs::Volume::superblock_in_slot(&cx, 0)?.o.oid.get();
+            verify_data_initial_dirs(&dev, data_oid, &data_dirs, None)?;
             if let Some(k) = &key_src {
                 retire_old_volume_keys(k, &old_keys);
             }
@@ -1400,6 +1465,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
             )?
         }
     };
+    let _ = writeln!(out, "    initialized at checkpoint {} and read back", cx.xid());
 
     // 2. Create System joined to Data's volume group (sets VOLGRP_SYSTEM_INO_SPACE
     //    on both, starts System at SYSTEM_INO_SPACE_BASE + FIRST_USER_ID, and
@@ -1424,11 +1490,6 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
 
     let data_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 0)?;
     let pre_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 2)?;
-    // Only the freshly formatted Data volume is populated. Existing stub
-    // update paths must continue to reject writes to Data.
-    edit::write_plan(out, Role::Data, "create empty directory service path", &data_ops);
-    let (xid, cx, _) = edit::apply_volume(&dev, &cx, Role::Data, data_sb.o.oid.get(), &data_ops)?;
-    let _ = writeln!(out, "    committed as checkpoint {xid} and read back");
 
     let vgid_text = uuid_text(&data_sb.volume_group_id);
     let preboot_uuid_text = uuid_text(&pre_sb.vol_uuid);
@@ -5175,12 +5236,12 @@ mod tests {
                 key: 0x5a,
             })
         }
-        fn volume_io<'a>(
-            &'a self,
+        fn volume_io(
+            &self,
             _uuid: [u8; 16],
             _record: &[u8],
-        ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
-            Box::new(StandInIo {
+        ) -> Arc<dyn apfuse_fs::device::KeyedIo> {
+            Arc::new(StandInIo {
                 dev: Arc::clone(&self.dev),
                 key: 0xc3,
             })
@@ -5279,6 +5340,56 @@ mod tests {
             keys.calls(),
             ["new_media_key", "retire_volume_key", "new_volume_key", "retire_volume_key"]
         );
+    }
+
+    #[test]
+    fn encrypted_data_populates_and_reads_back_dslocal() {
+        let tmp = TempDir::new("encrypted-data-dslocal");
+        let img = tmp.path().join("enc.img");
+        blank_image(&img, 64 << 20);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let keys = StandInKeys::new(&dev);
+
+        let mut opts = data_opts(None);
+        opts.initial_dirs = data_initial_dirs();
+        let cx = format_encrypted(&dev, &keys, opts, 4, None, "26B131", &[])
+            .expect("encrypted format with initial_dirs must succeed and read back");
+
+        let data_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap();
+        assert!(data_sb.is_encrypted());
+        assert_eq!(data_sb.num_directories.get(), 4);
+        let data_oid = data_sb.o.oid.get();
+
+        // Without unlocking, opening the encrypted Data volume still fails with NeedsKey.
+        assert!(matches!(
+            apfuse_fs::Volume::open(&cx, data_oid),
+            Err(apfuse_core::Error::NeedsKey)
+        ));
+
+        // Unlocked readback sees private/var/db/dslocal owned by 0:80 mode 0755.
+        use crate::keys::KeySource as _;
+        let mut unlocked = Container::open(Arc::clone(&dev)).unwrap();
+        unlocked.unlock_external(keys.volume_io(data_sb.vol_uuid, &[]));
+        let vol = apfuse_fs::Volume::open(&unlocked, data_oid).unwrap();
+        for path in DATA_INITIAL_DIR_PATHS {
+            let node = crate::stub::find(&vol, path).unwrap().expect(path);
+            assert_eq!(node.kind, crate::stub::Kind::Dir);
+            assert_eq!((node.uid, node.gid, node.mode), (0, 80, 0o755));
+        }
+
+        // System created in the same volume group gets BOOTABLE while Data does not.
+        let mut sys_opts = VolumeOptions::new("Aurora");
+        sys_opts.role = VolumeRole::SYSTEM;
+        sys_opts.bootable = true;
+        sys_opts.group_with = Some(VolumeSelector {
+            slot: Some(0),
+            uuid: None,
+        });
+        let (_, cx) = create_volume(&cx, sys_opts).unwrap();
+        let sys_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 1).unwrap();
+        use apfuse_core::volume::fs_flag;
+        assert_ne!(sys_sb.fs_flags.get() & fs_flag::BOOTABLE, 0);
+        assert_eq!(data_sb.fs_flags.get() & fs_flag::BOOTABLE, 0);
     }
 
     fn mark_volume_encrypted(img: &Path, slot: usize) {
