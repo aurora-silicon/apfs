@@ -4349,6 +4349,39 @@ mod tests {
     }
 
     #[test]
+    fn recovery_swap_checks_inactive_links_and_refuses_collisions_before_writing() {
+        let tmp = TempDir::new("recovery-links");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let extra = format!("{}/boot/{}", s.stub.vgid_text(), "BA".repeat(48));
+        let path = format!("{extra}/{}", firmware::BASESYSTEM);
+        let target = tss::RECOVERY_BASESYSTEM_LINK.to_owned();
+        let mut create = Vec::new();
+        for suffix in ["", "/usr", "/usr/standalone", "/usr/standalone/firmware"] {
+            create.push(Op::Mkdir { path: format!("{extra}{suffix}") });
+        }
+        create.push(Op::Symlink { path: path.clone(), target: target.clone() });
+        crate::edit::apply(&mut s.stub, Role::Recovery, &create, |_| Ok(())).unwrap();
+        let ops = firmware::basesystem_swap(&s.stub, "22G74").unwrap();
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::Symlink { .. })).count(), 2);
+        let saved = format!("{path}.prev-22G74");
+        let collision = Op::Symlink { path: saved.clone(), target };
+        crate::edit::apply(&mut s.stub, Role::Recovery, &[collision], |_| Ok(())).unwrap();
+        let before = snapshot_image(&img);
+        assert!(firmware::basesystem_swap(&s.stub, "22G74").is_err());
+        assert_image_unchanged(&img, &before);
+        let change = [
+            Op::Remove { path: saved },
+            Op::Remove { path: path.clone() },
+            Op::Symlink { path, target: "unrecognized.dmg".into() },
+        ];
+        crate::edit::apply(&mut s.stub, Role::Recovery, &change, |_| Ok(())).unwrap();
+        let before = snapshot_image(&img);
+        assert!(firmware::basesystem_swap(&s.stub, "22G74").is_err());
+        assert_image_unchanged(&img, &before);
+    }
+
+    #[test]
     fn firmware_upgrade_personalizes_from_linux_and_rolls_back() {
         let tmp = TempDir::new("firmware-personalize");
         let (img, _, isc) = upgrade_fixture(&tmp, 1200 << 20);
@@ -4400,9 +4433,14 @@ mod tests {
         drop(installed_s);
         refresh_inode(&img);
 
+        // Use different image contents. Verifying only the boot objects
+        // cannot detect a shared link opening the other generation's image.
+        let image = tmp.path().join("incoming.dmg");
+        let incoming_bytes = udif_bytes(24 * 1024);
+        fs::write(&image, &incoming_bytes).unwrap();
         let args = |mode| firmware::Args {
             ipsw: Some(incoming.to_string_lossy().into_owned()),
-            basesystem: None,
+            basesystem: Some(image.clone()),
             mode,
             personalize: Some(firmware::Personalize {
                 apticket: Some(saved.clone()),
@@ -4428,7 +4466,33 @@ mod tests {
             assert!(dirs.contains(&old) && dirs.contains(&new), "{dirs:?}");
             assert!(boot::check_dir(&s.stub, role, &old).unwrap().mismatched.is_empty());
         }
+        let link = |s: &Session, generation: &str| {
+            let path = format!("{vgid}/boot/{generation}/{}", firmware::BASESYSTEM);
+            let node = s.stub.find(Role::Recovery, &path).unwrap().unwrap();
+            crate::stub::readlink(&s.stub.volume(Role::Recovery).unwrap(), &node).unwrap()
+        };
+        let read_image = |s: &Session, target: &str| {
+            let tail = target.strip_prefix("../../../../../").unwrap();
+            s.stub.read(Role::Recovery, &format!("{vgid}/{tail}"), 1 << 20).unwrap()
+        };
+        assert_eq!(read_image(&s, &link(&s, &old)), udif_bytes(16 * 1024));
+        assert_eq!(read_image(&s, &link(&s, &new)), incoming_bytes);
+        assert_eq!(link(&s, &new), tss::RECOVERY_BASESYSTEM_LINK);
         firmware::verify_staged_boot(&s.stub).unwrap();
+        // Finalization may drop the saved image and temporary old link
+        // together, but must never delete a link in the active directory.
+        let cleanup = firmware::finalize_ops(&s, &new).unwrap();
+        let recovery = &cleanup.iter().find(|(role, _)| *role == Role::Recovery).unwrap().1;
+        let removed = |name: &str| recovery.iter().any(|op| {
+            matches!(op, Op::Remove { path } if path == name)
+        });
+        let old_link = format!("{vgid}/boot/{old}/{}", firmware::BASESYSTEM);
+        assert!(removed(&old_link));
+        assert!(removed(&format!("{old_link}.prev-22G74")));
+        assert!(removed(&format!("{vgid}/{}.prev-22G74", firmware::BASESYSTEM)));
+        assert!(!removed(&format!("{vgid}/boot/{new}/{}", firmware::BASESYSTEM)));
+        assert!(firmware::finalize_ops(&s, &old).is_err());
+
         // Completed personalized stage passes policy-retire's stage gate.
         firmware::check_staged_for_retire(&s).unwrap();
 
@@ -4485,6 +4549,8 @@ mod tests {
             assert_eq!(boot::active(&s.stub, role).unwrap().as_deref(), Some(&*old));
             assert_eq!(boot::dirs(&s.stub, role).unwrap(), [old.clone()]);
         }
+        assert_eq!(link(&s, &old), tss::RECOVERY_BASESYSTEM_LINK);
+        assert_eq!(read_image(&s, &link(&s, &old)), udif_bytes(16 * 1024));
         assert!(s.journal.is_empty());
     }
 
