@@ -590,6 +590,7 @@ impl SecretBytes {
         Self(Vec::new())
     }
 
+    #[cfg(test)]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self(bytes)
     }
@@ -618,6 +619,26 @@ impl Drop for SecretBytes {
 
 /// Maximum password length accepted by the SEP enclave (`sepdev::PASSWORD_MAX`).
 const PASSWORD_MAX: usize = 256;
+
+/// Read one terminal line directly into a fixed, zeroized allocation.
+/// A terminal sends the line without requiring EOF, unlike a pipe.
+pub(crate) fn terminal_password(mut input: impl Read) -> Result<SecretBytes> {
+    let mut raw = SecretBytes(vec![0; PASSWORD_MAX + 1]);
+    for index in 0..=PASSWORD_MAX {
+        let slot = &mut raw.0[index..=index];
+        if input.read(slot)? == 0 {
+            refuse!("owner password entry ended before a complete line");
+        }
+        if matches!(slot[0], b'\r' | b'\n') {
+            if index == 0 {
+                refuse!("empty owner password");
+            }
+            raw.0.truncate(index);
+            return Ok(raw);
+        }
+    }
+    refuse!("owner password exceeds {PASSWORD_MAX} bytes");
+}
 
 fn extract_password_line(mut raw: SecretBytes) -> Result<SecretBytes> {
     let end = raw.0.iter().position(|&b| b == b'\n').unwrap_or(raw.0.len());

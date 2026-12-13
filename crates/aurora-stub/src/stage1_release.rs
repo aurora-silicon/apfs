@@ -167,7 +167,18 @@ fn resolve_zip_or_raw_with_member(
     expected_outer: Option<[u8; 32]>,
     expected_member: Option<(&str, [u8; 32], Option<usize>)>,
 ) -> Result<ResolvedStage1> {
-    let raw = std::fs::read(path)?;
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > OBJECT_LIMIT as u64 {
+        refuse!("Stage 1 input {} exceeds {OBJECT_LIMIT} bytes", path.display());
+    }
+    // Bound the read as well in case the file grows after metadata().
+    let mut raw = Vec::with_capacity(size as usize);
+    file.take(OBJECT_LIMIT as u64 + 1).read_to_end(&mut raw)?;
+    if raw.len() > OBJECT_LIMIT {
+        refuse!("Stage 1 input {} exceeds {OBJECT_LIMIT} bytes", path.display());
+    }
     let is_zip = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
@@ -184,20 +195,16 @@ fn resolve_zip_or_raw_with_member(
                 );
             }
         }
-        extract_from_zip_source(
+        // Extract from the exact bytes just verified, without reopening the path.
+        let zip = Archive::open(Box::new(MemSource(raw)))?;
+        extract_from_archive(
+            &zip,
             &path.to_string_lossy(),
             format_override,
             expected_member,
             expected_outer.is_some(),
         )
     } else {
-        if raw.len() > OBJECT_LIMIT {
-            refuse!(
-                "Stage 1 {} is {} bytes; maximum is {OBJECT_LIMIT}",
-                path.display(),
-                raw.len()
-            );
-        }
         let got = sha256(&raw);
         let verified = match expected_member.map(|(_, d, _)| d).or(expected_outer) {
             Some(want) => {
@@ -288,16 +295,6 @@ fn resolve_remote_url(
             verified_digest: verified,
         })
     }
-}
-
-fn extract_from_zip_source(
-    location: &str,
-    format_override: Option<Format>,
-    expected_member: Option<(&str, [u8; 32], Option<usize>)>,
-    outer_verified: bool,
-) -> Result<ResolvedStage1> {
-    let zip = Archive::open(source::open(location)?)?;
-    extract_from_archive(&zip, location, format_override, expected_member, outer_verified)
 }
 
 fn extract_from_archive(

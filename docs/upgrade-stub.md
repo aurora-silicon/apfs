@@ -6,6 +6,7 @@ from Linux in a single command: it updates the stub's OS firmware (default
 Stage 1 Aura bootloader, leaving macOS volumes and the Linux root filesystem
 untouched.
 
+All committed upgrades, rollbacks and finalizations require `--container-uuid <uuid>`.
 Without `--commit`, `upgrade-stub` performs read-only preflight checks and prints
 the full plan without writing to any disk or NVRAM.
 

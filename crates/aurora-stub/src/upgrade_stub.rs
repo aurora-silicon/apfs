@@ -633,8 +633,19 @@ impl Default for Args {
     }
 }
 
+fn require_write_target(args: &Args) -> Result<()> {
+    if args.commit && args.container.is_none() {
+        refuse!("name the container with --container-uuid before committing an upgrade, rollback or finalization");
+    }
+    Ok(())
+}
+
 /// Main production entry point invoked by `aurora-stub upgrade-stub`.
 pub fn run(args: &Args) -> Result<()> {
+    require_write_target(args)?;
+    if args.commit {
+        crate::protect_upgrade_output()?;
+    }
     let mut startup = SystemStartupControl;
     match args.action {
         Action::Status => run_status(args),
@@ -1032,6 +1043,7 @@ pub fn run_verify(args: &Args) -> Result<()> {
 /// `--finalize`: post-boot verification + cleanup of `.prev-*` + close journal
 /// + mark upgrade state `Finalized`.
 pub fn run_finalize(args: &Args) -> Result<()> {
+    require_write_target(args)?;
     let mut s = Session::open_checked(
         Options {
             device: args.device.clone(),
@@ -1238,6 +1250,7 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
 /// `--rollback`: strictly pre-commit rollback. Permanently refuses if a SEP
 /// nonce commit was sent, completed, or left ambiguous.
 pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
+    require_write_target(args)?;
     let ro = Session::open(
         Options {
             device: args.device.clone(),
@@ -1379,6 +1392,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     mut enclave: Option<&mut E>,
     injected_owner_secret: Option<(SecretBytes, Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
+    require_write_target(args)?;
     let Some(ipsw_loc) = args.ipsw.as_deref() else {
         refuse!("upgrade-stub needs --ipsw <file or https URL>");
     };
@@ -1885,55 +1899,36 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     };
 
     // ---- 6. Temporary NVRAM default swap (if target stub is default) ----
-    if need_default_swap {
-        let fb_name = args.fallback.as_deref().expect("checked in preflight");
-        println!("Switching NVRAM default temporarily to fallback {fb_name:?} ...");
-        // Persist intent before writing NVRAM so interruption knows to restore.
-        state.switched_default = true;
-        state.phase = Phase::DefaultSwapped;
-        state.save(&state_path)?;
-        let fb_vgid = match startup.set_default_by_name(fb_name) {
-            Ok(g) => g,
-            Err(e) => {
-                unwind_precommit(args, startup, &mut state, &state_path, &e);
-                return Err(e);
-            }
+    let fallback_check = (|| -> Result<()> {
+        let fb_vgid = if need_default_swap {
+            let name = args.fallback.as_deref().expect("checked in preflight");
+            println!("Switching NVRAM default temporarily to fallback {name:?} ...");
+            state.switched_default = true;
+            state.phase = Phase::DefaultSwapped;
+            state.save(&state_path)?;
+            startup.set_default_by_name(name)?
+        } else {
+            current_default
         };
-        if fb_vgid == vgid {
-            let e = Error::Refused(format!(
-                "fallback {fb_name:?} resolved to the target stub itself; refusing policy-retire"
-            ));
-            unwind_precommit(args, startup, &mut state, &state_path, &e);
-            return Err(e);
-        }
-        let fb_policies = boot::policies_opt(&args.isc, &uuid_text(&fb_vgid))?;
-        if let Err(e) = boot::check_retire(
-            &vgid,
-            &fb_vgid,
-            fb_policies.as_ref(),
-            boot::chosen(&vgid_str).is_some(),
-            args.from_this_stub,
-        ) {
-            unwind_precommit(args, startup, &mut state, &state_path, &e);
-            return Err(e);
-        }
+        // Record the observed selection before either fallible policy check.
+        // An unwind can now distinguish it from a later user selection.
         state.fallback_vgid = Some(uuid_text(&fb_vgid));
         state.save(&state_path)?;
-    } else {
-        // Verify current non-target default is still a complete fallback.
-        let fb_policies = boot::policies_opt(&args.isc, &uuid_text(&current_default))?;
-        if let Err(e) = boot::check_retire(
+        if fb_vgid == vgid {
+            refuse!("fallback resolved to the target stub itself; refusing policy-retire");
+        }
+        let policies = boot::policies_opt(&args.isc, &uuid_text(&fb_vgid))?;
+        boot::check_retire(
             &vgid,
-            &current_default,
-            fb_policies.as_ref(),
+            &fb_vgid,
+            policies.as_ref(),
             boot::chosen(&vgid_str).is_some(),
             args.from_this_stub,
-        ) {
-            unwind_precommit(args, startup, &mut state, &state_path, &e);
-            return Err(e);
-        }
-        state.fallback_vgid = Some(uuid_text(&current_default));
-        state.save(&state_path)?;
+        )
+    })();
+    if let Err(e) = fallback_check {
+        unwind_precommit(args, startup, &mut state, &state_path, &e);
+        return Err(e);
     }
 
     // ---- 7. Retire entire target LocalPolicy directory ----
@@ -1979,7 +1974,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             },
             policy::Phase::Commit,
             &mut |line| {
-                println!("  policy: {line}");
+                let _ = writeln!(std::io::stdout(), "  policy: {line}");
             },
         );
         drop(isc);
@@ -2847,21 +2842,27 @@ fn prompt_password_no_echo(prompt: &str) -> Result<SecretBytes> {
                 "cannot open /dev/tty for interactive owner password ({e}); pass --password-fd <n>"
             ))
         })?;
+    prompt_on_tty(&tty, prompt)
+}
+
+fn prompt_on_tty(mut tty: &File, prompt: &str) -> Result<SecretBytes> {
     let fd = tty.as_raw_fd();
     let mut orig: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: valid open tty fd and writable termios struct.
     if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    struct EchoGuard {
-        fd: i32,
+    struct EchoGuard<'a> {
+        tty: &'a File,
         orig: libc::termios,
     }
-    impl Drop for EchoGuard {
+    impl Drop for EchoGuard<'_> {
         fn drop(&mut self) {
-            // SAFETY: restoring previously saved termios on still-open fd.
-            unsafe {
-                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            // SAFETY: the guard borrows the open terminal for its lifetime.
+            while unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.orig) } != 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
             }
         }
     }
@@ -2871,32 +2872,17 @@ fn prompt_password_no_echo(prompt: &str) -> Result<SecretBytes> {
     if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let _guard = EchoGuard { fd, orig };
-
-    let mut writer = tty.try_clone()?;
-    writer.write_all(prompt.as_bytes())?;
-    writer.flush()?;
-
-    let mut raw = Vec::new();
-    let mut byte = [0u8; 1];
-    let mut reader = tty;
-    loop {
-        match reader.read(&mut byte)? {
-            0 | _ if byte[0] == b'\n' || byte[0] == b'\r' => break,
-            _ => {
-                if raw.len() >= 1024 {
-                    break;
-                }
-                raw.push(byte[0]);
-            }
-        }
+    let _guard = EchoGuard { tty, orig };
+    tty.write_all(prompt.as_bytes())?;
+    tty.flush()?;
+    let result = owner::terminal_password(tty);
+    if result.is_err() {
+        // Do not leave the remainder of an overlong line for the shell.
+        // SAFETY: tty remains open and TCIFLUSH only discards pending input.
+        unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
     }
-    let _ = writer.write_all(b"\n");
-    let _ = writer.flush();
-    if raw.is_empty() {
-        refuse!("empty owner password");
-    }
-    Ok(SecretBytes::from_vec(raw))
+    let _ = tty.write_all(b"\n");
+    result
 }
 
 fn yes(b: bool) -> &'static str {
@@ -3639,6 +3625,7 @@ mod tests {
     }
 
     struct MockStartup {
+        hide_isc_on_swap: Option<PathBuf>,
         cut: Option<&'static str>,
         current_raw: String,
         history: Vec<String>,
@@ -3654,6 +3641,7 @@ mod tests {
                     "EF57347C-0000-AA11-AA11-00306543ECAC:11111111-1111-4111-8111-111111111111:{}",
                     uuid_text(&initial_vgid)
                 ),
+                hide_isc_on_swap: None,
                 cut: None,
                 history: Vec::new(),
                 by_name,
@@ -3675,6 +3663,9 @@ mod tests {
                 uuid_text(&g)
             );
             self.history.push(format!("set:{name}"));
+            if let Some(path) = self.hide_isc_on_swap.take() {
+                fs::rename(&path, path.with_extension("away")).unwrap();
+            }
             Ok(g)
         }
 
@@ -3899,6 +3890,194 @@ mod tests {
             skip_container_backup_for_test: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn upgrade_write_closed_output_keeps_commit_and_rollback_running() {
+        // Isolate process-wide changes. Run the child serially so its test
+        // harness never writes a timeout notification into the closed pipe.
+        const CHILD: &str = "AURORA_UPGRADE_OUTPUT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "upgrade_stub::tests::upgrade_write_closed_output_keeps_commit_and_rollback_running";
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success(), "child exit {status}");
+            return;
+        }
+        let (read_end, write_end) = std::io::pipe().unwrap();
+        drop(read_end);
+        // SAFETY: This isolated child has valid stdout and stderr descriptors.
+        let saved = unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            [libc::dup(1), libc::dup(2)]
+        };
+        assert!(saved.iter().all(|fd| *fd >= 0));
+        crate::protect_upgrade_output().unwrap();
+        // SAFETY: the write end is live and has no reader.
+        unsafe {
+            assert_eq!(libc::dup2(write_end.as_raw_fd(), 1), 1);
+            assert_eq!(libc::dup2(write_end.as_raw_fd(), 2), 2);
+        }
+        one_trip_end_to_end_with_simulated_enclave_and_stage1_upgrade();
+        one_trip_declined_sep_unwinds_cleanly_to_exact_baseline();
+        let (_env, args, mut startup) = staged_pair("pipe-cancel", true);
+        run_rollback(&args, &mut startup).unwrap();
+        // SAFETY: restore the runner's descriptors and release the duplicates.
+        unsafe {
+            for (fd, original) in [1, 2].into_iter().zip(saved) {
+                assert_eq!(libc::dup2(original, fd), fd);
+                libc::close(original);
+            }
+        }
+    }
+
+    #[test]
+    fn upgrade_write_unusable_fallback_unwinds_and_lookup_failure_can_retry() {
+        for unavailable in [false, true] {
+            let env = build_env("fallback-check", "27.2", false);
+            let mut args = base_upgrade_args(&env);
+            args.policy_mode = PolicyMode::TwoTrip;
+            args.fallback = Some("Fallback".into());
+            let target = if unavailable { SIBLING_VGID } else { [0x55; 16] };
+            let mut startup = MockStartup::new(env.vgid, "Fallback", target);
+            if unavailable {
+                startup.hide_isc_on_swap = Some(env.isc_img.clone());
+            }
+            let original = startup.current_raw.clone();
+            let before = sha256(&fs::read(&env.isc_img).unwrap());
+            let failure = run_upgrade_with_backends::<_, SimEnclave>(
+                &args, &mut startup, None, None,
+            ).unwrap_err();
+            let path = args.state_path.as_ref().unwrap();
+            if unavailable {
+                let record = UpgradeState::load(path, &env.container_uuid, &env.vgid).unwrap().unwrap();
+                assert_eq!(record.fallback_vgid, Some(uuid_text(&target)));
+                assert!(!record.retired_policy);
+                assert_eq!(startup.current_default().unwrap(), target);
+                fs::rename(env.isc_img.with_extension("away"), &env.isc_img).unwrap();
+                args.action = Action::Rollback;
+                run_rollback(&args, &mut startup).unwrap();
+            } else {
+                assert!(failure.to_string().contains("complete LocalPolicy"), "{failure}");
+            }
+            assert!(!path.exists());
+            assert_eq!(startup.current_raw, original);
+            assert_eq!(startup.history, ["set:Fallback", "restore"]);
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            assert_eq!(SystemState::read(&stub).unwrap().markers(), Markers::Installed);
+            assert_eq!(boot::active(&stub, Role::Preboot).unwrap(), Some(env.old_active.clone()));
+        }
+    }
+
+    #[test]
+    fn upgrade_write_commit_requires_named_container_before_changes() {
+        let (env, mut args, mut startup) = staged_pair("unnamed", true);
+        let before = || (
+            sha256(&fs::read(&env.isc_img).unwrap()),
+            fs::read(args.state_path.as_ref().unwrap()).unwrap(),
+            fs::read(args.journal.as_ref().unwrap()).unwrap(),
+            Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap().cx.xid(),
+        );
+        let original = before();
+        let history = startup.history.clone();
+        args.container = None;
+        for action in [Action::Upgrade, Action::Rollback, Action::Finalize] {
+            args.action = action;
+            let error = run(&args).unwrap_err();
+            assert!(error.to_string().contains("--container-uuid"), "{error}");
+            let direct = match action {
+                Action::Upgrade => run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None),
+                Action::Rollback => run_rollback(&args, &mut startup),
+                Action::Finalize => run_finalize(&args),
+                _ => unreachable!(),
+            }.unwrap_err();
+            assert!(direct.to_string().contains("--container-uuid"), "{direct}");
+            assert!(before() == original);
+            assert_eq!(startup.history, history);
+        }
+        args.action = Action::Rollback;
+        args.commit = false;
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(before() == original);
+        args.commit = true;
+        args.container = Some(env.container_uuid);
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+    }
+
+    #[test]
+    fn upgrade_write_tty_restores_echo_and_bounds_synthetic_input() {
+        use std::os::fd::FromRawFd;
+        let mut master = -1;
+        let mut slave = -1;
+        // SAFETY: provide valid descriptor outputs and use the default terminal settings.
+        let (mut writer, terminal) = unsafe {
+            assert_eq!(libc::openpty(&mut master, &mut slave, std::ptr::null_mut(),
+                std::ptr::null(), std::ptr::null()), 0);
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        };
+        let echo = || {
+            // SAFETY: terminal remains open while attributes are queried.
+            unsafe {
+                let mut attrs: libc::termios = std::mem::zeroed();
+                assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut attrs), 0);
+                attrs.c_lflag & libc::ECHO
+            }
+        };
+        let initial = echo();
+        assert_ne!(initial, 0);
+        for (line, expected) in [
+            (b"test\n".to_vec(), Some(4)),
+            (b"\n".to_vec(), None),
+            (vec![4], None),
+            ([vec![b'x'; 256], vec![b'\n']].concat(), Some(256)),
+            ([vec![b'x'; 257], vec![b'\n']].concat(), None),
+        ] {
+            writer.write_all(&line).unwrap();
+            let result = prompt_on_tty(&terminal, "test: ");
+            assert_eq!(echo(), initial);
+            assert_eq!(result.as_ref().ok().map(|value| value.len()), expected);
+        }
+        assert!(owner::terminal_password(&b"unfinished"[..]).is_err());
+        assert!(owner::terminal_password(std::io::repeat(0)).is_err());
+    }
+
+    #[test]
+    fn upgrade_write_verified_zip_handles_non_utf8_path_and_size_limit() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = TestDir::new("verified-zip");
+        let root = dir.0.join(std::ffi::OsStr::from_bytes(b"stage-\xff"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("stage1.zip");
+        let manifest = root.join("release.json");
+        let bytes = make_slim_stage1("1.0.0b20-179-gb8c198bd");
+        write_stored_zip(&path, &[("aura.bin", bytes.clone())]);
+        let digest = hex(&sha256(&fs::read(&path).unwrap()));
+        let member = hex(&sha256(&bytes));
+        let spec = Stage1Spec {
+            spec: "latest".into(),
+            manifest: Some(manifest.clone()),
+            ..Default::default()
+        };
+        let record = |outer: &str| {
+            fs::write(&manifest, format!(r#"{{
+                "latest":{{"tag":"v1.0.0b20", "url":"stage1.zip",
+                    "archive":"{outer}", "sha256":"{member}"}}
+            }}"#)).unwrap();
+        };
+        record(&digest);
+        let verified = stage1_release::resolve(&spec).unwrap();
+        assert!(verified.verified_digest);
+        assert!(bytes == verified.bytes);
+        record(&"0".repeat(64));
+        let err = stage1_release::resolve(&spec).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+        record(&digest);
+        File::create(&path).unwrap().set_len(stage1::OBJECT_LIMIT as u64 + 1).unwrap();
+        let err = stage1_release::resolve(&spec).unwrap_err();
+        assert!(err.to_string().contains("exceeds"), "{err}");
     }
 
     #[test]
