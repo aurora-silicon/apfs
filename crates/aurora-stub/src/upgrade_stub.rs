@@ -635,6 +635,10 @@ impl Default for Args {
 
 /// Main production entry point invoked by `aurora-stub upgrade-stub`.
 pub fn run(args: &Args) -> Result<()> {
+    // Reject an unnamed commit before the one-trip path opens any transport.
+    if args.commit && args.container.is_none() {
+        refuse!("name the container with --container-uuid when passing --commit");
+    }
     let mut startup = SystemStartupControl;
     match args.action {
         Action::Status => run_status(args),
@@ -1033,6 +1037,8 @@ pub fn run_verify(args: &Args) -> Result<()> {
 /// closed stdout/stderr pipe (e.g. disconnected SSH or `| head`) never kills
 /// `upgrade-stub` mid-transaction.
 pub(crate) fn ignore_sigpipe() {
+    // Nested calls through session, journal, stage1, edit and firmware also log.
+    crate::BEST_EFFORT.store(true, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: setting a signal disposition takes integer arguments only.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -3993,6 +3999,42 @@ mod tests {
             skip_container_backup_for_test: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn closed_stdout_during_staged_cancellation() {
+        // Isolate process-wide changes. Run the child serially so its test
+        // harness never writes a timeout notification into the closed pipe.
+        const CHILD: &str = "AURORA_UPGRADE_OUTPUT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "upgrade_stub::tests::closed_stdout_during_staged_cancellation";
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success(), "child exit {status}");
+            return;
+        }
+        let (_env, args, mut startup) = staged_pair("closed-cancel", true);
+        let (read_end, write_end) = std::io::pipe().unwrap();
+        drop(read_end);
+        // SAFETY: This isolated child has valid stdout and stderr descriptors.
+        let saved = unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::dup(1)
+        };
+        assert!(saved >= 0);
+        // SAFETY: pin a pipe with no reader to stdout in this isolated child.
+        unsafe {
+            assert_eq!(libc::dup2(write_end.as_raw_fd(), 1), 1);
+        }
+        run_rollback(&args, &mut startup).unwrap();
+        // SAFETY: restore the original stdout for the test runner.
+        unsafe {
+            assert_eq!(libc::dup2(saved, 1), 1);
+            libc::close(saved);
+        }
+        assert_eq!(startup.current_default().unwrap(), _env.vgid);
+        assert!(!args.state_path.as_ref().unwrap().exists());
     }
 
     #[test]

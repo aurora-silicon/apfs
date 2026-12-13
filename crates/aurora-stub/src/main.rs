@@ -14,6 +14,33 @@
 //! Without `--commit` every command prints the operations it would carry out
 //! and writes nothing.
 
+// This binary runs a single subcommand. During upgrade writes all progress,
+// including nested journal and firmware messages, must tolerate lost pipes.
+// Keep normal stdout/stderr behavior for other subcommands and dry runs.
+static BEST_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        if crate::BEST_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), $($arg)*);
+        } else {
+            std::println!($($arg)*);
+        }
+    }};
+}
+
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        if crate::BEST_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), $($arg)*);
+        } else {
+            std::eprintln!($($arg)*);
+        }
+    }};
+}
+
 mod boot;
 // The SEP transport that calls these lands with the kernel interface.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1115,8 +1142,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
 
 fn main() -> ExitCode {
     // A reader that stops reading (`| head`) ends the run at its next print.
-    // Nothing prints inside a transaction, so that is between steps, where the
-    // journal already says what has landed.
+    // Upgrade writes override this before they can owe cleanup.
     // SAFETY: restoring the default disposition of SIGPIPE, which Rust's
     // runtime ignores; the call takes integers only.
     unsafe {
