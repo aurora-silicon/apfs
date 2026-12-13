@@ -263,10 +263,9 @@ fn check_ticket_layout(stub: &Stub, inst: &Installed) -> Result<()> {
     Ok(())
 }
 
-/// The ticket-layout problems of the stub's installed Restore bundle, for
-/// `inspect` (empty when the layout is right). Unlike [`installed`], this
-/// does not need the global ticket, whose absence it reports.
-pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+/// Inspection must still report a missing global ticket, so do not use
+/// `installed` here. Only inspect the configured bundle, never its backups.
+pub(crate) fn inspect_tickets(stub: &Stub, active: Option<&str>) -> Result<TicketReport> {
     let (bundle, release) = installed_bundle(stub)?;
     let inst = Installed {
         bundle,
@@ -274,23 +273,38 @@ pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
         ticket: Vec::new(),
     };
     let tickets = restore_tickets(stub, &inst)?;
-    Ok(ticket_layout_problems(&inst.release.device_class, &tickets))
+    Ok(ticket_report(&inst.release.device_class, &tickets, active))
+}
+
+#[cfg(test)]
+pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+    Ok(inspect_tickets(stub, None)?.problems)
+}
+
+pub(crate) struct TicketReport {
+    pub problems: Vec<String>,
+    pub ticket: Option<Vec<u8>>,
 }
 
 /// What is wrong with a Restore bundle's ticket names: the global name must
 /// hold a ticket without an ECID, and `apticket.<class>.<hex>.im4m` must hold
 /// a ticket personalized to that ECID. Other names are left alone.
 pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)]) -> Vec<String> {
+    ticket_report(class, tickets, None).problems
+}
+
+fn ticket_report(class: &str, tickets: &[(String, Vec<u8>)], active: Option<&str>) -> TicketReport {
     let global = format!("apticket.{class}.im4m");
     let prefix = format!("apticket.{class}.").to_ascii_lowercase();
     let mut problems = Vec::new();
-    let mut have_global = false;
+    let mut global_ticket = None;
+    let mut active_ticket = None;
     for (name, bytes) in tickets {
         // Problems are shown and reported: never with the Mac's ECID.
         let shown = crate::edit::redact_ecid_in_path(name);
         let lower = name.to_ascii_lowercase();
         let ecid_in_name = if lower == global.to_ascii_lowercase() {
-            have_global = true;
+            global_ticket = Some(bytes);
             None
         } else if let Some(mid) = lower
             .strip_prefix(&prefix)
@@ -307,6 +321,9 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
         } else {
             continue;
         };
+        if active.is_some_and(|a| a.eq_ignore_ascii_case(&hex_upper(&sha384(bytes)))) {
+            active_ticket = Some(bytes);
+        }
         let ecid = match Manifest::parse(bytes) {
             Ok(m) => m.property("ECID").and_then(|v| v.int()),
             Err(e) => {
@@ -326,10 +343,18 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
             _ => {}
         }
     }
-    if !have_global {
+    if global_ticket.is_none() {
         problems.push(format!("{global} (the global ticket) is missing"));
     }
-    problems
+    // A personalized stub can boot the ECID ticket beside the global
+    // ticket. If active names neither, compare against the global ticket
+    // so a staged bundle still reports the mismatch.
+    let ticket = if problems.is_empty() {
+        active_ticket.or(global_ticket).cloned()
+    } else {
+        None
+    };
+    TicketReport { problems, ticket }
 }
 
 /// The ticket the stub's group boots. Preboot's `boot/active` names the
@@ -1917,6 +1942,36 @@ mod ticket_board_chip_tests {
             manp.push((b"ECID", int_u64(e)));
         }
         im4m(&manp, &[])
+    }
+
+    #[test]
+    fn inspect_selects_the_active_ticket_only_in_a_valid_bundle() {
+        let global = ticket(None);
+        let personal = ticket(Some(0x1A2B3C));
+        let nsih = hex_upper(&sha384(&personal)).to_ascii_lowercase();
+        let mut files = vec![
+            ("apticket.j616sap.im4m".into(), global.clone()),
+            ("apticket.j616sap.1a2b3c.im4m".into(), personal.clone()),
+        ];
+        let selected = |active| ticket_report("j616sap", &files, active).ticket;
+        assert_eq!(selected(Some(&nsih)), Some(personal.clone()));
+        assert_eq!(selected(None), Some(global.clone()));
+        assert_eq!(selected(Some(&nsih[..16])), Some(global.clone()));
+        assert_eq!(
+            selected(Some(&hex_upper(&sha384(&global)))),
+            Some(global.clone())
+        );
+        // Wrong class and backup names must never satisfy the comparison.
+        files[1].0 = "apticket.j413ap.1a2b3c.im4m".into();
+        files.push(("apticket.j616sap.old.im4m".into(), personal));
+        assert_eq!(
+            ticket_report("j616sap", &files, Some(&nsih)).ticket,
+            Some(global)
+        );
+        files[1].0 = "apticket.j616sap.ffff.im4m".into();
+        let bad = ticket_report("j616sap", &files, Some(&nsih));
+        assert!(!bad.problems.is_empty());
+        assert!(bad.ticket.is_none());
     }
 
     #[test]
