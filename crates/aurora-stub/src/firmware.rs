@@ -1153,6 +1153,57 @@ pub fn run(s: &mut Session, args: &Args) -> Result<()> {
     }
 }
 
+/// The signed root hash belongs to a particular Recovery generation.
+/// Several generations (including one named only by LocalPolicy) may
+/// reference the same image. Move their links in the image transaction,
+/// so neither a crash nor rollback exposes them to the incoming image.
+pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
+    use crate::stub::{self, Kind};
+    use crate::tss::RECOVERY_BASESYSTEM_LINK;
+
+    let group = stub.vgid_text();
+    let image = format!("{group}/{BASESYSTEM}");
+    let vol = stub.volume(Role::Recovery)?;
+    if !stub::find(&vol, &image)?.is_some_and(|node| node.kind == Kind::File) {
+        refuse!("expected a regular shared Recovery BaseSystem");
+    }
+    let mut ops = vec![
+        Op::Rename {
+            from: image.clone(),
+            to: format!("{image}.prev-{build}"),
+        },
+        Op::Rename {
+            from: format!("{image}{NEXT}"),
+            to: image,
+        },
+    ];
+    for generation in boot::dirs(stub, Role::Recovery)? {
+        let path = format!("{group}/boot/{generation}/{BASESYSTEM}");
+        let Some(node) = stub::find(&vol, &path)? else {
+            continue;
+        };
+        if node.kind == Kind::File {
+            continue;
+        }
+        if node.kind != Kind::Symlink || stub::readlink(&vol, &node)? != RECOVERY_BASESYSTEM_LINK {
+            refuse!("unexpected Recovery BaseSystem link in boot/{}", short(&generation));
+        }
+        let saved = format!("{path}.prev-{build}");
+        if stub::find(&vol, &saved)?.is_some() {
+            refuse!("a saved Recovery BaseSystem link already exists in boot/{}", short(&generation));
+        }
+        ops.push(Op::Rename {
+            from: path.clone(),
+            to: saved,
+        });
+        ops.push(Op::Symlink {
+            path,
+            target: format!("{RECOVERY_BASESYSTEM_LINK}.prev-{build}"),
+        });
+    }
+    Ok(ops)
+}
+
 fn stage(s: &mut Session, args: &Args) -> Result<()> {
     let sys = SystemState::read(&s.stub)?;
     let current = installed(&s.stub)?;
@@ -1283,26 +1334,19 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         },
     ];
     let dmg = format!("{vgid}/{BASESYSTEM}");
-    let recovery = plan.basesystem.as_ref().map(|(source, len)| {
+    let recovery = if let Some((source, len)) = &plan.basesystem {
         let fill = basesystem_fill(source, args.ipsw.clone().unwrap_or_default());
-        (
+        Some((
             vec![Op::Write {
                 path: format!("{dmg}{NEXT}"),
                 content: Content::Stream { len: *len, fill },
                 mode: 0o644,
             }],
-            vec![
-                Op::Rename {
-                    from: dmg.clone(),
-                    to: format!("{dmg}.prev-{old}"),
-                },
-                Op::Rename {
-                    from: format!("{dmg}{NEXT}"),
-                    to: dmg.clone(),
-                },
-            ],
-        )
-    });
+            basesystem_swap(&s.stub, &old)?,
+        ))
+    } else {
+        None
+    };
     let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], (false, false))?;
 
     if args.mode == Mode::DryRun {
@@ -1341,9 +1385,8 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         s.step(Role::Recovery, "basesystem-swap", r2)?;
     }
     if let Some(pb) = &personalized {
-        // The old boot directory, which the LocalPolicy in force names, is
-        // left alone: the stub goes on booting what it booted until 1TR
-        // signs a policy for the new one.
+        // The old policy still has its signed files and matching image.
+        // Only the new generation uses the incoming shared BaseSystem.
         let (write, swap) = boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active);
         let (write_r, swap_r) = boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active);
         s.step(Role::Preboot, BOOT_STEP, write)?;
@@ -1706,22 +1749,7 @@ fn finalize(s: &mut Session) -> Result<()> {
         );
     }
 
-    // What the update set aside: every `.prev-` name it renamed something to.
-    let mut by_role: Vec<(Role, Vec<Op>)> = Vec::new();
-    for st in &s.journal.steps {
-        for op in &st.ops {
-            if let Done::Rename { to, .. } = op
-                && to.contains(".prev-")
-                && s.stub.find(st.role, to)?.is_some()
-            {
-                match by_role.iter_mut().find(|(r, _)| *r == st.role) {
-                    Some((_, ops)) => ops.push(Op::Remove { path: to.clone() }),
-                    None => by_role.push((st.role, vec![Op::Remove { path: to.clone() }])),
-                }
-            }
-        }
-    }
-    for (role, ops) in by_role {
+    for (role, ops) in finalize_ops(s, &active)? {
         s.step(role, "finalize", ops)?;
     }
     if s.commit {
@@ -1729,6 +1757,46 @@ fn finalize(s: &mut Session) -> Result<()> {
         println!("Update complete; its journal is kept as {}", kept.display());
     }
     Ok(())
+}
+
+pub(crate) fn finalize_ops(s: &Session, active: &str) -> Result<Vec<(Role, Vec<Op>)>> {
+    // Drop the old image and its temporary links in one Recovery transaction.
+    // The paired and main policies must both have moved off that generation.
+    let vgid = s.stub.vgid_text();
+    let mut by_role: Vec<(Role, Vec<Op>)> = Vec::new();
+    for st in &s.journal.steps {
+        for op in &st.ops {
+            let path = match op {
+                Done::Rename { to, .. } if to.contains(".prev-") => to,
+                Done::Symlink { path, target }
+                    if st.role == Role::Recovery
+                        && st.name == "basesystem-swap"
+                        && target.strip_prefix(crate::tss::RECOVERY_BASESYSTEM_LINK)
+                            .is_some_and(|suffix| suffix.starts_with(".prev-")) =>
+                {
+                    if let Some(node) = s.stub.find(Role::Recovery, path)? {
+                        let vol = s.stub.volume(Role::Recovery)?;
+                        if node.kind != crate::stub::Kind::Symlink
+                            || crate::stub::readlink(&vol, &node)? != *target
+                            || path.eq_ignore_ascii_case(&format!("{vgid}/boot/{active}/{BASESYSTEM}"))
+                        {
+                            refuse!("the saved Recovery link changed; refusing to remove it");
+                        }
+                    }
+                    path
+                }
+                _ => continue,
+            };
+            if s.stub.find(st.role, path)?.is_some() {
+                let remove = Op::Remove { path: path.clone() };
+                match by_role.iter_mut().find(|(r, _)| *r == st.role) {
+                    Some((_, ops)) => ops.push(remove),
+                    None => by_role.push((st.role, vec![remove])),
+                }
+            }
+        }
+    }
+    Ok(by_role)
 }
 
 /// A macOS-personalized bundle keeps the global ticket at its global name;

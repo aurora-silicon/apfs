@@ -320,6 +320,7 @@ fn report(s: &Session) -> Result<()> {
     } else {
         println!("staged update: {}", staged.join("; "));
     }
+    println!("update-firmware capability: preserve-recovery-image");
     if s.journal.is_empty() {
         println!(
             "journal {}: no update in progress",
