@@ -45,12 +45,14 @@ pub struct Baseline {
     pub enrolled: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Journal {
     path: PathBuf,
     pub container: [u8; 16],
     pub baseline: Option<Baseline>,
     pub steps: Vec<Step>,
+    pub closed_sha256: Option<String>,
+    pub progress: Option<crate::upgrade_stub::StageProgress>,
 }
 
 pub fn default_path(container: &[u8; 16]) -> PathBuf {
@@ -68,6 +70,8 @@ impl Journal {
             container,
             baseline: None,
             steps: Vec::new(),
+            closed_sha256: None,
+            progress: None,
         };
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
@@ -127,18 +131,12 @@ impl Journal {
         self.steps.is_empty()
     }
 
-    fn save(&self) -> Result<()> {
-        if self.steps.is_empty() {
-            return match fs::remove_file(&self.path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-                _ => sync_dir(&self.path),
-            };
-        }
+    pub fn encode_prefix(&self, count: usize) -> String {
         let mut text = format!("{MAGIC}\ncontainer\t{}\n", uuid_text(&self.container));
         if let Some(b) = &self.baseline {
             text += &format!("baseline\t{}\t{}\n", b.active, b.enrolled);
         }
-        for s in &self.steps {
+        for s in &self.steps[..count] {
             let xid = s.xid.map_or("pending".to_string(), |x| x.to_string());
             text += &format!(
                 "step\t{}\t{}\t{}\t{xid}\n",
@@ -150,6 +148,53 @@ impl Journal {
                 text += &format!("op\t{}\n", format_op(op));
             }
         }
+        text
+    }
+
+    /// Return the original step count before an interrupted undo. Only an
+    /// inverse of the newest recorded step can be settled as part of a retry.
+    pub fn undo_prefix_len(&self) -> Result<usize> {
+        use crate::edit::{Op, inverse};
+        let count = self.steps.len();
+        let Some(last) = self.steps.last().filter(|s| s.xid.is_none()) else {
+            return Ok(count);
+        };
+        let [.., prior, _] = self.steps.as_slice() else {
+            refuse!("no original step for pending undo");
+        };
+        let ops = inverse(&prior.ops)?;
+        if prior.xid.is_none()
+            || last.name != format!("{UNDO}{}", prior.name)
+            || last.volume != prior.volume
+            || last.role != prior.role
+            || ops.is_empty()
+            || ops.len() != last.ops.len()
+            || !ops.iter().zip(&last.ops).all(|(op, done)| match (op, done) {
+                (Op::Remove { path }, Done::Remove { path: p, entries }) => {
+                    path == p && *entries > 0
+                }
+                (Op::Rename { from, to }, Done::Rename { from: f, to: t }) => {
+                    from == f && to == t
+                }
+                _ => false,
+            })
+        {
+            refuse!("pending step does not undo the original transaction");
+        }
+        Ok(count - 1)
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if self.steps.is_empty() {
+            if let Some(progress) = &mut self.progress {
+                progress.before_publish(&self.path, None)?;
+            }
+            return match fs::remove_file(&self.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                _ => sync_dir(&self.path),
+            };
+        }
+        let text = self.encode_prefix(self.steps.len());
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -157,6 +202,9 @@ impl Journal {
         let mut file = File::create(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
+        if let Some(progress) = &mut self.progress {
+            progress.before_publish(&self.path, Some(text.as_bytes()))?;
+        }
         fs::rename(&tmp, &self.path)?;
         sync_dir(&self.path)
     }
@@ -202,6 +250,20 @@ impl Journal {
         Ok(step)
     }
 
+    /// Atomically remove a landed undo step and the step it undid in a single
+    /// journal save.
+    pub fn finish_undo(&mut self) -> Result<()> {
+        if self.steps.len() < 2 {
+            refuse!("journal has an undo step without a prior step to clear");
+        }
+        self.steps.pop();
+        self.steps.pop();
+        if self.steps.is_empty() {
+            self.baseline = None;
+        }
+        self.save()
+    }
+
     /// End the update: keep the record beside the journal under a dated name
     /// and start the next update afresh.
     pub fn close(&mut self) -> Result<PathBuf> {
@@ -209,8 +271,13 @@ impl Journal {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let done = self.path.with_extension(format!("journal.done-{stamp}"));
-        fs::rename(&self.path, &done)?;
+        let bytes = fs::read(&self.path)?;
+        if bytes != self.encode_prefix(self.steps.len()).as_bytes() {
+            refuse!("journal changed before closing the update");
+        }
+        archive_exclusive(&self.path, &done)?;
         sync_dir(&self.path)?;
+        self.closed_sha256 = Some(hex(&crate::hash::sha256(&bytes)));
         self.steps.clear();
         self.baseline = None;
         Ok(done)
@@ -231,8 +298,7 @@ impl Journal {
         if crate::edit::landed(stub, step.role, &step.ops)? {
             if step.name.starts_with(UNDO) {
                 println!("journal: interrupted {} had landed", step.name);
-                self.pop()?;
-                return self.pop().map(|_| ());
+                return self.finish_undo();
             }
             println!(
                 "journal: interrupted step {} had landed; keeping it",
@@ -316,7 +382,26 @@ fn parse_op(f: &[&str]) -> Option<Done> {
     })
 }
 
-fn sync_dir(path: &Path) -> Result<()> {
+#[cfg(target_os = "linux")]
+fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let src = CString::new(from.as_os_str().as_bytes())?;
+    let dst = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both paths are live nul-terminated strings for the entire call.
+    let rc = unsafe {
+        libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::hard_link(from, to)?;
+    fs::remove_file(from)
+}
+
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -328,6 +413,20 @@ fn sync_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_never_replaces_an_existing_file() {
+        let d = std::env::temp_dir().join(format!("archive-test-{}", std::process::id()));
+        fs::create_dir(&d).unwrap();
+        let src = d.join("live");
+        let dst = d.join("archive");
+        fs::write(&src,b"current").unwrap();
+        fs::write(&dst,b"earlier").unwrap();
+        assert_eq!(archive_exclusive(&src,&dst).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&src).unwrap(),b"current");
+        assert_eq!(fs::read(&dst).unwrap(),b"earlier");
+        fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn round_trips_every_operation() {
@@ -382,5 +481,44 @@ mod tests {
         assert_eq!(back.baseline, j.baseline);
         assert!(Journal::load(&path, [8; 16]).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn finish_undo_refuses_orphan_undo_and_pops_pair_atomically() {
+        let dir =
+            std::env::temp_dir().join(format!("aurora-stub-journal-undo-{}", std::process::id()));
+        let path = dir.join("j.journal");
+        let container = [3; 16];
+        let mut j = Journal::load(&path, container).unwrap();
+        let make_step = |name: &str, xid: Option<u64>| Step {
+            name: name.into(),
+            role: Role::System,
+            volume: [9; 16],
+            xid,
+            ops: vec![],
+        };
+
+        // Sole undo step must return Err instead of panicking.
+        j.steps.push(make_step("undo stage-stage1", None));
+        assert!(j.finish_undo().is_err());
+        assert_eq!(j.steps.len(), 1);
+
+        // Normal pair (committed step + undo step) clears both and baseline in one save.
+        j.steps.clear();
+        j.baseline = Some(Baseline {
+            active: "AB".into(),
+            enrolled: "CD".into(),
+        });
+        j.steps.push(make_step("stage-stage1", Some(10)));
+        j.steps.push(make_step("undo stage-stage1", None));
+        j.save().unwrap();
+        j.finish_undo().unwrap();
+        assert!(j.is_empty());
+        assert!(j.baseline.is_none());
+        let reloaded = Journal::load(&path, container).unwrap();
+        assert!(reloaded.is_empty());
+        assert!(reloaded.baseline.is_none());
+        if dir.exists() {
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

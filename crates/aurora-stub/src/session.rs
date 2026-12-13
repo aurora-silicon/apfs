@@ -29,6 +29,39 @@ impl Session {
     /// Open the stub. A run that writes opens the device exclusively and must
     /// name the container it expects.
     pub fn open(opts: Options, writes: bool) -> Result<Self> {
+        Self::open_matching(opts, writes, None)
+    }
+
+    /// On rollback the read-only plan must still match before settle()
+    /// gets a chance to update an interrupted journal.
+    pub fn open_matching(opts: Options, writes: bool, expected: Option<&Journal>) -> Result<Self> {
+        Self::open_tracked(opts, writes, expected, None)
+    }
+
+    pub fn open_tracked(
+        opts: Options,
+        writes: bool,
+        expected: Option<&Journal>,
+        staging: Option<(&std::path::Path, &crate::upgrade_stub::UpgradeState)>,
+    ) -> Result<Self> {
+        Self::open_tracked_with(opts, writes, expected, staging, |_, _| Ok(()))
+    }
+
+    pub fn open_checked(
+        opts: Options,
+        writes: bool,
+        check: impl FnOnce(&Stub, &Journal) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_tracked_with(opts, writes, None, None, check)
+    }
+
+    fn open_tracked_with(
+        opts: Options,
+        writes: bool,
+        expected: Option<&Journal>,
+        staging: Option<(&std::path::Path, &crate::upgrade_stub::UpgradeState)>,
+        check: impl FnOnce(&Stub, &Journal) -> Result<()>,
+    ) -> Result<Self> {
         if writes && opts.container.is_none() {
             refuse!("name the container with --container-uuid");
         }
@@ -49,7 +82,16 @@ impl Session {
             .journal
             .unwrap_or_else(|| journal::default_path(&stub.uuid));
         let mut journal = Journal::load(&path, stub.uuid)?;
+        check(&stub, &journal)?;
+        if expected.is_some_and(|old| old != &journal) {
+            refuse!("rollback journal changed after planning");
+        }
         if commit {
+            if let Some((path, state)) = staging {
+                journal.progress = Some(crate::upgrade_stub::StageProgress::attach(
+                    path, state, &journal, stub.vgid,
+                )?);
+            }
             journal.settle(&stub)?;
         } else if journal.steps.last().is_some_and(|s| s.xid.is_none()) {
             println!("journal: the last step was interrupted; a run with --commit settles it");

@@ -1968,11 +1968,16 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
 
 /// After the owner's Finish Installation boot: check that the stub now boots
 /// what was staged, then remove what the update set aside.
-fn finalize(s: &mut Session) -> Result<()> {
+pub(crate) fn finalize_steps(s: &mut Session) -> Result<()> {
     let active = verify_post_boot(s)?;
     for (role, ops) in finalize_ops(s, &active)? {
         s.step(role, "finalize", ops)?;
     }
+    Ok(())
+}
+
+fn finalize(s: &mut Session) -> Result<()> {
+    finalize_steps(s)?;
     if s.commit {
         let kept = s.journal.close()?;
         println!("Update complete; its journal is kept as {}", kept.display());

@@ -87,14 +87,21 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      `kmutil configure-boot`), and restarts directly into Linux.
 7. **Post-boot verification and finalization**:
    - `sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>`
-     checks running OS firmware, markers, LocalPolicies, enrolled Stage 1, and
-     (when an upgrade state file is present) verifies exact container/group
-     identity, completed SEP commit, target firmware version, and staged Stage 1
-     SHA-256 read-only.
+     checks the selected upgrade record, staging journal, running firmware,
+     installation markers, LocalPolicies and enrolled Stage 1. Use the same
+     `--state` and `--journal` overrides you used during staging. Resolve
+     relative paths from the original working directory.
+   - If the record is missing, use `--status` to inspect the installation
+     without writing. Keep the journal and backups. Verification and cleanup
+     require the matching upgrade record. A standalone firmware operation
+     has no unified upgrade record.
    - `sudo aurora-stub upgrade-stub --finalize --commit --device <stub> --container-uuid <uuid> --isc <isc>`
      enforces the same state-to-disk verification, removes `.prev-*` backups
      inside the stub, archives the journal, and marks the upgrade state
-     `finalized`. Regenerate the ESP `vendorfw` afterwards.
+     `finalized`. If the record reads `closing`, rerun verification and then
+     retry finalization with the original paths. The command checks the
+     completed cleanup and its journal before saving the final record.
+     Regenerate the ESP `vendorfw` afterwards.
 
 ## Two-trip fallback (`--two-trip`) and future zero-trip path
 

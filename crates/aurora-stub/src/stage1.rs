@@ -290,8 +290,7 @@ fn undo_last(s: &mut Session) -> Result<()> {
     let (xid, _) = edit::apply(&mut s.stub, step.role, &ops, |done| {
         journal.begin(step.volume, &name, step.role, done, &baseline)
     })?;
-    s.journal.pop()?;
-    s.journal.pop()?;
+    s.journal.finish_undo()?;
     println!("    committed as checkpoint {xid} and read back");
     Ok(())
 }

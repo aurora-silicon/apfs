@@ -123,6 +123,7 @@ pub enum Phase {
     /// and NEVER blindly restore pre-commit iSCPreboot policies.
     PolicyCommitAmbiguous,
     ReadyForRecovery,
+    Closing,
     Finalized,
 }
 
@@ -138,6 +139,7 @@ impl Phase {
             Self::PolicyCommitted => "policy-committed",
             Self::PolicyCommitAmbiguous => "policy-commit-ambiguous",
             Self::ReadyForRecovery => "ready-for-recovery",
+            Self::Closing => "closing",
             Self::Finalized => "finalized",
         }
     }
@@ -153,6 +155,7 @@ impl Phase {
             "policy-committed" => Ok(Self::PolicyCommitted),
             "policy-commit-ambiguous" => Ok(Self::PolicyCommitAmbiguous),
             "ready-for-recovery" => Ok(Self::ReadyForRecovery),
+            "closing" => Ok(Self::Closing),
             "finalized" => Ok(Self::Finalized),
             other => refuse!("unknown upgrade state phase {other:?}"),
         }
@@ -182,6 +185,10 @@ pub struct UpgradeState {
     pub staged_stage1_version: Option<String>,
     pub source_sha256: Option<String>,
     pub staged_journal_sha256: Option<String>,
+    pub closed_journal_sha256: Option<String>,
+    pub rollback_prefixes: Vec<String>,
+    pub staging_before: Option<String>,
+    pub staging_after: Option<String>,
 }
 
 impl UpgradeState {
@@ -204,6 +211,7 @@ impl UpgradeState {
                 Phase::PolicyCommitSent
                     | Phase::PolicyCommitted
                     | Phase::PolicyCommitAmbiguous
+                    | Phase::Closing
                     | Phase::Finalized
             )
     }
@@ -289,6 +297,18 @@ impl UpgradeState {
             staged_stage1_version: opt_str("staged_stage1_version")?,
             source_sha256: opt_str("source_sha256")?,
             staged_journal_sha256: opt_str("staged_journal_sha256")?,
+            closed_journal_sha256: opt_str("closed_journal_sha256")?,
+            staging_before: opt_str("staging_before")?,
+            staging_after: opt_str("staging_after")?,
+            rollback_prefixes: match doc.get("rollback_prefixes") {
+                None => Vec::new(),
+                Some(Value::Array(values)) => values.iter().map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        Error::Refused("invalid rollback digest".into())
+                    })
+                }).collect::<Result<_>>()?,
+                _ => refuse!("invalid rollback digests"),
+            },
         }))
     }
 
@@ -330,8 +350,89 @@ impl UpgradeState {
             "staged_journal_sha256".into(),
             opt_val(&self.staged_journal_sha256),
         );
+        map.insert(
+            "rollback_prefixes".into(),
+            Value::Array(self.rollback_prefixes.iter().cloned().map(Value::Str).collect()),
+        );
+        map.insert("staging_before".into(), opt_val(&self.staging_before));
+        map.insert("staging_after".into(), opt_val(&self.staging_after));
+        map.insert("closed_journal_sha256".into(), opt_val(&self.closed_journal_sha256));
         let text = Value::Object(map).to_pretty_string();
         atomic_write(path, text.as_bytes())
+    }
+}
+
+/// Staging has no final journal hash yet. Persist the two possible
+/// outcomes of the next atomic journal replacement before publishing it.
+/// A later operation using the standard journal path has neither digest.
+#[derive(Debug, PartialEq, Eq)]
+pub struct StageProgress {
+    path: PathBuf,
+    state: UpgradeState,
+    published: Option<String>,
+    container: [u8; 16],
+    group: [u8; 16],
+}
+
+impl StageProgress {
+    fn digest(path: &Path) -> Result<Option<String>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(hex(&sha256(&bytes)))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn check(state: &UpgradeState, journal: &crate::journal::Journal) -> Result<Option<String>> {
+        let digest = Self::digest(journal.path())?;
+        let parsed = (!journal.is_empty()).then(|| {
+            hex(&sha256(journal.encode_prefix(journal.steps.len()).as_bytes()))
+        });
+        if state.phase != Phase::BackedUp || !state.rollback_permitted()
+            || state.retired_policy || state.staged_journal_sha256.is_some()
+            || digest != parsed
+            || (digest != state.staging_before && digest != state.staging_after)
+        {
+            refuse!("cannot identify the interrupted staging journal, keep the upgrade records");
+        }
+        Ok(digest)
+    }
+
+    pub fn attach(
+        path: &Path,
+        state: &UpgradeState,
+        journal: &crate::journal::Journal,
+        group: [u8; 16],
+    ) -> Result<Self> {
+        let guard = Self {
+            path: path.to_owned(),
+            state: state.clone(),
+            published: Self::check(state, journal)?,
+            container: journal.container,
+            group,
+        };
+        guard.verify(journal.path())?;
+        Ok(guard)
+    }
+
+    fn verify(&self, journal: &Path) -> Result<()> {
+        if UpgradeState::load(&self.path, &self.container, &self.group)?.as_ref() != Some(&self.state)
+            || Self::digest(journal)? != self.published
+        {
+            refuse!("staging state or journal changed, keep the upgrade records");
+        }
+        Ok(())
+    }
+
+    pub fn before_publish(&mut self, journal: &Path, bytes: Option<&[u8]>) -> Result<()> {
+        self.verify(journal)?;
+        let mut next = self.state.clone();
+        next.staging_before = self.published.clone();
+        next.staging_after = bytes.map(|data| hex(&sha256(data)));
+        next.save(&self.path)?;
+        self.published = next.staging_after.clone();
+        self.state = next;
+        Ok(())
     }
 }
 
@@ -562,9 +663,52 @@ fn state_path_for(args: &Args, container: &[u8; 16]) -> PathBuf {
         .unwrap_or_else(|| UpgradeState::default_path(container))
 }
 
+/// A saved intent is not evidence of the current startup selection. A lost
+/// reply can leave either volume selected while the same phase is on disk.
+fn handoff_warning(st: &UpgradeState) -> Option<&'static str> {
+    if st.policy_commit_ambiguous
+        || matches!(st.phase, Phase::PolicyCommitSent | Phase::PolicyCommitAmbiguous)
+        || (st.policy_commit_sent && !st.policy_committed)
+    {
+        return Some("Policy commit outcome unknown. Do not reboot or restore old policies. Check policy status first.");
+    }
+    if st.policy_mode == PolicyMode::TwoTrip && st.phase == Phase::PolicyRetired {
+        return Some("Two-visit Recovery handoff incomplete. Check the current startup selection and policy status before rebooting. Keep the journal and upgrade record.");
+    }
+    if st.phase == Phase::PolicyCommitted {
+        return Some("Policy committed. Recovery handoff incomplete. Check the actual startup selection against your intended default before rebooting. Keep the upgrade records. Do not roll back or repeat the policy commit.");
+    }
+    None
+}
+
+/// The saved phase can lag the policy rename, or still describe the earlier
+/// startup switch. Report observed state without claiming which write landed.
+fn interrupted_handoff(
+    st: &UpgradeState,
+    markers: Markers,
+    retired: bool,
+    live: bool,
+    retry_checked: bool,
+) -> Option<&'static str> {
+    if markers != Markers::Armed || retired || !live || !st.rollback_permitted()
+        || !matches!(st.phase, Phase::DefaultSwapped | Phase::PolicyRetired | Phase::ReadyForRecovery)
+    {
+        return None;
+    }
+    Some(if retry_checked {
+        "The stub is still armed with a live policy and no saved policy directory. Do not reboot into the installer. Review the --rollback plan with the original paths before resuming cancellation."
+    } else {
+        "The stub is still armed with a live policy and no saved policy directory. Do not reboot into the installer. Rollback checks failed. Keep the upgrade records and check the journal and startup selection."
+    })
+}
+
 /// `--status`: read-only report of the stub, qualification status, policies,
 /// upgrade state file, and whether rollback or finalization is permitted.
 pub fn run_status(args: &Args) -> Result<()> {
+    status_with_startup(args, &SystemStartupControl)
+}
+
+fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()> {
     let s = Session::open(
         Options {
             device: args.device.clone(),
@@ -646,28 +790,44 @@ pub fn run_status(args: &Args) -> Result<()> {
             println!("  rollback safe:   {}", yes(false));
         }
         Some(st) => {
-            println!("  upgrade state:   {} ({})", st.phase.as_str(), state_path.display());
+            let selection = check_undo(&s, &st, retired_policy, live_policy)
+                .and_then(|_| check_selection(&st, startup));
+            let interrupted = interrupted_handoff(
+                &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
+            );
+            if interrupted.is_some() {
+                println!("  upgrade state:   incomplete, do not start Recovery");
+                println!("  saved phase:     {} ({})", st.phase.as_str(), state_path.display());
+            } else {
+                println!("  upgrade state:   {} ({})", st.phase.as_str(), state_path.display());
+            }
             println!("  policy mode:     {}", st.policy_mode.as_str());
             println!("  target fw:       {}", st.target_firmware);
             println!(
-                "  policy flags:    retired={}, commit_sent={}, committed={}, ambiguous={}",
+                "  saved flags:     retired={}, commit_sent={}, committed={}, ambiguous={}",
                 yes(st.retired_policy),
                 yes(st.policy_commit_sent),
                 yes(st.policy_committed),
                 yes(st.policy_commit_ambiguous)
             );
-            let safe = check_undo(&s, &st, retired_policy, live_policy)
-                .and_then(|_| check_selection(&st, &SystemStartupControl))
-                .is_ok();
-            println!("  rollback safe:   {}", yes(safe));
+            println!("  rollback safe:   {}", yes(selection.is_ok()));
+            if interrupted.is_some() || (st.policy_mode == PolicyMode::TwoTrip
+                && matches!(st.phase, Phase::PolicyRetired | Phase::ReadyForRecovery))
+            {
+                match selection {
+                    Ok(true) => println!("  startup volume:  recorded fallback currently selected"),
+                    Ok(false) => println!("  startup volume:  original selection confirmed"),
+                    Err(_) => println!("  startup volume:  not confirmed by the rollback checks"),
+                }
+            }
             if let Some(bdir) = &st.backup_dir {
                 println!("  backup dir:      {bdir}");
             }
-            if st.policy_commit_ambiguous {
-                println!(
-                    "  ACTION REQUIRED: SEP commit outcome is unknown; DO NOT reboot and DO NOT \
-                     blindly restore iSCPreboot; inspect SEP nonces and iSCPreboot first."
-                );
+            if let Some(warning) = interrupted.or_else(|| handoff_warning(&st)) {
+                println!("  ACTION REQUIRED: {warning}");
+            } else if st.phase == Phase::Closing {
+                println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
+                println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
             } else if st.policy_committed && st.phase != Phase::Finalized {
                 println!(
                     "  next step:       complete the single Recovery visit (hold power -> pick \
@@ -739,10 +899,107 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
     Ok(())
 }
 
+/// An interrupted finalize can append cleanup steps. Only the complete
+/// staging prefix is covered by the original staging receipt.
+fn check_upgrade_journal(st: &UpgradeState, j: &crate::journal::Journal) -> Result<()> {
+    let Some(expected) = &st.staged_journal_sha256 else {
+        refuse!("missing staging journal digest, keep the upgrade records");
+    };
+    let staged = j.steps.iter().position(|s| s.name == "finalize").unwrap_or(j.steps.len());
+    let bytes = j.encode_prefix(j.steps.len());
+    if staged == 0 || j.baseline.is_none()
+        || j.steps[..staged].iter().any(|s| s.xid.is_none())
+        || &hex(&sha256(j.encode_prefix(staged).as_bytes())) != expected
+        || fs::read(j.path())? != bytes.as_bytes()
+    {
+        refuse!("staging journal does not match this upgrade, keep the upgrade records");
+    }
+    for (index, step) in j.steps.iter().enumerate().skip(staged) {
+        if step.name != "finalize" || step.ops.is_empty()
+            || !step.ops.iter().all(|op| matches!(op, crate::edit::Done::Remove { .. }))
+            || (step.xid.is_none() && (index + 1 != j.steps.len() || matches!(st.phase, Phase::Closing | Phase::Finalized)))
+        {
+            refuse!("unexpected operation after firmware staging");
+        }
+    }
+    if st.phase == Phase::Closing && st.closed_journal_sha256.is_none() {
+        refuse!("missing closing digest");
+    }
+    if matches!(st.phase, Phase::Closing | Phase::Finalized)
+        && let Some(digest) = &st.closed_journal_sha256
+        && &hex(&sha256(bytes.as_bytes())) != digest
+    {
+        refuse!("closed journal does not match the finalized upgrade");
+    }
+    Ok(())
+}
+
+/// Use the selected container and state as the authority. Never select the
+/// newest file, and never scan past an active transaction.
+fn find_closed_journal(st: &UpgradeState, j: &crate::journal::Journal) -> Result<crate::journal::Journal> {
+    let active = j.path();
+    if active.try_exists()? || !j.is_empty() || !matches!(st.phase, Phase::Closing | Phase::Finalized) {
+        refuse!("cannot select archived history while a journal is active");
+    }
+    let Some(path) = matching_archive(st, active)? else {
+        refuse!("no matching closed journal found, keep the finalized upgrade record");
+    };
+    let closed = crate::journal::Journal::load(&path, j.container)?;
+    check_upgrade_journal(st, &closed)?;
+    if active.try_exists()? {
+        refuse!("an update began while checking upgrade history");
+    }
+    Ok(closed)
+}
+
+fn matching_archive(st: &UpgradeState, active: &Path) -> Result<Option<PathBuf>> {
+    let Some(expected) = &st.closed_journal_sha256 else {
+        refuse!("no closed journal digest in this older record, supply the verified archived journal explicitly");
+    };
+    let directory = active.parent().filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = active.with_extension("journal.done-");
+    let Some(prefix) = stem.file_name().and_then(|f| f.to_str()) else {
+        refuse!("cannot determine the journal archive name");
+    };
+    let mut found = None;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
+            continue;
+        };
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit())
+            || !entry.file_type()?.is_file() || &hex(&sha256(&fs::read(entry.path())?)) != expected
+        {
+            continue;
+        }
+        if found.replace(entry.path()).is_some() {
+            refuse!("multiple closed journals match, supply the verified archive explicitly");
+        }
+    }
+    Ok(found)
+}
+
+/// Only the named upgrade can authorize finalization. Keep --status available
+/// when the record is lost or this was a standalone firmware operation.
+fn postboot_record(path: &Path, stub: &Stub) -> Result<UpgradeState> {
+    let Some(st) = UpgradeState::load(path, &stub.uuid, &stub.vgid)? else {
+        refuse!(
+            "no upgrade record at {}. Use --status to inspect this stub or supply the original --state and --journal paths",
+            path.display()
+        );
+    };
+    if !matches!(st.phase, Phase::ReadyForRecovery | Phase::Closing | Phase::Finalized) {
+        refuse!("upgrade record is still at {}. Check --status before completing the upgrade", st.phase.as_str());
+    }
+    Ok(st)
+}
+
 /// `--verify`: read-only post-boot verification without deleting `.prev-*` or
 /// closing the journal.
 pub fn run_verify(args: &Args) -> Result<()> {
-    let s = Session::open(
+    let mut s = Session::open(
         Options {
             device: args.device.clone(),
             container: args.container,
@@ -753,9 +1010,17 @@ pub fn run_verify(args: &Args) -> Result<()> {
         false,
     )?;
     let state_path = state_path_for(args, &s.stub.uuid);
-    if let Some(st) = UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)? {
-        check_state_matches_postboot(&s, &st)?;
+    let st = postboot_record(&state_path, &s.stub)?;
+    if st.phase == Phase::Closing && !s.journal.is_empty()
+        && matching_archive(&st, s.journal.path())?.is_some()
+    {
+        refuse!("both active and archived journals match, keep both records");
     }
+    if matches!(st.phase, Phase::Closing | Phase::Finalized) && s.journal.is_empty() {
+        s.journal = find_closed_journal(&st, &s.journal)?;
+    }
+    check_upgrade_journal(&st, &s.journal)?;
+    check_state_matches_postboot(&s, &st)?;
     let active = firmware::verify_post_boot(&s)?;
     println!(
         "upgrade-stub --verify: PASS (active boot {}, markers Installed, LocalPolicy + enrolled Stage 1 verified).",
@@ -767,7 +1032,7 @@ pub fn run_verify(args: &Args) -> Result<()> {
 /// `--finalize`: post-boot verification + cleanup of `.prev-*` + close journal
 /// + mark upgrade state `Finalized`.
 pub fn run_finalize(args: &Args) -> Result<()> {
-    let mut s = Session::open(
+    let mut s = Session::open_checked(
         Options {
             device: args.device.clone(),
             container: args.container,
@@ -776,30 +1041,87 @@ pub fn run_finalize(args: &Args) -> Result<()> {
             commit: args.commit,
         },
         true,
-    )?;
-    let state_path = state_path_for(args, &s.stub.uuid);
-    let existing = UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)?;
-    if let Some(st) = &existing {
-        check_state_matches_postboot(&s, st)?;
-    }
-    firmware::run(
-        &mut s,
-        &firmware::Args {
-            ipsw: None,
-            basesystem: None,
-            mode: FwMode::Finalize,
-            personalize: None,
+        |stub, journal| {
+            let path = state_path_for(args, &stub.uuid);
+            let st = postboot_record(&path, stub)?;
+            if st.phase == Phase::Finalized {
+                refuse!("upgrade is already finalized, use --verify to inspect it");
+            }
+            if journal.path().file_name().is_some_and(|n| n.to_string_lossy().contains(".journal.done-")) {
+                refuse!("cannot finalize an archived journal, use the active journal path");
+            }
+            if st.phase == Phase::Closing && journal.is_empty() {
+                find_closed_journal(&st, journal)?;
+            } else {
+                check_upgrade_journal(&st, journal)?;
+            }
+            Ok(())
         },
     )?;
-    if args.commit
-        && let Some(mut st) = existing
-    {
-        st.phase = Phase::Finalized;
-        st.save(&state_path)?;
-        println!(
-            "upgrade-stub: finalized; regenerate ESP vendorfw with your distro firmware tool."
-        );
+    let state_path = state_path_for(args, &s.stub.uuid);
+    let mut st = postboot_record(&state_path, &s.stub)?;
+    let archived = st.phase == Phase::Closing && s.journal.is_empty();
+    if archived {
+        s.journal = find_closed_journal(&st, &s.journal)?;
     }
+    check_upgrade_journal(&st, &s.journal)?;
+    check_state_matches_postboot(&s, &st)?;
+    if st.phase != Phase::Closing {
+        firmware::finalize_steps(&mut s)?;
+        if !args.commit {
+            return Ok(());
+        }
+        prepare_close(&s, &mut st, &state_path)?;
+    }
+    complete_close(&mut s, st, &state_path, archived)
+}
+
+// A durable receipt must exist before removing the active journal name.
+fn prepare_close(s: &Session, st: &mut UpgradeState, state_path: &Path) -> Result<()> {
+    check_upgrade_journal(st, &s.journal)?;
+    let active = firmware::verify_post_boot(s)?;
+    if !firmware::finalize_ops(s, &active)?.is_empty()
+        || s.journal.steps.iter().any(|step| step.xid.is_none())
+    {
+        refuse!("cleanup is still incomplete");
+    }
+    st.phase = Phase::Closing;
+    st.closed_journal_sha256 = Some(hex(&sha256(s.journal.encode_prefix(s.journal.steps.len()).as_bytes())));
+    st.save(state_path)
+}
+
+fn complete_close(s: &mut Session, mut st: UpgradeState, state_path: &Path, archived: bool) -> Result<()> {
+    if st.phase != Phase::Closing || st.closed_journal_sha256.is_none() {
+        refuse!("cannot finish without a complete journal digest");
+    }
+    check_upgrade_journal(&st, &s.journal)?;
+    check_state_matches_postboot(s, &st)?;
+    let active = firmware::verify_post_boot(s)?;
+    if !firmware::finalize_ops(s, &active)?.is_empty() {
+        refuse!("previous boot objects remain, cannot record completion");
+    }
+    if !archived && matching_archive(&st, s.journal.path())?.is_some() {
+        refuse!("both active and archived journals match, keep both records");
+    }
+    if !s.commit {
+        println!("Verified cleanup. Only the completion record remains.");
+        return Ok(());
+    }
+    if !archived {
+        s.journal.close()?;
+        if s.journal.closed_sha256 != st.closed_journal_sha256 {
+            refuse!("the journal changed while closing the update");
+        }
+    } else {
+        // The earlier rename may have reached disk before the directory sync.
+        crate::journal::sync_dir(s.journal.path())?;
+    }
+    st.phase = Phase::Finalized;
+    if let Err(e) = st.save(state_path) {
+        eprintln!("Cleanup is complete. Keep the upgrade records and check `--status` before retrying `--finalize --commit`.");
+        return Err(e);
+    }
+    println!("upgrade-stub: finalized; regenerate ESP vendorfw with your distro firmware tool.");
     Ok(())
 }
 
@@ -865,6 +1187,9 @@ fn check_undo(s: &Session, st: &UpgradeState, retired: bool, live: bool) -> Resu
     if !st.rollback_permitted() || retired == live || st.source_sha256.is_none() {
         refuse!("cannot confirm the original policy and pre-commit state");
     }
+    if st.phase == Phase::BackedUp {
+        StageProgress::check(st, &s.journal)?;
+    }
     if retired {
         // No firmware undo can legitimately have started before policy restore.
         if !st.retired_policy
@@ -878,6 +1203,17 @@ fn check_undo(s: &Session, st: &UpgradeState, retired: bool, live: bool) -> Resu
         check_restore(s, st)?;
     } else if s.journal.baseline.is_none() || !s.baseline_unchanged()? {
         refuse!("cannot confirm the original firmware journal");
+    } else if st.phase != Phase::BackedUp {
+        let journal = &s.journal;
+        let count = journal.undo_prefix_len()?;
+        let digest = hex(&sha256(journal.encode_prefix(count).as_bytes()));
+        if fs::read(journal.path())? != journal.encode_prefix(journal.steps.len()).as_bytes()
+            || st.staged_journal_sha256.is_none()
+            || (st.staged_journal_sha256.as_ref() != Some(&digest)
+                && st.rollback_prefixes.get(count - 1) != Some(&digest))
+        {
+            refuse!("remaining journal does not match this upgrade, keep the fallback selected");
+        }
     }
     Ok(())
 }
@@ -953,7 +1289,8 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     };
     check_undo(&ro, st, has_retired, has_live)?;
     let restore_default = check_selection(st, startup)?;
-    drop(ro);
+    let planned = ro.journal;
+    drop(ro.stub);
 
     println!("upgrade-stub rollback plan:");
     let mut step_no = 1usize;
@@ -987,7 +1324,7 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
 
     // 2. Roll back stub container transactions BEFORE restoring NVRAM default
     //    so a failed container rollback leaves the working fallback default!
-    let mut s = Session::open(
+    let mut s = Session::open_tracked(
         Options {
             device: args.device.clone(),
             container: args.container,
@@ -996,6 +1333,8 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
             commit: true,
         },
         true,
+        Some(&planned),
+        (st.phase == Phase::BackedUp).then_some((state_path.as_path(), st)),
     )?;
     if !s.journal.is_empty() {
         stage1::rollback(&mut s)?;
@@ -1334,6 +1673,8 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         PathBuf::from(format!("/var/lib/aurora-stub/backups/{vgid_str}-{ts}"))
     });
 
+    check_backup_destination(&backup_dir)?;
+
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
         println!("  backup plan:     {}", backup_dir.display());
@@ -1433,6 +1774,10 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         phase: Phase::Preflight,
         source_sha256,
         staged_journal_sha256: None,
+        closed_journal_sha256: None,
+        rollback_prefixes: Vec::new(),
+        staging_before: None,
+        staging_after: None,
         dev_allow_unqualified: args.dev_allow_unqualified,
         backup_dir: None,
         switched_default: false,
@@ -1479,7 +1824,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     if !missing_owner_files.is_empty()
         && let (Some(cont), Some(mnt)) = (&args.owner_container, &args.owner_mount)
     {
-        let mut sync_sess = Session::open(
+        let mut sync_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
                 container: Some(container_uuid),
@@ -1488,6 +1833,8 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                 commit: true,
             },
             true,
+            None,
+            Some((&state_path, &state)),
         )?;
         let files = owner::OwnerFiles::from_macos(
             cont,
@@ -1496,11 +1843,14 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             args.owner_volume_group,
         )?;
         owner::sync(&mut sync_sess, &files)?;
+        let progress = sync_sess.journal.progress.as_ref().expect("tracked owner sync");
+        progress.verify(sync_sess.journal.path())?;
+        state = progress.state.clone();
     }
 
     // ---- 5. Unified personalized firmware + Stage 1 staging (no cross-wire) ----
     {
-        let mut stage_sess = Session::open(
+        let mut stage_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
                 container: Some(container_uuid),
@@ -1509,6 +1859,8 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                 commit: true,
             },
             true,
+            None,
+            Some((&state_path, &state)),
         )?;
         firmware::run_unified(
             &mut stage_sess,
@@ -1527,8 +1879,20 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
         firmware::verify_staged_boot(&stage_sess.stub)?;
-        state.staged_journal_sha256 =
-            Some(hex(&sha256(&fs::read(stage_sess.journal.path())?)));
+        let journal = &stage_sess.journal;
+        let progress = journal.progress.as_ref().expect("tracked staging");
+        progress.verify(journal.path())?;
+        state = progress.state.clone();
+        state.staging_before = None;
+        state.staging_after = None;
+        let full = journal.encode_prefix(journal.steps.len());
+        if journal.is_empty() || fs::read(journal.path())? != full.as_bytes() {
+            refuse!("cannot confirm staging journal before policy retirement");
+        }
+        state.staged_journal_sha256 = Some(hex(&sha256(full.as_bytes())));
+        state.rollback_prefixes = (1..journal.steps.len())
+            .map(|count| hex(&sha256(journal.encode_prefix(count).as_bytes())))
+            .collect();
     }
     state.phase = Phase::Staged;
     state.save(&state_path)?;
@@ -1689,7 +2053,12 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         if state.switched_default && !args.fallback_default {
             if let Some(raw) = &state.original_boot_volume_raw {
                 println!("Restoring {stub_name:?} as NVRAM startup default ...");
-                startup.restore_boot_volume_raw(raw)?;
+                if let Err(error) = startup.restore_boot_volume_raw(raw) {
+                    if let Some(warning) = handoff_warning(&state) {
+                        eprintln!("{warning}");
+                    }
+                    return Err(error);
+                }
                 state.switched_default = false;
             }
         }
@@ -1697,7 +2066,12 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         // Two-trip mode (Neo step 8): restore target stub default if requested.
         if let Some(raw) = &state.original_boot_volume_raw {
             println!("Restoring {stub_name:?} as NVRAM startup default (two-trip Neo step 8) ...");
-            startup.restore_boot_volume_raw(raw)?;
+            if let Err(error) = startup.restore_boot_volume_raw(raw) {
+                if let Some(warning) = handoff_warning(&state) {
+                    eprintln!("{warning}");
+                }
+                return Err(error);
+            }
             state.switched_default = false;
         }
     }
@@ -1705,7 +2079,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
 
-    print_user_steps(&state);
+    print_user_steps(&state, args);
 
     if args.poweroff {
         println!("Powering off now (--poweroff) ...");
@@ -1757,7 +2131,7 @@ fn unwind_precommit<S: StartupControl>(
     }
 }
 
-fn print_user_steps(state: &UpgradeState) {
+fn print_user_steps(state: &UpgradeState, args: &Args) {
     match state.policy_mode {
         PolicyMode::OneTrip => {
             println!(
@@ -1796,6 +2170,16 @@ fn print_user_steps(state: &UpgradeState) {
                 state.container_uuid
             );
         }
+    }
+    if args.state_path.is_some() || args.journal.is_some() {
+        println!("For verification, finalization or rollback, add the original overrides to each command.");
+        if let Some(p) = &args.state_path {
+            println!("  State file (--state) {p:?}");
+        }
+        if let Some(p) = &args.journal {
+            println!("  Journal (--journal) {p:?}");
+        }
+        println!("Resolve relative paths from the original working directory.");
     }
 }
 
@@ -2150,6 +2534,44 @@ fn peek_ipsw_build(
     })
 }
 
+const BACKUP_NAMES: &[&str] = &[
+    "iscpreboot.img",
+    "iscpreboot.img.sha256",
+    "stub-container.img",
+    "stub-container.img.sha256",
+    "gpt-primary.bin",
+    "gpt-primary.bin.sha256",
+    "manifest.json",
+];
+
+/// Check even partial backups before creating upgrade state or touching a device.
+fn check_backup_destination(dir: &Path) -> Result<()> {
+    for name in BACKUP_NAMES {
+        let path = dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => refuse!(
+                "backup file {} already exists, keep that backup and choose a fresh --backup-dir",
+                path.display()
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+// A concurrent writer can win after preflight. Never replace its receipts.
+// An interrupted file also reserves this destination for inspection.
+fn write_backup_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = File::create_new(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn create_verified_backups(
     dir: &Path,
     device: &Path,
@@ -2159,6 +2581,7 @@ fn create_verified_backups(
     skip_device_copy: bool,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
+    check_backup_destination(dir)?;
     let isc_len = file_or_block_size(isc)?;
     let dev_len = if skip_device_copy {
         0
@@ -2211,7 +2634,7 @@ fn create_verified_backups(
     manifest.insert("stub_name".into(), Value::Str(state.stub_name.clone()));
     manifest.insert("target_firmware".into(), Value::Str(state.target_firmware.clone()));
     manifest.insert("files".into(), Value::Object(files));
-    atomic_write(
+    write_backup_metadata(
         &dir.join("manifest.json"),
         Value::Object(manifest).to_pretty_string().as_bytes(),
     )?;
@@ -2227,7 +2650,7 @@ fn backup_entry(size: u64, sha: &str) -> Value {
 
 fn copy_and_verify(src: &Path, dst: &Path, limit: Option<u64>) -> Result<(u64, String)> {
     let mut inp = File::open(src)?;
-    let mut out = File::create(dst)?;
+    let mut out = File::create_new(dst)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; BACKUP_CHUNK];
     let mut total = 0u64;
@@ -2277,7 +2700,7 @@ fn copy_and_verify(src: &Path, dst: &Path, limit: Option<u64>) -> Result<(u64, S
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("backup.img");
-    atomic_write(&sha_path, format!("{rb_digest}  {name}\n").as_bytes())?;
+    write_backup_metadata(&sha_path, format!("{rb_digest}  {name}\n").as_bytes())?;
     Ok((total, rb_digest))
 }
 
@@ -3248,6 +3671,7 @@ mod tests {
     }
 
     struct MockStartup {
+        cut: Option<&'static str>,
         current_raw: String,
         history: Vec<String>,
         by_name: BTreeMap<String, [u8; 16]>,
@@ -3262,6 +3686,7 @@ mod tests {
                     "EF57347C-0000-AA11-AA11-00306543ECAC:11111111-1111-4111-8111-111111111111:{}",
                     uuid_text(&initial_vgid)
                 ),
+                cut: None,
                 history: Vec::new(),
                 by_name,
             }
@@ -3286,8 +3711,10 @@ mod tests {
         }
 
         fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()> {
+            if self.cut == Some("before") { refuse!("lost restore before"); }
             self.current_raw = raw.to_string();
             self.history.push("restore".into());
+            if self.cut == Some("after") { refuse!("lost restore after"); }
             Ok(())
         }
     }
@@ -3480,6 +3907,56 @@ mod tests {
             skip_power_check: true,
             skip_container_backup_for_test: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lost_handoff_after_commit() {
+        for cut in ["before","after"] {
+            let env = build_env("lost-handoff","27.2",false);
+            let mut args=base_upgrade_args(&env);
+            args.fallback = Some("Test fallback".into());
+            let mut startup=MockStartup::new(env.vgid,"Test fallback",SIBLING_VGID);
+            startup.cut = Some(cut);
+            let mut sep=SimEnclave::new();
+            let auth=(SecretBytes::from_vec(b"test-owner-pw".to_vec()),vec![1],vec![2]);
+            let err=run_upgrade_with_backends(&args,&mut startup,Some(&mut sep),Some(auth)).unwrap_err();
+            assert!(err.to_string().contains("lost restore"));
+            let state=args.state_path.as_ref().unwrap();
+            let st=UpgradeState::load(state,&env.container_uuid,&env.vgid).unwrap().unwrap();
+            assert!(sep.committed && st.policy_committed && st.switched_default);
+            assert_eq!(st.phase,Phase::PolicyCommitted);
+            assert!(!st.rollback_permitted());
+            assert!(handoff_warning(&st).unwrap().contains("startup selection"));
+            let mut test = st.clone();
+            test.phase = Phase::ReadyForRecovery;
+            assert!(handoff_warning(&test).is_none());
+            test.phase = Phase::PolicyCommitSent;
+            test.policy_committed = false;
+            assert!(handoff_warning(&test).unwrap().contains("unknown"));
+            let fallback=boot::startup_group(&startup.current_raw)==Some(SIBLING_VGID);
+            assert_eq!(fallback,cut=="before");
+            let capture=|| (fs::read(state).unwrap(),fs::read(args.journal.as_ref().unwrap()).unwrap(),
+               sha256(&fs::read(&env.isc_img).unwrap()),
+               Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap().cx.xid());
+            let before=capture();
+            let history=startup.history.clone();
+            println!("CUT {cut} fallback={fallback} disk_phase={}",st.phase.as_str());
+            let mut inspect=base_upgrade_args(&env);
+            inspect.action=Action::Status;
+            inspect.commit=false;
+            run_status(&inspect).unwrap();
+            inspect.action=Action::Verify;
+            assert!(run_verify(&inspect).is_err());
+            inspect.action=Action::Finalize;
+            assert!(run_finalize(&inspect).is_err());
+            inspect.commit=true;
+            assert!(run_finalize(&inspect).is_err());
+            inspect.action=Action::Rollback;
+            assert!(run_rollback(&inspect,&mut startup).is_err());
+            assert_eq!(capture(),before);
+            assert_eq!(startup.history,history);
+            println!("CUT {cut} unchanged, verify, preview, commit and rollback refused");
         }
     }
 
@@ -3724,6 +4201,83 @@ mod tests {
     }
 
     #[test]
+    fn two_trip_handoff_selection_and_cancel() {
+        for case in ["before", "after", "keep", "restore"] {
+            let env = build_env("handoff-two", "27.2", false);
+            let mut args = base_upgrade_args(&env);
+            args.policy_mode = PolicyMode::TwoTrip;
+            args.fallback_default = case == "keep";
+            args.fallback = Some("Test fallback".into());
+            let mut startup = MockStartup::new(env.vgid, "Test fallback", SIBLING_VGID);
+            let original = startup.current_raw.clone();
+            let lost = matches!(case, "before" | "after");
+            startup.cut = lost.then_some(case);
+            let result = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+            if lost {
+                assert!(result.unwrap_err().to_string().contains("lost restore"));
+            } else {
+                result.unwrap();
+            }
+            startup.cut = None;
+            let state = args.state_path.as_ref().unwrap();
+            let journal = args.journal.as_ref().unwrap();
+            let st = UpgradeState::load(state, &env.container_uuid, &env.vgid).unwrap().unwrap();
+            assert_eq!(st.phase, if lost { Phase::PolicyRetired } else { Phase::ReadyForRecovery });
+            assert!(st.retired_policy && !st.policy_commit_sent && !st.policy_committed);
+            assert!(st.rollback_permitted());
+            let fallback = startup.current_default().unwrap() == SIBLING_VGID;
+            assert_eq!(fallback, matches!(case, "before" | "keep"));
+            assert_eq!(st.switched_default, case != "restore");
+            assert_eq!(handoff_warning(&st).is_some(), lost);
+            assert_eq!(check_selection(&st, &startup).unwrap(), fallback);
+            let snapshot = || (
+                Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap().cx.xid(),
+                sha256(&fs::read(&env.isc_img).unwrap()), fs::read(state).unwrap(), fs::read(journal).unwrap()
+            );
+            let pre = snapshot();
+            let history = startup.history.clone();
+            let selected = startup.current_raw.clone();
+            println!("TWO {case} fallback={fallback} phase={} saved_switch={}", st.phase.as_str(), st.switched_default);
+            args.action = Action::Status;
+            args.commit = false;
+            status_with_startup(&args, &startup).unwrap();
+            args.action = Action::Verify;
+            assert!(run_verify(&args).is_err());
+            args.action = Action::Finalize;
+            assert!(run_finalize(&args).is_err());
+            args.commit = true;
+            assert!(run_finalize(&args).is_err());
+            args.action = Action::Rollback;
+            args.commit = false;
+            run_rollback(&args, &mut startup).unwrap();
+            assert_eq!(startup.history, history);
+            assert_eq!(startup.current_raw, selected);
+            assert_eq!(snapshot(), pre);
+            startup.current_raw = format!("EF57347C-0000-AA11-AA11-00306543ECAC:22222222-2222-4222-8222-222222222222:{}",uuid_text(&[0x57;16]));
+            let external = startup.current_raw.clone();
+            assert!(check_selection(&st, &startup).is_err());
+            status_with_startup(&args, &startup).unwrap();
+            args.commit = true;
+            assert!(run_rollback(&args, &mut startup).is_err());
+            assert_eq!(startup.current_raw, external);
+            assert_eq!(startup.history, history);
+            assert_eq!(snapshot(), pre);
+            startup.current_raw = selected;
+            run_rollback(&args, &mut startup).unwrap();
+            assert_eq!(startup.current_raw, original);
+            assert_eq!(startup.history.len(),history.len()+usize::from(fallback));
+            assert!(!state.exists() && !journal.exists());
+            let group = uuid_text(&env.vgid);
+            assert!(!boot::has_retired_policy(&env.isc_img,&group).unwrap());
+            assert!(boot::policies_opt(&env.isc_img,&group).unwrap().is_some());
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap();
+            assert_eq!(boot::active(&stub,Role::Preboot).unwrap().as_deref(),Some(env.old_active.as_str()));
+            assert_eq!(SystemState::read(&stub).unwrap().markers(), Markers::Installed);
+            println!("TWO {case} preview unchanged, external selection refused, canceled, additional restores={}",usize::from(fallback));
+        }
+    }
+
+    #[test]
     fn two_trip_fallback_and_precommit_rollback_restores_everything() {
         let env = build_env("twotrip", "27.2", false);
         let mut args = base_upgrade_args(&env);
@@ -3843,6 +4397,10 @@ mod tests {
             staged_stage1_version: None,
             source_sha256: None,
             staged_journal_sha256: None,
+            closed_journal_sha256: None,
+            rollback_prefixes: Vec::new(),
+            staging_before: None,
+            staging_after: None,
         };
         bad_st.save(&bad_state_path).unwrap();
         assert!(
@@ -3972,6 +4530,15 @@ mod tests {
 
     #[test]
     fn post_boot_verify_and_finalize_cleans_prev_and_marks_state_finalized() {
+        exercise_completion(false);
+    }
+
+    #[test]
+    fn post_boot_recover_interrupted_close_without_new_cleanup() {
+        exercise_completion(true);
+    }
+
+    fn exercise_completion(interrupt: bool) {
         let env = build_env("verify-finalize", "27.2", false);
         let args = base_upgrade_args(&env);
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
@@ -4109,6 +4676,97 @@ mod tests {
         // Restore valid ReadyForRecovery state.
         good_state.save(state_p).unwrap();
 
+        let journal = args.journal.as_ref().unwrap();
+        let original = fs::read_to_string(journal).unwrap();
+        assert_eq!(good_state.staged_journal_sha256.as_ref().unwrap(), &hex(&sha256(original.as_bytes())));
+        let checkpoint = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap().cx.xid();
+        let before = (checkpoint(), sha256(&fs::read(&env.isc_img).unwrap()));
+        let mut changed = good_state.clone();
+        changed.staged_journal_sha256 = Some("0".repeat(64));
+        changed.save(state_p).unwrap();
+        let bad_record = (run_verify(&verify_args), run_finalize(&fin_dry));
+        good_state.save(state_p).unwrap();
+        let first = original.lines().find(|s| s.starts_with("step\t")).unwrap();
+        let (key, xid) = first.rsplit_once('\t').unwrap();
+        let other = original.replacen(first, &format!("{key}\t{}", xid.parse::<u64>().unwrap()-1), 1);
+        fs::write(journal, &other).unwrap();
+        let bad_journal = (run_verify(&verify_args), run_finalize(&fin_dry));
+        fin_dry.commit = true;
+        assert!(run_finalize(&fin_dry).is_err());
+        fin_dry.commit = false;
+        assert_eq!(fs::read_to_string(journal).unwrap(), other);
+        fs::write(journal, &original).unwrap();
+        assert_eq!(before, (checkpoint(), sha256(&fs::read(&env.isc_img).unwrap())));
+        println!("PAIR record={bad_record:?} journal={bad_journal:?} no_changes=true");
+        assert!(bad_record.0.is_err() && bad_record.1.is_err());
+        assert!(bad_journal.0.is_err() && bad_journal.1.is_err());
+
+        let missing = env.tmp.0.join("misspelled-state.json");
+        let original_state = fs::read(state_p).unwrap();
+        let journal = args.journal.as_ref().unwrap();
+        let before = fs::read(journal).unwrap();
+        let checkpoint = || Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap().cx.xid();
+        let xid = checkpoint();
+        let policy = sha256(&fs::read(&env.isc_img).unwrap());
+        verify_args.state_path = Some(missing.clone());
+        fin_dry.state_path = Some(missing.clone());
+        let check = run_verify(&verify_args);
+        let plan = run_finalize(&fin_dry);
+        assert_eq!(xid,checkpoint());
+        assert_eq!(fs::read(journal).unwrap(),before);
+        fin_dry.commit = true;
+        let commit = run_finalize(&fin_dry);
+        assert_eq!(original_state,fs::read(state_p).unwrap());
+        assert_eq!(policy,sha256(&fs::read(&env.isc_img).unwrap()));
+        println!("ABSENT check={check:?} plan={plan:?} commit={commit:?} checkpoint_changed={} journal_active={} actual_record_unchanged=true missing_created={}",xid!=checkpoint(),journal.exists(),missing.exists());
+        assert!(check.is_err() && plan.is_err() && commit.is_err());
+        assert_eq!(xid,checkpoint());
+        assert_eq!(fs::read(journal).unwrap(),before);
+        let alternate = env.tmp.0.join("previous-state.json");
+        let mut stale = good_state.clone();
+        stale.staged_journal_sha256 = Some(hex(&sha256(other.as_bytes())));
+        stale.save(&alternate).unwrap();
+        verify_args.state_path = Some(alternate.clone());
+        fin_dry.state_path = Some(alternate.clone());
+        for variant in ["stale", "early", "malformed", "closed"] {
+            match variant {
+                "early" => {
+                    let mut early = good_state.clone();
+                    early.phase = Phase::BackedUp;
+                    early.save(&alternate).unwrap();
+                }
+                "malformed" => fs::write(&alternate,b"{").unwrap(),
+                "closed" => {
+                    let mut closed = good_state.clone();
+                    closed.phase = Phase::Finalized;
+                    closed.closed_journal_sha256 = Some(hex(&sha256(other.as_bytes())));
+                    closed.save(&alternate).unwrap();
+                }
+                _ => {}
+            }
+            let keep = fs::read(&alternate).unwrap();
+            assert!(run_verify(&verify_args).is_err());
+            fin_dry.commit = false;
+            assert!(run_finalize(&fin_dry).is_err());
+            fin_dry.commit = true;
+            assert!(run_finalize(&fin_dry).is_err());
+            assert_eq!(checkpoint(),xid);
+            assert_eq!(fs::read(state_p).unwrap(),original_state);
+            assert_eq!(fs::read(&alternate).unwrap(),keep);
+            assert_eq!(fs::read(journal).unwrap(),before);
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()),policy);
+            println!("STATE {variant} refused with both records, journal, checkpoint and policy unchanged");
+        }
+        // A state-less legacy installation remains inspectable via status.
+        verify_args.state_path = Some(missing.clone());
+        run_status(&verify_args).unwrap();
+        assert!(!missing.exists());
+        verify_args.state_path = Some(state_p.clone());
+        fin_dry.state_path = Some(state_p.clone());
+        fin_dry.commit = false;
+        assert_eq!(checkpoint(),xid);
+        assert_eq!(fs::read(journal).unwrap(),before);
+        println!("STATE missing status read-only, original selection restored");
         // 6. Read-only --verify must PASS without closing journal or removing .prev-*.
         run_verify(&verify_args).unwrap();
         assert!(args.journal.as_ref().unwrap().exists());
@@ -4117,7 +4775,114 @@ mod tests {
         let mut fin_args = base_upgrade_args(&env);
         fin_args.action = Action::Finalize;
         fin_args.commit = true;
-        run_finalize(&fin_args).unwrap();
+        if !interrupt {
+            run_finalize(&fin_args).unwrap();
+        } else {
+            // Stop after APFS cleanup, before the first durable close record.
+            let blocked = state_p.with_extension("tmp");
+            fs::create_dir(&blocked).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            fs::remove_dir(&blocked).unwrap();
+            let before_close = fs::read(journal).unwrap();
+            let before_checkpoint = checkpoint();
+            let policy_digest = sha256(&fs::read(&env.isc_img).unwrap());
+            assert!(before_close.starts_with(original.as_bytes()));
+            assert!(before_close.len() > original.len());
+            let read_state = || UpgradeState::load(state_p,&env.container_uuid,&env.vgid).unwrap().unwrap();
+            assert_eq!(read_state(),good_state);
+            run_verify(&verify_args).unwrap();
+            run_finalize(&fin_dry).unwrap();
+            assert_eq!(fs::read(journal).unwrap(),before_close);
+            println!("CLOSE failed intent preserved active journal and completed cleanup");
+
+            let mut closing = good_state.clone();
+            {
+                let s = Session::open(Options {
+                    device: fin_args.device.clone(), container: fin_args.container,
+                    journal: fin_args.journal.clone(), isc: Some(fin_args.isc.clone()), commit: true,
+                },true).unwrap();
+                prepare_close(&s,&mut closing,state_p).unwrap();
+            }
+            assert_eq!(closing.phase,Phase::Closing);
+            assert!(!closing.rollback_permitted());
+            assert_eq!(read_state(),closing);
+            run_verify(&verify_args).unwrap();
+            run_finalize(&fin_dry).unwrap();
+            let spare = journal.with_extension("journal.done-2");
+            fs::write(&spare,&before_close).unwrap();
+            assert!(run_verify(&verify_args).is_err());
+            assert!(run_finalize(&fin_dry).is_err());
+            assert!(run_finalize(&fin_args).is_err());
+            assert_eq!(fs::read(journal).unwrap(),before_close);
+            assert_eq!(fs::read(&spare).unwrap(),before_close);
+            fs::remove_file(&spare).unwrap();
+            println!("CLOSE ready before rename, simultaneous archive refused");
+
+            // Let the rename succeed, then make the actual Finalized write fail.
+            fs::create_dir(&blocked).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            fs::remove_dir(&blocked).unwrap();
+            assert!(!journal.exists());
+            let archives = || fs::read_dir(&env.tmp.0).unwrap().map(|e| e.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("upgrade.journal.done-"))
+                .collect::<Vec<_>>();
+            let done = archives();
+            assert_eq!(done.len(),1);
+            let saved = &done[0];
+            let stable = || {
+                assert_eq!(before_checkpoint,checkpoint());
+                assert_eq!(policy_digest,sha256(&fs::read(&env.isc_img).unwrap()));
+                assert_eq!(fs::read(saved).unwrap(),before_close);
+                assert_eq!(archives(),done);
+                assert!(!journal.exists());
+            };
+            stable();
+            assert_eq!(read_state(),closing);
+            fin_args.journal = Some(saved.clone());
+            assert!(run_finalize(&fin_args).is_err());
+            fin_args.journal = Some(journal.clone());
+            run_verify(&verify_args).unwrap();
+            run_finalize(&fin_dry).unwrap();
+            stable();
+            assert_eq!(read_state(),closing);
+            println!("CLOSE state write failed after rename, verify and preview succeeded unchanged");
+
+            fs::write(&spare,&before_close).unwrap();
+            assert!(run_verify(&verify_args).is_err());
+            assert!(run_finalize(&fin_dry).is_err());
+            assert!(run_finalize(&fin_args).is_err());
+            fs::remove_file(&spare).unwrap();
+            fs::rename(saved,&spare).unwrap();
+            fs::write(&spare,&before_close[..before_close.len()-1]).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            fs::remove_file(&spare).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            fs::write(saved,&before_close).unwrap();
+            fs::write(journal,&other).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            assert_eq!(fs::read_to_string(journal).unwrap(),other);
+            fs::remove_file(journal).unwrap();
+            let mut wrong = closing.clone();
+            wrong.closed_journal_sha256 = None;
+            wrong.save(state_p).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            wrong = closing.clone();
+            wrong.target_firmware = "27.3".into();
+            wrong.save(state_p).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            wrong = closing.clone();
+            wrong.policy_commit_ambiguous = true;
+            wrong.save(state_p).unwrap();
+            assert!(run_finalize(&fin_args).is_err());
+            closing.save(state_p).unwrap();
+            stable();
+            println!("CLOSE duplicate, changed, absent, conflicting active, no digest, wrong target and ambiguous policy refused");
+            run_finalize(&fin_args).unwrap();
+            stable();
+            assert_eq!(read_state().phase,Phase::Finalized);
+            println!("CLOSE recovered only state, identical checkpoint, policy and single archive");
+
+        }
         assert!(!args.journal.as_ref().unwrap().exists());
         let st = UpgradeState::load(
             args.state_path.as_ref().unwrap(),
@@ -4127,6 +4892,62 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(st.phase, Phase::Finalized);
+        let archives = fs::read_dir(&env.tmp.0).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("upgrade.journal.done-"))
+            .collect::<Vec<_>>();
+        assert_eq!(archives.len(), 1);
+        let closed = &archives[0];
+        let canonical = fs::read(closed).unwrap();
+        assert_eq!(st.closed_journal_sha256, Some(hex(&sha256(&canonical))));
+        let intact = (checkpoint(), sha256(&fs::read(&env.isc_img).unwrap()), fs::read(state_p).unwrap());
+        let check_unchanged = || {
+            assert_eq!(intact, (checkpoint(), sha256(&fs::read(&env.isc_img).unwrap()), fs::read(state_p).unwrap()));
+            assert!(!journal.exists());
+        };
+        run_verify(&verify_args).unwrap();
+        assert!(run_finalize(&fin_args).is_err());
+        check_unchanged();
+        let older = journal.with_extension("journal.done-1");
+        let newer = journal.with_extension("journal.done-9999999999");
+        fs::write(&older, &other).unwrap();
+        fs::write(&newer, &original).unwrap();
+        run_verify(&verify_args).unwrap();
+        check_unchanged();
+        println!("HISTORY ignored unrelated older and newer files");
+        fs::write(&newer, &canonical).unwrap();
+        assert!(run_verify(&verify_args).is_err());
+        verify_args.journal = Some(closed.clone());
+        run_verify(&verify_args).unwrap();
+        verify_args.journal = Some(journal.clone());
+        fs::remove_file(&newer).unwrap();
+        check_unchanged();
+        println!("HISTORY duplicate refused, explicit verified archive accepted");
+        fs::write(journal, &other).unwrap();
+        assert!(run_verify(&verify_args).is_err());
+        assert_eq!(fs::read_to_string(journal).unwrap(), other);
+        fs::remove_file(journal).unwrap();
+        check_unchanged();
+        println!("HISTORY active unrelated update preserved");
+        fs::write(closed, &canonical[..canonical.len()-1]).unwrap();
+        assert!(run_verify(&verify_args).is_err());
+        verify_args.journal = Some(closed.clone());
+        assert!(run_verify(&verify_args).is_err());
+        verify_args.journal = Some(journal.clone());
+        fs::remove_file(closed).unwrap();
+        assert!(run_verify(&verify_args).is_err());
+        fs::write(closed, &canonical).unwrap();
+        check_unchanged();
+        println!("HISTORY truncated and missing archive refused");
+        let mut legacy = st.clone();
+        legacy.closed_journal_sha256 = None;
+        legacy.save(state_p).unwrap();
+        assert!(run_verify(&verify_args).is_err());
+        verify_args.journal = Some(closed.clone());
+        run_verify(&verify_args).unwrap();
+        st.save(state_p).unwrap();
+        check_unchanged();
+        println!("HISTORY older record needs explicit matching journal");
+        assert_eq!(fs::read(closed).unwrap(), canonical);
         let stub_final =
             Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
         assert!(
@@ -4203,6 +5024,95 @@ mod tests {
         args_ok.step2 = Some(delegating_step2);
         args_ok.launcher_files = vec![enrol_needs_pty, pty_helper];
         run_upgrade_with_backends::<_, SimEnclave>(&args_ok, &mut startup, None, None).unwrap();
+    }
+
+    #[test]
+    fn cancellation_status_after_policy_return() {
+        for (cut, keep) in [("record",true),("record",false),("journal",true),("journal",false)] {
+            let env = build_env("cancel-status", "27.2", false);
+            let mut args = base_upgrade_args(&env);
+            args.policy_mode = PolicyMode::TwoTrip;
+            args.fallback_default = keep;
+            args.fallback = Some("Test fallback".into());
+            let mut startup = MockStartup::new(env.vgid,"Test fallback",SIBLING_VGID);
+            let original = startup.current_raw.clone();
+            run_upgrade_with_backends::<_,SimEnclave>(&args,&mut startup,None,None).unwrap();
+            let record = args.state_path.as_ref().unwrap().clone();
+            let journal = args.journal.as_ref().unwrap().clone();
+            let group = uuid_text(&env.vgid);
+            let has_saved = || boot::has_retired_policy(&env.isc_img,&group).unwrap();
+            let has_live = || boot::policies_opt(&env.isc_img,&group).unwrap().is_some();
+            let stub = || Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap();
+            let state = || UpgradeState::load(&record,&env.container_uuid,&env.vgid).unwrap().unwrap();
+            let snap = || (stub().cx.xid(),sha256(&fs::read(&env.isc_img).unwrap()),
+                            fs::read(&record).unwrap(),fs::read(&journal).ok());
+            assert!(has_saved() && !has_live());
+            assert_eq!(state().phase,Phase::ReadyForRecovery);
+            assert!(interrupted_handoff(&state(),Markers::Armed,has_saved(),has_live(),true).is_none());
+            let prior = snap();
+            let history = startup.history.clone();
+            let selected = startup.current_raw.clone();
+            args.action = Action::Status;
+            args.commit = false;
+            println!("CASE {cut} keep={keep} normal");
+            status_with_startup(&args,&startup).unwrap();
+            assert_eq!(snap(),prior);
+            let block = if cut == "record" { record.with_extension("tmp") }
+                        else { journal.with_extension("journal.tmp") };
+            fs::create_dir(&block).unwrap();
+            args.action = Action::Rollback;
+            args.commit = true;
+            let failure = run_rollback(&args,&mut startup).unwrap_err();
+            fs::remove_dir(&block).unwrap();
+            assert!(matches!(failure,Error::Io(ref e) if e.kind()==std::io::ErrorKind::IsADirectory));
+            assert!(!has_saved() && has_live());
+            assert_eq!(state().phase, if cut=="record" {Phase::ReadyForRecovery} else {Phase::DefaultSwapped});
+            assert_eq!(state().retired_policy,cut=="record");
+            assert_eq!(SystemState::read(&stub()).unwrap().markers(),Markers::Armed);
+            let current = state();
+            assert!(interrupted_handoff(&current,Markers::Armed,has_saved(),has_live(),true)
+                .unwrap().contains("Review the --rollback plan"));
+            assert!(interrupted_handoff(&current,Markers::Installed,false,true,true).is_none());
+            assert!(interrupted_handoff(&current,Markers::Armed,true,true,true).is_none());
+            let mut committed = current.clone();
+            committed.policy_committed = true;
+            assert!(interrupted_handoff(&committed,Markers::Armed,false,true,true).is_none());
+            let partial = snap();
+            assert_eq!(partial.0,prior.0);
+            assert_eq!(partial.3,prior.3);
+            assert_ne!(partial.1,prior.1);
+            assert_eq!(partial.2 == prior.2,cut=="record");
+            args.action = Action::Status;
+            args.commit = false;
+            println!("CASE {cut} keep={keep} returned");
+            status_with_startup(&args,&startup).unwrap();
+            run_rollback(&args,&mut startup).unwrap();
+            assert_eq!(snap(),partial);
+            assert_eq!(startup.history,history);
+            assert_eq!(startup.current_raw,selected);
+            fs::rename(&journal,journal.with_extension("hold")).unwrap();
+            assert!(interrupted_handoff(&state(),Markers::Armed,has_saved(),has_live(),false)
+                .unwrap().contains("Rollback checks failed"));
+            let missing=snap();
+            println!("CASE {cut} keep={keep} missing");
+            status_with_startup(&args,&startup).unwrap();
+            assert!(run_rollback(&args,&mut startup).is_err());
+            args.commit=true;
+            assert!(run_rollback(&args,&mut startup).is_err());
+            assert_eq!(snap(),missing);
+            assert_eq!(startup.history,history);
+            assert_eq!(startup.current_raw,selected);
+            fs::rename(journal.with_extension("hold"),&journal).unwrap();
+            args.action = Action::Rollback;
+            run_rollback(&args,&mut startup).unwrap();
+            assert_eq!(startup.history.len(),history.len()+usize::from(keep));
+            assert_eq!(startup.current_raw,original);
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()),partial.1);
+            assert!(!journal.exists() && !record.exists());
+            assert_eq!(SystemState::read(&stub()).unwrap().markers(),Markers::Installed);
+            assert_eq!(boot::active(&stub(),Role::Preboot).unwrap().as_deref(),Some(env.old_active.as_str()));
+            println!("CASE {cut} keep={keep} recovered, no repeated policy write");
+        }
     }
 
     fn staged_pair(label: &str, active: bool) -> (Env, Args, MockStartup) {
@@ -4313,6 +5223,219 @@ mod tests {
     #[test]
     fn rollback_preserves_new_default() {
         exercise_interruption("different-default");
+    }
+
+    #[test]
+    fn rollback_refuses_a_later_transaction() {
+        let (env, mut args, mut startup) = staged_pair("later-journal", true);
+        Isc::open(&env.isc_img, true)
+            .unwrap()
+            .rename_policies(&env.vgid, false)
+            .unwrap();
+        let state = args.state_path.as_ref().unwrap();
+        let mut st = UpgradeState::load(state, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        st.retired_policy = false;
+        st.phase = Phase::DefaultSwapped;
+        st.save(state).unwrap();
+        let mut s = Session::open(
+            Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        stage1::rollback(&mut s).unwrap();
+        drop(s);
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        let mut s = Session::open(
+            Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: true,
+            },
+            true,
+        ).unwrap();
+        stage1::arm(&mut s).unwrap();
+        assert_eq!(s.journal.steps.len(),1);
+        let xid = s.stub.cx.xid();
+        drop(s);
+        let journal = args.journal.as_ref().unwrap();
+        let before = (fs::read(journal).unwrap(), fs::read(state).unwrap(), startup.history.clone());
+        args.commit = false;
+        let plan = run_rollback(&args, &mut startup);
+        args.commit = true;
+        let action = run_rollback(&args, &mut startup);
+        let same_journal = fs::read(journal).ok().as_ref() == Some(&before.0);
+        let same_state = fs::read(state).ok().as_ref() == Some(&before.1);
+        let same_startup = startup.history == before.2;
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img,true).unwrap())).unwrap();
+        let same_checkpoint = stub.cx.xid()==xid;
+        println!("AUDIT later journal plan={plan:?} commit={action:?} same_journal={same_journal} same_state={same_state} same_startup={same_startup} same_checkpoint={same_checkpoint}");
+        assert!(plan.is_err() && action.is_err() && same_journal && same_state && same_startup && same_checkpoint);
+    }
+
+    #[test]
+    fn rollback_checks_interrupted_inverse_before_settling() {
+        let (env, mut args, mut startup) = staged_pair("real-inverse", true);
+        Isc::open(&env.isc_img, true)
+            .unwrap()
+            .rename_policies(&env.vgid, false)
+            .unwrap();
+        let state = args.state_path.as_ref().unwrap();
+        let mut st = UpgradeState::load(state, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        st.retired_policy = false;
+        st.phase = Phase::DefaultSwapped;
+        st.save(state).unwrap();
+        let mut s = Session::open(
+            Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+
+        // First reduce the journal by a real disarm. Then lose the reply to
+        // the second undo after APFS commit, before the journal is shortened.
+        stage1::disarm(&mut s).unwrap();
+        let step = s.journal.steps.last().unwrap().clone();
+        let ops = crate::edit::inverse(&step.ops).unwrap();
+        let name = format!("undo {}", step.name);
+        let baseline = s.baseline().unwrap();
+        let journal = &mut s.journal;
+        crate::edit::apply(&mut s.stub, step.role, &ops, |done| {
+            journal.begin(step.volume, &name, step.role, done, &baseline)
+        }).unwrap();
+        drop(s);
+        let path = args.journal.as_ref().unwrap();
+        let valid = fs::read_to_string(path).unwrap();
+        let (prefix, tail) = valid.rsplit_once("op\t").unwrap();
+        let mut fields: Vec<_> = tail.split('\t').collect();
+        let changed = format!("{}-changed", fields[1]);
+        fields[1] = &changed;
+        let wrong = format!("{prefix}op\t{}", fields.join("\t"));
+        fs::write(path, &wrong).unwrap();
+        let record = fs::read(state).unwrap();
+        args.commit = false;
+        assert!(run_rollback(&args, &mut startup).is_err());
+        args.commit = true;
+        assert!(run_rollback(&args, &mut startup).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), wrong);
+        assert_eq!(fs::read(state).unwrap(), record);
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        fs::write(path, &valid).unwrap();
+        args.commit = false;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), valid);
+        args.commit = true;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+        assert!(!state.exists() && !path.exists());
+    }
+
+    #[test]
+    fn rollback_refuses_journal_change_between_plan_and_settle() {
+        let (env, args, startup) = staged_pair("reopen", true);
+        let path = args.journal.as_ref().unwrap();
+        let before = crate::journal::Journal::load(path, env.container_uuid).unwrap();
+        fs::rename(path, path.with_extension("held")).unwrap();
+        let err = Session::open_matching(
+            Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: true,
+            },
+            true,
+            Some(&before),
+        ).err().unwrap();
+        assert!(err.to_string().contains("rollback journal changed"));
+        assert!(!path.exists());
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+    }
+
+    #[test]
+    fn backup_collision_checks_preserve_partial_backups() {
+        let tmp = TestDir::new("partial-backups");
+        let dir = &tmp.0;
+        let src = dir.join("source");
+        fs::write(&src, b"second").unwrap();
+        check_backup_destination(dir).unwrap();
+        for name in BACKUP_NAMES {
+            let dest = dir.join(name);
+            fs::write(&dest, b"original").unwrap();
+            assert!(check_backup_destination(dir).is_err());
+            assert!(copy_and_verify(&src, &dest, None).is_err());
+            assert!(write_backup_metadata(&dest, b"new").is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            fs::remove_file(&dest).unwrap();
+        }
+        check_backup_destination(dir).unwrap();
+    }
+
+    #[test]
+    fn repeat_with_same_backup_path_preserves_original_files() {
+        let env = build_env("repeat-backup", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        args.fallback_default = true;
+        args.fallback = Some("Fallback".into());
+        args.skip_container_backup_for_test = false;
+        let mut startup = MockStartup::new(env.vgid, "Fallback", SIBLING_VGID);
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+        let dir = args.backup_dir.as_ref().unwrap().clone();
+        let digest = || {
+            ["iscpreboot.img", "iscpreboot.img.sha256", "stub-container.img",
+             "stub-container.img.sha256", "manifest.json"]
+                .map(|name| sha256(&fs::read(dir.join(name)).unwrap()))
+        };
+        let original = digest();
+        args.action = Action::Rollback;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(original, digest());
+        let checkpoint = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap().cx.xid();
+        let xid = checkpoint();
+        let isc = sha256(&fs::read(&env.isc_img).unwrap());
+        let history = startup.history.clone();
+        args.action = Action::Upgrade;
+        args.commit = false;
+        let plan = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+        assert_eq!(original, digest());
+        args.commit = true;
+        let commit = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+        let current = digest();
+        let kept = std::array::from_fn::<_, 5, _>(|i| current[i] == original[i]);
+        println!("REPEAT plan={plan:?} commit={commit:?} unchanged={kept:?} checkpoint_same={} isc_same={} selection_same={}",
+                 xid == checkpoint(), isc == sha256(&fs::read(&env.isc_img).unwrap()), startup.history == history);
+        assert!(plan.is_err() && commit.is_err());
+        assert_eq!(original, current);
+        assert_eq!(xid, checkpoint());
+        assert_eq!(isc, sha256(&fs::read(&env.isc_img).unwrap()));
+        assert_eq!(startup.history, history);
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        args.backup_dir = Some(env.tmp.0.join("second-backups"));
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+        args.action = Action::Rollback;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(original, digest());
+        assert!(args.backup_dir.as_ref().unwrap().join("manifest.json").is_file());
+        println!("REPEAT distinct backup accepted, second cancellation verified, original retained");
     }
 
     #[test]
