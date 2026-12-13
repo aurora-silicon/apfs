@@ -4075,6 +4075,75 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn inspect_checks_the_armed_bundle_even_with_personalized_boot_directories() {
+        let tmp = TempDir::new("inspect-launcher");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let info = "Finish Installation.app/Contents/Info.plist";
+        let launcher = "Finish Installation.app/Contents/MacOS/launch";
+        let write = |path: &str, bytes: &[u8], mode| Op::Write {
+            path: path.into(),
+            content: crate::edit::Content::Bytes(bytes.to_vec()),
+            mode,
+        };
+        let metadata = |name: &str| {
+            let xml = format!(
+                "<plist><dict><key>CFBundleExecutable</key><string>{name}</string></dict></plist>"
+            );
+            write(info, xml.as_bytes(), 0o644)
+        };
+        let remove = |path: &str| Op::Remove { path: path.into() };
+        let change = |s: &mut Session, ops: &[Op]| {
+            crate::edit::apply(&mut s.stub, Role::System, ops, |_| Ok(())).unwrap();
+        };
+        let refused = |s: &Session, reason: &str| {
+            let error = inspect::run(s, true).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        };
+        // The marker, directory, boot.bin, script and active tickets all exist.
+        inspect::run(&s, false).expect("an image rehearsal still reports diagnostics");
+        refused(&s, info);
+        change(&mut s, &[metadata("../run")]);
+        refused(&s, "invalid CFBundleExecutable");
+        change(&mut s, &[remove(info), metadata("launch")]);
+        refused(&s, launcher);
+        change(&mut s, &[write(launcher, b"#!/bin/sh", 0o644)]);
+        refused(&s, launcher);
+        change(&mut s, &[remove(launcher), write(launcher, b"", 0o755)]);
+        refused(&s, launcher);
+        change(
+            &mut s,
+            &[remove(launcher), write(launcher, b"#!/bin/sh", 0o755)],
+        );
+        SystemState::read(&s.stub)
+            .unwrap()
+            .check_launcher(&s.stub)
+            .unwrap();
+        change(&mut s, &[remove(BOOT_BIN)]);
+        refused(&s, BOOT_BIN);
+        change(&mut s, &[remove(STEP2)]);
+        refused(&s, STEP2);
+
+        // A standalone installer can launch without the Finish Installation resources.
+        let standalone = "Aurora Installer.app";
+        change(
+            &mut s,
+            &[
+                Op::Rename {
+                    from: "Finish Installation.app".into(),
+                    to: standalone.into(),
+                },
+                remove(IAPM),
+                write(IAPM, &iaphysicalmedia_plist(standalone), 0o644),
+            ],
+        );
+        SystemState::read(&s.stub)
+            .unwrap()
+            .check_launcher(&s.stub)
+            .unwrap();
+    }
+
     fn snapshot_image(path: &Path) -> PathBuf {
         let before = path.with_extension("before");
         fs::copy(path, &before).unwrap();

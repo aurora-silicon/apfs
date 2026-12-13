@@ -101,6 +101,8 @@ commands:
                                group UUID (needed when the container holds more
                                than one; default: the only one)
   inspect           report the stub's state (reads only)
+                    partitions fail inspection for an incomplete armed app
+                    or unencrypted Data; images report these as diagnostics
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
       --format raw|macho       how step2.sh enrolls it (default raw)
