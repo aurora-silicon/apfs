@@ -68,6 +68,14 @@ against its manifest and against `boot.bin`, the LocalPolicy's `nsih` and
 and any update in progress. On this machine it reports an installed stub on
 macOS 13.5 (22G74) firmware with every check passing.
 
+For an armed stub, inspection checks the app named by the recovery marker.
+Its Info.plist must name a nonempty executable in Contents/MacOS.
+Finish Installation also needs a nonempty `step2.sh` and `boot.bin`.
+If this check fails, `inspect` reports the problem, finishes the boot and
+policy report and exits with an error on a partition. Image rehearsals show
+the same diagnostic and allow incomplete bundles. Inspection never runs the
+app or verifies that Startup Options can display it.
+
 ## Staging a new Stage 1
 
 1. Check the plan, then write it:

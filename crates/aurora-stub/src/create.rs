@@ -1569,11 +1569,34 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     println!("  System   {}", uuid_text(&stub.vol(Role::System).uuid));
     println!("  Preboot  {}", uuid_text(&stub.vol(Role::Preboot).uuid));
     println!("  Recovery {}", uuid_text(&stub.vol(Role::Recovery).uuid));
-    print_handoff_steps(&args.name, &vgid_text, personalized.is_some(), args.owner.is_some());
+    println!(
+        "{}",
+        handoff_steps_text(
+            &args.name,
+            &vgid_text,
+            personalized.is_some(),
+            args.owner.is_some(),
+            sys_state.check_launcher(&stub),
+        )
+    );
     Ok(())
 }
 
-fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written: bool) -> String {
+fn handoff_steps_text(
+    name: &str,
+    vgid: &str,
+    personalized: bool,
+    owner_written: bool,
+    launcher: Result<()>,
+) -> String {
+    // Creating just the skeleton is supported. It cannot launch the installer yet.
+    if personalized && let Err(error) = launcher {
+        return format!(
+            "\nIncomplete recovery app on {name} ({error}). The container was created. \
+             Do not select it as a startup disk or proceed to enrollment. \
+             Supply the complete recovery app and verify it with `aurora-stub inspect`."
+        );
+    }
     let owner = if owner_written {
         format!(
             "\n  Owner files written from the macOS install (Preboot/{vgid}/var/db). If the macOS owner\n  \
@@ -1614,10 +1637,6 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written:
         )
     };
     steps + &owner
-}
-
-fn print_handoff_steps(name: &str, vgid: &str, personalized: bool, owner_written: bool) {
-    println!("{}", handoff_steps_text(name, vgid, personalized, owner_written));
 }
 
 #[cfg(test)]
@@ -4104,6 +4123,15 @@ mod tests {
         // The marker, directory, boot.bin, script and active tickets all exist.
         inspect::run(&s, false).expect("an image rehearsal still reports diagnostics");
         refused(&s, info);
+        let handoff = handoff_steps_text(
+            "Aurora Linux",
+            &s.stub.vgid_text(),
+            true,
+            true,
+            SystemState::read(&s.stub).unwrap().check_launcher(&s.stub),
+        );
+        assert!(handoff.contains(info) && handoff.contains("Do not select"));
+        assert!(!handoff.contains("aurora-stub policy") && !handoff.contains("kmutil"));
         change(&mut s, &[metadata("../run")]);
         refused(&s, "invalid CFBundleExecutable");
         change(&mut s, &[remove(info), metadata("launch")]);
@@ -5119,11 +5147,12 @@ mod tests {
 
         // Handoff text keeps paired-recovery LocalPolicy creation as its own
         // Linux command, distinct from 1TR enrollment.
-        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, false);
+        let vgid = "11111111-2222-3333-4444-555555555555";
+        let handoff = handoff_steps_text("Aurora Linux", vgid, true, false, Ok(()));
         assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
         assert!(handoff.contains("Owner files NOT written") && handoff.contains("aurora-stub owner-sync"));
-        let written = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, true);
+        let written = handoff_steps_text("Aurora Linux", vgid, true, true, Ok(()));
         assert!(written.contains("Owner files written from the macOS install"));
         assert!(written.contains("Preboot/11111111-2222-3333-4444-555555555555/var/db"));
         assert!(written.contains("re-run `aurora-stub owner-sync`"));
