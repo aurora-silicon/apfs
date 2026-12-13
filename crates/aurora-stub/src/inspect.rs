@@ -72,7 +72,11 @@ fn report(s: &Session) -> Result<()> {
     }
 
     let sys = SystemState::read(stub)?;
-    let enrolled = boot::enrolled(stub)?;
+    let policy_coih = s
+        .isc
+        .as_deref()
+        .and_then(|isc| boot::boot_policy_coih(isc, &vgid));
+    let enrolled = boot::enrolled_for(stub, policy_coih.as_deref())?;
     let preboot_active = boot::active(stub, Role::Preboot)?;
     let state = match (sys.markers(), &enrolled, &preboot_active) {
         (Markers::Inconsistent, _, _) => {
@@ -84,7 +88,10 @@ fn report(s: &Session) -> Result<()> {
         (Markers::Armed, None, None) => {
             "incomplete: armed without boot directories (unpersonalized)"
         }
-        (_, None, _) => "incomplete: no Stage 1 is enrolled",
+        (Markers::Installed, None, _) => {
+            "NOT BOOTABLE: installed markers but no Stage 1 enrolled; iBoot would boot it as \
+             full macOS and fail (cryptex = os); run arm-finish"
+        }
         (Markers::Armed, _, _) => {
             "armed: the next 1TR boot of the stub offers Finish Installation"
         }
@@ -170,10 +177,23 @@ fn report(s: &Session) -> Result<()> {
     )?;
     match &enrolled {
         Some(e) => {
+            let eff = e.effective_payload_len();
+            let aligned = eff.is_multiple_of(crate::m1n1::PAGE as u64);
+            let size_desc = match e.uncompressed_len.filter(|&n| n > 0) {
+                Some(u) => format!(
+                    "{} bytes ({u} bytes uncompressed, 16 KiB aligned: {})",
+                    e.payload_len,
+                    yes(aligned)
+                ),
+                None => format!(
+                    "{} bytes (16 KiB aligned: {})",
+                    e.payload_len,
+                    yes(aligned)
+                ),
+            };
             println!(
-                "  enrolled Stage 1: kernelcache.custom.{}…, {} bytes, \"{}\", bound to its manifest: {}",
+                "  enrolled Stage 1: kernelcache.custom.{}…, {size_desc}, \"{}\", bound to its manifest: {}",
                 short(&e.coih),
-                e.payload_len,
                 e.description,
                 yes(e.consistent()?)
             );
@@ -206,7 +226,7 @@ fn report(s: &Session) -> Result<()> {
     if stub.find(Role::Recovery, &format!("{dmg}.next"))?.is_some() {
         println!("  staged:          arm64eBaseSystem.dmg.next");
     }
-    boot_dirs(s, Role::Recovery, active.as_deref(), None)?;
+    boot_dirs(s, Role::Recovery, recovery.as_deref(), None)?;
 
     match &s.isc {
         Some(isc) => {
@@ -318,7 +338,11 @@ fn report(s: &Session) -> Result<()> {
                 step.ops.len()
             );
         }
-        if !s.baseline_unchanged()? {
+        if s.isc.is_none() && s.is_staged_boot_now()? {
+            println!(
+                "  pass --isc to check whether LocalPolicy still matches the pre-update firmware"
+            );
+        } else if !s.baseline_unchanged()? {
             println!(
                 "  Finish Installation has run since: `update-firmware --finalize` completes it"
             );

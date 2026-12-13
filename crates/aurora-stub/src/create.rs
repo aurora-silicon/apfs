@@ -281,6 +281,31 @@ fn prepare_stage1(args: &CreateArgs) -> Result<Option<Vec<u8>>> {
     Ok(Some(prepared))
 }
 
+fn check_stage1_alignment(
+    stage1_bytes: Option<&[u8]>,
+    app_entries: &[AppEntry],
+    app_name: &str,
+    target_version: &str,
+) -> Result<()> {
+    if let Some(bytes) = stage1_bytes {
+        return firmware::check_fuos_alignment(bytes.len(), None, target_version, "Stage 1 object");
+    }
+    let app_boot_bin = format!("{app_name}/Contents/Resources/boot.bin");
+    for entry in app_entries {
+        if let AppEntry::File(path, bytes, _) = entry
+            && (path.eq_ignore_ascii_case(BOOT_BIN) || path.eq_ignore_ascii_case(&app_boot_bin))
+        {
+            firmware::check_fuos_alignment(
+                bytes.len(),
+                None,
+                target_version,
+                &format!("staged app {path}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn push_parent_dirs(path: &str, created: &mut BTreeSet<String>, ops: &mut Vec<Op>) {
     let mut at = 0;
     while let Some(i) = path[at..].find('/') {
@@ -1153,6 +1178,12 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     if let Some(app_dir) = &args.app_dir {
         collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
     }
+    check_stage1_alignment(
+        stage1_bytes.as_deref(),
+        &app_entries,
+        &args.app_name,
+        &plan.release.version,
+    )?;
 
     let block = u64::from(NX_DEFAULT_BLOCK_SIZE);
     let need = firmware::needed(&plan, block)
@@ -1679,10 +1710,21 @@ mod tests {
         /// Include a non-IM4P `Ap,ExclaveOS` (`.dmg.aea`, `ManifestRule = 0`) plus
         /// its three IM4P sidecars (`.integrity_catalog`, `.trustcache`, `.root_hash`).
         include_exclave_os: bool,
+        /// Include T6050-style `Wireless1,*` members that all name one raw,
+        /// non-IM4P `ftab.bin` (`WIRELESS_FTAB`). Only `Wireless1,RTKitOS`
+        /// can be a BootObject; see `wireless_rtkitos_boot_object`.
+        wireless_ftab_members: bool,
+        /// With `wireless_ftab_members`: declare `Wireless1,RTKitOS` as a
+        /// `ManifestRule = 0` BootObject, as the T6050 `bootcaches.plist` does.
+        wireless_rtkitos_boot_object: bool,
         product_version: Option<&'static str>,
         build_version: Option<&'static str>,
         iboot_desc: Option<&'static [u8]>,
     }
+
+    /// The one raw file every T6050 `Wireless1,*` identity member names.
+    const WIRELESS_FTAB: &str = "Firmware/t2026macG1/Release/ftab.bin";
+    const WIRELESS_FTAB_BYTES: &[u8] = b"rkosftab\x00\x00\x00\x00synthetic-wireless-ftab";
 
     struct SyntheticDigests {
         ibss: [u8; 48],
@@ -1858,6 +1900,23 @@ mod tests {
                 ),
             ]);
         }
+        if opts.wireless_ftab_members {
+            // As in the T6050 identities: every `Wireless1,*` member names the
+            // same raw ftab, and `Wireless1,RTKitOS` is the only BootObject.
+            for key in ["Wireless1,ACIBT", "Wireless1,RTKitOS", "Wireless1,ACIWIFI"] {
+                manifest_entries.push((
+                    key.into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(vec![0xbb; 48])),
+                        ("Trusted".into(), Value::Bool(true)),
+                        (
+                            "Info".into(),
+                            Value::Dict(vec![("Path".into(), Value::String(WIRELESS_FTAB.into()))]),
+                        ),
+                    ]),
+                ));
+            }
+        }
         let manifest = Value::Dict(vec![
             ("ProductVersion".into(), Value::String(prod_ver.into())),
             ("ProductBuildVersion".into(), Value::String(build_ver.into())),
@@ -1949,6 +2008,18 @@ mod tests {
                 Value::Dict(vec![
                     ("DestinationPath".into(), Value::String(dest_path.into())),
                     ("ManifestRule".into(), Value::Integer(rule)),
+                ]),
+            ));
+        }
+        if opts.wireless_ftab_members && opts.wireless_rtkitos_boot_object {
+            boot_objects.push((
+                "Wireless1,RTKitOS".into(),
+                Value::Dict(vec![
+                    (
+                        "DestinationPath".into(),
+                        Value::String("./usr/standalone/firmware/Centauri/ftab.bin".into()),
+                    ),
+                    ("ManifestRule".into(), Value::Integer(0)),
                 ]),
             ));
         }
@@ -2083,6 +2154,9 @@ mod tests {
                     0o100644,
                 ),
             ]);
+        }
+        if opts.wireless_ftab_members {
+            members.push((WIRELESS_FTAB, WIRELESS_FTAB_BYTES, 0o100644));
         }
         if opts.ota_marker {
             members.push(("AssetData/boot/BuildManifest.plist", &manifest_xml, 0o100644));
@@ -2668,6 +2742,16 @@ mod tests {
             SystemState::read(&disarm_s.stub).unwrap().markers(),
             Markers::Installed
         );
+        // The existence-only reader the policy gate uses agrees, and so does
+        // the listing-only enrolment check.
+        assert_eq!(
+            crate::system::read_markers(&disarm_s.stub).unwrap(),
+            Markers::Installed
+        );
+        assert_eq!(
+            crate::boot::has_enrolled(&disarm_s.stub).unwrap(),
+            crate::boot::enrolled(&disarm_s.stub).unwrap().is_some()
+        );
         drop(disarm_s);
 
         refresh_inode(&img);
@@ -2685,6 +2769,10 @@ mod tests {
         stage1::arm(&mut arm_s).expect("arm-finish works on newly created stub");
         assert_eq!(
             SystemState::read(&arm_s.stub).unwrap().markers(),
+            Markers::Armed
+        );
+        assert_eq!(
+            crate::system::read_markers(&arm_s.stub).unwrap(),
             Markers::Armed
         );
 
@@ -2767,11 +2855,52 @@ mod tests {
             fs::copy(src.join(name), mnt_db.join(name)).unwrap();
         }
         let before = fs::read(&img).unwrap();
-        let argv = [
+        // The stub itself is not a macOS install, whatever its Preboot holds.
+        let stub_as_source = [
             "create".to_string(),
             format!("--device={}", img.display()),
             format!("--ipsw={}", ipsw.display()),
             format!("--owner-container={}", img.display()),
+            format!("--owner-mount={}", mnt.display()),
+            "--owner".into(),
+            uuid_text(&owner),
+        ];
+        let e = crate::run(crate::parse(stub_as_source.into_iter()).unwrap())
+            .expect_err("a stub is not an owner source");
+        assert!(e.to_string().contains("is an Aurora stub"), "{e}");
+        assert!(fs::read(&img).unwrap() == before, "target untouched");
+        // A stand-in for the macOS container: a copy with the markers gone.
+        let macos = tmp.path().join("macos.img");
+        fs::copy(&img, &macos).unwrap();
+        {
+            let mut m = Session::open(
+                Options {
+                    device: macos.clone(),
+                    container: Some(container_uuid),
+                    journal: Some(tmp.path().join("macos.journal")),
+                    isc: None,
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            let mut ops = Vec::new();
+            for marker in [crate::system::IAPM, crate::system::IAPM_OFF, crate::system::SV_OFF]
+                .into_iter()
+                .chain(crate::system::APPS)
+            {
+                if m.stub.find(Role::System, marker).unwrap().is_some() {
+                    ops.push(crate::edit::Op::Remove { path: format!("/{marker}") });
+                }
+            }
+            assert!(!ops.is_empty());
+            m.step(Role::System, "strip stub markers", ops).unwrap();
+        }
+        let argv = [
+            "create".to_string(),
+            format!("--device={}", img.display()),
+            format!("--ipsw={}", ipsw.display()),
+            format!("--owner-container={}", macos.display()),
             format!("--owner-mount={}", mnt.display()),
             "--force".into(),
             format!("--replace-container={}", uuid_text(&container_uuid)),
@@ -3507,6 +3636,122 @@ mod tests {
     }
 
     #[test]
+    fn create_gives_members_sharing_a_rule_zero_path_the_same_rule() {
+        let tmp = TempDir::new("shared-rule0-path");
+
+        // 1. T6050: `Wireless1,ACIBT` and `Wireless1,ACIWIFI` are not
+        //    BootObjects but name the raw ftab that the `Wireless1,RTKitOS`
+        //    ManifestRule 0 BootObject copies. They take that rule: the ftab
+        //    is copied once, raw, and the boot directories pass the final
+        //    check and inspect.
+        let ipsw = tmp.path().join("shared-ftab.ipsw");
+        let digests = write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                wireless_ftab_members: true,
+                wireless_rtkitos_boot_object: true,
+                ..Default::default()
+            },
+        );
+        let img = tmp.path().join("shared-ftab.img");
+        blank_image(&img, 32 << 20);
+
+        let server = spawn_mock_tss_server(digests, None, None, None);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.ecid = Some(format!("0x{TEST_ECID:x}"));
+        args.tss_url = Some(server.url.clone());
+        args.tss_cacert = Some(server.cacert.clone());
+        args.commit = true;
+        run(&args)
+            .expect("members sharing a ManifestRule 0 BootObject's raw path must be accepted");
+        server.join();
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+        let vgid_str = stub.vgid_text();
+        assert_eq!(
+            stub.read(
+                Role::Preboot,
+                &format!("{vgid_str}/Restore/{WIRELESS_FTAB}"),
+                1 << 20
+            )
+            .unwrap(),
+            WIRELESS_FTAB_BYTES
+        );
+        let active = boot::active(&stub, Role::Preboot)
+            .unwrap()
+            .expect("boot/active present");
+        for role in [Role::Preboot, Role::Recovery] {
+            let raw_path =
+                format!("{vgid_str}/boot/{active}/usr/standalone/firmware/Centauri/ftab.bin");
+            let got = stub.read(role, &raw_path, 1 << 20).unwrap();
+            assert_eq!(
+                got,
+                WIRELESS_FTAB_BYTES,
+                "{}:/{raw_path} raw bytes mismatch",
+                role.name()
+            );
+            let check = boot::check_dir(&stub, role, &active).unwrap();
+            assert!(check.named_by_ticket);
+            assert!(
+                check.mismatched.is_empty(),
+                "mismatched: {:?}",
+                check.mismatched
+            );
+            assert_eq!(
+                check.objects, 2,
+                "only ManifestRule 1 objects count as IMG4"
+            );
+            assert_eq!(
+                check.raw_objects, 1,
+                "the shared ftab is one raw BootObject"
+            );
+        }
+        drop(stub);
+
+        let inspect_s = Session::open(
+            Options {
+                device: img,
+                container: None,
+                journal: Some(tmp.path().join("shared-ftab.journal")),
+                isc: None,
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        inspect::run(&inspect_s, false).expect("inspect succeeds with the shared raw ftab");
+        drop(inspect_s);
+
+        // 2. Without a ManifestRule 0 BootObject for that path, the same raw
+        //    members are still refused, before anything is formatted.
+        let bare_ipsw = tmp.path().join("bare-ftab.ipsw");
+        write_synthetic_ipsw(
+            &bare_ipsw,
+            &FixtureOpts {
+                wireless_ftab_members: true,
+                ..Default::default()
+            },
+        );
+        let bare_img = tmp.path().join("bare-ftab.img");
+        blank_image(&bare_img, 32 << 20);
+        let mut bare_args = base_args(bare_img.clone(), &bare_ipsw);
+        bare_args.no_personalize = true;
+        bare_args.commit = true;
+        let err = run(&bare_args).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("{WIRELESS_FTAB} is not an Image4 payload")),
+            "unexpected error: {err}"
+        );
+        assert!(
+            fs::read(&bare_img).unwrap().iter().all(|&b| b == 0),
+            "a raw member with no ManifestRule 0 BootObject must fail before formatting"
+        );
+    }
+
+    #[test]
     fn create_redacts_ecid_in_emitted_output_and_errors_while_preserving_on_disk_name() {
         let tmp = TempDir::new("ecid-redact");
         let ipsw = tmp.path().join("test.ipsw");
@@ -3715,6 +3960,7 @@ mod tests {
                 ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::DryRun,
+                personalize: None,
             },
         )
         .unwrap_err();
@@ -3744,6 +3990,7 @@ mod tests {
                 ipsw: Some(ipsw_v2_changed.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::Stage,
+                personalize: None,
             },
         )
         .unwrap_err();
@@ -3781,6 +4028,7 @@ mod tests {
                 ipsw: Some(ipsw_v1.to_string_lossy().into_owned()),
                 basesystem: None,
                 mode: firmware::Mode::DryRun,
+                personalize: None,
             },
         )
         .expect("follow-on dry-run with matching RestoreBundlePath must succeed");
@@ -3945,6 +4193,7 @@ mod tests {
             ipsw: Some(incoming.to_string_lossy().into_owned()),
             basesystem: None,
             mode,
+            personalize: None,
         };
         firmware::run(&mut dry, &fw_args(firmware::Mode::DryRun)).unwrap();
         assert_image_unchanged(&img, &before);
@@ -4045,6 +4294,225 @@ mod tests {
         assert!(s.journal.is_empty());
     }
 
+    fn synthetic_policy_img4(nsih_hex: &str, coih_hex: Option<&str>) -> Vec<u8> {
+        let nsih: [u8; 48] = crate::hash::parse_hex(nsih_hex).expect("nsih hex");
+        let mut manp = vec![(b"nsih", octets(&nsih))];
+        let coih_bytes: [u8; 48];
+        if let Some(c) = coih_hex {
+            coih_bytes = crate::hash::parse_hex(c).expect("coih hex");
+            manp.push((b"coih", octets(&coih_bytes)));
+        }
+        let manifest = im4m(&manp, &[]);
+        crate::image4::tests::img4(&im4p(b"lpol", b"policy"), &manifest)
+    }
+
+    fn write_synthetic_policies(
+        isc: &Path,
+        vgid: &str,
+        lpnh: &str,
+        nsih_hex: &str,
+        coih_hex: Option<&str>,
+    ) {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
+        let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
+        let oid = cx.volume_slots()[0].1;
+        let vol = apfuse_fs::Volume::open(&cx, oid).unwrap();
+        let lp_dir = format!("{vgid}/LocalPolicy");
+        let mut ops = Vec::new();
+        if crate::stub::find(&vol, vgid).unwrap().is_none() {
+            ops.push(crate::edit::Op::Mkdir {
+                path: vgid.to_string(),
+            });
+        }
+        if crate::stub::find(&vol, &lp_dir).unwrap().is_none() {
+            ops.push(crate::edit::Op::Mkdir {
+                path: lp_dir.clone(),
+            });
+        }
+        drop(vol);
+        let boot_bytes = synthetic_policy_img4(nsih_hex, coih_hex);
+        let rec_bytes = synthetic_policy_img4(nsih_hex, None);
+        ops.push(crate::edit::Op::Write {
+            path: format!("{lp_dir}/{lpnh}.img4"),
+            content: crate::edit::Content::Bytes(boot_bytes),
+            mode: 0o644,
+        });
+        ops.push(crate::edit::Op::Write {
+            path: format!("{lp_dir}/{lpnh}.recovery.img4"),
+            content: crate::edit::Content::Bytes(rec_bytes),
+            mode: 0o644,
+        });
+        crate::edit::apply_volume_as(
+            &dev,
+            &cx,
+            Role::Preboot,
+            oid,
+            &ops,
+            crate::edit::ROOT_WHEEL,
+        )
+        .unwrap();
+        refresh_inode(isc);
+    }
+
+    fn rename_synthetic_policy_dir(isc: &Path, from: &str, to: &str) {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
+        let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
+        let oid = cx.volume_slots()[0].1;
+        crate::edit::apply_volume_as(
+            &dev,
+            &cx,
+            Role::Preboot,
+            oid,
+            &[crate::edit::Op::Rename {
+                from: from.to_string(),
+                to: to.to_string(),
+            }],
+            crate::edit::ROOT_WHEEL,
+        )
+        .unwrap();
+        refresh_inode(isc);
+    }
+
+    #[test]
+    fn firmware_upgrade_personalizes_from_linux_and_rolls_back() {
+        let tmp = TempDir::new("firmware-personalize");
+        let (img, _, isc) = upgrade_fixture(&tmp, 1200 << 20);
+        let incoming = tmp.path().join("new.ipsw");
+        let digests = write_synthetic_ipsw(
+            &incoming,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                iboot_desc: Some(b"iBoot-999.1"),
+                ..Default::default()
+            },
+        );
+        let saved = tmp.path().join("new.im4m");
+        fs::write(
+            &saved,
+            im4m(
+                &[
+                    (b"ECID", int_u64(TEST_ECID)),
+                    (b"BORD", int_u64(TEST_BOARD_ID)),
+                    (b"CHIP", int_u64(TEST_CHIP_ID)),
+                    (b"SDOM", int_u64(TEST_SECURITY_DOMAIN)),
+                ],
+                &[
+                    (b"ibss", digests.ibss),
+                    (b"ibot", digests.ibot),
+                    (b"dcp2", digests.dcp2),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        fs::remove_file(tmp.path().join("firmware.journal")).unwrap();
+        let vgid = s.stub.vgid_text();
+        let old = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
+        drop(s);
+        refresh_inode(&img);
+
+        // Populate the live pre-update LocalPolicy naming `old`.
+        let old_lpnh = "11".repeat(48);
+        write_synthetic_policies(&isc, &vgid, &old_lpnh, &old, None);
+
+        // A normally installed stub with no staged update must be refused by policy-retire.
+        let installed_s = upgrade_session(&tmp, &img, &isc, false);
+        let err = firmware::check_staged_for_retire(&installed_s)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no firmware update is staged"), "{err}");
+        drop(installed_s);
+        refresh_inode(&img);
+
+        let args = |mode| firmware::Args {
+            ipsw: Some(incoming.to_string_lossy().into_owned()),
+            basesystem: None,
+            mode,
+            personalize: Some(firmware::Personalize {
+                apticket: Some(saved.clone()),
+                tss_url: None,
+                tss_cacert: None,
+            }),
+        };
+        let mut dry = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        firmware::run(&mut dry, &args(firmware::Mode::DryRun)).unwrap();
+        assert_image_unchanged(&img, &before);
+        drop(dry);
+        refresh_inode(&img);
+
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        firmware::run(&mut s, &args(firmware::Mode::Stage)).unwrap();
+        let new = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
+        for role in [Role::Preboot, Role::Recovery] {
+            assert_eq!(boot::active(&s.stub, role).unwrap().as_deref(), Some(&*new));
+            assert_ne!(new, old);
+            let dirs = boot::dirs(&s.stub, role).unwrap();
+            // What the policy in force names is still there, whole.
+            assert!(dirs.contains(&old) && dirs.contains(&new), "{dirs:?}");
+            assert!(boot::check_dir(&s.stub, role, &old).unwrap().mismatched.is_empty());
+        }
+        firmware::verify_staged_boot(&s.stub).unwrap();
+        // Completed personalized stage passes policy-retire's stage gate.
+        firmware::check_staged_for_retire(&s).unwrap();
+
+        // An unsettled pending step or incomplete stage (missing arm-finish) must be refused.
+        let saved_xid = s.journal.steps.last_mut().unwrap().xid.take();
+        let pending_err = firmware::check_staged_for_retire(&s).unwrap_err().to_string();
+        assert!(pending_err.contains("unsettled step"), "{pending_err}");
+        s.journal.steps.last_mut().unwrap().xid = saved_xid;
+
+        let arm_step = s.journal.steps.pop().unwrap();
+        let partial_err = firmware::check_staged_for_retire(&s).unwrap_err().to_string();
+        assert!(
+            partial_err.contains("no completed personalized firmware stage"),
+            "{partial_err}"
+        );
+        s.journal.steps.push(arm_step);
+
+        // Rollback without --isc must refuse because LocalPolicy cannot be verified.
+        let saved_isc = s.isc.take();
+        let no_isc_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(no_isc_err.contains("pass --isc"), "{no_isc_err}");
+        s.isc = saved_isc;
+
+        // If LocalPolicy was retired (set aside) and not yet restored, rollback refuses.
+        let live_lp = format!("{vgid}/LocalPolicy");
+        let retired_lp = format!("{live_lp}{}", crate::iscp::RETIRED);
+        rename_synthetic_policy_dir(&isc, &live_lp, &retired_lp);
+        let retired_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(retired_err.contains("policy-restore"), "{retired_err}");
+
+        // Interrupted Recovery visit: Recovery created a replacement LocalPolicy
+        // naming `new` but stopped before enrolling Stage 1 (enrolled is still empty).
+        // Both rollback and policy-retire must refuse, leaving `boot/new` intact.
+        let new_lpnh = "22".repeat(48);
+        write_synthetic_policies(&isc, &vgid, &new_lpnh, &new, None);
+        assert!(!s.baseline_unchanged().unwrap());
+        let interrupted_err = stage1::rollback(&mut s).unwrap_err().to_string();
+        assert!(interrupted_err.contains("LocalPolicy names"), "{interrupted_err}");
+        assert!(firmware::check_staged_for_retire(&s).is_err());
+        assert!(boot::dirs(&s.stub, Role::Preboot).unwrap().contains(&new));
+
+        // Even if the old policy sits beside a newer generation policy in LocalPolicy,
+        // rollback must still refuse.
+        write_synthetic_policies(&isc, &vgid, &old_lpnh, &old, None);
+        assert!(!s.baseline_unchanged().unwrap());
+        assert!(stage1::rollback(&mut s).is_err());
+
+        // Restoring the original pre-update LocalPolicy (only `old`) permits rollback.
+        rename_synthetic_policy_dir(&isc, &live_lp, &format!("{vgid}/LocalPolicy.interrupted"));
+        rename_synthetic_policy_dir(&isc, &retired_lp, &live_lp);
+        assert!(s.baseline_unchanged().unwrap());
+        stage1::rollback(&mut s).unwrap();
+        for role in [Role::Preboot, Role::Recovery] {
+            assert_eq!(boot::active(&s.stub, role).unwrap().as_deref(), Some(&*old));
+            assert_eq!(boot::dirs(&s.stub, role).unwrap(), [old.clone()]);
+        }
+        assert!(s.journal.is_empty());
+    }
+
     #[test]
     fn firmware_dry_run_refuses_armed_or_staged_stage1_without_writes() {
         let tmp = TempDir::new("firmware-preconditions");
@@ -4053,6 +4521,7 @@ mod tests {
             ipsw: Some(ipsw.to_string_lossy().into_owned()),
             basesystem: None,
             mode: firmware::Mode::DryRun,
+            personalize: None,
         };
         let mut s = upgrade_session(&tmp, &img, &isc, false);
         let before = snapshot_image(&img);
@@ -4084,6 +4553,7 @@ mod tests {
                 ipsw: args.ipsw.clone(),
                 basesystem: None,
                 mode,
+                personalize: None,
             };
             assert!(
                 firmware::run(&mut s, &args)
@@ -4878,5 +5348,289 @@ mod tests {
         let err = replace(&img).expect_err("an encrypted System volume is protected");
         assert!(err.to_string().contains("protected encrypted"), "unexpected error: {err}");
         assert_eq!(uuid_of(&img), old);
+    }
+
+    #[test]
+    fn stub_open_ignores_single_update_volume_and_refuses_invalid_update_volumes() {
+        use apfuse_fs::ops::NewFile;
+        use apfuse_fs::write::VolumeWriter;
+
+        let tmp = TempDir::new("update-vol-stub");
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 16 << 20);
+        let vgid = [0x42u8; 16];
+        let vgid_text = crate::stub::uuid_text(&vgid);
+
+        let build_stub_with_update = |path: &Path| -> usize {
+            let upd_slot = {
+                let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
+                let mut data_opts = VolumeOptions::new("Aurora - Data");
+                data_opts.role = VolumeRole::DATA;
+                data_opts.uuid = Some(vgid);
+                data_opts.volume_group_id = Some(vgid);
+                let cx = format_container(
+                    dev,
+                    FormatOptions {
+                        block_size: NX_DEFAULT_BLOCK_SIZE,
+                        block_count: None,
+                        uuid: None,
+                        max_file_systems: Some(8),
+                        initial_volume: Some(data_opts),
+                    },
+                )
+                .unwrap();
+
+                let mut sys_opts = VolumeOptions::new("Aurora");
+                sys_opts.role = VolumeRole::SYSTEM;
+                sys_opts.volume_group_id = Some(vgid);
+                let cx = create_volume(&cx, sys_opts).unwrap().1;
+
+                let mut pre_opts = VolumeOptions::new("Preboot");
+                pre_opts.role = VolumeRole::PREBOOT;
+                let cx = create_volume(&cx, pre_opts).unwrap().1;
+
+                let mut rec_opts = VolumeOptions::new("Recovery");
+                rec_opts.role = VolumeRole::RECOVERY;
+                let cx = create_volume(&cx, rec_opts).unwrap().1;
+
+                let mut upd_opts = VolumeOptions::new("Update");
+                upd_opts.role = VolumeRole::UPDATE;
+                let (upd_oid, cx) = create_volume(&cx, upd_opts).unwrap();
+                cx.volume_slots()
+                    .into_iter()
+                    .find(|&(_, oid)| oid == upd_oid)
+                    .unwrap()
+                    .0
+            };
+
+            // Create Preboot/<vgid> and Recovery/<vgid> markers required by Stub::open.
+            let dir_attrs = NewFile {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            for role in [VolumeRole::PREBOOT, VolumeRole::RECOVERY] {
+                let dev_r: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
+                let cx_r = Arc::new(Container::open(dev_r).unwrap());
+                let vol_oid = cx_r
+                    .volume_slots()
+                    .into_iter()
+                    .find(|&(_, oid)| {
+                        Volume::superblock_of(&cx_r, oid, cx_r.xid()).unwrap().role() == role
+                    })
+                    .unwrap()
+                    .1;
+                let (mut w, mut txn) = VolumeWriter::begin(&cx_r, vol_oid).unwrap();
+                w.create(&mut txn, ino::ROOT_DIR, vgid_text.as_bytes(), dir_attrs)
+                    .unwrap();
+                let (oid, paddr) = w.finish(&mut txn).unwrap();
+                txn.container_omap_put(oid, paddr).unwrap();
+                txn.commit().unwrap();
+            }
+            refresh_inode(path);
+            upd_slot
+        };
+
+        let _upd_slot = build_stub_with_update(&img);
+
+        // Single unencrypted Update volume (as added by macOS 27.2.1 sysfw) is ignored cleanly.
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).expect("single Update volume is tolerated");
+        assert_eq!(stub.vgid_text(), vgid_text);
+        drop(stub);
+
+        // A second Update volume is refused.
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let cx = Arc::new(Container::open(dev).unwrap());
+        let mut upd2_opts = VolumeOptions::new("Update 2");
+        upd2_opts.role = VolumeRole::UPDATE;
+        create_volume(&cx, upd2_opts).unwrap();
+        drop(cx);
+        refresh_inode(&img);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let err = Stub::open(dev).err().unwrap().to_string();
+        assert!(
+            err.contains("more than one Update volume"),
+            "unexpected: {err}"
+        );
+
+        // Encrypted Update volume on a fresh container is refused.
+        let img2 = tmp.path().join("enc-update.img");
+        blank_image(&img2, 16 << 20);
+        let slot2 = build_stub_with_update(&img2);
+        mark_volume_encrypted(&img2, slot2);
+        let dev2: Arc<dyn Device> = Arc::new(FileDevice::open(&img2, true).unwrap());
+        let err = Stub::open(dev2).err().unwrap().to_string();
+        assert!(
+            err.contains("encrypted, sealed, or has snapshots"),
+            "unexpected: {err}"
+        );
+    }
+
+    #[test]
+    fn enrolled_for_prefers_policy_coih_and_falls_back_to_newest_inode() {
+        use apfuse_fs::ops::NewFile;
+        use apfuse_fs::write::VolumeWriter;
+        use crate::hash::{hex_upper, sha384};
+        use crate::image4::tests::{im4m, im4p, img4};
+        use crate::stub::Role;
+
+        let tmp = TempDir::new("multi-enrolled");
+        let ipsw = tmp.path().join("good.ipsw");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.no_personalize = true;
+        args.commit = true;
+        run(&args).expect("create stub");
+        refresh_inode(&img);
+
+        let make_fuos = |payload: &[u8]| -> (String, Vec<u8>) {
+            let p = im4p(b"fuos", payload);
+            let m = im4m(&[], &[(b"fuos", sha384(&p))]);
+            let coih = hex_upper(&sha384(&m));
+            (coih, img4(&p, &m))
+        };
+        let (coih_old, img_old) = make_fuos(b"stage1-older");
+        let (coih_new, img_new) = make_fuos(b"stage1-newer");
+        assert_ne!(coih_old, coih_new);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+        let stub = Stub::open(Arc::clone(&dev)).unwrap();
+        let vgid = stub.vgid_text();
+        let pre_oid = stub.vol(Role::Preboot).oid;
+        let vgid_id = stub.find(Role::Preboot, &vgid).unwrap().unwrap().id;
+        let cx = Arc::clone(&stub.cx);
+        let active = "A".repeat(96);
+
+        {
+            let dir_attrs = NewFile {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let file_attrs = NewFile {
+                mode: 0o100644,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+            };
+            let (mut w, mut txn) = VolumeWriter::begin(&cx, pre_oid).unwrap();
+            let boot_id = w.create(&mut txn, vgid_id, b"boot", dir_attrs).unwrap();
+            let act_file = w.create(&mut txn, boot_id, b"active", file_attrs).unwrap();
+            w.write_at(&mut txn, act_file, 0, active.as_bytes()).unwrap();
+            let act_dir = w
+                .create(&mut txn, boot_id, active.as_bytes(), dir_attrs)
+                .unwrap();
+            let sys_dir = w.create(&mut txn, act_dir, b"System", dir_attrs).unwrap();
+            let lib_dir = w.create(&mut txn, sys_dir, b"Library", dir_attrs).unwrap();
+            let caches_dir = w.create(&mut txn, lib_dir, b"Caches", dir_attrs).unwrap();
+            let kc_dir = w
+                .create(&mut txn, caches_dir, b"com.apple.kernelcaches", dir_attrs)
+                .unwrap();
+
+            let f1 = w
+                .create(
+                    &mut txn,
+                    kc_dir,
+                    format!("kernelcache.custom.{coih_old}").as_bytes(),
+                    file_attrs,
+                )
+                .unwrap();
+            w.write_at(&mut txn, f1, 0, &img_old).unwrap();
+            let f2 = w
+                .create(
+                    &mut txn,
+                    kc_dir,
+                    format!("kernelcache.custom.{coih_new}").as_bytes(),
+                    file_attrs,
+                )
+                .unwrap();
+            w.write_at(&mut txn, f2, 0, &img_new).unwrap();
+            let (oid, paddr) = w.finish(&mut txn).unwrap();
+            txn.container_omap_put(oid, paddr).unwrap();
+            txn.commit().unwrap();
+        }
+        drop(cx);
+        drop(stub);
+        drop(dev);
+        refresh_inode(&img);
+
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+
+        // Without policy coih, picks the most recently created custom object (highest inode ID).
+        let picked = crate::boot::enrolled(&stub).unwrap().unwrap();
+        assert_eq!(picked.coih, coih_new);
+        assert!(picked.consistent().unwrap());
+
+        // With a policy coih (case-insensitive), picks that exact object even if older.
+        let lower = coih_old.to_lowercase();
+        let exact = crate::boot::enrolled_for(&stub, Some(&lower))
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.coih, coih_old);
+        assert!(exact.consistent().unwrap());
+
+        // With an unmatched policy coih, falls back to the newest object so inspect/finalize
+        // can report the mismatch clearly instead of hiding the enrolled object.
+        let fallback = crate::boot::enrolled_for(&stub, Some("DEADBEEF"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.coih, coih_new);
+    }
+
+    #[test]
+    fn check_stage1_alignment_refuses_unaligned_object_or_app_boot_bin_for_26_plus() {
+        let unaligned = vec![0u8; 1_163_400]; // rem 136 of 16 KiB (APFS #100)
+        let aligned = vec![0u8; 1_474_560];
+        let app_with_unaligned = vec![AppEntry::File(
+            BOOT_BIN.to_string(),
+            unaligned.clone(),
+            0o644,
+        )];
+        let custom_app_with_unaligned = vec![AppEntry::File(
+            "Aurora Installer.app/Contents/Resources/boot.bin".to_string(),
+            unaligned.clone(),
+            0o644,
+        )];
+
+        // Explicit --object unaligned is refused for >= 26 and allowed for pre-26.
+        let err = check_stage1_alignment(Some(&unaligned), &[], "Finish Installation.app", "27.2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not 16 KiB aligned"), "{err}");
+        assert!(err.contains("1163400 bytes, rem 136"), "{err}");
+        check_stage1_alignment(Some(&unaligned), &[], "Finish Installation.app", "13.5").unwrap();
+        check_stage1_alignment(Some(&aligned), &[], "Finish Installation.app", "27.2").unwrap();
+
+        // Unaligned boot.bin inside --app is refused for >= 26 when --object is omitted.
+        let app_err =
+            check_stage1_alignment(None, &app_with_unaligned, "Finish Installation.app", "27.2")
+                .unwrap_err()
+                .to_string();
+        assert!(app_err.contains("not 16 KiB aligned"), "{app_err}");
+        assert!(
+            check_stage1_alignment(
+                None,
+                &custom_app_with_unaligned,
+                "Aurora Installer.app",
+                "27.2",
+            )
+            .is_err()
+        );
+        // Allowed for pre-26 or when --object overrides boot.bin with an aligned payload.
+        check_stage1_alignment(None, &app_with_unaligned, "Finish Installation.app", "13.5")
+            .unwrap();
+        check_stage1_alignment(
+            Some(&aligned),
+            &app_with_unaligned,
+            "Finish Installation.app",
+            "27.2",
+        )
+        .unwrap();
     }
 }

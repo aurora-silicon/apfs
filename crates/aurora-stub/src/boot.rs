@@ -58,10 +58,41 @@ pub struct Enrolled {
     pub description: String,
     pub payload_sha256: [u8; 32],
     pub payload_len: usize,
+    /// Uncompressed payload length when the `fuos` IM4P carries compression
+    /// info (for example `kmutil configure-boot --compress`).
+    pub uncompressed_len: Option<u64>,
 }
 
 /// The enrolled object in Preboot's active boot directory, if there is one.
+/// Whether the active boot directory holds a custom (Stage 1) object, from
+/// the directory listing alone: the object itself is not read.
+pub fn has_enrolled(stub: &Stub) -> Result<bool> {
+    let Some(active) = active(stub, Role::Preboot)? else {
+        return Ok(false);
+    };
+    let vol = stub.volume(Role::Preboot)?;
+    let caches = format!("{}/boot/{active}/{KERNELCACHES}", stub.vgid_text());
+    let Some(dir) = stub::find(&vol, &caches)? else {
+        return Ok(false);
+    };
+    Ok(stub::list(&vol, &dir)?
+        .iter()
+        .any(|(name, n)| name.starts_with(CUSTOM) && n.kind == Kind::File))
+}
+
 pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
+    enrolled_for(stub, None)
+}
+
+/// Read the enrolled custom Stage 1 object from Preboot's active boot
+/// directory.
+///
+/// Repeated `kmutil configure-boot` runs leave historical
+/// `kernelcache.custom.<coih>` files behind in the same boot directory. When
+/// `preferred_coih` (from a live `LocalPolicy`) is supplied and matches one of
+/// those files, that exact object is selected; otherwise the most recently
+/// created object (highest APFS inode ID) is selected.
+pub fn enrolled_for(stub: &Stub, preferred_coih: Option<&str>) -> Result<Option<Enrolled>> {
     let Some(active) = active(stub, Role::Preboot)? else {
         return Ok(None);
     };
@@ -74,12 +105,21 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         .into_iter()
         .filter(|(name, n)| name.starts_with(CUSTOM) && n.kind == Kind::File)
         .collect();
-    let [(name, node)] = customs.as_slice() else {
-        if customs.is_empty() {
-            return Ok(None);
-        }
-        refuse!("{} enrolled objects in {caches}", customs.len());
-    };
+    if customs.is_empty() {
+        return Ok(None);
+    }
+    let (name, node) = preferred_coih
+        .and_then(|want| {
+            customs
+                .iter()
+                .find(|(n, _)| n[CUSTOM.len()..].eq_ignore_ascii_case(want))
+        })
+        .unwrap_or_else(|| {
+            customs
+                .iter()
+                .max_by_key(|(_, n)| n.id)
+                .expect("non-empty")
+        });
     let bytes = stub::read(&vol, node, OBJECT_LIMIT)?;
     let img = Img4::parse(&bytes)?;
     if &img.im4p.kind != b"fuos" {
@@ -92,10 +132,18 @@ pub fn enrolled(stub: &Stub) -> Result<Option<Enrolled>> {
         description: String::from_utf8_lossy(img.im4p.description).into_owned(),
         payload_sha256: sha256(img.im4p.payload),
         payload_len: img.im4p.payload.len(),
+        uncompressed_len: img.im4p.compression.map(|c| c.uncompressed_size),
     }))
 }
 
 impl Enrolled {
+    /// Logical Stage 1 length (uncompressed size when compressed, raw payload length otherwise).
+    pub fn effective_payload_len(&self) -> u64 {
+        self.uncompressed_len
+            .filter(|&n| n > 0)
+            .unwrap_or(self.payload_len as u64)
+    }
+
     /// The object is bound to its own manifest and named by it.
     pub fn consistent(&self) -> Result<bool> {
         let m = Manifest::parse(&self.manifest)?;
@@ -252,6 +300,65 @@ pub fn policies_opt(path: &Path, vgid: &str) -> Result<Option<Policies>> {
     Ok(None)
 }
 
+/// All LocalPolicy manifests present in `<vgid>/LocalPolicy`, across every
+/// generation file in that directory.
+pub struct AllPolicies {
+    pub boots: Vec<(String, Manifest)>,
+    pub recoveries: Vec<(String, Manifest)>,
+}
+
+/// Read every `.img4` and `.recovery.img4` policy manifest in `<vgid>/LocalPolicy`
+/// from `path` (read only). Returns `Ok(None)` if `<vgid>/LocalPolicy` does not
+/// exist.
+pub fn all_policies_opt(path: &Path, vgid: &str) -> Result<Option<AllPolicies>> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy");
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        let Some(node) = stub::find(&vol, &dir)? else {
+            continue;
+        };
+        let mut out = AllPolicies {
+            boots: Vec::new(),
+            recoveries: Vec::new(),
+        };
+        for (name, file) in stub::list(&vol, &node)? {
+            if file.kind != Kind::File {
+                continue;
+            }
+            let bytes = stub::read(&vol, &file, 1 << 20)?;
+            if name.ends_with(".recovery.img4") {
+                out.recoveries
+                    .push((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            } else if name.ends_with(".img4") {
+                out.boots
+                    .push((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            }
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+/// Whether `<vgid>/LocalPolicy.before-upgrade` exists in `path` (read only).
+pub fn has_retired_policy(path: &Path, vgid: &str) -> Result<bool> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy{}", crate::iscp::RETIRED);
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        if stub::find(&vol, &dir)?.is_some_and(|n| n.is_dir()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Read the policies for volume group `vgid` from the iSCPreboot container at
 /// `path`, refusing if `vgid/LocalPolicy` does not exist.
 pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
@@ -261,6 +368,15 @@ pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
 
 pub fn policy_hash(m: &Manifest, field: &str) -> Option<String> {
     m.property(field)?.bytes().map(hex_upper)
+}
+
+/// Best-effort read of the live boot `LocalPolicy`'s `coih` hex string for
+/// `vgid` from `iSCPreboot`. Returns `None` if `iSCPreboot` has no live boot
+/// policy or no `coih` property.
+pub fn boot_policy_coih(path: &Path, vgid: &str) -> Option<String> {
+    let policies = policies_opt(path, vgid).ok()??;
+    let (_, boot) = policies.boot?;
+    policy_hash(&boot, "coih")
 }
 
 /// The firmware the running system booted with, from `/proc/device-tree`,
@@ -292,10 +408,113 @@ pub fn chosen(vgid: &str) -> Option<Vec<(&'static str, String)>> {
     )
 }
 
+/// The volume group an NVRAM `boot-volume` value names: its last field.
+pub fn startup_group(value: &str) -> Option<[u8; 16]> {
+    let value = value.trim_end_matches(['\0', '\n']);
+    let value = value.strip_prefix("system:boot-volume=").unwrap_or(value);
+    let fields: Vec<_> = value.split(':').collect();
+    let [_, _, group] = fields[..] else {
+        return None;
+    };
+    crate::stub::parse_uuid(group)
+}
+
+/// The Mac's default startup volume group, from NVRAM.
+pub fn startup_default() -> Result<[u8; 16]> {
+    let out = std::process::Command::new("aurora-nvram")
+        .args(["read", "system:boot-volume"])
+        .output()?;
+    let group = out
+        .status
+        .success()
+        .then(|| startup_group(&String::from_utf8_lossy(&out.stdout)))
+        .flatten();
+    group.ok_or_else(|| {
+        crate::Error::Refused("cannot tell which volume is the Mac's startup default".into())
+    })
+}
+
+/// Refuse to set aside `vgid`'s policy unless the Mac's startup default is
+/// another group with both its policies: a default without one does not start.
+pub fn check_retire(
+    vgid: &[u8; 16],
+    default: &[u8; 16],
+    policies: Option<&Policies>,
+    started_from_it: bool,
+    from_this_stub: bool,
+) -> Result<()> {
+    if default == vgid {
+        refuse!("this stub is the Mac's startup default; choose macOS or another stub first");
+    }
+    if !policies.is_some_and(|p| p.boot.is_some() && p.recovery.is_some()) {
+        refuse!("the Mac's startup default has no complete LocalPolicy to fall back on");
+    }
+    if started_from_it && !from_this_stub {
+        refuse!(
+            "this system was started from that stub, which cannot start Linux again until Stage 1 is enrolled; start another stub first, or pass --from-this-stub"
+        );
+    }
+    Ok(())
+}
+
 pub fn short(h: &str) -> &str {
-    &h[..h.len().min(16)]
+    let mut end = h.len().min(16);
+    while !h.is_char_boundary(end) {
+        end -= 1;
+    }
+    &h[..end]
 }
 
 pub fn sha8(bytes: &[u8]) -> String {
     hex(&sha256(bytes))[..8].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_never_panics_on_multibyte_utf8_at_byte_16() {
+        let s = "\u{FFFD}".repeat(6); // 18 bytes, byte 16 is mid-char
+        let out = short(&s);
+        assert_eq!(out.len(), 15);
+        assert_eq!(out, "\u{FFFD}".repeat(5));
+        assert_eq!(short("0123456789ABCDEF0123"), "0123456789ABCDEF");
+    }
+
+    #[test]
+    fn startup_group_is_the_last_field() {
+        let g = "49CCA624-02AB-43EA-97CA-88353FCAAE43";
+        let v = format!("EF57347C-0000-AA11-AA11-00306543ECAC:74916C72-8C58-4D5B-B832-E20FD0AA5BB6:{g}");
+        let want = Some(crate::stub::parse_uuid(g).unwrap());
+        assert_eq!(startup_group(&v), want);
+        assert_eq!(startup_group(&format!("system:boot-volume={v}\n")), want);
+        assert_eq!(startup_group(""), None);
+        assert_eq!(startup_group(g), None);
+        assert_eq!(startup_group("a:b:not-a-uuid"), None);
+    }
+
+    #[test]
+    fn retire_needs_another_startable_default() {
+        let empty = || Policies {
+            boot: None,
+            recovery: None,
+            fuos: None,
+        };
+        let (me, other) = ([1; 16], [2; 16]);
+        let err = |d: &[u8; 16], p: Option<&Policies>| {
+            check_retire(&me, d, p, false, true).unwrap_err().to_string()
+        };
+        assert!(err(&me, None).contains("startup default; choose"));
+        assert!(err(&other, None).contains("no complete LocalPolicy"));
+        assert!(err(&other, Some(&empty())).contains("no complete LocalPolicy"));
+        let m = || ("x".to_string(), Manifest::default());
+        let mut p = empty();
+        p.boot = Some(m());
+        assert!(err(&other, Some(&p)).contains("no complete LocalPolicy"));
+        p.recovery = Some(m());
+        assert!(check_retire(&me, &other, Some(&p), false, false).is_ok());
+        assert!(check_retire(&me, &other, Some(&p), true, false).is_err());
+        assert!(check_retire(&me, &other, Some(&p), true, true).is_ok());
+    }
 }
