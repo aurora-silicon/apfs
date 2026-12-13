@@ -82,6 +82,23 @@ pub enum Mode {
     Finalize,
 }
 
+/// A companion script or resource placed in `Finish Installation.app/Contents/Resources/`
+/// alongside `boot.bin` and `step2.sh` (for example `aurora-stage1-enrol.sh`).
+pub struct LauncherFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub mode: u16,
+}
+
+/// A replacement Stage 1 object (and optional `step2.sh` + companion launcher
+/// files) staged alongside an OS firmware upgrade in one atomic `arm-finish`
+/// transaction.
+pub struct StagedBootObject {
+    pub boot_bin: Vec<u8>,
+    pub step2: Option<String>,
+    pub companions: Vec<LauncherFile>,
+}
+
 pub struct Args {
     pub ipsw: Option<String>,
     pub basesystem: Option<PathBuf>,
@@ -188,6 +205,11 @@ pub(crate) fn configured_restore_path(stub: &Stub) -> Result<String> {
         Some(bytes) => parse_restore_bundle_path(&bytes),
         None => Ok("Restore".into()),
     }
+}
+
+/// Read the installed stub's Release metadata from its Restore bundle.
+pub(crate) fn installed_release(stub: &Stub) -> Result<Release> {
+    Ok(installed_bundle(stub)?.1)
 }
 
 /// The installed Restore bundle: its spelling in Preboot and its release.
@@ -998,7 +1020,7 @@ pub(crate) fn plan_ipsw(
     })
 }
 
-fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
+fn plan(s: &Session, current: &Installed, args: &Args, skip_kernel_gate: bool) -> Result<Plan> {
     let Some(location) = &args.ipsw else {
         refuse!("name the restore image with --ipsw <file or https URL>");
     };
@@ -1022,7 +1044,7 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
             system_firmware: sfr.as_deref(),
             system_iboot: sys_iboot.as_deref(),
             require_system_firmware: true,
-            check_kernel_os_firmware: true,
+            check_kernel_os_firmware: !skip_kernel_gate,
             strict_gates: args.mode == Mode::Stage,
         },
     )
@@ -1149,7 +1171,21 @@ pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
 pub fn run(s: &mut Session, args: &Args) -> Result<()> {
     match args.mode {
         Mode::Finalize => finalize(s),
-        Mode::DryRun | Mode::Stage => stage(s, args),
+        Mode::DryRun | Mode::Stage => stage(s, args, StageCaller::Standalone, None),
+    }
+}
+
+/// Stage firmware (and optional replacement Stage 1) for `upgrade-stub`,
+/// bypassing the legacy `CHIP_OS_FIRMWARE` check because `upgrade-stub` has
+/// already evaluated `qualified-firmware.json`.
+pub(crate) fn run_unified(
+    s: &mut Session,
+    args: &Args,
+    stage1_override: Option<StagedBootObject>,
+) -> Result<()> {
+    match args.mode {
+        Mode::Finalize => finalize(s),
+        Mode::DryRun | Mode::Stage => stage(s, args, StageCaller::UpgradeStub, stage1_override),
     }
 }
 
@@ -1204,7 +1240,12 @@ pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
     Ok(ops)
 }
 
-fn stage(s: &mut Session, args: &Args) -> Result<()> {
+fn stage(
+    s: &mut Session,
+    args: &Args,
+    caller: StageCaller,
+    stage1_override: Option<StagedBootObject>,
+) -> Result<()> {
     let sys = SystemState::read(&s.stub)?;
     let current = installed(&s.stub)?;
     let vgid = s.stub.vgid_text();
@@ -1251,8 +1292,11 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             }
         }
     }
-    println!("{}", recipe_report(&s.stub, &sys)?);
-    let mut plan = plan(s, &current, args)?;
+    println!(
+        "{}",
+        caller.plan_text(&s.stub, &sys, stage1_override.as_ref())?
+    );
+    let mut plan = plan(s, &current, args, matches!(caller, StageCaller::UpgradeStub))?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
             "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
@@ -1261,25 +1305,34 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             plan.restore_path
         );
     }
-    let policy_coih = s
-        .isc
-        .as_deref()
-        .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
-    if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
+    if let Some(s1) = &stage1_override {
         check_fuos_alignment(
-            enrolled.payload_len,
-            enrolled.uncompressed_len,
-            &plan.release.version,
-            &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
-        )?;
-    }
-    if let Some(boot_bin) = &sys.boot_bin {
-        check_fuos_alignment(
-            boot_bin.len(),
+            s1.boot_bin.len(),
             None,
             &plan.release.version,
-            "staged Finish Installation boot.bin",
+            "incoming Stage 1 boot.bin",
         )?;
+    } else {
+        let policy_coih = s
+            .isc
+            .as_deref()
+            .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
+        if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
+            check_fuos_alignment(
+                enrolled.payload_len,
+                enrolled.uncompressed_len,
+                &plan.release.version,
+                &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
+            )?;
+        }
+        if let Some(boot_bin) = &sys.boot_bin {
+            check_fuos_alignment(
+                boot_bin.len(),
+                None,
+                &plan.release.version,
+                "staged Finish Installation boot.bin",
+            )?;
+        }
     }
 
     let block = s.stub.cx.block_size() as u64;
@@ -1292,9 +1345,23 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     } else {
         HEADROOM
     };
+    let stage1_bytes = stage1_override.as_ref().map_or(0, |s1| {
+        let blocks = |n: u64| n.div_ceil(block) * block + block;
+        let comp: u64 = s1
+            .companions
+            .iter()
+            .map(|c| blocks(c.bytes.len() as u64))
+            .sum();
+        blocks(s1.boot_bin.len() as u64)
+            + s1.step2
+                .as_ref()
+                .map_or(0, |text| blocks(text.len() as u64))
+            + comp
+    });
     let free = s.stub.free_bytes()?;
-    let need =
-        needed(&plan, block) + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
+    let need = needed(&plan, block)
+        + stage1_bytes
+        + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
     println!(
         "  space: {} MB needed, {} MB free, {} MB must remain",
         need >> 20,
@@ -1347,7 +1414,60 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     } else {
         None
     };
-    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], (false, false))?;
+    let mut companion_swaps = Vec::new();
+    let stage1_ops = match stage1_override.as_ref() {
+        Some(s1) => {
+            let mut ops = vec![Op::Write {
+                path: format!("{}{NEXT}", crate::system::BOOT_BIN),
+                content: Content::Bytes(s1.boot_bin.clone()),
+                mode: 0o644,
+            }];
+            if let Some(text) = &s1.step2 {
+                ops.push(Op::Write {
+                    path: format!("{}{NEXT}", crate::system::STEP2),
+                    content: Content::Bytes(text.as_bytes().to_vec()),
+                    mode: 0o755,
+                });
+            }
+            for comp in &s1.companions {
+                let rel = format!("Finish Installation.app/Contents/Resources/{}", comp.name);
+                if let Some(existing) = s.stub.read_optional(Role::System, &rel, 8 << 20)? {
+                    ops.push(Op::Write {
+                        path: format!("{rel}{NEXT}"),
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: rel.clone(),
+                        to: format!("{rel}.prev-{}", crate::boot::sha8(&existing)),
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: format!("{rel}{NEXT}"),
+                        to: rel,
+                    });
+                } else {
+                    // New companion file: written directly in stage-stage1 so
+                    // journal rollback removes it cleanly on pre-commit undo.
+                    ops.push(Op::Write {
+                        path: rel,
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                }
+            }
+            Some(ops)
+        }
+        None => None,
+    };
+    let stage1_flags = match &stage1_override {
+        Some(s1) => (true, s1.step2.is_some()),
+        None => (false, false),
+    };
+    let mut b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], stage1_flags)?;
+    if !companion_swaps.is_empty() {
+        companion_swaps.extend(b);
+        b = companion_swaps;
+    }
 
     if args.mode == Mode::DryRun {
         crate::edit::print_plan(Role::Preboot, "write the new Restore bundle", &c);
@@ -1355,6 +1475,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Recovery, "write the new BaseSystem", r1);
         }
         crate::edit::print_plan(Role::System, "write the new version metadata", &e);
+        if let Some(s1_ops) = &stage1_ops {
+            crate::edit::print_plan(Role::System, "stage-stage1", s1_ops);
+        }
         crate::edit::print_plan(Role::Preboot, "swap the Restore bundle", &d);
         if let Some((_, r2)) = &recovery {
             crate::edit::print_plan(Role::Recovery, "swap the BaseSystem", r2);
@@ -1368,7 +1491,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Preboot, "make it the active one", &swap);
         }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
-        println!("{}", handoff(personalized.is_some()));
+        if let Some(steps) = caller.finish(personalized.is_some()) {
+            println!("{steps}");
+        }
         return Ok(());
     }
     s.step(Role::Preboot, "firmware-bundle", c)?;
@@ -1380,6 +1505,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         None => None,
     };
     s.step(Role::System, "firmware-metadata", e)?;
+    if let Some(s1_ops) = stage1_ops {
+        s.step(Role::System, "stage-stage1", s1_ops)?;
+    }
     s.step(Role::Preboot, "firmware-swap", d)?;
     if let Some(r2) = recovery {
         s.step(Role::Recovery, "basesystem-swap", r2)?;
@@ -1406,7 +1534,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         "Staged macOS {} ({}); new nsih {}.",
         plan.release.version, plan.release.build, plan.nsih
     );
-    println!("{}", handoff(personalized.is_some()));
+    if let Some(steps) = caller.finish(personalized.is_some()) {
+        println!("{steps}");
+    }
     Ok(())
 }
 
@@ -1489,6 +1619,91 @@ fn boot_swap(ops: Vec<Op>, vgid: &str, old_active: &str) -> (Vec<Op>, Vec<Op>) {
         },
     ];
     (write, swap)
+}
+
+// Only the standalone helper hands control to the operator here. In the
+// integrated flow the policy transaction has not even started yet.
+#[derive(Clone, Copy)]
+enum StageCaller {
+    Standalone,
+    UpgradeStub,
+}
+
+impl StageCaller {
+    fn plan_text(
+        self,
+        stub: &Stub,
+        sys: &SystemState,
+        incoming: Option<&StagedBootObject>,
+    ) -> Result<String> {
+        match self {
+            Self::Standalone => recipe_report(stub, sys),
+            Self::UpgradeStub => Ok(upgrade_payload_plan(incoming)),
+        }
+    }
+
+    fn finish(self, personalized: bool) -> Option<&'static str> {
+        match self {
+            Self::Standalone => Some(handoff(personalized)),
+            Self::UpgradeStub => None,
+        }
+    }
+}
+
+fn upgrade_payload_plan(incoming: Option<&StagedBootObject>) -> String {
+    let Some(payload) = incoming else {
+        return "Keep the installed boot.bin, step2.sh and Stage 2.".into();
+    };
+    let script = if payload.step2.is_some() {
+        "Replace step2.sh."
+    } else {
+        "Keep step2.sh."
+    };
+    format!(
+        "Replace boot.bin with the prepared Stage 1 ({} bytes). {script} Include {} additional launcher file(s). Keep Stage 2.",
+        payload.boot_bin.len(),
+        payload.companions.len()
+    )
+}
+
+#[cfg(test)]
+mod upgrade_message_tests {
+    use super::*;
+
+    #[test]
+    fn integrated_staging_never_gives_early_recovery_instructions() {
+        for personalized in [false, true] {
+            assert!(StageCaller::UpgradeStub.finish(personalized).is_none());
+            assert_eq!(
+                StageCaller::Standalone.finish(personalized),
+                Some(handoff(personalized))
+            );
+        }
+    }
+
+    #[test]
+    fn plan_distinguishes_installed_files_from_the_incoming_payload() {
+        assert!(upgrade_payload_plan(None).contains("Keep the installed boot.bin"));
+        let mut incoming = StagedBootObject {
+            boot_bin: vec![0; 917504],
+            step2: None,
+            companions: Vec::new(),
+        };
+        let object_only = upgrade_payload_plan(Some(&incoming));
+        assert!(object_only.contains("917504 bytes"));
+        assert!(object_only.contains("Keep step2.sh"));
+        incoming.step2 = Some("updated script".into());
+        incoming.companions.push(LauncherFile {
+            name: "helper.sh".into(),
+            bytes: vec![],
+            mode: 0o755,
+        });
+        let bundle = upgrade_payload_plan(Some(&incoming));
+        assert!(bundle.contains("Replace boot.bin"));
+        assert!(bundle.contains("Replace step2.sh"));
+        assert!(bundle.contains("Include 1 additional"));
+        assert!(!bundle.contains("preserved byte-for-byte"));
+    }
 }
 
 fn handoff(personalized: bool) -> &'static str {
@@ -1657,9 +1872,9 @@ pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
     }
 }
 
-/// After the owner's Finish Installation boot: check that the stub now boots
-/// what was staged, then remove what the update set aside.
-fn finalize(s: &mut Session) -> Result<()> {
+/// Read-only post-boot verification of a completed firmware / Stage 1 upgrade
+/// (shared by `--finalize` and `upgrade-stub --verify`).
+pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
     if s.journal.is_empty() {
         refuse!(
             "no update in progress ({} is empty)",
@@ -1667,7 +1882,7 @@ fn finalize(s: &mut Session) -> Result<()> {
         );
     }
     let Some(isc) = s.isc.clone() else {
-        refuse!("--finalize checks the LocalPolicy: pass --isc <iSCPreboot partition>");
+        refuse!("verification checks the LocalPolicy: pass --isc <iSCPreboot partition>");
     };
     if s.baseline_unchanged()? {
         refuse!(
@@ -1682,7 +1897,7 @@ fn finalize(s: &mut Session) -> Result<()> {
         );
     }
     let vgid = s.stub.vgid_text();
-    let fail = |what: String| -> Result<()> { refuse!("{what}") };
+    let fail = |what: String| -> Result<String> { refuse!("{what}") };
 
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return fail("Preboot has no boot/active".into());
@@ -1748,7 +1963,13 @@ fn finalize(s: &mut Session) -> Result<()> {
             current.release.version, current.release.build
         );
     }
+    Ok(active)
+}
 
+/// After the owner's Finish Installation boot: check that the stub now boots
+/// what was staged, then remove what the update set aside.
+fn finalize(s: &mut Session) -> Result<()> {
+    let active = verify_post_boot(s)?;
     for (role, ops) in finalize_ops(s, &active)? {
         s.step(role, "finalize", ops)?;
     }

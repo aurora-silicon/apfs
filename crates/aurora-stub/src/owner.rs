@@ -589,6 +589,10 @@ impl SecretBytes {
     pub fn empty() -> Self {
         Self(Vec::new())
     }
+
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
 }
 
 impl core::ops::Deref for SecretBytes {
