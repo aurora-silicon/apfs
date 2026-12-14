@@ -130,15 +130,20 @@ pub enum Done {
 pub(crate) fn redact_ecid_in_path(path: &str) -> Cow<'_, str> {
     fn redact_segment(seg: &str) -> Option<String> {
         let lower = seg.to_ascii_lowercase();
-        if seg.len() <= "apticket.".len() + ".im4m".len()
-            || !lower.starts_with("apticket.")
-            || !lower.ends_with(".im4m")
-        {
+        if !lower.starts_with("apticket.") {
+            return None;
+        }
+        let im4m_pos = lower.rfind(".im4m")?;
+        let after = &lower[im4m_pos + ".im4m".len()..];
+        if !after.is_empty() && after != ".next" && !after.starts_with(".prev-") {
+            return None;
+        }
+        if im4m_pos <= "apticket.".len() {
             return None;
         }
         let prefix = &seg[.."apticket.".len()];
-        let suffix = &seg[seg.len() - ".im4m".len()..];
-        let middle = &seg["apticket.".len()..seg.len() - ".im4m".len()];
+        let suffix = &seg[im4m_pos..];
+        let middle = &seg["apticket.".len()..im4m_pos];
         let (class, id) = middle.rsplit_once('.')?;
         if class.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -669,6 +674,16 @@ mod tests {
         assert_eq!(
             redact_ecid_in_path("apticket.j413ap.deadbeef.im4m"),
             "apticket.j413ap.<redacted>.im4m"
+        );
+        assert_eq!(
+            redact_ecid_in_path("AAAA-BBBB/Restore/apticket.j413ap.123456789ABCDE.im4m.next"),
+            "AAAA-BBBB/Restore/apticket.j413ap.<redacted>.im4m.next"
+        );
+        assert_eq!(
+            redact_ecid_in_path(
+                "AAAA-BBBB/Restore/apticket.j413ap.123456789ABCDE.im4m.prev-1440CF4B"
+            ),
+            "AAAA-BBBB/Restore/apticket.j413ap.<redacted>.im4m.prev-1440CF4B"
         );
         // Global ticket carries no ECID and stays unchanged.
         assert_eq!(
