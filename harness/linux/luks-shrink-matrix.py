@@ -675,7 +675,7 @@ def case_refusal(
                 run_cmd(["pvcreate", "-ff", "-y", part])
                 run_cmd(["vgcreate", vg, part])
                 env.vgs.append(vg)
-                run_cmd(["lvcreate", "-L", "256M", "-n", "root", vg])
+                run_cmd(["lvcreate", "-y", "-L", "256M", "-n", "root", vg])
                 lvm_note = "real lvm2 PV/VG/LV"
             else:
                 write_lvm2_pv_signature(part)
@@ -704,7 +704,7 @@ def case_refusal(
                 run_cmd(["pvcreate", "-ff", "-y", mdev])
                 run_cmd(["vgcreate", vg, mdev])
                 env.vgs.append(vg)
-                run_cmd(["lvcreate", "-L", "256M", "-n", "root", vg])
+                run_cmd(["lvcreate", "-y", "-L", "256M", "-n", "root", vg])
                 lvm_note = "real lvm2 on LUKS2"
             else:
                 write_lvm2_pv_signature(mdev)

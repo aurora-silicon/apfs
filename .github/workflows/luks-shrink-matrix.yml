@@ -28,6 +28,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cryptsetup btrfs-progs lvm2 e2fsprogs util-linux keyutils
+          if apt-cache show systemd-cryptsetup >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends systemd-cryptsetup
+          fi
       - name: Build aurora-stub and run shrink unit tests
         run: |
           cargo build --locked -p aurora-stub
