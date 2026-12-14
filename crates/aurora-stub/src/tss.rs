@@ -73,6 +73,10 @@ pub struct TargetIdentity {
     pub security_mode: bool,
     pub ap_nonce: [u8; 32],
     pub sep_nonce: [u8; 20],
+    /// Optional 48-byte proposed local-policy nonce hash (`snuf` /
+    /// `Ap,SoftwareNonceForUpdateFreshness`), binding the personalized IM4M to
+    /// an open SEP LocalPolicy nonce transaction for Full Security creation.
+    pub snuf: Option<[u8; 48]>,
 }
 
 /// Personalized ticket and materialized `boot/<nsih>` files ready to commit
@@ -363,6 +367,12 @@ pub fn build_request(identity: &Value, target: &TargetIdentity) -> Result<Value>
         ("ApNonce".into(), Value::Data(target.ap_nonce.to_vec())),
         ("SepNonce".into(), Value::Data(target.sep_nonce.to_vec())),
     ];
+    if let Some(snuf) = target.snuf {
+        req.push((
+            "Ap,SoftwareNonceForUpdateFreshness".into(),
+            Value::Data(snuf.to_vec()),
+        ));
+    }
 
     if let Some(ubid) = identity.get("UniqueBuildID").and_then(Value::as_data) {
         req.push(("UniqueBuildID".into(), Value::Data(ubid.to_vec())));
@@ -678,6 +688,7 @@ pub fn verify_ticket(
     expected_sdom: Option<u64>,
     expected_ecid: Option<u64>,
     expected_nonce: Option<&[u8]>,
+    expected_snuf: Option<&[u8]>,
 ) -> Result<(Manifest, u64)> {
     let manifest = Manifest::parse(ticket)?;
     let prop_int = |k: &str| manifest.property(k).and_then(image4::Value::int);
@@ -716,7 +727,43 @@ pub fn verify_ticket(
             refuse!("personalized ticket BNCH does not match requested ApNonce");
         }
     }
+    if let Some(snuf) = expected_snuf {
+        let got = manifest.property("snuf").and_then(image4::Value::bytes);
+        if got != Some(snuf) {
+            refuse!("personalized ticket snuf does not match requested local-policy nonce");
+        }
+    }
     Ok((manifest, ecid))
+}
+
+/// Request and verify a single personalized `ApImg4Ticket` from Apple's TSS
+/// for a BuildManifest identity (without stitching boot objects).
+pub fn personalize_ticket(
+    identity: &Value,
+    target: &TargetIdentity,
+    tss_url: &str,
+    tss_cacert: Option<&Path>,
+) -> Result<Vec<u8>> {
+    let expected_board = identity_hex_u64(identity, "ApBoardID")?;
+    let expected_chip = identity_hex_u64(identity, "ApChipID")?;
+    let expected_sdom = target.security_domain.or_else(|| {
+        identity
+            .string_at(&["ApSecurityDomain"])
+            .and_then(|s| parse_u64(s, "ApSecurityDomain").ok())
+    });
+    let req = build_request(identity, target)?;
+    let xml = plist::to_xml(&req);
+    let ticket = send_request(tss_url, tss_cacert, &xml)?;
+    verify_ticket(
+        &ticket,
+        expected_board,
+        expected_chip,
+        expected_sdom,
+        Some(target.ecid),
+        Some(target.ap_nonce.as_slice()),
+        target.snuf.as_ref().map(|s| s.as_slice()),
+    )?;
+    Ok(ticket)
 }
 
 fn clean_boot_rel_path(raw: &str) -> Result<String> {
@@ -1022,6 +1069,7 @@ pub fn personalize(
         expected_sdom,
         expected_ecid,
         expected_nonce,
+        target.and_then(|t| t.snuf.as_ref().map(|s| s.as_slice())),
     )?;
 
     build_boot_dir(
@@ -1415,6 +1463,7 @@ mod tests {
             security_mode: true,
             ap_nonce: [0xaa; 32],
             sep_nonce: [0xbb; 20],
+            snuf: None,
         };
 
         let req = build_request(&id, &target).unwrap();
@@ -1454,6 +1503,7 @@ mod tests {
             security_mode: true,
             ap_nonce: [0xaa; 32],
             sep_nonce: [0xbb; 20],
+            snuf: None,
         };
 
         // Without RequiresUIDMode the request carries neither key.
@@ -1521,12 +1571,12 @@ mod tests {
         assert!(isc_id.security_mode);
 
         let (m, verified_ecid) =
-            verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&nonce)).unwrap();
+            verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&nonce), None).unwrap();
         assert_eq!(verified_ecid, ecid);
 
         // Wrong ECID or wrong BNCH is refused.
-        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid + 1), Some(&nonce)).is_err());
-        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&[0x99; 32])).is_err());
+        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid + 1), Some(&nonce), None).is_err());
+        assert!(verify_ticket(&ticket, 0x28, 0x8112, Some(1), Some(ecid), Some(&[0x99; 32]), None).is_err());
 
         let bundle = vec![
             firmware::Item::File("Firmware/all_flash/iBoot.j413.RELEASE.im4p".into(), ibot),
@@ -1693,5 +1743,44 @@ mod tests {
             err.to_string().contains("curl exit"),
             "expected curl exit diagnostic, got: {err}"
         );
+    }
+
+    #[test]
+    fn build_request_emits_snuf_when_present() {
+        let identity = Value::Dict(vec![
+            ("ApBoardID".into(), Value::String("0x06".into())),
+            ("ApChipID".into(), Value::String("0x6000".into())),
+            ("ApSecurityDomain".into(), Value::String("0x01".into())),
+            (
+                "Manifest".into(),
+                Value::Dict(vec![(
+                    "iBoot".into(),
+                    Value::Dict(vec![
+                        ("Digest".into(), Value::Data(vec![0x77; 48])),
+                        ("Trusted".into(), Value::Bool(true)),
+                    ]),
+                )]),
+            ),
+        ]);
+        let snuf = [0xA5u8; 48];
+        let target = TargetIdentity {
+            ecid: 0x1234,
+            board_id: Some(0x06),
+            chip_id: Some(0x6000),
+            security_domain: Some(1),
+            production_mode: true,
+            security_mode: true,
+            ap_nonce: [0x11; 32],
+            sep_nonce: [0x22; 20],
+            snuf: Some(snuf),
+        };
+        let req = build_request(&identity, &target).unwrap();
+        let dict = req.as_dict().unwrap();
+        let got = dict
+            .iter()
+            .find(|(k, _)| k == "Ap,SoftwareNonceForUpdateFreshness")
+            .and_then(|(_, v)| v.as_data())
+            .expect("snuf key present");
+        assert_eq!(got, &snuf[..]);
     }
 }
