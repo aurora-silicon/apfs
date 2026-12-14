@@ -4466,7 +4466,9 @@ mod tests {
         write_synthetic_policies(&isc, &vgid, &new_lpnh, &new, None);
         assert!(!s.baseline_unchanged().unwrap());
         let interrupted_err = stage1::rollback(&mut s).unwrap_err().to_string();
-        assert!(interrupted_err.contains("LocalPolicy names"), "{interrupted_err}");
+        assert!(interrupted_err.contains("Rollback refused"), "{interrupted_err}");
+        assert!(interrupted_err.contains("Keep the journal"), "{interrupted_err}");
+        assert!(!interrupted_err.contains("Finish Installation has run"));
         assert!(firmware::check_staged_for_retire(&s).is_err());
         assert!(boot::dirs(&s.stub, Role::Preboot).unwrap().contains(&new));
 
