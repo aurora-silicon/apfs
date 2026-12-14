@@ -1167,12 +1167,24 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         None => None,
     };
 
-    if let Some(bytes) = stage1_bytes.as_deref() {
-        crate::window::check(&plan.release.chip, bytes, step2_template.as_deref().unwrap_or_default())?;
-    }
     let mut app_entries = Vec::new();
     if let Some(app_dir) = &args.app_dir {
         collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
+    }
+    // Check the actual pair selected for the app, including bundled files
+    // when one or both command-line overrides are absent.
+    let resource = |name: &str| {
+        let wanted = format!("{}/Contents/Resources/{name}", args.app_name);
+        app_entries.iter().find_map(|entry| match entry {
+            AppEntry::File(path, bytes, _) if path.eq_ignore_ascii_case(&wanted) => Some(bytes.as_slice()),
+            _ => None,
+        })
+    };
+    if let Some(bytes) = stage1_bytes.as_deref().or_else(|| resource("boot.bin")) {
+        let launcher = step2_template.as_deref().or_else(|| {
+            std::str::from_utf8(resource("step2.sh")?).ok()
+        });
+        crate::window::check(&plan.release.chip, bytes, launcher.unwrap_or_default())?;
     }
     check_stage1_alignment(
         stage1_bytes.as_deref(),

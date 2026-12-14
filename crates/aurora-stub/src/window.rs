@@ -116,8 +116,10 @@ fn valid_object(bytes: &[u8]) -> bool {
     let Some(code) = code_address(&bytes[..HEADER], 12) else {
         return false;
     };
+    let image = &bytes[CODE..CODE + raw as usize];
     code_address(&bytes[HEADER..CODE], 2) == Some(code)
-        && crate::m1n1::variables(&bytes[CODE..CODE + raw as usize]).is_some_and(|v| !v.is_empty())
+        && image.windows(16).any(|s| s == b"AURORA-S1-CFG01\0")
+        && crate::m1n1::variables(image).is_some_and(|v| !v.is_empty())
         && bytes[CODE + raw as usize..CODE + EXEC]
             .iter()
             .all(|&b| b == 0)
@@ -137,10 +139,14 @@ fn compressed_launcher(template: &str) -> bool {
             return false;
         };
         let args = args.strip_suffix("; do").unwrap_or(args);
+        let words: Vec<_> = args.split_whitespace().collect();
+        let object = match words.as_slice() {
+            ["--compress", "-v", _, "-c", file] | ["--compress", "-c", file, "-v", _] => *file,
+            _ => return false,
+        };
         if found
             || args.contains([';', '|', '&'])
-            || !args.split_whitespace().any(|arg| arg == "--compress")
-            || args.split_whitespace().any(|arg| arg == "--raw")
+            || !matches!(object, "boot.bin" | "\"$BOOT_BIN\"")
         {
             return false;
         }
@@ -180,11 +186,53 @@ mod tests {
             "echo kmutil configure-boot --compress",
             "kmutil configure-boot -c boot.bin # --compress",
             "kmutil configure-boot --compress --raw",
+            "kmutil configure-boot --compress -v /Volumes/System -c other.bin",
             "kmutil configure-boot -c boot.bin; echo --compress",
         ] {
             assert!(!compressed_launcher(bad));
         }
         assert!(!compressed_launcher(&format!("{line}\n{line}")));
+    }
+
+    #[test]
+    fn header_requires_exact_executable_range_and_entry() {
+        let mut h = vec![0u8; HEADER];
+        for (at, value) in [
+            (0, 0xfeedfacfu32),
+            (4, 0x0100000c),
+            (12, 12),
+            (16, 2),
+            (20, 360),
+            (32, 0x19),
+            (36, 72),
+            (92, 5),
+            (104, 5),
+            (108, 288),
+            (112, 6),
+        ] {
+            h[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        h[40..51].copy_from_slice(b"__TEXT_EXEC");
+        for (at, value) in [
+            (56, 0x10000u64),
+            (64, EXEC as u64),
+            (72, CODE as u64),
+            (80, EXEC as u64),
+            (376, 0x10800),
+        ] {
+            h[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(code_address(&h, 12), Some(0x10000));
+        assert_eq!(code_address(&h, 2), None);
+        for at in [
+            0, 4, 12, 16, 20, 32, 36, 40, 56, 64, 72, 80, 92, 104, 108, 112, 376,
+        ] {
+            h[at] ^= 1;
+            assert_eq!(code_address(&h, 12), None);
+            h[at] ^= 1;
+        }
+        h[36..40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(code_address(&h, 12), None);
     }
 
     #[test]
