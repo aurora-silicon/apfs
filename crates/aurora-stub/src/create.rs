@@ -5305,6 +5305,8 @@ mod tests {
             args.commit = true;
             args.force = true;
             args.replace_container = Some(uuid_of(img));
+            // A parallel test's child can retain the UUID reader until exec.
+            refresh_inode(img);
             let out = run(&args);
             refresh_inode(img);
             out
