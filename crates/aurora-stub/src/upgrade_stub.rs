@@ -2115,7 +2115,13 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     }
     check_completion()?;
     fs::remove_file(&state_path)?;
-    say!("upgrade-stub rollback complete: pre-upgrade state restored.");
+    say!("upgrade-stub rollback complete. Original startup files and policies verified.");
+    if !stage1_only {
+        say!(
+            "  Container size is now {} MiB. Cancellation keeps any completed growth.",
+            after.stub.size_bytes() >> 20
+        );
+    }
     Ok(())
 }
 
@@ -2264,10 +2270,16 @@ where
         );
     }
 
-    // Check AC power on laptops (unless skipped for offline/image runs).
-    if !args.skip_power_check || is_partition {
-        check_ac_power()?;
-    }
+    // Keep the stricter policy until staging, even after the resize has succeeded.
+    let grow_target_bytes = args.grow_target_mb.saturating_mul(1 << 20);
+    let needs_grow = args.grow_stub && ro.stub.size_bytes() < grow_target_bytes;
+    let require_power = || {
+        if args.skip_power_check && !is_partition {
+            return Ok(());
+        }
+        check_upgrade_power(needs_grow)
+    };
+    require_power()?;
 
     // Require exact (ProductVersion, ProductBuildVersion) from the IPSW
     // BuildManifest so qualification always checks the exact build (never
@@ -2451,8 +2463,6 @@ where
     // Check container free space vs growth requirement.
     let free_bytes = ro.stub.free_bytes()?;
     let size_bytes = ro.stub.size_bytes();
-    let grow_target_bytes = args.grow_target_mb.saturating_mul(1 << 20);
-    let needs_grow = args.grow_stub && size_bytes < grow_target_bytes;
     println!(
         "  container:       {} MB total, {} MB free{}",
         size_bytes >> 20,
@@ -2533,6 +2543,8 @@ where
         return Ok(());
     }
 
+    // Media preparation and owner interaction can each outlast a charger connection.
+    require_power()?;
     // Collect owner password in memory BEFORE writing to disk if a SEP commit
     // mode is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
     let mut owner_files = None;
@@ -2584,6 +2596,7 @@ where
         state.fallback_vgid = Some(uuid_text(&plan.group));
     }
     state.input_stage1_sha256 = Some(input_sha);
+    require_power()?;
     state.save(&state_path)?;
 
     // ---- 2. Verified backups (iSCPreboot, stub container, optional GPT) ----
@@ -2603,6 +2616,25 @@ where
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
 
+    // Backup verification can take minutes. Leave the verified backups and
+    // the BackedUp record available to checked rollback on refusal.
+    let verify_before_staging = |grown: bool| {
+        require_power().map_err(|e| {
+            let reason = match e {
+                Error::Refused(reason) => reason,
+                other => other.to_string(),
+            };
+            let size_note = if grown {
+                " The larger container stays in place after cancellation."
+            } else {
+                ""
+            };
+            Error::Refused(format!(
+                "{reason}. Staging has not started.{size_note} Keep the verified backups. Check --status and cancel with --rollback --commit using the original device and state options before retrying."
+            ))
+        })
+    };
+    verify_before_staging(false)?;
     // ---- 3. Optional in-place container growth (after verified backup!) ----
     if needs_grow {
         grow_stub_in_place(
@@ -2611,6 +2643,7 @@ where
             container_uuid,
             grow_target_bytes,
         )?;
+        verify_before_staging(true)?;
     }
 
     // ---- 4. Journal missing or stale owner records on the stub only. ----
@@ -3559,12 +3592,32 @@ fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
 /// Check AC power on battery-equipped laptops via `/sys/class/power_supply`.
 /// Desktops without any battery pass automatically.
 fn check_ac_power() -> Result<()> {
-    check_ac_power_in(Path::new("/sys/class/power_supply"))
+    check_ac_power_in(Path::new("/sys/class/power_supply"), false)
 }
 
-fn check_ac_power_in(root: &Path) -> Result<()> {
+fn check_upgrade_power(growing: bool) -> Result<()> {
+    use crate::growth_power::{check_growth_power_in, detect_chassis_requires_battery};
+
+    let sample_power = |root: &Path, chassis: Option<&str>| {
+        let require_battery = detect_chassis_requires_battery(chassis);
+        if growing {
+            check_growth_power_in(root, require_battery)
+        } else {
+            check_ac_power_in(root, require_battery)
+        }
+    };
+    #[cfg(test)]
+    if let Some(sample) = tests::sample_test_power(&sample_power) {
+        return sample;
+    }
+    sample_power(Path::new("/sys/class/power_supply"), None)
+}
+
+fn check_ac_power_in(root: &Path, require_battery: bool) -> Result<()> {
+    use crate::growth_power::read_supply;
+
     fn optional(path: &Path) -> std::io::Result<Option<String>> {
-        match fs::read_to_string(path) {
+        match read_supply(path) {
             Ok(value) => Ok(Some(value)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
@@ -3587,9 +3640,19 @@ fn check_ac_power_in(root: &Path) -> Result<()> {
         {
             continue;
         }
-        let kind = fs::read_to_string(p.join("type")).map_err(unreadable)?;
+        let kind = read_supply(&p.join("type")).map_err(unreadable)?;
         match kind.trim() {
-            "Battery" => has_battery = true,
+            "Battery" => {
+                if optional(&p.join("present"))
+                    .map_err(unreadable)?
+                    .is_some_and(|present| present.trim() != "1")
+                {
+                    refuse!(
+                        "Cannot confirm the host battery is present. Check the battery driver before retrying"
+                    );
+                }
+                has_battery = true;
+            }
             "Mains" | "USB" => {
                 if optional(&p.join("online"))
                     .map_err(unreadable)?
@@ -3600,6 +3663,11 @@ fn check_ac_power_in(root: &Path) -> Result<()> {
             }
             _ => {}
         }
+    }
+    if require_battery && !has_battery {
+        refuse!(
+            "Cannot confirm external power without a host battery reading. Check the battery driver before retrying"
+        );
     }
     if has_battery && !ac_online {
         refuse!("AC power adapter is not connected; plug in power before running upgrade-stub");
@@ -4108,9 +4176,80 @@ mod tests {
     }
 
     #[test]
+    fn power_check_malformed_readings() {
+        use crate::growth_power::{check_growth_power_in, detect_chassis_requires_battery};
+        let dir = TestDir::new("power-invalid");
+        let root = &dir.0;
+        let battery = root.join("battery");
+        let usb = root.join("usb");
+        fs::create_dir(&battery).unwrap();
+        fs::create_dir(&usb).unwrap();
+        fs::write(usb.join("type"), "USB\n").unwrap();
+        fs::write(battery.join("type"), "Battery\n").unwrap();
+        fs::write(battery.join("capacity"), "51\n").unwrap();
+        for value in ["1\u{1c}", "1\u{a0}", "1\0"] {
+            fs::write(usb.join("online"), value).unwrap();
+            assert!(check_ac_power_in(root, true).is_err());
+            assert!(check_growth_power_in(root, true).is_err());
+        }
+        fs::write(usb.join("online"), "1\n").unwrap();
+        fs::write(battery.join("present"), "0").unwrap();
+        assert!(check_ac_power_in(root, false).is_err());
+        fs::write(battery.join("present"), "1").unwrap();
+        for value in ["+51", "0051", "51\u{1c}", "51\0"] {
+            fs::write(battery.join("capacity"), value).unwrap();
+            assert!(check_growth_power_in(root, true).is_err());
+        }
+        fs::write(battery.join("capacity"), " 51\n").unwrap();
+        fs::write(battery.join("status"), "Discharging\0").unwrap();
+        assert!(check_growth_power_in(root, true).is_err());
+        fs::write(battery.join("status"), "Not charging\n").unwrap();
+        check_ac_power_in(root, true).unwrap();
+        check_growth_power_in(root, true).unwrap();
+        for raw in [
+            "DESKTOP",
+            "desktop\0\0",
+            "\0desktop",
+            " desktop",
+            "desktop\n",
+        ] {
+            assert!(detect_chassis_requires_battery(Some(raw)));
+        }
+        assert!(!detect_chassis_requires_battery(Some("desktop\0")));
+    }
+
+    #[test]
+    fn power_check_laptop_missing_battery_after_growth() {
+        use crate::growth_power::detect_chassis_requires_battery;
+        let dir = TestDir::new("missing-battery");
+        let root = &dir.0;
+        let check = |name| check_ac_power_in(root, detect_chassis_requires_battery(Some(name)));
+        for (supply, kind) in [("usb", "USB"), ("mouse", "Battery")] {
+            fs::create_dir(root.join(supply)).unwrap();
+            fs::write(root.join(supply).join("type"), kind).unwrap();
+        }
+        fs::write(root.join("mouse/scope"), "Device").unwrap();
+        for online in ["0", "1"] {
+            fs::write(root.join("usb/online"), online).unwrap();
+            for laptop in ["laptop", "tablet", "unknown", ""] {
+                assert!(check(laptop).is_err());
+            }
+            for desktop in ["desktop\0", "all-in-one", "server"] {
+                assert!(check(desktop).is_ok());
+            }
+        }
+        fs::create_dir(root.join("battery")).unwrap();
+        fs::write(root.join("battery/type"), "Battery").unwrap();
+        fs::write(root.join("battery/present"), "0").unwrap();
+        assert!(check("laptop").is_err());
+        fs::write(root.join("battery/present"), "1").unwrap();
+        assert!(check("laptop").is_ok());
+    }
+
+    #[test]
     fn power_check_refuses_unknown_supply_data() {
         let dir = TestDir::new("power-errors");
-        let check = || check_ac_power_in(&dir.0);
+        let check = || check_ac_power_in(&dir.0, false);
         let supply = dir.0.join("supply");
         fs::create_dir(&supply).unwrap();
         assert!(matches!(check(), Err(Error::Refused(_))));
@@ -4148,7 +4287,7 @@ mod tests {
             }
             path
         };
-        let check = || check_ac_power_in(&dir.0);
+        let check = || check_ac_power_in(&dir.0, false);
         assert!(check().is_ok());
         supply("peripheral", "Battery", Some("Device"));
         assert!(check().is_ok());
@@ -5574,6 +5713,138 @@ mod tests {
         }
     }
 
+    // Each worker sees only its own synthetic supplies. Apply a fault
+    // after a successful read so only the next boundary can detect it.
+    thread_local! {
+        static TEST_CHARGER: std::cell::RefCell<Option<(PathBuf, usize, &'static str)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct TestCharger;
+    impl Drop for TestCharger {
+        fn drop(&mut self) {
+            TEST_CHARGER.with(|slot| slot.replace(None));
+        }
+    }
+
+    pub(super) fn sample_test_power(
+        sample_power: impl Fn(&Path, Option<&str>) -> Result<()>,
+    ) -> Option<Result<()>> {
+        TEST_CHARGER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let (root, remaining, fault) = slot.as_mut()?;
+            let sample = sample_power(root, Some("laptop"));
+            if *remaining == 1 {
+                let usb = root.join("usb/online");
+                let battery = root.join("battery");
+                match *fault {
+                    "lost" => {
+                        fs::remove_dir_all(battery).unwrap();
+                        fs::write(usb, "0\n").unwrap();
+                    }
+                    "capacity" => fs::write(battery.join("capacity"), "50\n").unwrap(),
+                    "decode" => fs::write(battery.join("capacity"), [0xff]).unwrap(),
+                    "absent" => fs::write(battery.join("present"), "0\n").unwrap(),
+                    "status" => fs::write(battery.join("status"), "Discharging\n").unwrap(),
+                    "unplug" => fs::write(usb, "0\n").unwrap(),
+                    _ => panic!("unknown fault"),
+                }
+            }
+            *remaining = remaining.saturating_sub(1);
+            Some(sample)
+        })
+    }
+
+    #[test]
+    fn recovery_media_recheck_power() {
+        let _reset = TestCharger;
+        let env = build_env("recovery-power", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.skip_power_check = false;
+        args.fallback_default = true;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let root = env.tmp.0.join("supplies");
+        for (name, kind) in [("usb", "USB"), ("battery", "Battery")] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("type"), kind).unwrap();
+            fs::write(root.join(name).join("scope"), "System").unwrap();
+        }
+        let online = root.join("usb/online");
+        let before = startup.current_raw.clone();
+        let xid = || {
+            let f = FileDevice::open(&env.stub_img, true).unwrap();
+            Stub::open(Arc::new(f)).unwrap().cx.xid()
+        };
+        let checkpoint = xid();
+        let isc = sha256(&fs::read(&env.isc_img).unwrap());
+        for (mode, after) in [
+            (PolicyMode::TwoTrip, 1),
+            (PolicyMode::FullMainAndRecovery, 1),
+            (PolicyMode::TwoTrip, 2),
+            (PolicyMode::FullMainAndRecovery, 2),
+            (PolicyMode::TwoTrip, 3),
+            (PolicyMode::FullMainAndRecovery, 3),
+        ] {
+            args.policy_mode = mode;
+            args.owner_container = mode
+                .uses_sep()
+                .then(|| env.tmp.0.join("absent-owner-container"));
+            args.owner_mount = mode
+                .uses_sep()
+                .then(|| env.tmp.0.join("absent-owner-mount"));
+            fs::write(&online, "1\n").unwrap();
+            TEST_CHARGER.with(|slot| slot.replace(Some((root.clone(), after, "unplug"))));
+            let mut sep = SimEnclave::new();
+            let injected = if after >= 2 && mode.uses_sep() {
+                Some((
+                    SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+                    vec![1],
+                    vec![2],
+                ))
+            } else {
+                None
+            };
+            let outcome = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), injected);
+            assert_eq!(fs::read_to_string(&online).unwrap(), "0\n");
+            println!(
+                "mode={mode:?} after={after} result={outcome:?} state={} backups={} journal={} new_xid={} selector_changed={} policy_changed={}",
+                args.state_path.as_ref().unwrap().exists(),
+                args.backup_dir.as_ref().unwrap().exists(),
+                args.journal.as_ref().unwrap().exists(),
+                xid() != checkpoint,
+                startup.current_raw != before,
+                sha256(&fs::read(&env.isc_img).unwrap()) != isc
+            );
+            let reason = outcome.unwrap_err().to_string();
+            assert!(
+                reason.contains("power adapter is not connected"),
+                "{reason}"
+            );
+            assert_eq!(args.state_path.as_ref().unwrap().exists(), after == 3);
+            assert_eq!(args.backup_dir.as_ref().unwrap().exists(), after == 3);
+            assert!(!args.journal.as_ref().unwrap().exists());
+            assert_eq!(xid(), checkpoint);
+            assert_eq!(startup.current_raw, before);
+            assert!(startup.history.is_empty());
+            assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+            if after == 3 {
+                let path = args.state_path.as_ref().unwrap();
+                let state = UpgradeState::load(path, &env.container_uuid, &env.vgid)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.phase, Phase::BackedUp);
+                let mut rollback = base_upgrade_args(&env);
+                rollback.action = Action::Rollback;
+                run_rollback(&rollback, &mut startup).unwrap();
+                assert!(!path.exists());
+                assert_eq!(startup.current_raw, before);
+                assert_eq!(xid(), checkpoint);
+                assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+                println!("post-backup checked rollback mode={mode:?}");
+                args.backup_dir = Some(env.tmp.0.join("second-backups"));
+            }
+        }
+    }
+
     #[test]
     fn two_trip_fallback_and_precommit_rollback_restores_everything() {
         let env = build_env("twotrip", "27.2", false);
@@ -5811,6 +6082,238 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    fn run_growth_interruption(
+        mode: PolicyMode,
+        fault: &'static str,
+        after: usize,
+        full_backup: bool,
+    ) {
+        let _reset = TestCharger;
+        let env = build_env("growth-power", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.skip_power_check = false;
+        args.skip_container_backup_for_test = !full_backup;
+        args.fallback_default = true;
+        args.policy_mode = mode;
+        args.grow_stub = true;
+        args.grow_target_mb = 336;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let before = startup.current_raw.clone();
+        let root = env.tmp.0.join("supplies");
+        for (name, kind) in [("usb", "USB"), ("battery", "Battery")] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("type"), kind).unwrap();
+            fs::write(root.join(name).join("scope"), "System").unwrap();
+        }
+        fs::write(root.join("battery/capacity"), "51\n").unwrap();
+        fs::write(root.join("usb/online"), "1\n").unwrap();
+        TEST_CHARGER.with(|slot| slot.replace(Some((root.clone(), after, fault))));
+        let inspect = || {
+            let file = FileDevice::open(&env.stub_img, true).unwrap();
+            let stub = Stub::open(Arc::new(file)).unwrap();
+            assert_eq!(stub.uuid, env.container_uuid);
+            assert_eq!(stub.vgid, env.vgid);
+            assert_eq!(
+                stub.size_bytes(),
+                fs::metadata(&env.stub_img).unwrap().len()
+            );
+            (
+                stub.cx.xid(),
+                stub.size_bytes() >> 20,
+                stub.free_bytes().unwrap(),
+            )
+        };
+        let old = inspect();
+        assert_eq!(old.1, 272);
+        let isc = sha256(&fs::read(&env.isc_img).unwrap());
+        let mut sep = SimEnclave::new();
+        let injected = mode.uses_sep().then(|| {
+            (
+                SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+                vec![1],
+                vec![2],
+            )
+        });
+        let result = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), injected);
+        let current = inspect();
+        let state_path = args.state_path.as_ref().unwrap();
+        let state = UpgradeState::load(state_path, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        println!(
+            "GROW mode={mode:?} fault={fault} after={after} full={full_backup} before={old:?} current={current:?} phase={:?} journal={} startup_changed={} policy_changed={} result={result:?}",
+            state.phase,
+            args.journal.as_ref().unwrap().exists(),
+            startup.current_raw != before,
+            sha256(&fs::read(&env.isc_img).unwrap()) != isc
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("power") || msg.contains("battery"), "{msg}");
+        assert!(msg.contains("--rollback --commit") && msg.contains("Keep the verified backups"));
+        assert_eq!(msg.contains("larger container stays"), after == 4);
+        assert_eq!(state.phase, Phase::BackedUp);
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert!(!sep.committed);
+        assert_eq!(before, startup.current_raw);
+        assert!(startup.history.is_empty());
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+        if after == 4 {
+            assert_eq!(current.1, 336);
+            assert!(current.0 > old.0);
+            assert!(current.2 > old.2 + (50 << 20));
+        } else {
+            assert_eq!(old, current);
+        }
+        let backup = args.backup_dir.clone().unwrap();
+        let manifest = fs::read(backup.join("manifest.json")).unwrap();
+        if full_backup {
+            assert_eq!(
+                fs::metadata(backup.join("stub-container.img"))
+                    .unwrap()
+                    .len(),
+                272 << 20
+            );
+        }
+        assert_eq!(
+            sha256(&fs::read(backup.join("iscpreboot.img")).unwrap()),
+            isc
+        );
+        status_with_startup(&args, &startup).unwrap();
+        let mut rb = base_upgrade_args(&env);
+        rb.action = Action::Rollback;
+        rb.skip_power_check = false;
+        run_rollback(&rb, &mut startup).unwrap();
+        assert!(!state_path.exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert_eq!(startup.current_raw, before);
+        assert_eq!(inspect(), current);
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+        assert_eq!(fs::read(backup.join("manifest.json")).unwrap(), manifest);
+        println!(
+            "CANCEL mode={mode:?} fault={fault} after={after} full={full_backup} retained={} identity, checkpoint, policy, default and manifest verified",
+            current.1
+        );
+        if mode == PolicyMode::TwoTrip && fault == "lost" && after == 4 && !full_backup {
+            // The requested target is already reached. The next attempt is an
+            // ordinary upgrade even though the caller still passes --grow-stub.
+            let retry = env.tmp.0.join("retry");
+            args.backup_dir = Some(retry.clone());
+            args.commit = false;
+            let result =
+                run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+            println!("RETRY missing battery, USB offline, no further growth, preview={result:?}");
+            assert!(result.unwrap_err().to_string().contains("battery"));
+            assert!(!retry.exists() && !state_path.exists());
+            assert_eq!(inspect(), current);
+            fs::create_dir(root.join("battery")).unwrap();
+            fs::write(root.join("battery/type"), "Battery\n").unwrap();
+            fs::write(root.join("battery/scope"), "System\n").unwrap();
+            fs::write(root.join("battery/capacity"), "51\n").unwrap();
+            fs::write(root.join("usb/online"), "1\n").unwrap();
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            assert_eq!(inspect(), current);
+            args.commit = true;
+            // Repeat two distinct stops on the already grown container without
+            // replacing a prior attempt's verified backup.
+            let mut saved = vec![(backup.clone(), manifest.clone())];
+            for (n, loss) in ["unplug", "lost"].iter().enumerate() {
+                args.backup_dir = Some(env.tmp.0.join(format!("repeat-{n}")));
+                TEST_CHARGER.with(|slot| slot.replace(Some((root.clone(), 3, loss))));
+                let msg =
+                    run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+                        .unwrap_err()
+                        .to_string();
+                assert!(
+                    msg.contains("--rollback --commit") && !msg.contains("larger container stays"),
+                    "{msg}"
+                );
+                assert!(!args.journal.as_ref().unwrap().exists());
+                assert_eq!(
+                    UpgradeState::load(state_path, &env.container_uuid, &env.vgid)
+                        .unwrap()
+                        .unwrap()
+                        .phase,
+                    Phase::BackedUp
+                );
+                let folder = args.backup_dir.clone().unwrap();
+                saved.push((
+                    folder.clone(),
+                    fs::read(folder.join("manifest.json")).unwrap(),
+                ));
+                run_rollback(&rb, &mut startup).unwrap();
+                assert!(!state_path.exists());
+                assert_eq!(inspect(), current);
+                assert_eq!(startup.current_raw, before);
+                assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+                for (path, bytes) in &saved {
+                    assert_eq!(&fs::read(path.join("manifest.json")).unwrap(), bytes);
+                    assert_eq!(sha256(&fs::read(path.join("iscpreboot.img")).unwrap()), isc);
+                }
+                println!(
+                    "REPEAT cancelled {loss} with {} original manifests, checkpoint={}, size={}",
+                    saved.len(),
+                    current.0,
+                    current.1
+                );
+                fs::create_dir_all(root.join("battery")).unwrap();
+                fs::write(root.join("battery/type"), "Battery\n").unwrap();
+                fs::write(root.join("battery/scope"), "System\n").unwrap();
+                fs::write(root.join("battery/capacity"), "51\n").unwrap();
+                fs::write(root.join("usb/online"), "1\n").unwrap();
+            }
+            args.backup_dir = Some(retry);
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            assert_eq!(
+                UpgradeState::load(state_path, &env.container_uuid, &env.vgid)
+                    .unwrap()
+                    .unwrap()
+                    .phase,
+                Phase::ReadyForRecovery
+            );
+            assert_eq!(inspect().1, 336);
+            assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+            run_rollback(&rb, &mut startup).unwrap();
+            assert!(!state_path.exists());
+            assert_eq!(startup.current_default().unwrap(), env.vgid);
+            assert_eq!(inspect().1, 336);
+            assert_eq!(fs::read(backup.join("manifest.json")).unwrap(), manifest);
+            assert!(!boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
+            println!("RETRY restored power, preview, stage, rollback and original backup retained");
+        }
+    }
+
+    #[test]
+    fn growth_interruption_matrix() {
+        for (mode, fault) in [
+            (PolicyMode::TwoTrip, "capacity"),
+            (PolicyMode::FullMainAndRecovery, "decode"),
+            (PolicyMode::TwoTrip, "absent"),
+            (PolicyMode::FullMainAndRecovery, "status"),
+            (PolicyMode::FullMainAndRecovery, "lost"),
+        ] {
+            for after in [3, 4] {
+                run_growth_interruption(mode, fault, after, false);
+            }
+        }
+    }
+
+    #[test]
+    fn growth_verified_backups() {
+        for mode in [PolicyMode::TwoTrip, PolicyMode::FullMainAndRecovery] {
+            run_growth_interruption(mode, "lost", 4, true);
+        }
+    }
+
+    #[test]
+    fn growth_interruption_unplug() {
+        run_growth_interruption(PolicyMode::TwoTrip, "unplug", 4, false);
+    }
+
+    #[test]
+    fn growth_interruption_lost() {
+        run_growth_interruption(PolicyMode::TwoTrip, "lost", 4, false);
     }
 
     #[test]

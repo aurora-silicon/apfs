@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 use apfuse_fs::Container;
 
 use crate::error::{Error, Result, refuse};
+use crate::growth_power::{check_growth_power_in, detect_chassis_requires_battery};
 use crate::hash::sha256;
 use crate::stub;
 
@@ -392,7 +393,7 @@ fn check_power_if_enabled(opts: &RelocateOptions, journal_require_battery: Optio
         .unwrap_or_else(|| Path::new("/sys/class/power_supply"));
     let live_req = detect_chassis_requires_battery(opts.chassis_type.as_deref());
     let require_battery = journal_require_battery.unwrap_or(false) || live_req;
-    check_relocate_power_in(root, require_battery)
+    check_growth_power_in(root, require_battery)
 }
 
 // A chunk or journal sync can outlast the power sample that allowed it.
@@ -412,174 +413,6 @@ fn check_gpt_power(opts: &RelocateOptions, journal: &RelocateJournal) -> Result<
         eprintln!("RELOCATE_GPT_POWER direction={direction} decision={decision}");
     }
     result
-}
-
-/// Fail-closed chassis classification from Device Tree (`/proc/device-tree/chassis-type`)
-/// or SMBIOS DMI (`/sys/class/dmi/id/chassis_type`).
-///
-/// Only explicit battery-free profiles (`desktop`, `all-in-one`, `server`, or
-/// corresponding SMBIOS desktop/server codes) return `false`. Laptops, tablets,
-/// and any missing/unknown chassis return `true` so an early initramfs without
-/// battery drivers loaded can never be mistaken for a desktop.
-pub fn detect_chassis_requires_battery(override_chassis: Option<&str>) -> bool {
-    if let Some(raw) = override_chassis {
-        return !is_explicit_battery_free_dt_chassis(raw);
-    }
-    if let Ok(bytes) = fs::read("/proc/device-tree/chassis-type") {
-        if let Ok(text) = std::str::from_utf8(&bytes) {
-            return !is_explicit_battery_free_dt_chassis(text);
-        }
-        return true;
-    }
-    if let Ok(text) = fs::read_to_string("/sys/class/dmi/id/chassis_type") {
-        if let Ok(code) = text.trim().parse::<u32>() {
-            return !matches!(code, 3 | 4 | 6 | 7 | 13 | 17 | 23 | 35);
-        }
-    }
-    true
-}
-
-fn is_explicit_battery_free_dt_chassis(raw: &str) -> bool {
-    let norm = raw.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-    matches!(
-        norm.to_ascii_lowercase().as_str(),
-        "desktop" | "all-in-one" | "server"
-    )
-}
-
-/// Strict fail-closed power gate for offline partition relocation:
-/// - Skips peripheral supplies (`scope == Device`).
-/// - Rejects unrecognized host power supply types.
-/// - On laptops / unknown chassis (`require_battery == true`) or whenever any
-///   host `Battery` exists:
-///   - Requires at least one recognized host `Battery` (absent battery or empty
-///     `/sys/class/power_supply` is REFUSED — wait for battery drivers in initramfs).
-///   - Requires every host `Battery` to report `present == 1` (if `present` exists,
-///     rejecting `present=0` stale capacity readings), NOT `status == Discharging`,
-///     and a valid integer `capacity` strictly above 50 (`51..=100`).
-///   - Requires at least one host external supply (`Mains`/`USB*`) with `online == 1`.
-/// - On explicit battery-free desktops (`require_battery == false` and no host
-///   battery): ignore USB ports. If host Mains is present, require online Mains.
-pub fn check_relocate_power_in(root: &Path, require_battery: bool) -> Result<()> {
-    fn optional(path: &Path) -> io::Result<Option<String>> {
-        match fs::read_to_string(path) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    let unreadable = |err: io::Error| {
-        Error::Refused(format!(
-            "cannot inspect power supply state under {}: {err}",
-            root.display()
-        ))
-    };
-
-    let entries = fs::read_dir(root).map_err(unreadable)?;
-    let mut has_battery = false;
-    let mut has_mains = false;
-    let mut mains_online = false;
-    let mut ac_online = false;
-    let mut min_battery: Option<u8> = None;
-
-    for entry in entries {
-        let p = entry.map_err(unreadable)?.path();
-        if optional(&p.join("scope"))
-            .map_err(unreadable)?
-            .is_some_and(|s| s.trim() == "Device")
-        {
-            continue;
-        }
-        let kind_raw = fs::read_to_string(p.join("type")).map_err(unreadable)?;
-        let kind = kind_raw.trim();
-        match kind {
-            "Battery" => {
-                has_battery = true;
-                if let Some(pres) = optional(&p.join("present")).map_err(unreadable)? {
-                    if pres.trim() != "1" {
-                        refuse!(
-                            "host battery {} reports present={:?} (absent); refusing stale capacity reading",
-                            p.display(),
-                            pres.trim()
-                        );
-                    }
-                }
-                if let Some(status) = optional(&p.join("status")).map_err(unreadable)? {
-                    if status.trim().eq_ignore_ascii_case("Discharging") {
-                        refuse!(
-                            "host battery {} is discharging; AC power must supply the system before relocating",
-                            p.display()
-                        );
-                    }
-                }
-                let cap_raw = optional(&p.join("capacity")).map_err(unreadable)?;
-                let Some(cap_text) = cap_raw else {
-                    refuse!(
-                        "host battery {} does not report capacity; AC power and battery > 50% are required for relocation",
-                        p.display()
-                    );
-                };
-                let cap: u8 = cap_text.trim().parse().map_err(|_| {
-                    Error::Refused(format!(
-                        "host battery {} reported invalid capacity {:?}; AC power and battery > 50% are required",
-                        p.display(),
-                        cap_text.trim()
-                    ))
-                })?;
-                if cap > 100 {
-                    refuse!(
-                        "host battery {} reported out-of-range capacity {cap}%; refusing relocation",
-                        p.display()
-                    );
-                }
-                min_battery = Some(min_battery.map_or(cap, |cur| cur.min(cap)));
-            }
-            "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD"
-            | "USB_PD_DRP" => {
-                has_mains |= kind == "Mains";
-                if optional(&p.join("online"))
-                    .map_err(unreadable)?
-                    .is_some_and(|s| s.trim() == "1")
-                {
-                    ac_online = true;
-                    mains_online |= kind == "Mains";
-                }
-            }
-            other => {
-                refuse!(
-                    "unrecognized host power supply type {:?} at {}; refusing relocation until host power telemetry is clear",
-                    other,
-                    p.display()
-                );
-            }
-        }
-    }
-
-    if require_battery || has_battery {
-        if !has_battery {
-            refuse!(
-                "no recognized host battery found under {}; wait for battery driver telemetry before starting, resuming, or rolling back (desktop/server chassis must be identified via device tree)",
-                root.display()
-            );
-        }
-        if !ac_online {
-            refuse!(
-                "AC power adapter is not connected; plug in AC power (with battery > 50%) before relocating partitions"
-            );
-        }
-        let cap = min_battery.unwrap_or(0);
-        if cap <= 50 {
-            refuse!(
-                "battery capacity is {cap}% (must be strictly above 50% with AC connected before relocating partitions)"
-            );
-        }
-    } else if has_mains && !mains_online {
-        // A desktop's idle USB ports do not measure AC input. Only Mains does.
-        refuse!("AC power supply reports offline; refusing partition relocation");
-    }
-
-    Ok(())
 }
 
 fn run_status(opts: &RelocateOptions) -> Result<()> {
@@ -3247,16 +3080,16 @@ mod tests {
         fs::create_dir_all(d.join("port")).unwrap();
         fs::write(d.join("port/type"), "USB").unwrap();
         fs::write(d.join("port/online"), "0").unwrap();
-        assert!(check_relocate_power_in(&d, false).is_ok());
-        assert!(check_relocate_power_in(&d, true).is_err());
+        assert!(check_growth_power_in(&d, false).is_ok());
+        assert!(check_growth_power_in(&d, true).is_err());
         fs::create_dir_all(d.join("AC")).unwrap();
         fs::write(d.join("AC/type"), "Mains").unwrap();
         fs::write(d.join("AC/online"), "0").unwrap();
-        assert!(check_relocate_power_in(&d, false).is_err());
+        assert!(check_growth_power_in(&d, false).is_err());
         fs::write(d.join("port/online"), "1").unwrap();
-        assert!(check_relocate_power_in(&d, false).is_err());
+        assert!(check_growth_power_in(&d, false).is_err());
         fs::write(d.join("AC/online"), "1").unwrap();
-        assert!(check_relocate_power_in(&d, false).is_ok());
+        assert!(check_growth_power_in(&d, false).is_ok());
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -3269,15 +3102,15 @@ mod tests {
         fs::create_dir_all(d_desk.join("AC")).unwrap();
         fs::write(d_desk.join("AC/type"), "Mains\n").unwrap();
         fs::write(d_desk.join("AC/online"), "1\n").unwrap();
-        assert!(check_relocate_power_in(&d_desk, false).is_ok());
+        assert!(check_growth_power_in(&d_desk, false).is_ok());
         // Same Mains-only directory on a laptop/unknown chassis (require_battery=true): REFUSE (#502)!
-        assert!(check_relocate_power_in(&d_desk, true).is_err());
+        assert!(check_growth_power_in(&d_desk, true).is_err());
 
         // 2. Empty power_supply dir: desktop PASS, laptop/unknown REFUSE (#502)!
         let d_empty = dir.join("empty");
         fs::create_dir_all(&d_empty).unwrap();
-        assert!(check_relocate_power_in(&d_empty, false).is_ok());
-        assert!(check_relocate_power_in(&d_empty, true).is_err());
+        assert!(check_growth_power_in(&d_empty, false).is_ok());
+        assert!(check_growth_power_in(&d_empty, true).is_err());
 
         // 3. Laptop at 50% with AC online: REFUSE (must be strictly > 50%)
         let d_50 = dir.join("bat50");
@@ -3288,37 +3121,37 @@ mod tests {
         fs::write(d_50.join("BAT0/type"), "Battery\n").unwrap();
         fs::write(d_50.join("BAT0/present"), "1\n").unwrap();
         fs::write(d_50.join("BAT0/capacity"), "50\n").unwrap();
-        let err = check_relocate_power_in(&d_50, true).unwrap_err().to_string();
+        let err = check_growth_power_in(&d_50, true).unwrap_err().to_string();
         assert!(err.contains("50%"), "unexpected err: {err}");
 
         // 4. Laptop at 51% with AC online + present=1: PASS
         fs::write(d_50.join("BAT0/capacity"), "51\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_ok());
+        assert!(check_growth_power_in(&d_50, true).is_ok());
 
         // 5. Laptop with present=0 and stale capacity=80: REFUSE (#502)!
         fs::write(d_50.join("BAT0/present"), "0\n").unwrap();
         fs::write(d_50.join("BAT0/capacity"), "80\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_err());
-        assert!(check_relocate_power_in(&d_50, false).is_err());
+        assert!(check_growth_power_in(&d_50, true).is_err());
+        assert!(check_growth_power_in(&d_50, false).is_err());
         fs::write(d_50.join("BAT0/present"), "1\n").unwrap();
 
         // 6. Laptop with status=Discharging even with AC online=1 and capacity=80: REFUSE!
         fs::write(d_50.join("BAT0/status"), "Discharging\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_err());
+        assert!(check_growth_power_in(&d_50, true).is_err());
         fs::write(d_50.join("BAT0/status"), "Charging\n").unwrap();
 
         // 7. Laptop with missing capacity and AC online: REFUSE
         fs::remove_file(d_50.join("BAT0/capacity")).unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_err());
+        assert!(check_growth_power_in(&d_50, true).is_err());
 
         // 8. Laptop with invalid capacity string and AC online: REFUSE
         fs::write(d_50.join("BAT0/capacity"), "not-a-number\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_err());
+        assert!(check_growth_power_in(&d_50, true).is_err());
 
         // 9. Laptop with AC offline even at 95% battery: REFUSE
         fs::write(d_50.join("BAT0/capacity"), "95\n").unwrap();
         fs::write(d_50.join("AC/online"), "0\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_err());
+        assert!(check_growth_power_in(&d_50, true).is_err());
 
         // 10. Peripheral battery (scope=Device) alone or with online Mains on laptop: REFUSE (#502)!
         let d_periph = dir.join("periph");
@@ -3329,7 +3162,7 @@ mod tests {
         fs::write(d_periph.join("hid-mouse/type"), "Battery\n").unwrap();
         fs::write(d_periph.join("hid-mouse/scope"), "Device\n").unwrap();
         fs::write(d_periph.join("hid-mouse/capacity"), "90\n").unwrap();
-        assert!(check_relocate_power_in(&d_periph, true).is_err());
+        assert!(check_growth_power_in(&d_periph, true).is_err());
 
         // 11. Unrecognized host battery type with online Mains: REFUSE (#502)!
         let d_unk = dir.join("unknown");
@@ -3339,8 +3172,8 @@ mod tests {
         fs::write(d_unk.join("AC/online"), "1\n").unwrap();
         fs::write(d_unk.join("mystery/type"), "Unknown\n").unwrap();
         fs::write(d_unk.join("mystery/capacity"), "90\n").unwrap();
-        assert!(check_relocate_power_in(&d_unk, true).is_err());
-        assert!(check_relocate_power_in(&d_unk, false).is_err());
+        assert!(check_growth_power_in(&d_unk, true).is_err());
+        assert!(check_growth_power_in(&d_unk, false).is_err());
 
         // 12. Peripheral battery (scope=Device, 10%) ignored when host battery is 51% on AC: PASS
         fs::write(d_50.join("AC/online"), "1\n").unwrap();
@@ -3349,7 +3182,7 @@ mod tests {
         fs::write(d_50.join("hid-mouse/type"), "Battery\n").unwrap();
         fs::write(d_50.join("hid-mouse/scope"), "Device\n").unwrap();
         fs::write(d_50.join("hid-mouse/capacity"), "10\n").unwrap();
-        assert!(check_relocate_power_in(&d_50, true).is_ok());
+        assert!(check_growth_power_in(&d_50, true).is_ok());
 
         // 13. Chassis classification fail-closed check
         assert!(!detect_chassis_requires_battery(Some("desktop\0")));
