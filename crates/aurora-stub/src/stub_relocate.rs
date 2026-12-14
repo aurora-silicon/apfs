@@ -1011,7 +1011,6 @@ fn execute_forward_from_journal(
             journal.sector_size,
             &journal.target_gpt_array,
         )?;
-        refresh_kernel_partitions(&opts.disk);
 
         journal.phase = RelocatePhase::GptUpdated;
         journal.generation += 1;
@@ -1026,12 +1025,14 @@ fn execute_forward_from_journal(
     ) {
         // A resumed GptUpdated checkpoint may predate a rollback that
         // rewrote GPT too early. Never start growth against the old layout.
-        verify_gpt_matches_snapshot(
+        let gpt = verify_gpt_matches_snapshot(
             disk,
             journal.disk_bytes,
             journal.sector_size,
             &journal.target_gpt_array,
         )?;
+        // Leave GptUpdated recoverable until the kernel sees the new layout.
+        refresh_kernel_partitions(disk, &opts.disk, journal, &gpt)?;
         if journal.grow_apfs && journal.stub_container_uuid != [0u8; 16] {
             check_power_if_enabled(opts, Some(journal.require_battery))?;
             if journal.phase != RelocatePhase::GrowingApfs {
@@ -1043,7 +1044,6 @@ fn execute_forward_from_journal(
                 .stub_partition
                 .clone()
                 .unwrap_or_else(|| partition_node_path(&opts.disk, journal.stub_part_num as usize));
-            refresh_kernel_partitions(&opts.disk);
             grow_apfs_container_in_place(
                 &stub_part,
                 journal.stub_container_uuid,
@@ -1054,13 +1054,14 @@ fn execute_forward_from_journal(
     }
 
     // Phase 5: Final verification and clean completion.
-    verify_gpt_matches_snapshot(
+    let gpt = verify_gpt_matches_snapshot(
         disk,
         journal.disk_bytes,
         journal.sector_size,
         &journal.target_gpt_array,
     )?;
     verify_moving_headers(disk, journal, true)?;
+    verify_kernel_partitions(disk, &opts.disk, journal, &gpt)?;
 
     journal.phase = RelocatePhase::Completed;
     journal.generation += 1;
@@ -1153,13 +1154,13 @@ fn execute_rollback_from_journal(
         &journal.orig_gpt_array,
         None,
     )?;
-    verify_gpt_matches_snapshot(
+    let gpt = verify_gpt_matches_snapshot(
         disk,
         journal.disk_bytes,
         journal.sector_size,
         &journal.orig_gpt_array,
     )?;
-    refresh_kernel_partitions(&opts.disk);
+    refresh_kernel_partitions(disk, &opts.disk, journal, &gpt)?;
     verify_moving_headers(disk, journal, false)?;
 
     journal.phase = RelocatePhase::RolledBack;
@@ -2366,14 +2367,14 @@ fn verify_gpt_matches_snapshot(
     disk_bytes: u64,
     sector_size: u64,
     expected_array: &[u8],
-) -> Result<()> {
+) -> Result<RawGptCopy> {
     let (pri, bak) = read_and_verify_dual_gpt(disk, disk_bytes, sector_size)?;
     if pri.entry_array != expected_array || bak.entry_array != expected_array {
         return Err(Error::Verify(
             "verified dual GPT partition array does not match expected snapshot".into(),
         ));
     }
-    Ok(())
+    Ok(pri)
 }
 
 fn detect_stub_apfs_uuid(disk: &File, stub_byte_offset: u64) -> Result<[u8; 16]> {
@@ -2542,20 +2543,104 @@ fn parse_part_num_from_device(disk: &Path, partition: &Path) -> Result<usize> {
     )
 }
 
-fn refresh_kernel_partitions(disk: &Path) {
-    if !fs::metadata(disk).is_ok_and(|m| m.file_type().is_block_device()) {
-        return;
+fn check_kernel_extent(
+    sys: &Path,
+    part: &RawGptPart,
+    sector_size: u64,
+) -> Result<()> {
+    // Linux sysfs always reports 512-byte sectors, including on 4Kn disks.
+    let expected = [("start", part.start_lba), ("size", part.size_sectors())];
+    for (attr, sectors) in expected {
+        let value = sectors.checked_mul(sector_size / 512)
+            .ok_or_else(|| Error::Verify("kernel partition extent overflow".into()))?;
+        let observed = fs::read_to_string(sys.join(attr))?;
+        if observed.trim().parse::<u64>().ok() != Some(value) {
+            refuse!(
+                "kernel partition {} {} differs from GPT (expected {}, got {}); keep volumes offline",
+                part.part_num, attr, value, observed.trim()
+            );
+        }
     }
-    let _ = Command::new("partx")
-        .args(["-u", &disk.to_string_lossy()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("udevadm")
-        .arg("settle")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    Ok(())
+}
+
+fn verify_kernel_partitions(
+    disk: &File,
+    path: &Path,
+    journal: &RelocateJournal,
+    gpt: &RawGptCopy,
+) -> Result<()> {
+    let meta = disk.metadata()?;
+    if meta.is_file() {
+        return Ok(());
+    }
+    let node = fs::metadata(path)?;
+    if !node.file_type().is_block_device() || node.rdev() != meta.rdev() {
+        refuse!("relocation disk node changed during partition refresh");
+    }
+    let parent = fs::canonicalize(sys_block_path(meta.rdev()))?;
+    let entries = parse_gpt_entries(gpt)?;
+    let numbers = std::iter::once(journal.stub_part_num)
+        .chain(journal.moving.iter().map(|p| p.part_num));
+    for num in numbers {
+        let part = entries.iter().find(|p| p.part_num == num)
+            .ok_or_else(|| Error::Verify(format!("missing partition {num} in committed GPT")))?;
+        let dev = fs::metadata(partition_node_path(path, num as usize))?;
+        if !dev.file_type().is_block_device() {
+            refuse!("missing partition device {num} after GPT update");
+        }
+        let sys = fs::canonicalize(sys_block_path(dev.rdev()))?;
+        if sys.parent() != Some(parent.as_path())
+            || fs::read_to_string(sys.join("partition"))?.trim() != num.to_string()
+        {
+            refuse!("partition {num} has the wrong kernel device identity after GPT update");
+        }
+        check_kernel_extent(&sys, part, gpt.sector_size)?;
+    }
+    Ok(())
+}
+
+fn refresh_kernel_partitions(
+    disk: &File,
+    path: &Path,
+    journal: &RelocateJournal,
+    gpt: &RawGptCopy,
+) -> Result<()> {
+    // A fresh boot can already have the correct offsets. Do not disturb
+    // other partitions when there is nothing to refresh.
+    let verify = || verify_kernel_partitions(disk, path, journal, gpt);
+    if verify().is_ok() {
+        return Ok(());
+    }
+    let node = fs::metadata(path)?;
+    if !node.file_type().is_block_device() || node.rdev() != disk.metadata()?.rdev() {
+        refuse!("relocation disk node changed before partition refresh");
+    }
+    for (program, flag) in [("partx", "-u"), ("blockdev", "--rereadpt")] {
+        match Command::new(program).arg(flag).arg(path).stdout(Stdio::null()).status() {
+            Ok(status) if status.success() => (),
+            Ok(status) => {
+                eprintln!("relocate-grow: {program} {flag} failed ({status})");
+                continue;
+            }
+            Err(e) => {
+                eprintln!("relocate-grow: cannot execute {program} {flag}: {e}");
+                continue;
+            }
+        }
+        // Minimal initramfs images can use devtmpfs without udev. In both
+        // cases the kernel device, offset and size must match the GPT.
+        match Command::new("udevadm").args(["settle", "--timeout=10"]).status() {
+            Ok(status) if !status.success() => refuse!("udevadm settle failed after {program}"),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+        match verify() {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("relocate-grow: kernel view after {program} {flag}: {e}"),
+        }
+    }
+    refuse!("cannot confirm kernel partition offsets and sizes; keep volumes offline and retry recovery")
 }
 
 fn read_blockdev_u64(dev: &Path, flag: &str) -> Result<u64> {
@@ -2673,6 +2758,30 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn kernel_extents_use_linux_sectors_and_reject_stale_values() {
+        let dir = temp_dir("kernel-extent");
+        let part = RawGptPart {
+            part_num: 13, type_guid: GPT_TYPE_LINUX_FS, part_guid: [13; 16],
+            start_lba: 123, end_lba: 445, attrs: 0,
+        };
+        assert!(check_kernel_extent(&dir, &part, 4096).is_err());
+        for ss in [512u64, 4096] {
+            let scale = ss / 512;
+            fs::write(dir.join("start"), format!("{}\n", 123 * scale)).unwrap();
+            fs::write(dir.join("size"), format!("{}\n", 323 * scale)).unwrap();
+            check_kernel_extent(&dir, &part, ss).unwrap();
+            fs::write(dir.join("start"), "122").unwrap();
+            assert!(check_kernel_extent(&dir, &part, ss).is_err());
+            fs::write(dir.join("start"), format!("{}", 123 * scale)).unwrap();
+            for bad in ["0", "322", "unknown"] {
+                fs::write(dir.join("size"), bad).unwrap();
+                assert!(check_kernel_extent(&dir, &part, ss).is_err());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
