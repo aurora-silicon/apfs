@@ -10,6 +10,7 @@
 //! wrapping `boot.bin`, and kmutil stores that pair as
 //! `kernelcache.custom.<coih>` in the boot directory.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -359,8 +360,67 @@ pub fn has_retired_policy(path: &Path, vgid: &str) -> Result<bool> {
     Ok(false)
 }
 
+/// Read every LocalPolicy generation for volume group `vgid` from `iSCPreboot`
+/// grouped by generation stem (`<lpnh>`), keeping main (`.img4`), recovery
+/// (`.recovery.img4`), and `.fuos.im4m` bound to the same generation.
+/// Returns `Ok(None)` if `<vgid>/LocalPolicy` does not exist.
+pub fn policy_generations_opt(
+    path: &Path,
+    vgid: &str,
+) -> Result<Option<BTreeMap<String, Policies>>> {
+    let dev = stub::open_device(path, false)?;
+    let cx = Arc::new(Container::open(dev)?);
+    let dir = format!("{vgid}/LocalPolicy");
+    for (_, oid) in cx.volume_slots() {
+        let Ok(vol) = Volume::open(&cx, oid) else {
+            continue;
+        };
+        let Some(node) = stub::find(&vol, &dir)? else {
+            continue;
+        };
+        let mut by_gen: BTreeMap<String, Policies> = BTreeMap::new();
+        for (name, file) in stub::list(&vol, &node)? {
+            if file.kind != Kind::File {
+                continue;
+            }
+            let bytes = stub::read(&vol, &file, 1 << 20)?;
+            if let Some(stem) = name.strip_suffix(".fuos.im4m") {
+                let entry = by_gen.entry(stem.to_string()).or_insert(Policies {
+                    boot: None,
+                    recovery: None,
+                    fuos: None,
+                });
+                entry.fuos = Some((name, bytes));
+            } else if let Some(stem) = name.strip_suffix(".recovery.img4") {
+                let entry = by_gen.entry(stem.to_string()).or_insert(Policies {
+                    boot: None,
+                    recovery: None,
+                    fuos: None,
+                });
+                entry.recovery = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            } else if let Some(stem) = name.strip_suffix(".img4") {
+                let entry = by_gen.entry(stem.to_string()).or_insert(Policies {
+                    boot: None,
+                    recovery: None,
+                    fuos: None,
+                });
+                entry.boot = Some((name, Manifest::parse(Img4::parse(&bytes)?.im4m)?));
+            }
+        }
+        return Ok(Some(by_gen));
+    }
+    Ok(None)
+}
+
+/// Read the grouped LocalPolicy generations for `vgid`, refusing if absent.
+pub fn policy_generations(path: &Path, vgid: &str) -> Result<BTreeMap<String, Policies>> {
+    policy_generations_opt(path, vgid)?
+        .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))
+}
+
 /// Read the policies for volume group `vgid` from the iSCPreboot container at
 /// `path`, refusing if `vgid/LocalPolicy` does not exist.
+#[allow(dead_code)]
 pub fn policies(path: &Path, vgid: &str) -> Result<Policies> {
     policies_opt(path, vgid)?
         .ok_or_else(|| crate::Error::Refused(format!("no {vgid}/LocalPolicy in {}", path.display())))

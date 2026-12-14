@@ -60,7 +60,7 @@ use crate::iscp::{Isc, Part};
 use crate::json::{self, Value};
 use crate::m1n1::{self, Format};
 use crate::owner::{self, SecretBytes};
-use crate::policy::{self, Enclave};
+use crate::policy::{self, Enclave, PolicyKind};
 use crate::qualify::{self, DEFAULT_TARGET_FIRMWARE, QualificationTable};
 use crate::session::{Options, Session};
 use crate::stage1;
@@ -86,8 +86,12 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyMode {
-    /// Default: retire old target policy + Linux SEP recovery-policy commit ->
-    /// ONE Recovery trip to create main policy and enroll Stage 1.
+    /// Full-Security (`mode = 1`) paired recovery (`0x52`) + main (`0x4E`)
+    /// LocalPolicy commit from Linux using a `snuf`-bound personalized IM4M
+    /// with pre-commit `boot/<nsih>` restitch inside the tracked staging journal.
+    FullMainAndRecovery,
+    /// Legacy one-trip: retire old target policy + Linux SEP recovery-policy
+    /// commit (mode 2 Reduced) -> ONE Recovery visit (main policy left to iBoot/Recovery).
     OneTrip,
     /// Fallback: retire old target policy without SEP commit -> TWO Recovery
     /// trips (Startup Disk policy creation, then paired 1TR Stage 1 enroll).
@@ -97,17 +101,38 @@ pub enum PolicyMode {
 impl PolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::FullMainAndRecovery => "full-main-and-recovery",
             Self::OneTrip => "one-trip",
             Self::TwoTrip => "two-trip",
         }
     }
 
+    pub fn uses_sep(self) -> bool {
+        matches!(self, Self::FullMainAndRecovery | Self::OneTrip)
+    }
+
     fn parse(s: &str) -> Result<Self> {
         match s {
+            "full-main-and-recovery" => Ok(Self::FullMainAndRecovery),
             "one-trip" => Ok(Self::OneTrip),
             "two-trip" => Ok(Self::TwoTrip),
             other => refuse!("invalid upgrade state policy_mode {other:?}. {RECORD_HINT}"),
         }
+    }
+}
+
+fn policy_kind_str(kind: PolicyKind) -> &'static str {
+    match kind {
+        PolicyKind::RecoveryOnly => "recovery-only",
+        PolicyKind::FullMainAndRecovery => "full-main-and-recovery",
+    }
+}
+
+fn parse_policy_kind(s: &str) -> Result<PolicyKind> {
+    match s {
+        "recovery-only" => Ok(PolicyKind::RecoveryOnly),
+        "full-main-and-recovery" => Ok(PolicyKind::FullMainAndRecovery),
+        other => refuse!("invalid upgrade state policy_kind {other:?}. {RECORD_HINT}"),
     }
 }
 
@@ -118,6 +143,9 @@ pub enum Phase {
     Staged,
     DefaultSwapped,
     PolicyRetired,
+    /// The boot file writer failed before any policy write. The proposal
+    /// was reset. Only a separate, checked cancellation may use this record.
+    PolicyReset,
     /// Persisted and synced immediately BEFORE sending the SEP nonce commit.
     /// A crash here is treated as ambiguous and refuses blind rollback.
     PolicyCommitSent,
@@ -138,6 +166,7 @@ impl Phase {
             Self::Staged => "staged",
             Self::DefaultSwapped => "default-swapped",
             Self::PolicyRetired => "policy-retired",
+            Self::PolicyReset => "policy-reset",
             Self::PolicyCommitSent => "policy-commit-sent",
             Self::PolicyCommitted => "policy-committed",
             Self::PolicyCommitAmbiguous => "policy-commit-ambiguous",
@@ -154,6 +183,7 @@ impl Phase {
             "staged" => Ok(Self::Staged),
             "default-swapped" => Ok(Self::DefaultSwapped),
             "policy-retired" => Ok(Self::PolicyRetired),
+            "policy-reset" => Ok(Self::PolicyReset),
             "policy-commit-sent" => Ok(Self::PolicyCommitSent),
             "policy-committed" => Ok(Self::PolicyCommitted),
             "policy-commit-ambiguous" => Ok(Self::PolicyCommitAmbiguous),
@@ -173,6 +203,12 @@ pub struct UpgradeState {
     pub stub_name: String,
     pub target_firmware: String,
     pub policy_mode: PolicyMode,
+    /// Distinguishes a Full-Security main+recovery pair from a legacy
+    /// Recovery-only commit in persisted state and `--status` output, including
+    /// when a run is interrupted before completion.
+    pub policy_kind: Option<PolicyKind>,
+    pub boot_restitched: bool,
+    pub proposed_lpnh_sha256: Option<String>,
     pub phase: Phase,
     pub dev_allow_unqualified: bool,
     pub backup_dir: Option<String>,
@@ -278,13 +314,44 @@ impl UpgradeState {
                 uuid_text(expected_vgid)
             );
         }
+        let policy_mode = PolicyMode::parse(&req("policy_mode")?)?;
+        let policy_commit_sent = req_bool("policy_commit_sent")?;
+        let policy_committed = req_bool("policy_committed")?;
+        let policy_commit_ambiguous = req_bool("policy_commit_ambiguous")?;
+        let policy_kind = match opt_str("policy_kind")? {
+            Some(s) => Some(parse_policy_kind(&s)?),
+            None => match policy_mode {
+                PolicyMode::FullMainAndRecovery
+                    if policy_commit_sent || policy_committed || policy_commit_ambiguous =>
+                {
+                    Some(PolicyKind::FullMainAndRecovery)
+                }
+                PolicyMode::OneTrip
+                    if policy_commit_sent || policy_committed || policy_commit_ambiguous =>
+                {
+                    Some(PolicyKind::RecoveryOnly)
+                }
+                _ => None,
+            },
+        };
+        let boot_restitched = match doc.get("boot_restitched") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => refuse!(
+                "upgrade state {} field \"boot_restitched\" must be boolean",
+                path.display()
+            ),
+        };
         Ok(Some(Self {
             schema_version: ver,
             container_uuid,
             vgid,
             stub_name: req("stub_name")?,
             target_firmware: req("target_firmware")?,
-            policy_mode: PolicyMode::parse(&req("policy_mode")?)?,
+            policy_mode,
+            policy_kind,
+            boot_restitched,
+            proposed_lpnh_sha256: opt_str("proposed_lpnh_sha256")?,
             phase: Phase::parse(&req("phase")?)?,
             dev_allow_unqualified: req_bool("dev_allow_unqualified")?,
             backup_dir: opt_str("backup_dir")?,
@@ -293,9 +360,9 @@ impl UpgradeState {
             fallback_vgid: opt_str("fallback_vgid")?,
             fallback_name: opt_str("fallback_name")?,
             retired_policy: req_bool("retired_policy")?,
-            policy_commit_sent: req_bool("policy_commit_sent")?,
-            policy_committed: req_bool("policy_committed")?,
-            policy_commit_ambiguous: req_bool("policy_commit_ambiguous")?,
+            policy_commit_sent,
+            policy_committed,
+            policy_commit_ambiguous,
             staged_stage1_sha256: opt_str("staged_stage1_sha256")?,
             staged_stage1_version: opt_str("staged_stage1_version")?,
             source_sha256: opt_str("source_sha256")?,
@@ -323,6 +390,18 @@ impl UpgradeState {
         map.insert("stub_name".into(), Value::Str(self.stub_name.clone()));
         map.insert("target_firmware".into(), Value::Str(self.target_firmware.clone()));
         map.insert("policy_mode".into(), Value::Str(self.policy_mode.as_str().into()));
+        map.insert(
+            "policy_kind".into(),
+            match self.policy_kind {
+                Some(k) => Value::Str(policy_kind_str(k).into()),
+                None => Value::Null,
+            },
+        );
+        map.insert("boot_restitched".into(), Value::Bool(self.boot_restitched));
+        map.insert(
+            "proposed_lpnh_sha256".into(),
+            opt_val(&self.proposed_lpnh_sha256),
+        );
         map.insert("phase".into(), Value::Str(self.phase.as_str().into()));
         map.insert("dev_allow_unqualified".into(), Value::Bool(self.dev_allow_unqualified));
         map.insert("backup_dir".into(), opt_val(&self.backup_dir));
@@ -401,6 +480,76 @@ impl StageProgress {
         Ok(digest)
     }
 
+    // Only the Full policy hook may continue the exact, sealed staging
+    // journal. It must never settle a pending step on this first open.
+    fn start_restitch(
+        state: &UpgradeState,
+        journal: &crate::journal::Journal,
+    ) -> Result<Option<String>> {
+        if state.phase != Phase::PolicyRetired
+            || state.policy_mode != PolicyMode::FullMainAndRecovery
+            || state.policy_kind != Some(PolicyKind::FullMainAndRecovery)
+            || !state.retired_policy
+            || !state.rollback_permitted()
+            || state.boot_restitched
+            || state.proposed_lpnh_sha256.is_some()
+            || state.staging_before.is_some()
+            || state.staging_after.is_some()
+            || state.closed_journal_sha256.is_some()
+            || state.source_sha256.is_none()
+            || !journal.steps.last().is_some_and(|s| s.name == "arm-finish" && s.role == Role::System)
+        {
+            refuse!("cannot start the policy update from this upgrade record, keep the fallback selected");
+        }
+        check_upgrade_journal(state, journal)?;
+        Ok(state.staged_journal_sha256.clone())
+    }
+
+    // Capture the last state issued by this writer, never a replacement
+    // read from disk. A failed rename may leave either exact journal.
+    fn record_reset(&self, path: &Path) -> Result<()> {
+        let mut next = self.state.clone();
+        if next.phase != Phase::PolicyRetired || !next.retired_policy {
+            refuse!("cannot identify the interrupted policy update");
+        }
+        next.phase = Phase::PolicyReset;
+        let journal = crate::journal::Journal::load(path, self.container)?;
+        Self::check_reset(&next, &journal)?;
+        if UpgradeState::load(&self.path, &self.container, &self.group)?.as_ref() != Some(&self.state) {
+            refuse!("upgrade record changed while resetting the proposal");
+        }
+        next.save(&self.path)
+    }
+
+    fn check_reset(st: &UpgradeState, j: &crate::journal::Journal) -> Result<Option<String>> {
+        let digest = Self::digest(j.path())?;
+        let parsed = (!j.is_empty()).then(|| hex(&sha256(j.encode_prefix(j.steps.len()).as_bytes())));
+        if st.phase != Phase::PolicyReset || !st.rollback_permitted()
+            || st.policy_mode != PolicyMode::FullMainAndRecovery
+            || st.policy_kind != Some(PolicyKind::FullMainAndRecovery)
+            || st.boot_restitched || st.proposed_lpnh_sha256.is_some()
+            || st.closed_journal_sha256.is_some() || st.source_sha256.is_none()
+            || st.staged_journal_sha256.is_none()
+            || digest != parsed || (digest != st.staging_before && digest != st.staging_after)
+        {
+            refuse!("cannot confirm the interrupted boot file update, keep the fallback selected");
+        }
+        if st.retired_policy {
+            let count = st.rollback_prefixes.len() + 1;
+            if j.steps.len() < count || j.baseline.is_none()
+                || j.steps[count - 1].name != "arm-finish" || j.steps[count - 1].role != Role::System
+                || st.staged_journal_sha256 != Some(hex(&sha256(j.encode_prefix(count).as_bytes())))
+            {
+                refuse!("cannot confirm the original staging journal before policy restoration");
+            }
+        }
+        Ok(digest)
+    }
+
+    pub fn cancelling_reset(&self) -> bool {
+        self.state.phase == Phase::PolicyReset
+    }
+
     pub fn attach(
         path: &Path,
         state: &UpgradeState,
@@ -410,7 +559,13 @@ impl StageProgress {
         let guard = Self {
             path: path.to_owned(),
             state: state.clone(),
-            published: Self::check(state, journal)?,
+            published: if state.phase == Phase::PolicyReset {
+                Self::check_reset(state, journal)?
+            } else if state.phase == Phase::PolicyRetired {
+                Self::start_restitch(state, journal)?
+            } else {
+                Self::check(state, journal)?
+            },
             container: journal.container,
             group,
         };
@@ -649,7 +804,7 @@ pub fn run(args: &Args) -> Result<()> {
         Action::Finalize => run_finalize(args),
         Action::Rollback => run_rollback(args, &mut startup),
         Action::Upgrade => {
-            if args.commit && args.policy_mode == PolicyMode::OneTrip {
+            if args.commit && args.policy_mode.uses_sep() {
                 let mut sep = crate::sepdev::SepPnon::open()?;
                 run_upgrade_with_backends(args, &mut startup, Some(&mut sep), None)
             } else {
@@ -714,6 +869,19 @@ fn interrupted_handoff(
     live: bool,
     retry_checked: bool,
 ) -> Option<&'static str> {
+    // The saved journal spans an interrupted update to the final boot files.
+    // Only offer a preview if the same checks as explicit rollback passed.
+    if matches!(st.phase, Phase::PolicyRetired | Phase::PolicyReset)
+        && st.policy_mode == PolicyMode::FullMainAndRecovery
+        && st.rollback_permitted()
+        && (st.staging_before.is_some() || st.staging_after.is_some())
+    {
+        return Some(if retry_checked {
+            "The boot file update stopped. Do not start Recovery. Review the --rollback plan without --commit using the original paths."
+        } else {
+            "The boot file update stopped. Rollback checks failed. Keep the fallback selected and save the upgrade record and journal. Do not reboot or retry a write."
+        });
+    }
     if markers != Markers::Armed || retired || !live || !st.rollback_permitted()
         || !matches!(st.phase, Phase::DefaultSwapped | Phase::PolicyRetired | Phase::ReadyForRecovery)
     {
@@ -829,6 +997,11 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 println!("  upgrade state:   {} ({})", st.phase.as_str(), state_path.display());
             }
             println!("  policy mode:     {}", st.policy_mode.as_str());
+            println!(
+                "  policy kind:     {}",
+                st.policy_kind.map(policy_kind_str).unwrap_or("none")
+            );
+            println!("  boot restitched: {}", yes(st.boot_restitched));
             println!("  target fw:       {}", st.target_firmware);
             println!(
                 "  saved flags:     retired={}, commit_sent={}, committed={}, ambiguous={}",
@@ -858,11 +1031,20 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
             } else if st.policy_committed && st.phase != Phase::Finalized {
-                println!(
-                    "  next step:       complete the single Recovery visit (hold power -> pick \
-                     {:?}), then run `upgrade-stub --verify` and `--finalize --commit`.",
-                    st.stub_name
-                );
+                match st.policy_kind {
+                    Some(PolicyKind::FullMainAndRecovery) => println!(
+                        "  next step:       Full-Security main+recovery policy pair committed; \
+                         complete the single Recovery visit (hold power -> pick {:?}), then run \
+                         `upgrade-stub --verify` and `--finalize --commit`.",
+                        st.stub_name
+                    ),
+                    _ => println!(
+                        "  next step:       legacy Recovery-only policy committed; complete the \
+                         Recovery visit (hold power -> pick {:?}), then run \
+                         `upgrade-stub --verify` and `--finalize --commit`.",
+                        st.stub_name
+                    ),
+                }
             }
         }
     }
@@ -885,9 +1067,10 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
             st.phase.as_str()
         );
     }
-    if st.policy_mode == PolicyMode::OneTrip && !st.policy_committed {
+    if st.policy_mode.uses_sep() && !st.policy_committed {
         refuse!(
-            "one-trip upgrade state has policy_committed=false (phase {}); refusing to verify or finalize an incomplete commit",
+            "{} upgrade state has policy_committed=false (phase {}); refusing to verify or finalize an incomplete commit",
+            st.policy_mode.as_str(),
             st.phase.as_str()
         );
     }
@@ -911,10 +1094,27 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
             );
         }
         let vgid = s.stub.vgid_text();
+        let active = boot::active(&s.stub, Role::Preboot)?;
         let policy_coih = s
             .isc
             .as_deref()
-            .and_then(|isc| boot::boot_policy_coih(isc, &vgid));
+            .and_then(|isc| boot::policy_generations_opt(isc, &vgid).ok().flatten())
+            .and_then(|gens| {
+                gens.values().find_map(|group| {
+                    let (_, boot_m) = group.boot.as_ref()?;
+                    if let Some(act) = active.as_deref()
+                        && boot::policy_hash(boot_m, "nsih").as_deref() != Some(act)
+                    {
+                        return None;
+                    }
+                    let coih = boot::policy_hash(boot_m, "coih")?;
+                    let (_, fuos) = group.fuos.as_ref()?;
+                    if crate::hash::hex_upper(&crate::hash::sha384(fuos)) != coih {
+                        return None;
+                    }
+                    Some(coih)
+                })
+            });
         let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
             refuse!("no enrolled Stage 1 found to match upgrade state staged_stage1_sha256 {want_sha}");
         };
@@ -1187,7 +1387,16 @@ fn complete_close(s: &mut Session, mut st: UpgradeState, state_path: &Path, arch
         warn_line!("Cleanup is complete. Keep the upgrade records and check `--status` before retrying `--finalize --commit`.");
         return Err(e);
     }
-    say!("upgrade-stub: finalized; regenerate ESP vendorfw with your distro firmware tool.");
+    say!(
+        "upgrade-stub: finalized. Check which Wi-Fi and Bluetooth firmware loaded this boot.\n\
+         On systems with Aurora's radio firmware service, check the current boot log.\n  \
+         sudo journalctl -b -u aurora-wifi-firmware.service --no-pager\n\
+         If new files are staged for the next boot, confirm the startup volume is safe to boot,\n\
+         save your work, restart normally and check again.\n\
+         If the drivers and files are current, leave the files in place and test both radios.\n\
+         If the update failed, was deferred or restored older files, keep the log and backups.\n\
+         If the service or log is missing, use your distribution's firmware checks."
+    );
     Ok(())
 }
 
@@ -1252,6 +1461,19 @@ fn check_restore(s: &Session, st: &UpgradeState) -> Result<()> {
 fn check_undo(s: &Session, st: &UpgradeState, retired: bool, live: bool) -> Result<()> {
     if !st.rollback_permitted() || retired == live || st.source_sha256.is_none() {
         refuse!("cannot confirm the original policy and pre-commit state");
+    }
+    if st.phase == Phase::PolicyReset {
+        StageProgress::check_reset(st, &s.journal)?;
+        if retired {
+            if !st.retired_policy {
+                refuse!("unexpected retired policy during cancellation");
+            }
+        } else if s.journal.is_empty() {
+            check_restore(s, st)?;
+        } else if s.journal.baseline.is_none() || !s.baseline_after_reset()? {
+            refuse!("cannot verify the original policy during cancellation");
+        }
+        return Ok(());
     }
     if st.phase == Phase::BackedUp {
         StageProgress::check(st, &s.journal)?;
@@ -1383,15 +1605,30 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         return Ok(());
     }
 
+    let mut undo = st.clone();
+    if undo.phase == Phase::PolicyReset {
+        if UpgradeState::load(&state_path, &container_uuid, &vgid)?.as_ref() != Some(st) {
+            refuse!("upgrade record changed after the rollback check");
+        }
+        StageProgress::check_reset(st, &planned)?;
+    }
     // 1. Restore retired policy directory first (only safe because no SEP commit occurred).
     if has_retired {
         Isc::open(&args.isc, true)?.rename_policies(&vgid, false)?;
         say!("  restored iSCPreboot LocalPolicy for {vgid_str}");
-        if let Some(mut st) = state.clone() {
-            st.retired_policy = false;
-            st.phase = Phase::DefaultSwapped;
-            st.save(&state_path)?;
+        if undo.phase != Phase::PolicyReset {
+            undo.retired_policy = false;
+            undo.phase = Phase::DefaultSwapped;
+            undo.save(&state_path)?;
         }
+    }
+    if undo.phase == Phase::PolicyReset && undo.retired_policy {
+        // Also handles a restart immediately after the rename.
+        if UpgradeState::load(&state_path, &container_uuid, &vgid)?.as_ref() != Some(st) {
+            refuse!("upgrade record changed during policy restoration");
+        }
+        undo.retired_policy = false;
+        undo.save(&state_path)?;
     }
 
     // 2. Roll back stub container transactions BEFORE restoring NVRAM default
@@ -1406,12 +1643,14 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         },
         true,
         Some(&planned),
-        (st.phase == Phase::BackedUp).then_some((state_path.as_path(), st)),
+        matches!(undo.phase, Phase::BackedUp | Phase::PolicyReset)
+            .then_some((state_path.as_path(), &undo)),
     )?;
     if !s.journal.is_empty() {
         stage1::rollback(&mut s)?;
     }
 
+    let completed = s.journal.progress.take();
     drop(s);
     let after = Session::open(
         Options {
@@ -1427,6 +1666,16 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         refuse!("could not verify the restored volume group");
     }
     check_restore(&after, st)?;
+    let check_completion = || -> Result<()> {
+        if undo.phase == Phase::PolicyReset {
+            let Some(progress) = &completed else {
+                refuse!("missing cancellation progress, keep the upgrade record");
+            };
+            progress.verify(after.journal.path())?;
+        }
+        Ok(())
+    };
+    check_completion()?;
     if check_selection(st, startup)? {
         let raw = st
             .original_boot_volume_raw
@@ -1438,6 +1687,7 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         }
         say!("  restored original NVRAM startup default");
     }
+    check_completion()?;
     fs::remove_file(&state_path)?;
     say!("upgrade-stub rollback complete: pre-upgrade state restored.");
     Ok(())
@@ -1448,9 +1698,35 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
 pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
     args: &Args,
     startup: &mut S,
-    mut enclave: Option<&mut E>,
+    enclave: Option<&mut E>,
     injected_owner_secret: Option<(SecretBytes, Vec<u8>, Vec<u8>)>,
 ) -> Result<()> {
+    run_upgrade_with_hooks(
+        args,
+        startup,
+        enclave,
+        injected_owner_secret,
+        None::<fn([u8; 48]) -> Result<Vec<u8>>>,
+        None::<fn() -> Result<()>>,
+    )
+}
+
+/// Internal entry point allowing offline tests to inject a synthetic `snuf`
+/// ticket personalizer and/or a pre-commit fault hook after restitching.
+fn run_upgrade_with_hooks<S, E, F, H>(
+    args: &Args,
+    startup: &mut S,
+    mut enclave: Option<&mut E>,
+    injected_owner_secret: Option<(SecretBytes, Vec<u8>, Vec<u8>)>,
+    mut custom_personalize: Option<F>,
+    mut precommit_fault_hook: Option<H>,
+) -> Result<()>
+where
+    S: StartupControl,
+    E: Enclave,
+    F: FnMut([u8; 48]) -> Result<Vec<u8>>,
+    H: FnMut() -> Result<()>,
+{
     if args.commit {
         if args.container.is_none() {
             refuse!("name the container with --container-uuid when passing --commit");
@@ -1696,17 +1972,21 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         );
     }
 
-    // Validate 1-trip owner inputs early (before any disk write!).
-    if args.policy_mode == PolicyMode::OneTrip && args.commit {
+    // Validate SEP-commit owner inputs early (before any disk write!).
+    if args.policy_mode.uses_sep() && args.commit {
         if enclave.is_none() {
-            refuse!("one-trip mode needs a Secure Enclave transport (/dev/sep-pnon); use --two-trip for the two-visit Recovery fallback");
+            refuse!(
+                "{} mode needs a Secure Enclave transport (/dev/sep-pnon); use --two-trip for the two-visit Recovery fallback",
+                args.policy_mode.as_str()
+            );
         }
         if injected_owner_secret.is_none()
             && (args.owner_container.is_none() || args.owner_mount.is_none())
         {
             refuse!(
-                "one-trip mode needs --owner-container and --owner-mount to obtain the Mac owner's \
-                 keybag records for the Secure Enclave (or pass --two-trip)"
+                "{} mode needs --owner-container and --owner-mount to obtain the Mac owner's \
+                 keybag records for the Secure Enclave (or pass --two-trip)",
+                args.policy_mode.as_str()
             );
         }
     }
@@ -1772,7 +2052,10 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
                 String::new()
             },
             match args.policy_mode {
-                PolicyMode::OneTrip => "Linux SEP recovery-policy commit -> 1 Recovery visit",
+                PolicyMode::FullMainAndRecovery => {
+                    "Linux SEP Full-Security main (0x4E) + recovery (0x52) commit with pre-commit boot restitch -> 1 Recovery visit"
+                }
+                PolicyMode::OneTrip => "Linux SEP recovery-policy commit (legacy) -> 1 Recovery visit",
                 PolicyMode::TwoTrip => "2-trip Recovery fallback (no SEP commit)",
             }
         );
@@ -1792,9 +2075,9 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         return Ok(());
     }
 
-    // Collect owner password in memory BEFORE writing to disk if 1-trip mode
-    // is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
-    let owner_auth = if args.policy_mode == PolicyMode::OneTrip {
+    // Collect owner password in memory BEFORE writing to disk if a SEP commit
+    // mode is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
+    let owner_auth = if args.policy_mode.uses_sep() {
         match injected_owner_secret {
             Some(pair) => Some(pair),
             None => {
@@ -1828,6 +2111,9 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         stub_name: stub_name.clone(),
         target_firmware: args.firmware.clone(),
         policy_mode: args.policy_mode,
+        policy_kind: None,
+        boot_restitched: false,
+        proposed_lpnh_sha256: None,
         phase: Phase::Preflight,
         source_sha256,
         staged_journal_sha256: None,
@@ -2036,8 +2322,226 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
         return Err(e);
     }
 
-    // ---- 8. One-trip Linux SEP recovery-policy commit (default) ----
-    if args.policy_mode == PolicyMode::OneTrip {
+    // ---- 8. Linux SEP policy commit (Full main+recovery or legacy recovery-only) ----
+    if args.policy_mode == PolicyMode::FullMainAndRecovery {
+        let sep = enclave.as_deref_mut().expect("checked in preflight");
+        let (pw, unlock, volume_key) = owner_auth.as_ref().expect("checked in preflight");
+        let installed_id = match Session::open(
+            Options {
+                device: args.device.clone(),
+                container: Some(container_uuid),
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: false,
+            },
+            false,
+        )
+        .and_then(|ro_id| firmware::installed_identity(&ro_id.stub))
+        {
+            Ok(id) => id,
+            Err(e) => {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        };
+        let isc_id = match crate::tss::identity_from_isc(&args.isc) {
+            Ok(id) => id,
+            Err(e) => {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        };
+        let mut isc = match Isc::open(&args.isc, true) {
+            Ok(i) => i,
+            Err(e) => {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        };
+
+        // Record the intended policy kind before entering the SEP transaction
+        // so an interrupted run stays clearly distinct from legacy OneTrip.
+        state.policy_kind = Some(PolicyKind::FullMainAndRecovery);
+        state.save(&state_path)?;
+
+        let tss_url = args
+            .tss_url
+            .as_deref()
+            .unwrap_or(crate::tss::DEFAULT_TSS_URL);
+        let tss_cacert = args.tss_cacert.as_deref();
+        let mut hook_marked_commit_sent = false;
+        let mut interrupted_writer = None;
+
+        let commit_res = policy::run_main_full_with_hook(
+            sep,
+            &mut isc,
+            &policy::Inputs {
+                vgid,
+                manifest: &staged_manifest,
+                unlock,
+                volume_key,
+                password: pw,
+                uid: args.uid,
+            },
+            policy::Phase::Commit,
+            |proposed| {
+                if let Some(ref mut f) = custom_personalize {
+                    return f(proposed);
+                }
+                let target = crate::tss::TargetIdentity {
+                    ecid: isc_id.ecid,
+                    board_id: Some(isc_id.board_id),
+                    chip_id: Some(isc_id.chip_id),
+                    security_domain: Some(isc_id.security_domain),
+                    production_mode: isc_id.production_mode,
+                    security_mode: isc_id.security_mode,
+                    ap_nonce: crate::tss::random_bytes()?,
+                    sep_nonce: crate::tss::random_bytes()?,
+                    snuf: Some(proposed),
+                };
+                crate::tss::personalize_ticket(&installed_id, &target, tss_url, tss_cacert)
+            },
+            |manifest_bytes, proposed| {
+                // Restitch Preboot/Recovery boot/<nsih> + boot/active inside the
+                // tracked staging journal while the SEP transaction is still
+                // reversible via 0x04 reset, and refresh staged_journal_sha256.
+                // Pass the already-read `isc_id` so we never reopen `iSCPreboot`
+                // while `run_main_full_with_hook` holds an exclusive handle.
+                let mut restitch_sess = Session::open_tracked(
+                    Options {
+                        device: args.device.clone(),
+                        container: Some(container_uuid),
+                        journal: args.journal.clone(),
+                        isc: None,
+                        commit: true,
+                    },
+                    true,
+                    None,
+                    Some((&state_path, &state)),
+                )?;
+                if let Err(err) = firmware::restitch_boot_bytes(&mut restitch_sess, &isc_id, manifest_bytes) {
+                    let j = &mut restitch_sess.journal;
+                    interrupted_writer = j.progress.take().map(|p| (p, j.path().to_owned()));
+                    return Err(err);
+                }
+                firmware::check_restitched_for_commit(&restitch_sess)?;
+                let journal = &restitch_sess.journal;
+                let progress = journal
+                    .progress
+                    .as_ref()
+                    .expect("tracked pre-commit restitch");
+                progress.verify(journal.path())?;
+                state = progress.state.clone();
+                state.staging_before = None;
+                state.staging_after = None;
+                let full = journal.encode_prefix(journal.steps.len());
+                if journal.is_empty() || fs::read(journal.path())? != full.as_bytes() {
+                    refuse!("cannot confirm restitched staging journal before policy commit");
+                }
+                state.staged_journal_sha256 = Some(hex(&sha256(full.as_bytes())));
+                state.rollback_prefixes = (1..journal.steps.len())
+                    .map(|count| hex(&sha256(journal.encode_prefix(count).as_bytes())))
+                    .collect();
+                state.policy_kind = Some(PolicyKind::FullMainAndRecovery);
+                state.boot_restitched = true;
+                state.proposed_lpnh_sha256 = Some(hex(&sha256(&proposed)));
+                if let Some(ref mut fault) = precommit_fault_hook {
+                    fault()?;
+                }
+                // Close the gap between preparing the final digest and
+                // publishing commit intent. Keep a newer record untouched.
+                progress.verify(journal.path())?;
+                // Persist commit-sent immediately before returning Ok(()) so
+                // sudden power loss during iSCPreboot writes or 0x03 commit
+                // is never mistaken for safe pre-commit rollback.
+                state.policy_commit_sent = true;
+                state.phase = Phase::PolicyCommitSent;
+                state.save(&state_path)?;
+                hook_marked_commit_sent = true;
+                Ok(())
+            },
+            &mut |line| {
+                say!("  policy: {line}");
+            },
+        );
+        drop(isc);
+        drop(owner_auth);
+
+        match commit_res {
+            Ok(Some(outcome)) if outcome.committed => {
+                state.policy_kind = Some(outcome.kind);
+                state.policy_committed = true;
+                state.phase = Phase::PolicyCommitted;
+                state.save(&state_path)?;
+            }
+            Ok(_) => {
+                state.policy_commit_ambiguous = true;
+                state.phase = Phase::PolicyCommitAmbiguous;
+                let _ = state.save(&state_path);
+                return Err(Error::Verify(
+                    "Full-Security policy commit returned without committed confirmation; do not reboot or restore old policies".into(),
+                ));
+            }
+            Err(Error::Refused(why)) if !hook_marked_commit_sent => {
+                // A clean reset does not prove that this is still our saved
+                // state. Let unwind_precommit compare it before any write.
+                let err = Error::Refused(policy::redact(&why));
+                unwind_precommit(args, startup, &mut state, &state_path, &err);
+                return Err(err);
+            }
+            Err(Error::Io(io_err)) if !hook_marked_commit_sent => {
+                // Only this writer's returned I/O failure reaches here after
+                // a confirmed reset. A failed reset returns Verify instead.
+                if let Some((progress, path)) = interrupted_writer {
+                    if progress.record_reset(&path).is_ok() {
+                        warn_line!("Boot file update stopped. Keep the fallback selected. Review --rollback without --commit.");
+                    } else {
+                        warn_line!("Could not save the reset record. Keep the fallback and upgrade records.");
+                    }
+                }
+                // Hook hit an I/O error before commit and 0x04 reset succeeded
+                // (a refused reset returns Error::Verify). Preserve Error::Io
+                // and avoid generic rollback on uncertain disk/journal state.
+                warn_line!(
+                    "Pre-commit I/O error ({io_err}); SEP transaction was reset without writing \
+                     iSCPreboot. Keeping upgrade records and fallback without generic rollback."
+                );
+                return Err(Error::Io(io_err));
+            }
+            Err(e) => {
+                // Refused 0x04 reset (Error::Verify) or unknown commit outcome
+                // after PolicyCommitSent: FAIL CLOSED.
+                state.policy_commit_ambiguous = true;
+                state.phase = Phase::PolicyCommitAmbiguous;
+                let _ = state.save(&state_path);
+                let redacted = match e {
+                    Error::Verify(m) => Error::Verify(policy::redact(&m)),
+                    Error::Refused(m) => Error::Refused(policy::redact(&m)),
+                    other => other,
+                };
+                warn_line!(
+                    "CRITICAL: Secure Enclave Full-Security policy commit outcome is unknown or \
+                     post-commit verification failed. DO NOT reboot and DO NOT blindly restore \
+                     pre-commit iSCPreboot backups. Inspect SEP nonces and iSCPreboot first."
+                );
+                return Err(redacted);
+            }
+        }
+
+        // Restore target stub as NVRAM default unless --fallback-default was requested.
+        if state.switched_default && !args.fallback_default {
+            if let Some(raw) = &state.original_boot_volume_raw {
+                say!("Restoring {stub_name:?} as NVRAM startup default ...");
+                if let Err(error) = startup.restore_boot_volume_raw(raw) {
+                    if let Some(warning) = handoff_warning(&state) {
+                        warn_line!("{warning}");
+                    }
+                    return Err(error);
+                }
+                state.switched_default = false;
+            }
+        }
+    } else if args.policy_mode == PolicyMode::OneTrip {
         let sep = enclave.as_deref_mut().expect("checked in preflight");
         let (pw, unlock, volume_key) = owner_auth.as_ref().expect("checked in preflight");
         let mut isc = match Isc::open(&args.isc, true) {
@@ -2050,6 +2554,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
 
         // Mark commit-sent BEFORE invoking SEP commit so sudden power loss is
         // never mistakenly treated as safe for blind pre-commit rollback.
+        state.policy_kind = Some(PolicyKind::RecoveryOnly);
         state.policy_commit_sent = true;
         state.phase = Phase::PolicyCommitSent;
         state.save(&state_path)?;
@@ -2192,6 +2697,24 @@ fn unwind_precommit<S: StartupControl>(
 
 fn print_user_steps(state: &UpgradeState, args: &Args) {
     match state.policy_mode {
+        PolicyMode::FullMainAndRecovery => {
+            say!(
+                "\nREADY FOR RECOVERY (Full-Security main+recovery LocalPolicy pair committed):\n  \
+                 1. Shut down this Mac (`sudo poweroff`) and wait 25 seconds.\n  \
+                 2. Press and hold the power button until \"Loading startup options...\" appears,\n     \
+                    then select {:?}.\n  \
+                 3. Enter the Mac owner's password in the paired macOS {} 1TR window.\n     \
+                    Finish Installation will enroll Stage 1 against the committed macOS {}\n     \
+                    policy pair and restart directly into Linux.\n  \
+                 4. Back in Linux, run:\n     \
+                    sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>\n     \
+                    sudo aurora-stub upgrade-stub --finalize --commit --device <stub> --container-uuid {} --isc <isc>\n     \
+                    Then check the running radio firmware as described by --finalize.\n\n  \
+                 Note: the new Secure Enclave policy generation is already committed;\n  \
+                 do NOT restore pre-commit iSCPreboot backups.",
+                state.stub_name, state.target_firmware, state.target_firmware, state.container_uuid
+            );
+        }
         PolicyMode::OneTrip => {
             say!(
                 "\nREADY FOR RECOVERY (one-trip upgrade staged and Recovery policy committed):\n  \
@@ -2204,7 +2727,7 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
                  4. Back in Linux, run:\n     \
                     sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>\n     \
                     sudo aurora-stub upgrade-stub --finalize --commit --device <stub> --container-uuid {} --isc <isc>\n     \
-                    and regenerate your ESP vendorfw.\n\n  \
+                    Then check the running radio firmware as described by --finalize.\n\n  \
                  Note: the new Secure Enclave policy generation is already committed;\n  \
                  do NOT restore pre-commit iSCPreboot backups.",
                 state.stub_name, state.target_firmware, state.target_firmware, state.container_uuid
@@ -3692,7 +4215,9 @@ mod tests {
         owner_ok: bool,
         decline_commit: bool,
         fail_after_commit: bool,
+        fail_reset: bool,
         committed: bool,
+        ops: Vec<u32>,
     }
 
     impl SimEnclave {
@@ -3703,7 +4228,9 @@ mod tests {
                 owner_ok: false,
                 decline_commit: false,
                 fail_after_commit: false,
+                fail_reset: false,
                 committed: false,
+                ops: Vec::new(),
             }
         }
 
@@ -3733,6 +4260,7 @@ mod tests {
         fn exchange(&mut self, req: &[u8]) -> Result<Vec<u8>> {
             assert_eq!(&req[..4], REQUEST_MAGIC);
             let op = u32::from_le_bytes(req[4..8].try_into().unwrap());
+            self.ops.push(op);
             let slot = |at: usize| -> Vec<u8> {
                 let n = u64::from_le_bytes(req[at..at + 8].try_into().unwrap()) as usize;
                 req[at + 8..at + 8 + n].to_vec()
@@ -3749,6 +4277,7 @@ mod tests {
                     self.proposed = Some(self.blessed + 1);
                     Self::reply(0, &[])
                 }
+                0x04 if self.fail_reset => Self::reply(99, &[]),
                 0x04 => {
                     self.proposed = None;
                     Self::reply(0, &[])
@@ -3760,13 +4289,21 @@ mod tests {
                     Self::reply(0, &[])
                 }
                 0x52 => {
-                    let pol = make_policy_img4(b'R', self.blessed, 0x22, &[0x77; 48]);
                     let mut fields = vec![0x86, 48];
                     fields.extend_from_slice(&[9; 48]);
                     fields.push(0x87);
-                    // Use compact 5-byte marker for create_paired (single-byte DER length).
                     let short_pol = [b'R', b':', self.blessed, b':', 0x22];
-                    let _ = pol;
+                    fields.push(short_pol.len() as u8);
+                    fields.extend_from_slice(&short_pol);
+                    let mut b = (fields.len() as u32).to_le_bytes().to_vec();
+                    b.extend_from_slice(&fields);
+                    Self::reply(0, &b)
+                }
+                0x4E => {
+                    let mut fields = vec![0x86, 48];
+                    fields.extend_from_slice(&[9; 48]);
+                    fields.push(0x87);
+                    let short_pol = [b'M', b':', self.blessed, b':', 0x22];
                     fields.push(short_pol.len() as u8);
                     fields.extend_from_slice(&short_pol);
                     let mut b = (fields.len() as u32).to_le_bytes().to_vec();
@@ -4597,6 +5134,9 @@ mod tests {
             stub_name: "Aurora".into(),
             target_firmware: "27.2".into(),
             policy_mode: PolicyMode::OneTrip,
+            policy_kind: None,
+            boot_restitched: false,
+            proposed_lpnh_sha256: None,
             phase: Phase::Staged,
             dev_allow_unqualified: false,
             backup_dir: None,
@@ -5360,6 +5900,7 @@ mod tests {
         for (field, unknown) in [
             ("schema_version", Value::Int(STATE_SCHEMA_VERSION as i64 + 1)),
             ("policy_mode", Value::Str("future-mode".into())),
+            ("policy_kind", Value::Str("future-kind".into())),
             ("phase", Value::Str("future-phase".into())),
         ] {
             let Value::Object(mut record) = json::parse(&original).unwrap() else {
@@ -6023,5 +6564,465 @@ mod tests {
         let err_long = prompt_password_from_tty(&slave3, "pw: ").err().unwrap().to_string();
         assert!(err_long.contains("exceeds"), "{err_long}");
         assert!(echo_enabled(&slave3), "ECHO must be restored on oversize error");
+    }
+
+    fn make_snuf_ticket_for_272(proposed: [u8; 48]) -> Vec<u8> {
+        let ibss = im4p(b"ibss", &[b"ibss-".as_slice(), b"272"].concat());
+        let ibot = im4p(b"ibot", &[b"ibot-".as_slice(), b"272"].concat());
+        let ibss_d = sha384(&ibss);
+        let ibot_d = sha384(&ibot);
+        im4m(
+            &[
+                (b"ECID", der_u64(TEST_ECID)),
+                (b"BORD", der_u64(TEST_BOARD_ID)),
+                (b"CHIP", der_u64(TEST_CHIP_ID)),
+                (b"SDOM", der_u64(TEST_SDOM)),
+                (b"snuf", der_oct(&proposed)),
+            ],
+            &[(b"ibss", ibss_d), (b"ibot", ibot_d)],
+        )
+    }
+
+    #[test]
+    fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
+        let env = build_env("full-main-ok", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+
+        let initial_staged_nsih = hex_upper(&sha384(&fs::read(&env.ticket_new).unwrap()));
+        let expected_snuf_ticket = make_snuf_ticket_for_272([2u8; 48]);
+        let expected_snuf_nsih = hex_upper(&sha384(&expected_snuf_ticket));
+        assert_ne!(initial_staged_nsih, expected_snuf_nsih);
+
+        run_upgrade_with_hooks(
+            &args,
+            &mut startup,
+            Some(&mut sep),
+            Some(auth),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+
+        // Both 0x52 and 0x4E plus 0x03 commit ran; iSCPreboot has BOTH main and recovery.
+        assert!(sep.ops.contains(&0x52));
+        assert!(sep.ops.contains(&0x4E));
+        assert!(sep.ops.contains(&0x03));
+        assert!(sep.committed);
+
+        let isc_ro = Isc::open(&env.isc_img, false).unwrap();
+        let listing = isc_ro.listing().unwrap();
+        let nonce2 = hex_upper(&[2u8; 48]);
+        let parts = &listing[&env.vgid][&nonce2];
+        assert!(parts.contains(&Part::Main), "{parts:?}");
+        assert!(parts.contains(&Part::Recovery), "{parts:?}");
+        drop(isc_ro);
+
+        // Persisted state cleanly distinguishes FullMainAndRecovery from legacy OneTrip.
+        let state_p = args.state_path.as_ref().unwrap();
+        let st = UpgradeState::load(state_p, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.policy_mode, PolicyMode::FullMainAndRecovery);
+        assert_eq!(st.policy_kind, Some(PolicyKind::FullMainAndRecovery));
+        assert!(st.boot_restitched);
+        assert_eq!(st.proposed_lpnh_sha256, Some(hex(&sha256(&[2u8; 48]))));
+        assert!(st.policy_committed);
+        assert_eq!(st.phase, Phase::ReadyForRecovery);
+
+        // Preboot and Recovery boot/active BOTH point to the restitched snuf nsih.
+        let stub_ro = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        assert_eq!(
+            boot::active(&stub_ro, Role::Preboot).unwrap().as_deref(),
+            Some(expected_snuf_nsih.as_str())
+        );
+        assert_eq!(
+            boot::active(&stub_ro, Role::Recovery).unwrap().as_deref(),
+            Some(expected_snuf_nsih.as_str())
+        );
+        drop(stub_ro);
+
+        // --status succeeds on the FullMainAndRecovery state.
+        let mut status_args = base_upgrade_args(&env);
+        status_args.action = Action::Status;
+        status_args.commit = false;
+        run_status(&status_args).unwrap();
+
+        // Simulate 1TR Stage 1 enrollment against the restitched active directory.
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: args.journal.clone(),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let vgid_s = s.stub.vgid_text();
+        let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
+        let fuos_im4p = im4p(b"fuos", &boot_bin);
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+        let kc_dir = format!(
+            "{vgid_s}/boot/{expected_snuf_nsih}/System/Library/Caches/com.apple.kernelcaches"
+        );
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                crate::edit::Op::Mkdir { path: kc_dir.clone() },
+                crate::edit::Op::Write {
+                    path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                    content: crate::edit::Content::Bytes(enrolled_img4),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        crate::edit::apply(
+            &mut s.stub,
+            Role::System,
+            &[
+                crate::edit::Op::Rename {
+                    from: crate::system::IAPM.into(),
+                    to: crate::system::IAPM_OFF.into(),
+                },
+                crate::edit::Op::Rename {
+                    from: crate::system::SV_OFF.into(),
+                    to: crate::system::SV.into(),
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        drop(s);
+
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&expected_snuf_nsih).unwrap();
+        let main_pol = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
+            &im4m(
+                &[
+                    (b"nsih", der_oct(&nsih_bytes)),
+                    (b"coih", der_oct(&coih_bytes)),
+                ],
+                &[],
+            ),
+        );
+        let rec_pol = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        isc.remove(&[
+            iscp::path(&env.vgid, &nonce2, Part::Main),
+            iscp::path(&env.vgid, &nonce2, Part::Recovery),
+        ])
+        .unwrap();
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &nonce2, Part::Main), main_pol),
+            (iscp::path(&env.vgid, &nonce2, Part::Recovery), rec_pol),
+            (iscp::path(&env.vgid, &nonce2, Part::Fuos), fuos_im4m),
+        ])
+        .unwrap();
+        drop(isc);
+
+        // Both --verify and --finalize --commit MUST PASS against the post-restitch journal!
+        let mut verify_args = base_upgrade_args(&env);
+        verify_args.action = Action::Verify;
+        verify_args.commit = false;
+        run_verify(&verify_args).unwrap();
+
+        let mut fin_args = base_upgrade_args(&env);
+        fin_args.action = Action::Finalize;
+        fin_args.commit = true;
+        run_finalize(&fin_args).unwrap();
+
+        let final_st = UpgradeState::load(state_p, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_st.phase, Phase::Finalized);
+        assert_eq!(final_st.policy_kind, Some(PolicyKind::FullMainAndRecovery));
+        assert!(final_st.boot_restitched);
+    }
+
+    #[test]
+    fn full_main_policy_hook_io_failure_preserves_io_and_refused_reset_marks_ambiguous() {
+        // Case A: Hook returns Error::Io and SEP 0x04 reset succeeds ->
+        // returns Error::Io (NOT Verify), writes zero policies to iSCPreboot,
+        // and does NOT run generic rollback.
+        let env_a = build_env("full-hook-io-ok", "27.2", false);
+        let mut args_a = base_upgrade_args(&env_a);
+        args_a.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup_a = MockStartup::new(env_a.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep_a = SimEnclave::new();
+        let auth_a = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+        let err_a = run_upgrade_with_hooks(
+            &args_a,
+            &mut startup_a,
+            Some(&mut sep_a),
+            Some(auth_a),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            Some(|| Err(Error::Io(std::io::Error::other("simulated journal rename failure")))),
+        )
+        .unwrap_err();
+        assert!(matches!(err_a, Error::Io(_)), "expected Io, got {err_a:?}");
+        assert!(!sep_a.ops.contains(&0x03), "{:?}", sep_a.ops);
+        assert_eq!(sep_a.ops.last(), Some(&0x04));
+        assert_eq!(startup_a.current_default().unwrap(), SIBLING_VGID);
+        let vgid_a = uuid_text(&env_a.vgid);
+        assert!(boot::policies_opt(&env_a.isc_img, &vgid_a).unwrap().is_none());
+        let st_a = UpgradeState::load(
+            args_a.state_path.as_ref().unwrap(),
+            &env_a.container_uuid,
+            &env_a.vgid,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(st_a.policy_mode, PolicyMode::FullMainAndRecovery);
+        assert_eq!(st_a.policy_kind, Some(PolicyKind::FullMainAndRecovery));
+        assert!(!st_a.policy_commit_sent);
+        assert!(!st_a.policy_commit_ambiguous);
+        let advice = |st: &UpgradeState, checked| {
+            interrupted_handoff(st, Markers::Armed, true, false, checked)
+        };
+        assert!(advice(&st_a, false).unwrap().contains("Do not reboot or retry a write"));
+        assert!(advice(&st_a, true).unwrap().contains("without --commit"));
+        let mut other = st_a.clone();
+        other.policy_commit_ambiguous = true;
+        assert!(advice(&other, true).is_none());
+        other = st_a.clone();
+        other.staging_before = None;
+        other.staging_after = None;
+        assert!(advice(&other, true).is_none());
+        other = st_a.clone();
+        other.policy_mode = PolicyMode::TwoTrip;
+        assert!(advice(&other, true).is_none());
+
+        // Case B: Hook returns Error::Io and SEP 0x04 reset is REFUSED ->
+        // returns Error::Verify and marks PolicyCommitAmbiguous (forbids rollback).
+        let env_b = build_env("full-hook-io-badreset", "27.2", false);
+        let mut args_b = base_upgrade_args(&env_b);
+        args_b.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup_b = MockStartup::new(env_b.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep_b = SimEnclave::new();
+        sep_b.fail_reset = true;
+        let auth_b = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+        let err_b = run_upgrade_with_hooks(
+            &args_b,
+            &mut startup_b,
+            Some(&mut sep_b),
+            Some(auth_b),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            Some(|| Err(Error::Io(std::io::Error::other("simulated journal rename failure")))),
+        )
+        .unwrap_err();
+        assert!(matches!(err_b, Error::Verify(_)), "expected Verify, got {err_b:?}");
+        assert!(!sep_b.ops.contains(&0x03), "{:?}", sep_b.ops);
+        assert_eq!(startup_b.current_default().unwrap(), SIBLING_VGID);
+        let st_b = UpgradeState::load(
+            args_b.state_path.as_ref().unwrap(),
+            &env_b.container_uuid,
+            &env_b.vgid,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(st_b.policy_mode, PolicyMode::FullMainAndRecovery);
+        assert_eq!(st_b.policy_kind, Some(PolicyKind::FullMainAndRecovery));
+        assert_eq!(st_b.phase, Phase::PolicyCommitAmbiguous);
+        assert!(st_b.policy_commit_ambiguous);
+        assert!(!st_b.rollback_permitted());
+    }
+
+    #[test]
+    fn post_boot_single_generation_checks_reject_split_and_accept_either_order() {
+        let env = build_env("single-gen", "27.2", false);
+        let args = base_upgrade_args(&env);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), Some(auth)).unwrap();
+
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: args.journal.clone(),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let vgid_s = s.stub.vgid_text();
+        let new_active = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
+        let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
+        let fuos_im4p = im4p(b"fuos", &boot_bin);
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+        let kc_dir = format!(
+            "{vgid_s}/boot/{new_active}/System/Library/Caches/com.apple.kernelcaches"
+        );
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                crate::edit::Op::Mkdir { path: kc_dir.clone() },
+                crate::edit::Op::Write {
+                    path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                    content: crate::edit::Content::Bytes(enrolled_img4),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        crate::edit::apply(
+            &mut s.stub,
+            Role::System,
+            &[
+                crate::edit::Op::Rename {
+                    from: crate::system::IAPM.into(),
+                    to: crate::system::IAPM_OFF.into(),
+                },
+                crate::edit::Op::Rename {
+                    from: crate::system::SV_OFF.into(),
+                    to: crate::system::SV.into(),
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        drop(s);
+
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&new_active).unwrap();
+        let old_nsih_bytes: [u8; 48] = crate::hash::parse_hex(&env.old_active).unwrap();
+        let main_good = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
+            &im4m(
+                &[
+                    (b"nsih", der_oct(&nsih_bytes)),
+                    (b"coih", der_oct(&coih_bytes)),
+                ],
+                &[],
+            ),
+        );
+        let rec_good = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let main_old = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 1, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&old_nsih_bytes))], &[]),
+        );
+        let rec_old = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 1, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&old_nsih_bytes))], &[]),
+        );
+
+        let gen_low = hex_upper(&[0x11u8; 48]);
+        let gen_mid = hex_upper(&[0x55u8; 48]);
+        let gen_high = hex_upper(&[0xEEu8; 48]);
+
+        let replace_policies = |files: Vec<(String, Vec<u8>)>| {
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            let existing: Vec<String> = isc
+                .listing()
+                .unwrap()
+                .get(&env.vgid)
+                .into_iter()
+                .flat_map(|m| {
+                    m.iter().flat_map(|(lpnh, parts)| {
+                        parts
+                            .iter()
+                            .map(move |p| iscp::path(&env.vgid, lpnh, *p))
+                    })
+                })
+                .collect();
+            if !existing.is_empty() {
+                isc.remove(&existing).unwrap();
+            }
+            if !files.is_empty() {
+                isc.write_new(&files).unwrap();
+            }
+        };
+
+        let mut verify_args = base_upgrade_args(&env);
+        verify_args.action = Action::Verify;
+        verify_args.commit = false;
+
+        // 1. Missing recovery -> REFUSE.
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_mid, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_mid, Part::Fuos), fuos_im4m.clone()),
+        ]);
+        assert!(run_verify(&verify_args).is_err(), "missing recovery must fail");
+
+        // 2-4. Split main / recovery / fuos across two generations -> all 3 MUST REFUSE!
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_low, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Fuos), fuos_im4m.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Recovery), rec_good.clone()),
+        ]);
+        assert!(run_verify(&verify_args).is_err(), "split recovery must fail");
+
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_low, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Recovery), rec_good.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Fuos), fuos_im4m.clone()),
+        ]);
+        assert!(run_verify(&verify_args).is_err(), "split fuos must fail");
+
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_high, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Recovery), rec_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Fuos), fuos_im4m.clone()),
+        ]);
+        assert!(run_verify(&verify_args).is_err(), "split main must fail");
+
+        // 5. Old generation sorting BEFORE current complete generation -> PASS.
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_low, Part::Main), main_old.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Recovery), rec_old.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Recovery), rec_good.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Fuos), fuos_im4m.clone()),
+        ]);
+        run_verify(&verify_args).unwrap();
+
+        // 6. Old generation sorting AFTER current complete generation -> PASS.
+        replace_policies(vec![
+            (iscp::path(&env.vgid, &gen_low, Part::Main), main_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Recovery), rec_good.clone()),
+            (iscp::path(&env.vgid, &gen_low, Part::Fuos), fuos_im4m.clone()),
+            (iscp::path(&env.vgid, &gen_high, Part::Main), main_old),
+            (iscp::path(&env.vgid, &gen_high, Part::Recovery), rec_old),
+        ]);
+        run_verify(&verify_args).unwrap();
     }
 }

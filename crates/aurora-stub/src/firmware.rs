@@ -2139,50 +2139,79 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return fail("Preboot has no boot/active".into());
     };
-    let policies = boot::policies(&isc, &vgid)?;
-    let Some((_, policy)) = &policies.boot else {
+    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
+    let generations = boot::policy_generations(&isc, &vgid)?;
+    let has_any_boot = generations.values().any(|g| g.boot.is_some());
+    if !has_any_boot {
         return fail("no LocalPolicy for this volume group".into());
+    }
+
+    // Require ONE complete policy generation whose main `.img4`, `.fuos.im4m`,
+    // and (when firmware swapped) `.recovery.img4` all belong to the SAME
+    // generation and agree on `active` (`nsih`) and `enrolled` (`coih`).
+    let mut matched: Option<(String, boot::Enrolled)> = None;
+    let mut last_reason = String::from("no complete LocalPolicy generation matches Preboot");
+    for (stem, group) in &generations {
+        let Some((_, policy)) = &group.boot else {
+            continue;
+        };
+        let policy_coih = boot::policy_hash(policy, "coih");
+        let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
+            last_reason = "no Stage 1 is enrolled".into();
+            continue;
+        };
+        if !enrolled.consistent()? {
+            last_reason = "the enrolled object does not match its own manifest".into();
+            continue;
+        }
+        match &sys.boot_bin {
+            Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
+            _ => {
+                last_reason = "the enrolled Stage 1 is not boot.bin".into();
+                continue;
+            }
+        }
+        if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
+            last_reason = "the LocalPolicy's nsih is not Preboot's active boot directory".into();
+            continue;
+        }
+        if policy_coih.as_deref() != Some(&enrolled.coih) {
+            last_reason = "the LocalPolicy's coih is not the enrolled object".into();
+            continue;
+        }
+        match &group.fuos {
+            Some((_, m)) if hex_upper(&sha384(m)) == enrolled.coih => {}
+            _ => {
+                last_reason = "the policy's fuOS manifest does not hash to its coih".into();
+                continue;
+            }
+        }
+        if firmware
+            && group
+                .recovery
+                .as_ref()
+                .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
+                .as_deref()
+                != Some(&active)
+        {
+            last_reason = "the recovery LocalPolicy does not name the new firmware".into();
+            continue;
+        }
+        matched = Some((stem.clone(), enrolled));
+        break;
+    }
+    let Some((_gen_stem, enrolled)) = matched else {
+        return fail(last_reason);
     };
-    let policy_coih = boot::policy_hash(policy, "coih");
-    let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
-        return fail("no Stage 1 is enrolled".into());
-    };
-    if !enrolled.consistent()? {
-        return fail("the enrolled object does not match its own manifest".into());
-    }
-    match &sys.boot_bin {
-        Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
-        _ => return fail("the enrolled Stage 1 is not boot.bin".into()),
-    }
-    if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
-        return fail("the LocalPolicy's nsih is not Preboot's active boot directory".into());
-    }
-    if policy_coih.as_deref() != Some(&enrolled.coih) {
-        return fail("the LocalPolicy's coih is not the enrolled object".into());
-    }
-    match &policies.fuos {
-        Some((_, m)) if hex_upper(&sha384(m)) == enrolled.coih => {}
-        _ => return fail("the policy's fuOS manifest does not hash to its coih".into()),
-    }
     println!(
         "LocalPolicy: nsih {} and coih {} match Preboot",
         short(&active),
         short(&enrolled.coih)
     );
 
-    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
     if firmware {
         let current = installed(&s.stub)?;
         verify_staged_boot(&s.stub)?;
-        if policies
-            .recovery
-            .as_ref()
-            .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
-            .as_deref()
-            != Some(&active)
-        {
-            return fail("the recovery LocalPolicy does not name the new firmware".into());
-        }
         if let Some(chosen) = boot::chosen(&vgid) {
             let os = chosen
                 .iter()
@@ -2410,6 +2439,141 @@ pub(crate) fn check_staged_for_retire(s: &Session) -> Result<()> {
              cannot retire a replacement policy"
         );
     }
+    Ok(())
+}
+
+/// Strict pre-commit verification for `upgrade-stub --full-main-policy` after
+/// `restitch_boot_bytes` has updated `boot/<nsih>` and `boot/active` inside
+/// the tracked staging journal. Unlike `check_staged_for_retire`, this runs
+/// *after* policy retirement while `iSCPreboot` is held exclusively by the
+/// open SEP transaction, so it never reopens `iSCPreboot`, while still
+/// requiring strict journal proof for **both** the initial staged firmware
+/// swap (`firmware-swap`/`firmware-boot`/`firmware-active`/`arm-finish`) and
+/// the final `snuf`-bound restitch (`restitch-boot`/`restitch-active` on the
+/// final active generation).
+pub(crate) fn check_restitched_for_commit(s: &Session) -> Result<()> {
+    if s.journal.is_empty() {
+        refuse!(
+            "no firmware update is staged for this stub ({} is empty)",
+            s.journal.path().display()
+        );
+    }
+    for step in &s.journal.steps {
+        if step.xid.is_none() {
+            refuse!(
+                "staged firmware update has an unsettled step ({})",
+                step.name
+            );
+        }
+        if step.name.starts_with(crate::journal::UNDO) {
+            refuse!(
+                "journal contains an incomplete rollback step ({})",
+                step.name
+            );
+        }
+        if s.stub.vol(step.role).uuid != step.volume {
+            refuse!("journal step {} names another volume", step.name);
+        }
+    }
+    let Some(baseline) = &s.journal.baseline else {
+        refuse!("journal has no pre-update baseline; cannot verify restitched update");
+    };
+    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    if baseline.active.is_empty() || active == baseline.active {
+        refuse!(
+            "Preboot boot/active is still the pre-update generation after pre-commit restitch"
+        );
+    }
+    let vgid = s.stub.vgid_text();
+    let group_prefix = format!("{vgid}/");
+    let boot_dir = format!("{vgid}/boot/{active}");
+    let active_path = format!("{vgid}/boot/active");
+
+    let has_swap = s.journal.steps.iter().any(|st| {
+        st.role == Role::Preboot
+            && st.name == "firmware-swap"
+            && st
+                .ops
+                .iter()
+                .any(|op| matches!(op, Done::Rename { to, .. } if to.starts_with(&group_prefix)))
+    });
+    let has_initial_boot = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == BOOT_STEP
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Mkdir { path } if path.starts_with(&format!("{vgid}/boot/"))))
+        })
+    };
+    let has_initial_active = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "firmware-active"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Rename { to, .. } if *to == active_path))
+        })
+    };
+    let has_arm = s
+        .journal
+        .steps
+        .iter()
+        .any(|st| st.role == Role::System && st.name == "arm-finish");
+    let has_restitch_boot = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "restitch-boot"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Mkdir { path } if *path == boot_dir))
+        })
+    };
+    let has_restitch_active = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "restitch-active"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Rename { to, .. } if *to == active_path))
+        })
+    };
+    let final_is_restitch_active = s
+        .journal
+        .steps
+        .last()
+        .is_some_and(|st| st.role == Role::Preboot && st.name == "restitch-active");
+
+    if !(has_swap
+        && has_initial_boot(Role::Preboot)
+        && has_initial_boot(Role::Recovery)
+        && has_initial_active(Role::Preboot)
+        && has_initial_active(Role::Recovery)
+        && has_arm
+        && has_restitch_boot(Role::Preboot)
+        && has_restitch_boot(Role::Recovery)
+        && has_restitch_active(Role::Preboot)
+        && has_restitch_active(Role::Recovery)
+        && final_is_restitch_active)
+    {
+        refuse!(
+            "cannot verify both initial firmware stage and final pre-commit restitch for volume group {vgid}"
+        );
+    }
+    let sys = SystemState::read(&s.stub)?;
+    if sys.markers() != Markers::Armed {
+        refuse!(
+            "the stub is not armed for 1TR ({:?}); cannot commit Full-Security policy pair",
+            sys.markers()
+        );
+    }
+    verify_staged_boot(&s.stub)?;
     Ok(())
 }
 

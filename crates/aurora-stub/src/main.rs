@@ -224,6 +224,8 @@ commands:
                                (may be repeated)
       --esp <directory>        the mounted ESP, to check the Stage 2 target
       --two-trip               skip Linux SEP commit (two-visit Recovery fallback)
+      --full-main-policy       commit Full-Security main (0x4E) + recovery (0x52)
+                               LocalPolicy pair from Linux with pre-commit boot restitch
       --fallback <name>        fallback startup volume name for temporary NVRAM swap
       --fallback-default       keep the fallback as NVRAM default until 1TR completes
       --from-this-stub         confirm upgrading the stub that booted this Linux
@@ -319,6 +321,7 @@ struct Args {
     stage1_manifest: Option<PathBuf>,
     launcher_files: Vec<PathBuf>,
     two_trip: bool,
+    full_main_policy: bool,
     fallback: Option<String>,
     fallback_default: bool,
     backup_dir: Option<PathBuf>,
@@ -437,6 +440,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--launcher-file",
             "--esp",
             "--two-trip",
+            "--full-main-policy",
             "--fallback",
             "--fallback-default",
             "--from-this-stub",
@@ -490,6 +494,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--dev-allow-unqualified"
                 | "--allow-missing-fwabi"
                 | "--two-trip"
+                | "--full-main-policy"
                 | "--fallback-default"
                 | "--grow-stub"
                 | "--skip-power-check"
@@ -556,6 +561,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--two-trip" => {
                     if std::mem::replace(&mut a.two_trip, true) {
                         return Err(usage("--two-trip given twice".into()));
+                    }
+                    continue;
+                }
+                "--full-main-policy" => {
+                    if std::mem::replace(&mut a.full_main_policy, true) {
+                        return Err(usage("--full-main-policy given twice".into()));
                     }
                     continue;
                 }
@@ -1004,8 +1015,14 @@ fn upgrade_stub_command(
         step2: a.step2,
         launcher_files: a.launcher_files,
         esp: a.esp,
-        policy_mode: if a.two_trip {
+        policy_mode: if a.two_trip && a.full_main_policy {
+            return Err(Error::Usage(
+                "--two-trip and --full-main-policy cannot be used together".into(),
+            ));
+        } else if a.two_trip {
             upgrade_stub::PolicyMode::TwoTrip
+        } else if a.full_main_policy {
+            upgrade_stub::PolicyMode::FullMainAndRecovery
         } else {
             upgrade_stub::PolicyMode::OneTrip
         },

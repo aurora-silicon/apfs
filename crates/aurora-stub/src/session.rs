@@ -129,6 +129,15 @@ impl Session {
     /// that every live LocalPolicy in `iSCPreboot` still matches the journal's
     /// pre-update baseline.
     pub fn baseline_unchanged(&self) -> Result<bool> {
+        let reset = self.journal.progress.as_ref().is_some_and(|p| p.cancelling_reset());
+        self.check_baseline(reset)
+    }
+
+    pub fn baseline_after_reset(&self) -> Result<bool> {
+        self.check_baseline(true)
+    }
+
+    fn check_baseline(&self, reset: bool) -> Result<bool> {
         let Some(b) = &self.journal.baseline else {
             return Ok(true);
         };
@@ -136,7 +145,7 @@ impl Session {
         if *b == now {
             return Ok(true);
         }
-        if !self.is_staged_boot(&now) {
+        if !self.staged_in(&now, reset) {
             return Ok(false);
         }
         let Some(isc) = &self.isc else {
@@ -161,12 +170,17 @@ impl Session {
     /// Whether `now` is the boot directory this update's journal says Linux
     /// personalized, with no Stage 1 enrolled in it yet.
     fn is_staged_boot(&self, now: &Baseline) -> bool {
+        self.staged_in(now, false)
+    }
+
+    fn staged_in(&self, now: &Baseline, reset: bool) -> bool {
         let dir = format!("{}/boot/{}", self.stub.vgid_text(), now.active);
         now.enrolled.is_empty()
             && !now.active.is_empty()
             && self.journal.steps.iter().any(|st| {
                 st.role == Role::Preboot
-                    && st.name == crate::firmware::BOOT_STEP
+                    && (st.name == crate::firmware::BOOT_STEP
+                        || (reset && st.name == "restitch-boot" && st.xid.is_some()))
                     && st
                         .ops
                         .iter()
