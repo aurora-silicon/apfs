@@ -61,6 +61,8 @@ mod owner;
 mod plist;
 mod policy;
 mod qualify;
+#[cfg(test)]
+mod relocate;
 #[cfg_attr(not(test), allow(dead_code))]
 mod sepdev;
 mod session;
