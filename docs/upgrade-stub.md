@@ -9,6 +9,44 @@ untouched.
 Without `--commit`, `upgrade-stub` performs read-only preflight checks and prints
 the full plan without writing to any disk or NVRAM.
 
+## Stage 1 only
+
+The draft `upgrade-aura` command keeps the installed firmware and all policy
+directories in place. It needs the same stub and iSCPreboot inputs as
+`upgrade-stub`. Before it arms Finish Installation it checks for an open
+upgrade, adequate free space, an external power source on laptops, matching
+boot directories and a single policy generation matching the enrolled image.
+The two commands share an upgrade record and journal. A successful Stage 1
+update verifies the new enrollment and the original active boot directories
+before removing the previous image. A failed or ambiguous verification keeps
+the backup and journal for inspection.
+
+## Selecting Stage 1
+
+Use `aurora-stub upgrade-aura --list` to read the running Stage 1 version and
+check the four channel catalogs. Both upgrade commands accept `--version`.
+The default channel comes from `/etc/aurora/channel`, with `stable` as the
+fallback when the file is absent. The other channels are `beta`, `nightly`
+and `edge`. An exact tag such as `v1.0.0b21` or `1.0.0b21.1` resolves within
+the configured channel. Older Aura builds require `--allow-downgrade`.
+
+**Production channel selection is on hold.** This draft has no production
+key fingerprints. Until the distribution ships reviewed pins and matching
+public keys, the list reports unavailability and automatic selection stops.
+The reader verifies a channel-bound Ed25519 signature, validity window,
+sequence, tag, SoC, minimum firmware, archive digest and six required member
+digests. A verified download in commit mode records its sequence and manifest
+digest under `/var/lib/aurora-stub/stage1`. A dry run checks the saved sequence
+without advancing it.
+
+For a custom image, use `--version ./build/` (reads `aura.bin`) or provide an
+explicit path to the binary. The helper displays **UNSIGNED**, its version and
+SHA-256. Type `yes` interactively or give `--i-know-this-is-custom`. This trusts
+the local build. Structural checks, 16 KiB alignment, and embedded driver
+compatibility strings can reject mismatched inputs but cannot establish
+publisher identity or prove hardware support. The upgrade record keeps both
+the input digest and the digest after applying this install's boot settings.
+
 ## One-trip design (default)
 
 On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
@@ -26,17 +64,11 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      `--dev-allow-unqualified` (or `--allow-missing-fwabi`) is passed.
    - Verifies AC power on battery-equipped laptops (`--skip-power-check` for
      offline image runs).
-   - Defaults to the latest Stage 1 in a trusted release manifest supplied
-     via `--stage1-manifest`. The caller must authenticate the manifest.
-     A missing manifest stops a default upgrade before changes. Status,
-     rollback, verification and finalization work without it.
-   - Resolves and cryptographically verifies the replacement Stage 1 (`--stage1`
-     local binary, `.zip`, HTTPS URL with `--stage1-sha256`, or release channel
-     tag via `--stage1-manifest`), checks 16 KiB page alignment for firmware
-     `>= 26`, verifies the Stage 2 target on the ESP, allows clean forward
-     migration from legacy `m1n1` (e.g. `v1.5.2`) to Aura, and refuses
-     downgrading an Aura Stage 1 to an older or unversioned candidate unless
-     `--allow-downgrade`. Firmware qualification overrides do not grant downgrade consent.
+   - Resolves the selected Stage 1, checks its version and the Stage 2 target
+     on the ESP, and preserves the boot variables. A legacy Asahi m1n1 version
+     is evaluated separately from Aura version numbers. Existing low-level
+     `--stage1` and `--stage1-manifest` inputs accept caller-supplied media.
+     They cannot be combined with `--version`.
    - Supports updated delegating launchers via `--step2` plus repeatable
      `--launcher-file <path>` companions (staged into
      `Finish Installation.app/Contents/Resources/` and journaled before
