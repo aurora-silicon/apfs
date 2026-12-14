@@ -154,17 +154,23 @@ fn report(s: &Session) -> Result<()> {
     }
 
     println!("Preboot:");
-    let bundle_ticket = restore_bundle(s)?;
-    match crate::firmware::ticket_layout(stub) {
-        Ok(p) if p.is_empty() => println!("  ticket layout:   ok (global ticket at the class name)"),
-        Ok(p) => {
-            for line in p {
+    restore_bundle(s)?;
+    let active = boot::active(stub, Role::Preboot)?;
+    let bundle_ticket = match crate::firmware::inspect_tickets(stub, active.as_deref()) {
+        Ok(report) => {
+            if report.problems.is_empty() {
+                println!("  ticket layout:   ok (global ticket at the class name)");
+            }
+            for line in report.problems {
                 println!("  ticket layout:   BAD: {line}");
             }
+            report.ticket
         }
-        Err(e) => println!("  ticket layout:   unknown ({e})"),
-    }
-    let active = boot::active(stub, Role::Preboot)?;
+        Err(e) => {
+            println!("  ticket layout:   unknown ({e})");
+            None
+        }
+    };
     println!(
         "  boot/active:     {}",
         active.as_deref().map_or("none", short)
@@ -406,8 +412,8 @@ fn describe_object(label: &str, b: &[u8]) {
     }
 }
 
-/// Print the installed Restore bundle's release and return its ticket.
-fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
+/// Print the releases and global tickets, including any staged bundles.
+fn restore_bundle(s: &Session) -> Result<()> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     let vol = stub.volume(Role::Preboot)?;
@@ -418,10 +424,9 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
         None => (vgid.clone(), configured.clone(), String::new()),
     };
     let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
-        return Ok(None);
+        return Ok(());
     };
     let leaf_lower = leaf.to_ascii_lowercase();
-    let mut ticket = None;
     for (name, n) in crate::stub::list(&vol, &dir)? {
         if !n.is_dir() || !name.to_ascii_lowercase().starts_with(&leaf_lower) {
             continue;
@@ -464,9 +469,6 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
                 short(&hex_upper(&sha384(t)))
             );
         }
-        if rel.eq_ignore_ascii_case(&configured) {
-            ticket = t;
-        }
     }
-    Ok(ticket)
+    Ok(())
 }
