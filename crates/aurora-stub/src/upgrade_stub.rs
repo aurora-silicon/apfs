@@ -2519,13 +2519,21 @@ fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
 /// Check AC power on battery-equipped laptops via `/sys/class/power_supply`.
 /// Desktops without any battery pass automatically.
 fn check_ac_power() -> Result<()> {
-    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+    check_ac_power_in(Path::new("/sys/class/power_supply"))
+}
+
+fn check_ac_power_in(root: &Path) -> Result<()> {
+    let Ok(entries) = fs::read_dir(root) else {
         return Ok(());
     };
     let mut has_battery = false;
     let mut ac_online = false;
     for entry in entries.flatten() {
         let p = entry.path();
+        // A peripheral can report both a battery and its own USB supply.
+        if fs::read_to_string(p.join("scope")).is_ok_and(|scope| scope.trim() == "Device") {
+            continue;
+        }
         let kind = fs::read_to_string(p.join("type"))
             .unwrap_or_default()
             .trim()
@@ -3046,6 +3054,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn power_check_distinguishes_host_from_peripheral_supplies() {
+        let dir = TestDir::new("power-scope");
+        let supply = |name: &str, kind: &str, scope: Option<&str>| {
+            let path = dir.0.join(name);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("type"), format!("{kind}\n")).unwrap();
+            if let Some(scope) = scope {
+                fs::write(path.join("scope"), format!("{scope}\n")).unwrap();
+            }
+            path
+        };
+        let check = || check_ac_power_in(&dir.0);
+        assert!(check().is_ok());
+        supply("peripheral", "Battery", Some("Device"));
+        assert!(check().is_ok());
+
+        let battery = supply("battery", "Battery", Some("System"));
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        let usb = supply("usb", "USB", Some("Device"));
+        fs::write(usb.join("online"), "1\n").unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::write(usb.join("scope"), "System\n").unwrap();
+        assert!(check().is_ok());
+
+        fs::write(usb.join("online"), "0\n").unwrap();
+        fs::write(battery.join("scope"), "Unknown\n").unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::remove_file(battery.join("scope")).unwrap();
+        let ac = supply("ac", "Mains", None);
+        fs::write(ac.join("online"), "0\n").unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::write(ac.join("online"), "1\n").unwrap();
+        assert!(check().is_ok());
     }
 
     // ---- Minimal DER / Image4 / ZIP helpers for offline synthetic fixtures ----
