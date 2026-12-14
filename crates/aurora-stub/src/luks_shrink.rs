@@ -305,7 +305,7 @@ pub fn plan_root_shrink(opts: &ShrinkOptions) -> Result<ShrinkPlan> {
     }
 
     // Verify both primary and backup GPT copies are valid before touching anything.
-    verify_gpt_dual_copies(&opts.disk, table.sector_size, None)?;
+    verify_gpt_dual_copies(&opts.disk, table.sector_size, None).map_err(preflight_gpt_error)?;
 
     let part_rdev = device_rdev(&opts.partition)?;
     let entry = locate_partition_in_gpt(&table, &opts.partition, part_rdev)?;
@@ -1138,6 +1138,17 @@ fn maybe_inject_fault(checkpoint: &str) {
     }
 }
 
+// The same reader also verifies writes. Only the initial check can say
+// that no resize took place, including when the caller requested a commit.
+fn preflight_gpt_error(error: Error) -> Error {
+    match error {
+        Error::Verify(reason) => Error::Refused(format!(
+            "GPT preflight failed. No resize was performed. {reason}"
+        )),
+        other => other,
+    }
+}
+
 /// Verify both primary and backup GPT headers and partition arrays directly on `disk`
 /// using IEEE 802.3 CRC32. When `expected_part` is `Some((part_num, start_lba, end_lba))`,
 /// also verify that 1-based partition entry matches those exact LBAs.
@@ -1943,6 +1954,30 @@ mod tests {
             let mut cur = Cursor::new(&img);
             verify_gpt_reader(&mut cur, img.len() as u64, ss, Some((1, start, end)))
                 .expect("valid dual GPT must pass");
+        }
+    }
+
+    #[test]
+    fn split_gpt_distinguishes_preflight_from_post_write_failure() {
+        for (ss, total, start, end) in [(512u64, 4096u64, 2048u64, 3071u64), (4096, 512, 256, 383)] {
+            let mut img = build_synthetic_gpt(ss, total, start, end);
+            let shorter = build_synthetic_gpt(ss, total, start, end - 1);
+            // Each copy has valid checksums, but they describe different extents.
+            let backup = img.len() - ss as usize - 128 * 128;
+            img[backup..].copy_from_slice(&shorter[backup..]);
+            let check = |expected| {
+                verify_gpt_reader(&mut Cursor::new(&img), img.len() as u64, ss, expected)
+            };
+            let before = check(None).map_err(preflight_gpt_error).unwrap_err();
+            assert!(matches!(before, Error::Refused(_)));
+            assert!(before.to_string().contains("No resize was performed"));
+            assert!(before.to_string().contains("disagree"));
+            assert!(!before.to_string().contains("after commit"));
+
+            let after = check(Some((1, start, end))).unwrap_err();
+            assert!(matches!(after, Error::Verify(_)));
+            assert!(after.to_string().contains("after commit"));
+            assert!(!after.to_string().contains("No resize was performed"));
         }
     }
 
