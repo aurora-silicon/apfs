@@ -445,6 +445,29 @@ fn installed_bundle(stub: &Stub) -> Result<(String, Release)> {
     Ok((bundle.clone(), release))
 }
 
+/// Read the single `BuildIdentity` dictionary from the stub's installed
+/// `Preboot/<vgid>/<Restore>/BuildManifest.plist` (read-only).
+pub(crate) fn installed_identity(stub: &Stub) -> Result<Value> {
+    let vgid = stub.vgid_text();
+    let configured = configured_restore_path(stub)?;
+    let manifest = plist::parse(&stub.read(
+        Role::Preboot,
+        &format!("{vgid}/{configured}/BuildManifest.plist"),
+        16 << 20,
+    )?)?;
+    let identities = manifest
+        .get("BuildIdentities")
+        .and_then(Value::as_array)
+        .unwrap_or_default();
+    let [identity] = identities else {
+        refuse!(
+            "the installed BuildManifest.plist has {} identities, not one",
+            identities.len()
+        );
+    };
+    Ok(identity.clone())
+}
+
 /// One file of the new bundle, relative to it.
 pub(crate) enum Item {
     Dir(String),
@@ -1367,6 +1390,149 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Re-stitch `Preboot/<vgid>/boot/<nsih>` and `Recovery/<vgid>/boot/<nsih>`
+/// (and swap `boot/active` on both volumes) from the stub's already-installed
+/// `Restore` bundle using a personalized `IM4M` ticket file (for example, the
+/// `snuf`-bound ticket saved by `policy --create-main-full --save-ticket`).
+pub fn restitch_boot(s: &mut Session, isc: &Path, apticket_path: &Path) -> Result<()> {
+    let ticket = std::fs::read(apticket_path)?;
+    let id = crate::tss::identity_from_isc(isc)?;
+    restitch_boot_bytes(s, &id, &ticket)
+}
+
+/// Same as [`restitch_boot`], taking an in-memory personalized `IM4M` ticket
+/// and already-read [`crate::tss::IscIdentity`] so callers such as
+/// `policy --create-main-full` and `upgrade-stub` can stage and verify the
+/// `snuf`-bound `boot/<nsih>` tree inside `before_commit` while `iSCPreboot`
+/// is already held open exclusively, before any `iSCPreboot` write or
+/// irreversible `0x03` commit.
+pub fn restitch_boot_bytes(
+    s: &mut Session,
+    id: &crate::tss::IscIdentity,
+    ticket: &[u8],
+) -> Result<()> {
+    let manifest = Manifest::parse(ticket)?;
+    let ticket_id = crate::tss::identity_from_apticket(ticket)?;
+    if ticket_id.ecid != id.ecid
+        || ticket_id.board_id != id.board_id
+        || ticket_id.chip_id != id.chip_id
+        || ticket_id.security_domain != id.security_domain
+    {
+        refuse!("--apticket hardware identity does not match iSCPreboot SFR ticket");
+    }
+    let (bundle, release) = installed_bundle(&s.stub)?;
+    let identity = installed_identity(&s.stub)?;
+    let bootcaches_xml = s.stub.read(Role::System, BOOTCACHES, 1 << 20)?;
+    let vgid = s.stub.vgid_text();
+    let Some(id_manifest) = identity.get("Manifest").and_then(Value::as_dict) else {
+        refuse!("installed BuildManifest identity lacks Manifest");
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut items = Vec::new();
+    for (_, entry) in id_manifest {
+        let Some(src_path) = entry.string_at(&["Info", "Path"]) else {
+            continue;
+        };
+        if !seen.insert(src_path.to_string()) {
+            continue;
+        }
+        let rel = format!("{vgid}/{bundle}/{src_path}");
+        if let Some(bytes) = s.stub.read_optional(Role::Preboot, &rel, 64 << 20)? {
+            items.push(Item::File(src_path.to_string(), bytes));
+        }
+    }
+    let pb = crate::tss::build_boot_dir(
+        &bootcaches_xml,
+        &identity,
+        &items,
+        ticket,
+        &manifest,
+        id.ecid,
+    )?;
+    let old_active_p = match s
+        .stub
+        .read_optional(Role::Preboot, &format!("{vgid}/boot/active"), 256)?
+    {
+        Some(b) => String::from_utf8_lossy(&b).trim().to_string(),
+        None => String::new(),
+    };
+    let old_active_r = match s
+        .stub
+        .read_optional(Role::Recovery, &format!("{vgid}/boot/active"), 256)?
+    {
+        Some(b) => String::from_utf8_lossy(&b).trim().to_string(),
+        None => String::new(),
+    };
+    println!(
+        "restitch-boot: nsih={} ({} stitched + {} raw objects)",
+        pb.nsih, pb.stitched_count, pb.raw_count
+    );
+    let ticket_path = format!(
+        "{vgid}/{bundle}/{}",
+        pb.restore_ticket_name(&release.device_class)
+    );
+    let ticket_exists = s
+        .stub
+        .read_optional(Role::Preboot, &ticket_path, 1 << 20)?;
+    let (mut write_p, mut swap_p) = if old_active_p.is_empty() {
+        (pb.preboot_ops(&vgid), Vec::new())
+    } else {
+        boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active_p)
+    };
+    if let Some(old_ticket) = ticket_exists {
+        let old_hash = hex_upper(&sha384(&old_ticket));
+        let prev_tag = short(&old_hash);
+        let ticket_next = format!("{ticket_path}{NEXT}");
+        write_p.push(Op::Write {
+            path: ticket_next.clone(),
+            content: Content::Bytes(pb.ticket.clone()),
+            mode: 0o644,
+        });
+        swap_p.push(Op::Rename {
+            from: ticket_path.clone(),
+            to: format!("{ticket_path}.prev-{prev_tag}"),
+        });
+        swap_p.push(Op::Rename {
+            from: ticket_next,
+            to: ticket_path,
+        });
+    } else {
+        write_p.push(Op::Write {
+            path: ticket_path,
+            content: Content::Bytes(pb.ticket.clone()),
+            mode: 0o644,
+        });
+    }
+    let (write_r, swap_r) = if old_active_r.is_empty() {
+        (pb.recovery_ops(&vgid), Vec::new())
+    } else {
+        boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active_r)
+    };
+    if !s.commit {
+        crate::edit::print_plan(Role::Preboot, "write restitched boot dir + ticket", &write_p);
+        crate::edit::print_plan(Role::Recovery, "write restitched boot dir", &write_r);
+        if !swap_r.is_empty() {
+            crate::edit::print_plan(Role::Recovery, "swap boot/active", &swap_r);
+        }
+        if !swap_p.is_empty() {
+            crate::edit::print_plan(Role::Preboot, "swap boot/active", &swap_p);
+        }
+        println!("plan only: nothing is written without --commit");
+        return Ok(());
+    }
+    s.step(Role::Preboot, "restitch-boot", write_p)?;
+    s.step(Role::Recovery, "restitch-boot", write_r)?;
+    if !swap_r.is_empty() {
+        s.step(Role::Recovery, "restitch-active", swap_r)?;
+    }
+    if !swap_p.is_empty() {
+        s.step(Role::Preboot, "restitch-active", swap_p)?;
+    }
+    verify_staged_boot(&s.stub)?;
+    println!("restitch-boot: active boot dir updated and verified");
+    Ok(())
+}
+
 /// Ask Apple's signing server (or a saved ticket) to personalize `plan` for
 /// this Mac, and add the ticket to its Restore bundle under its ECID name.
 fn personalize(
@@ -1387,6 +1553,7 @@ fn personalize(
         security_mode: id.security_mode,
         ap_nonce: crate::tss::random_bytes()?,
         sep_nonce: crate::tss::random_bytes()?,
+        snuf: None,
     };
     let saved = match &args.apticket {
         Some(path) => Some(std::fs::read(path)?),

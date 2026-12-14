@@ -43,6 +43,7 @@ const OP_RESET_LOCAL: u32 = 0x04;
 const OP_RESIGN: u32 = 0x13;
 const OP_POLICY_DIGEST: u32 = 0x3D;
 const OP_VERIFY_PAIRING: u32 = 0x44;
+const OP_CREATE_MAIN: u32 = 0x4E;
 const OP_CHECK: u32 = 0x50;
 const OP_CREATE_PAIRED: u32 = 0x52;
 
@@ -79,6 +80,8 @@ impl Read {
     }
 }
 
+/// Full Security mode for fresh LocalPolicy creation (tag 3 = 1).
+pub const SECURITY_FULL: u64 = 1;
 /// The security mode Linux's paired recovery policies were created with
 /// (11-30, T8112): 2. The value goes in the request's tag 3 as is; the
 /// owner sets the main policy's mode later in recoveryOS.
@@ -174,6 +177,29 @@ pub fn create_paired(manifest: &[u8], vgid: &[u8; 16], handle: &[u8], mode: u64)
         &[
             (8, &schema),
             (1, manifest),
+            (4, vgid),
+            (3, &mode),
+            (5, handle),
+        ],
+    )
+}
+
+/// Create the main (boot) LocalPolicy for the volume group `vgid`, paired to
+/// `recovery_policy` (the signed policy returned by [`create_paired`]).
+pub fn create_main(
+    manifest: &[u8],
+    recovery_policy: &[u8],
+    vgid: &[u8; 16],
+    handle: &[u8],
+    mode: u64,
+) -> Vec<u8> {
+    let (schema, mode) = (uint(SCHEMA), uint(mode));
+    fields_request(
+        OP_CREATE_MAIN,
+        &[
+            (8, &schema),
+            (1, manifest),
+            (2, recovery_policy),
             (4, vgid),
             (3, &mode),
             (5, handle),
@@ -731,5 +757,23 @@ mod tests {
         };
         assert!(NonceTransaction::begin(&mut sep, b"h").is_err());
         assert_eq!(sep.ops, [2]);
+    }
+
+    #[test]
+    fn create_main_frame_places_handle_tag_5_at_tail() {
+        let handle = b"aurora-owner-ctx";
+        let vgid = [0x42u8; 16];
+        let req = create_main(b"IM4M", b"RECPOL", &vgid, handle, SECURITY_FULL);
+        assert_eq!(op(&req), OP_CREATE_MAIN);
+        let at = req.len() - handle.len();
+        assert_eq!(&req[at - 2..at], &[0x85, handle.len() as u8]);
+        assert_eq!(&req[at..], handle);
+        let parsed = fields(&req);
+        let tags: Vec<u8> = parsed.iter().map(|(t, _)| *t).collect();
+        assert_eq!(tags, vec![8, 1, 2, 4, 3, 5]);
+        assert_eq!(parsed[1].1, b"IM4M");
+        assert_eq!(parsed[2].1, b"RECPOL");
+        assert_eq!(parsed[3].1, &vgid[..]);
+        assert_eq!(parsed[4].1, &[1]);
     }
 }

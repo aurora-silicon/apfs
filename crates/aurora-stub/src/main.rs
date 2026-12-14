@@ -146,6 +146,14 @@ commands:
                                the only one in the container)
       --uid <n>                the session uid of the owner's context (default 501)
       --password-fd <n>        read the owner's password from this descriptor
+      --create-main-full       create Full-Security main (0x4E) + paired-recovery
+                               (0x52) LocalPolicy pair bound to a live TSS snuf
+                               ticket; on --phase commit, atomically restitches
+                               Preboot/Recovery boot/<nsih> before iSCPreboot
+                               writes or 0x03 commit (needs --container-uuid)
+      --save-ticket <path>     save the snuf-bound IM4M ticket (mode 0600)
+      --probe-main-full        non-destructive --phase txn probe of 0x52+0x4E
+                               using a random scratch VGID (zero disk writes)
   policy-retire     set the stub's LocalPolicy aside on iSCPreboot (a rename),
                     so that choosing the stub in Startup Options has macOS make
                     a new one for the firmware update-firmware staged; needs
@@ -217,6 +225,9 @@ struct Args {
     uid: Option<String>,
     personalize: bool,
     from_this_stub: bool,
+    probe_main_full: bool,
+    create_main_full: bool,
+    save_ticket: Option<PathBuf>,
     password_fd: Option<String>,
     sysfw_action: Option<String>,
     target: Option<String>,
@@ -283,6 +294,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-volume-group",
             "--uid",
             "--password-fd",
+            "--probe-main-full",
+            "--create-main-full",
+            "--save-ticket",
+            "--tss-url",
+            "--tss-cacert",
         ],
         "owner-sync" => &[
             "--owner-container",
@@ -292,6 +308,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         ],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
+        "restitch-boot" => &["--apticket"],
         "update-firmware" => &[
             "--ipsw",
             "--basesystem",
@@ -324,7 +341,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         if matches!(
             flag.as_str(),
             "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
-                | "--personalize" | "--from-this-stub"
+                | "--personalize" | "--from-this-stub" | "--probe-main-full"
+                | "--create-main-full"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -357,6 +375,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--from-this-stub" => {
                     if std::mem::replace(&mut a.from_this_stub, true) {
                         return Err(usage("--from-this-stub given twice".into()));
+                    }
+                    continue;
+                }
+                "--probe-main-full" => {
+                    if std::mem::replace(&mut a.probe_main_full, true) {
+                        return Err(usage("--probe-main-full given twice".into()));
+                    }
+                    continue;
+                }
+                "--create-main-full" => {
+                    if std::mem::replace(&mut a.create_main_full, true) {
+                        return Err(usage("--create-main-full given twice".into()));
                     }
                     continue;
                 }
@@ -414,6 +444,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-volume-group" => a.owner_volume_group.replace(value).map(drop),
             "--uid" => a.uid.replace(value).map(drop),
             "--password-fd" => a.password_fd.replace(value).map(drop),
+            "--save-ticket" => a.save_ticket.replace(value.into()).map(drop),
             "--target" => a.target.replace(value).map(drop),
             "--route" => a.route.replace(value).map(drop),
             "--disk" => a.disk.replace(value.into()).map(drop),
@@ -621,6 +652,15 @@ fn run(a: Args) -> Result<(), Error> {
         "arm-finish" => stage1::arm(&mut s),
         "disarm" => stage1::disarm(&mut s),
         "rollback" => stage1::rollback(&mut s),
+        "restitch-boot" => {
+            let Some(isc) = s.isc.clone() else {
+                return Err(usage("restitch-boot needs --isc <iSCPreboot partition>"));
+            };
+            let Some(apticket) = a.apticket else {
+                return Err(usage("restitch-boot needs --apticket <im4m path>"));
+            };
+            firmware::restitch_boot(&mut s, &isc, &apticket)
+        }
         "update-firmware" => {
             let Some(mode) = a.mode else {
                 return Err(usage(
@@ -731,15 +771,16 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     let Some(isc_path) = a.isc else {
         return Err(usage("policy needs --isc <iSCPreboot partition>"));
     };
-    let s = Session::open(
+    let restitch_stub = a.create_main_full && phase == policy::Phase::Commit;
+    let mut s = Session::open(
         Options {
             device,
             container,
             journal: a.journal,
             isc: None,
-            commit: false,
+            commit: restitch_stub,
         },
-        false,
+        restitch_stub,
     )?;
     // iBoot does not boot a volume group whose Data volume is unencrypted:
     // a LocalPolicy for one would only arm an unbootable stub.
@@ -748,16 +789,29 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             "the stub's Data volume is unencrypted, so iBoot will not boot it; recreate it with `create --data encrypted` before a policy".into(),
         ));
     }
+    if a.probe_main_full && a.create_main_full {
+        return Err(usage(
+            "give at most one of --probe-main-full and --create-main-full",
+        ));
+    }
     // The stub must not be newer than the Mac's system firmware: checked
-    // before the enclave or iSCPreboot is touched.
-    let manifest = firmware::policy_preflight(&s.stub, &isc_path)?;
+    // before the enclave or iSCPreboot is touched. (Skipped for the read-only
+    // scratch-VGID --probe-main-full diagnostic, which writes zero bytes.)
+    let manifest = if a.probe_main_full {
+        Vec::new()
+    } else {
+        firmware::policy_preflight(&s.stub, &isc_path)?
+    };
     // From here a run may owe cleanup (a reset, files to remove), so losing
     // stdout must not end it: SIGPIPE is ignored and progress is best effort.
     // SAFETY: setting a signal disposition; the call takes integers only.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let mut isc = iscp::Isc::open(&isc_path, phase >= policy::Phase::Write)?;
+    let mut isc = iscp::Isc::open(
+        &isc_path,
+        !a.probe_main_full && phase >= policy::Phase::Write,
+    )?;
     let mut sep = sepdev::SepPnon::open()?;
     let uid = match &a.uid {
         Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
@@ -780,6 +834,123 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
     } else {
         (owner::SecretBytes::empty(), Vec::new(), Vec::new())
     };
+    let mut log_line = |line: &str| {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    };
+    if a.probe_main_full {
+        if phase != policy::Phase::Txn {
+            return Err(usage("--probe-main-full requires --phase txn --commit"));
+        }
+        let identity = firmware::installed_identity(&s.stub)?;
+        let isc_id = tss::identity_from_apticket(&isc.read("SFR/current/apticket.der")?)?;
+        let tss_url = a.tss_url.as_deref().unwrap_or(tss::DEFAULT_TSS_URL);
+        let tss_cacert = a.tss_cacert.as_deref();
+        // Fresh random scratch VGID: never touches any real volume group on disk.
+        let scratch_vgid = tss::random_bytes::<16>()?;
+        let result = policy::probe_main_full(
+            &mut sep,
+            &isc,
+            &policy::Inputs {
+                vgid: scratch_vgid,
+                manifest: &manifest,
+                unlock: &unlock,
+                volume_key: &volume_key,
+                password: &password,
+                uid,
+            },
+            |proposed| {
+                let target = tss::TargetIdentity {
+                    ecid: isc_id.ecid,
+                    board_id: Some(isc_id.board_id),
+                    chip_id: Some(isc_id.chip_id),
+                    security_domain: Some(isc_id.security_domain),
+                    production_mode: isc_id.production_mode,
+                    security_mode: isc_id.security_mode,
+                    ap_nonce: tss::random_bytes()?,
+                    sep_nonce: tss::random_bytes()?,
+                    snuf: Some(proposed),
+                };
+                tss::personalize_ticket(&identity, &target, tss_url, tss_cacert)
+            },
+            &mut log_line,
+        );
+        drop(password);
+        return result;
+    }
+    if a.create_main_full {
+        let identity = firmware::installed_identity(&s.stub)?;
+        let isc_id = tss::identity_from_apticket(&isc.read("SFR/current/apticket.der")?)?;
+        let tss_url = a.tss_url.as_deref().unwrap_or(tss::DEFAULT_TSS_URL);
+        let tss_cacert = a.tss_cacert.as_deref();
+        let vgid = s.stub.vgid;
+        // Pre-open `--save-ticket` before starting the SEP transaction so an
+        // unwritable path fails cleanly before `0x03 commit`.
+        let mut ticket_file = if phase > policy::Phase::Plan {
+            if let Some(path) = &a.save_ticket {
+                use std::os::unix::fs::OpenOptionsExt;
+                Some(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(path)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let result = policy::run_main_full_with_hook(
+            &mut sep,
+            &mut isc,
+            &policy::Inputs {
+                vgid,
+                manifest: &manifest,
+                unlock: &unlock,
+                volume_key: &volume_key,
+                password: &password,
+                uid,
+            },
+            phase,
+            |proposed| {
+                let target = tss::TargetIdentity {
+                    ecid: isc_id.ecid,
+                    board_id: Some(isc_id.board_id),
+                    chip_id: Some(isc_id.chip_id),
+                    security_domain: Some(isc_id.security_domain),
+                    production_mode: isc_id.production_mode,
+                    security_mode: isc_id.security_mode,
+                    ap_nonce: tss::random_bytes()?,
+                    sep_nonce: tss::random_bytes()?,
+                    snuf: Some(proposed),
+                };
+                tss::personalize_ticket(&identity, &target, tss_url, tss_cacert)
+            },
+            |ticket, _proposed| {
+                if restitch_stub {
+                    firmware::restitch_boot_bytes(&mut s, &isc_id, ticket)
+                } else {
+                    Ok(())
+                }
+            },
+            &mut log_line,
+        );
+        drop(password);
+        if let Ok(Some(outcome)) = &result {
+            log_line(&format!("policy-kind: {}", outcome.kind.as_str()));
+            if let Some(mut f) = ticket_file.take() {
+                use std::io::Write;
+                f.write_all(&outcome.manifest)?;
+                f.sync_all()?;
+            }
+        }
+        return result.map(|_| ());
+    }
     let result = policy::run(
         &mut sep,
         &mut isc,
@@ -792,14 +963,15 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
             uid,
         },
         phase,
-        &mut |line| {
-            use std::io::Write;
-            let mut out = std::io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        },
+        &mut log_line,
     );
     drop(password);
+    if result.is_ok() && phase > policy::Phase::Plan {
+        log_line(&format!(
+            "policy-kind: {}",
+            policy::PolicyKind::RecoveryOnly.as_str()
+        ));
+    }
     result
 }
 
