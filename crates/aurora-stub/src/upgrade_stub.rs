@@ -2451,8 +2451,18 @@ where
     // Check container free space vs growth requirement.
     let free_bytes = ro.stub.free_bytes()?;
     let size_bytes = ro.stub.size_bytes();
-    let grow_target_bytes = args.grow_target_mb.saturating_mul(1 << 20);
+    let grow_target_bytes = args.grow_target_mb.checked_mul(1 << 20)
+        .ok_or_else(|| Error::Refused("growth target is too large".into()))?;
     let needs_grow = args.grow_stub && size_bytes < grow_target_bytes;
+    if is_partition && needs_grow {
+        let current = file_or_block_size(&args.device)?;
+        if current < grow_target_bytes {
+            let disk = args.disk.as_deref().ok_or_else(|| {
+                Error::Refused("growing this partition requires --disk <whole-disk>".into())
+            })?;
+            crate::growth::plan(disk, &args.device, current, grow_target_bytes)?;
+        }
+    }
     println!(
         "  container:       {} MB total, {} MB free{}",
         size_bytes >> 20,
@@ -3862,72 +3872,12 @@ pub fn grow_stub_in_place(
 }
 
 fn extend_gpt_partition_in_place(disk: &Path, partition: &Path, target_bytes: u64) -> Result<()> {
-    let out = Command::new("sfdisk")
-        .args(["--json", &disk.to_string_lossy()])
-        .output()?;
-    if !out.status.success() {
-        refuse!("sfdisk --json {} failed", disk.display());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let doc = json::parse(&text)?;
-    let Some(pt) = doc.get("partitiontable") else {
-        refuse!("sfdisk JSON missing partitiontable");
-    };
-    let sector_size = pt
-        .get("sectorsize")
-        .and_then(Value::as_u64)
-        .unwrap_or(4096);
-    let last_lba = pt
-        .get("lastlba")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| Error::Refused("sfdisk JSON missing lastlba".into()))?;
-    let Some(parts) = pt.get("partitions").and_then(Value::as_array) else {
-        refuse!("sfdisk JSON missing partitions");
-    };
-    let target_sectors = target_bytes.div_ceil(sector_size);
-    let dev_str = partition.to_string_lossy();
-    let mut part_start = None;
-    let mut part_size = None;
-    let mut part_num = None;
-    let mut all_ranges = Vec::new();
-    for (idx, p) in parts.iter().enumerate() {
-        let start = p.get("start").and_then(Value::as_u64).unwrap_or(0);
-        let size = p.get("size").and_then(Value::as_u64).unwrap_or(0);
-        let node = p.str_field("node").unwrap_or("");
-        all_ranges.push((start, start.saturating_add(size), node.to_string()));
-        if node == dev_str {
-            part_start = Some(start);
-            part_size = Some(size);
-            let suffix_num = node
-                .rsplit_once('p')
-                .and_then(|(_, n)| n.parse::<usize>().ok())
-                .unwrap_or(idx + 1);
-            part_num = Some(suffix_num);
-        }
-    }
-    let (Some(start), Some(cur_size), Some(pnum)) = (part_start, part_size, part_num) else {
-        refuse!("cannot locate {} in GPT of {}", partition.display(), disk.display());
-    };
-    let next_start = all_ranges
-        .iter()
-        .filter(|(s, _, _)| *s > start)
-        .map(|(s, _, _)| *s)
-        .min()
-        .unwrap_or(last_lba + 1);
-    let max_contiguous = next_start.saturating_sub(start);
-    if max_contiguous < target_sectors {
-        refuse!(
-            "only {} MB contiguous unallocated space follows {} (need {} MB); \
-             refusing to shrink Linux or relocate automatically",
-            (max_contiguous * sector_size) >> 20,
-            partition.display(),
-            target_bytes >> 20
-        );
-    }
-    if cur_size >= target_sectors {
+    let plan = crate::growth::plan(disk, partition, file_or_block_size(partition)?, target_bytes)?;
+    let pnum = plan.number;
+    let add_sectors = plan.extra;
+    if add_sectors == 0 {
         return Ok(());
     }
-    let add_sectors = target_sectors - cur_size;
     let mut child = Command::new("sfdisk")
         .args(["--no-reread", "-N", &pnum.to_string(), &disk.to_string_lossy()])
         .stdin(std::process::Stdio::piped())
@@ -3944,6 +3894,9 @@ fn extend_gpt_partition_in_place(disk: &Path, partition: &Path, target_bytes: u6
         .status()?;
     if !px.success() {
         refuse!("partx -u failed refreshing partition {pnum} on {}", disk.display());
+    }
+    if file_or_block_size(partition)? != plan.bytes {
+        refuse!("partition size after partx differs from the growth plan, stopping before APFS resize");
     }
     Ok(())
 }
