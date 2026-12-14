@@ -305,8 +305,8 @@ pub fn rollback(s: &mut Session) -> Result<()> {
     }
     if !s.baseline_unchanged()? {
         refuse!(
-            "Finish Installation has run since this update began, so the LocalPolicy names \
-             the new objects; roll forward instead (stage the old ones and run it again)"
+            "cannot verify the original startup state. Rollback refused. \
+             Keep the journal and inspect the boot objects and LocalPolicy before continuing"
         );
     }
     for step in &s.journal.steps {

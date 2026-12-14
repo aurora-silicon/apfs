@@ -350,12 +350,49 @@ fn report(s: &Session) -> Result<()> {
                 "  pass --isc to check whether LocalPolicy still matches the pre-update firmware"
             );
         } else if !s.baseline_unchanged()? {
-            println!(
-                "  Finish Installation has run since: `update-firmware --finalize` completes it"
-            );
+            println!("  {}", changed_baseline_hint(sys.markers(), enrolled.is_some()));
         }
     }
     Ok(())
+}
+
+// A replacement policy can precede enrollment. Even an enrolled object
+// cannot tell us whether Linux has booted from this volume since the update.
+fn changed_baseline_hint(markers: Markers, enrolled: bool) -> &'static str {
+    match (markers, enrolled) {
+        (Markers::Inconsistent, _) => {
+            "Installation markers disagree. Keep the journal and check the stub."
+        }
+        (Markers::Armed, _) => {
+            "Finish Installation is still armed. Keep the journal until enrollment and boot verification are complete."
+        }
+        (Markers::Installed, false) => {
+            "No enrolled Stage 1 was found. Keep the journal and check enrollment."
+        }
+        (Markers::Installed, true) => {
+            "Startup state changed. Keep the journal until you verify Stage 1 and a Linux boot from this volume on the target firmware."
+        }
+    }
+}
+
+#[test]
+fn changed_baseline_does_not_prove_enrollment_or_boot() {
+    for enrolled in [false, true] {
+        let armed = changed_baseline_hint(Markers::Armed, enrolled);
+        assert!(armed.contains("still armed"));
+        let mixed = changed_baseline_hint(Markers::Inconsistent, enrolled);
+        assert!(mixed.contains("markers disagree"));
+        let installed = changed_baseline_hint(Markers::Installed, enrolled);
+        if enrolled {
+            assert!(installed.contains("Linux boot from this volume"));
+        } else {
+            assert!(installed.contains("check enrollment"));
+        }
+        for hint in [armed, mixed, installed] {
+            assert!(hint.contains("Keep the journal"));
+            assert!(!hint.contains("finaliz"));
+        }
+    }
 }
 
 /// Each boot directory, checked against its own ticket.
