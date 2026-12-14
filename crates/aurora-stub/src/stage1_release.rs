@@ -162,8 +162,7 @@ pub fn custom_path(value: &str) -> bool {
 }
 
 pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<ResolvedStage1> {
-    use std::io::{IsTerminal, Read, Write};
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::{IsTerminal, Write};
 
     if !custom_path(value) || value.chars().any(char::is_control) {
         refuse!("use an explicit path such as ./build/ for a custom Stage 1");
@@ -172,16 +171,7 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
     if path.is_dir() {
         path.push("aura.bin");
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(&path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > OBJECT_LIMIT as u64 {
-        refuse!("custom Stage 1 must be a regular file of at most {OBJECT_LIMIT} bytes");
-    }
-    let mut bytes = Vec::new();
-    file.take(OBJECT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    let bytes = crate::window::read_local(&path)?;
     let (format, version) = check_custom_image(&bytes, soc)?;
     let digest = sha256(&bytes);
     eprintln!("UNSIGNED custom Stage 1 {version} for {soc} from {}", path.display());
@@ -205,7 +195,7 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
 }
 
 fn check_custom_image(bytes: &[u8], soc: &str) -> Result<(Format, String)> {
-    if !(m1n1::PAGE..=OBJECT_LIMIT).contains(&bytes.len()) || bytes.len() % m1n1::PAGE != 0 {
+    if bytes.len() < m1n1::PAGE || bytes.len() % m1n1::PAGE != 0 {
         refuse!("custom Stage 1 must use complete 16 KiB pages within the size limit");
     }
     let format = resolve_format(bytes, None)?;

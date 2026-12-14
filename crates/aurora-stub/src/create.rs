@@ -230,15 +230,7 @@ fn prepare_stage1(args: &CreateArgs) -> Result<Option<Vec<u8>>> {
         }
         return Ok(None);
     };
-    let object = fs::read(object_path)?;
-    if object.len() > stage1::OBJECT_LIMIT {
-        refuse!(
-            "{} is {} bytes; a Stage 1 object is at most {}",
-            object_path.display(),
-            object.len(),
-            stage1::OBJECT_LIMIT
-        );
-    }
+    let object = crate::window::read_local(object_path)?;
     let vars = match &args.esp_uuid {
         Some(raw) => {
             let Some(parsed) = stub::parse_uuid(raw) else {
@@ -1175,6 +1167,9 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         None => None,
     };
 
+    if let Some(bytes) = stage1_bytes.as_deref() {
+        crate::window::check(&plan.release.chip, bytes, step2_template.as_deref().unwrap_or_default())?;
+    }
     let mut app_entries = Vec::new();
     if let Some(app_dir) = &args.app_dir {
         collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
