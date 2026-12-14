@@ -786,9 +786,16 @@ pub fn execute_root_shrink(opts: &ShrinkOptions, plan: &ShrinkPlan) -> Result<Sh
                     "dm-crypt size mismatch after resize: dmsetup={active_bytes} sysfs={sysfs_bytes}"
                 )));
             }
-            if active_bytes > plan.target_inner_bytes {
+            if post_seg.data_offset_512.checked_mul(512) != Some(*payload_offset_bytes)
+                || (post_seg.backing_major, post_seg.backing_minor) != device_rdev(&plan.partition)?
+            {
+                return Err(Error::Verify(
+                    "mapping offset or backing partition changed. GPT untouched".into(),
+                ));
+            }
+            if active_bytes != plan.target_inner_bytes {
                 return Err(Error::Verify(format!(
-                    "dm-crypt mapping {} still {} bytes (> target {} bytes); refusing to touch GPT",
+                    "dm-crypt mapping {} is {} bytes (expected {} bytes). GPT untouched",
                     mapper_name, active_bytes, plan.target_inner_bytes
                 )));
             }
@@ -971,9 +978,9 @@ fn resize_and_verify_btrfs(
             expected_dev.display()
         )));
     }
-    if *got_size > target_bytes {
+    if *got_size == 0 || *got_size > target_bytes {
         return Err(Error::Verify(format!(
-            "btrfs device size {} bytes still exceeds target {} bytes after resize",
+            "invalid Btrfs device size {} bytes after resize to {} bytes",
             got_size, target_bytes
         )));
     }
@@ -1138,6 +1145,9 @@ fn shrink_gpt_partition_entry(disk: &Path, part_num: usize, target_sectors: u64)
     let mut child = Command::new("sfdisk")
         .args([
             "--no-reread",
+            "--no-tell-kernel",
+            "--wipe", "never",
+            "--wipe-partitions", "never",
             "-N",
             &part_num.to_string(),
             &disk.to_string_lossy(),
@@ -1269,8 +1279,13 @@ fn verify_gpt_reader<R: Read + Seek>(
         )));
     }
 
-    let pri_array = read_exact_at(reader, pri_entries_lba * sector_size, array_len)?;
-    let bak_array = read_exact_at(reader, bak_entries_lba * sector_size, array_len)?;
+    let array_offset = |lba: u64| {
+        lba.checked_mul(sector_size)
+            .filter(|offset| disk_size.checked_sub(*offset).is_some_and(|n| n >= array_len as u64))
+            .ok_or_else(|| Error::Verify("GPT partition array outside disk".into()))
+    };
+    let pri_array = read_exact_at(reader, array_offset(pri_entries_lba)?, array_len)?;
+    let bak_array = read_exact_at(reader, array_offset(bak_entries_lba)?, array_len)?;
 
     let calc_pri_crc = crc32_ieee(&pri_array);
     let calc_bak_crc = crc32_ieee(&bak_array);
@@ -1754,6 +1769,7 @@ fn resolve_mounted_rw_target(
             "-n",
             "-o",
             "SOURCE,FSTYPE,OPTIONS",
+            "--nofsroot",
             "--target",
             &target.to_string_lossy(),
         ],
@@ -1796,7 +1812,7 @@ fn resolve_mounted_rw_target(
 
 fn find_mounts_for_device(dev: &Path) -> Result<Option<PathBuf>> {
     let out = Command::new("findmnt")
-        .args(["-n", "-o", "TARGET", "-S", &dev.to_string_lossy()])
+        .args(["-n", "--nofsroot", "-o", "TARGET", "-S", &dev.to_string_lossy()])
         .output()?;
     if !out.status.success() {
         return Ok(None);
@@ -2008,6 +2024,23 @@ mod tests {
             let mut cur = Cursor::new(&img);
             verify_gpt_reader(&mut cur, img.len() as u64, ss, Some((1, start, end)))
                 .expect("valid dual GPT must pass");
+        }
+    }
+
+    #[test]
+    fn gpt_array_offsets_must_fit_on_disk() {
+        for header in [4096, 511 * 4096] {
+            for lba in [511_u64, u64::MAX] {
+                let mut img = build_synthetic_gpt(4096, 512, 256, 383);
+                let h = &mut img[header..header + 92];
+                h[72..80].copy_from_slice(&lba.to_le_bytes());
+                h[16..20].fill(0);
+                let crc = crc32_ieee(h);
+                h[16..20].copy_from_slice(&crc.to_le_bytes());
+                let err = verify_gpt_reader(&mut Cursor::new(&img), img.len() as u64, 4096, None)
+                    .unwrap_err();
+                assert!(err.to_string().contains("outside disk"), "{err}");
+            }
         }
     }
 
