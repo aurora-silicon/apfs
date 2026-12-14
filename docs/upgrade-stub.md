@@ -340,6 +340,16 @@ release its dependents. A long replay has no service start timeout.
 Progress goes to the console. On failure keep the volumes locked and
 offline, correct the cause and retry from independent recovery.
 
+A failed disk wait or replay requests `emergency.target`. The hook stages
+`systemctl` and adds an optional pre-start message to the distribution's
+`emergency.service`. It appears only if `aurora-relocate.service` failed.
+The root account can be locked in the initramfs. No login is required to
+read the message. Leave the affected volumes offline. Check that the
+intended disk is available, connect AC and charge laptops above 50%.
+Retry from the same independent recovery image after correcting the
+failure. If the disk ID is wrong, correct the image configuration first.
+Do not start another move or remove the journal.
+
 Before shipping, inspect the generated units and boot transaction for
 other consumers. The drop-ins do not cover bootloader reads, udev probes,
 custom unlock scripts or mounts outside the listed units. Check the final
