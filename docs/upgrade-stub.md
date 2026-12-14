@@ -23,6 +23,15 @@ the booted stub has an unfinished transaction. The target must already be
 installed. Finish a new stub's enrollment before upgrading it.
 Use `--target` with `--status` to inspect either volume.
 
+For development on a second installed stub only, an explicit `--target`
+can be combined with `--dev-allow-unqualified` during a preview or a new
+upgrade. The booted-stub default rejects this override. The system firmware
+floor, power check and normal confirmation still apply. The helper records
+the override in the upgrade state. Automatic cleanup stays disabled for
+these runs. After enrollment, boot through the upgraded stub and use the
+printed group UUID to run `--verify`, then `--finalize --commit` only after
+verification succeeds. Omit the override from both commands.
+
 **Omitting `--dry-run` in automatic mode requests a real upgrade.** The
 command asks for confirmation in a terminal before staging and asks again
 before powering off. With an explicit `--device`, writes still require

@@ -221,8 +221,8 @@ commands:
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
       --qualified-data <path>  override built-in qualified-firmware.json
-      --dev-allow-unqualified  dev override: allow unqualified firmware or URL
-                               (also accepted as --allow-missing-fwabi)
+      --dev-allow-unqualified  development only, requires --target or --device
+                               manual verification and cleanup required
       --soc <soc>              override detected SoC (offline image runs)
       --board <board>          override detected board (offline image runs)
       --version <selection>    stable, beta, nightly, edge, exact tag or ./build/
@@ -1645,6 +1645,24 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn development_override_never_selects_the_running_stub_automatically() {
+        for flags in [
+            vec!["--dev-allow-unqualified"],
+            vec!["--allow-missing-fwabi", "--dry-run"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--status"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--rollback"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--finalize"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--verify"],
+        ] {
+            let mut command = vec!["upgrade-stub"];
+            command.extend(flags);
+            let mut args = parse_args(&command).unwrap();
+            let e = upgrade_host::configure(&mut args).unwrap_err().to_string();
+            assert!(e.contains("overrides"), "{e}");
+        }
     }
 
     #[test]

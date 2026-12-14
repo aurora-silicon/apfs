@@ -295,7 +295,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.state.is_some()
         || args.disk.is_some()
         || args.skip_power_check
-        || args.dev_allow_unqualified
+        || (args.dev_allow_unqualified && args.target.is_none())
         || args.stage1.is_some()
         || args.stage1_manifest.is_some()
         || args.stage1_format.is_some()
@@ -319,11 +319,14 @@ pub fn configure(args: &mut Args) -> Result<()> {
             "automatic target selection cannot use low-level device, policy or media overrides"
         );
     }
-    let mut target = discover()?;
     let staging = !args.upgrade_status
         && !args.upgrade_rollback
         && !args.upgrade_verify
         && args.mode != Some(firmware::Mode::Finalize);
+    if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
+        refuse!("development qualification overrides apply only to a new stub upgrade");
+    }
+    let mut target = discover()?;
     println!(
         "Booted stub {:?} on {}",
         target.name,

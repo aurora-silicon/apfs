@@ -1000,7 +1000,7 @@ fn new_upgrade_state(
         input_stage1_sha256: None,
         staged_stage1_sha256: Some(staged_sha),
         staged_stage1_version: staged_version,
-        auto_finalize: args.interactive,
+        auto_finalize: args.interactive && !args.dev_allow_unqualified,
     }
 }
 
@@ -1346,6 +1346,9 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             );
             println!("  boot restitched: {}", yes(st.boot_restitched));
             println!("  target fw:       {}", st.target_firmware);
+            if st.dev_allow_unqualified {
+                println!("  development:     qualification override recorded, manual verification and cleanup required");
+            }
             println!(
                 "  saved flags:     retired={}, commit_sent={}, committed={}, ambiguous={}",
                 yes(st.retired_policy),
@@ -2401,6 +2404,9 @@ where
         );
     }
 
+    if args.interactive && args.dev_allow_unqualified {
+        println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
+    }
     if args.interactive && !crate::upgrade_host::confirm(&format!(
         "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.",
         args.firmware
@@ -3205,6 +3211,11 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
                 state.container_uuid
             );
         }
+    }
+    if args.interactive && state.dev_allow_unqualified {
+        say!("Development upgrade. After Linux boots through the upgraded stub, run these in order. Stop if verification fails.");
+        say!("  sudo aurora-stub upgrade-stub --target {} --verify", state.vgid);
+        say!("  sudo aurora-stub upgrade-stub --target {} --finalize --commit", state.vgid);
     }
     if args.state_path.is_some() || args.journal.is_some() {
         say!("For verification, finalization or rollback, add the original overrides to each command.");
@@ -7218,6 +7229,9 @@ mod tests {
             auto.save(&file).unwrap();
             let mut auto = UpgradeState::load(&file, &env.container_uuid, &env.vgid).unwrap().unwrap();
             assert!(may_finish(&auto, env.vgid).unwrap());
+            auto.dev_allow_unqualified = true;
+            assert!(may_finish(&auto, env.vgid).is_err());
+            auto.dev_allow_unqualified = false;
             assert!(may_finish(&auto, SIBLING_VGID).is_err());
             auto.phase = Phase::Closing;
             assert!(may_finish(&auto, env.vgid).unwrap());
