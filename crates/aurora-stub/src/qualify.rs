@@ -466,10 +466,25 @@ pub fn detect_soc_board(
     chip_id: Option<&str>,
     device_class: Option<&str>,
 ) -> Result<(String, String)> {
+    // Synthetic image tests have their own installed identity. They may
+    // run on any Apple Silicon host, including a different SoC family.
+    #[cfg(test)]
+    let dt = None;
+    #[cfg(not(test))]
     let dt = std::fs::read("/proc/device-tree/compatible")
         .ok()
         .and_then(|b| soc_board_from_compatible(&b));
 
+    resolve_soc_board(soc_override, board_override, chip_id, device_class, dt)
+}
+
+fn resolve_soc_board(
+    soc_override: Option<&str>,
+    board_override: Option<&str>,
+    chip_id: Option<&str>,
+    device_class: Option<&str>,
+    dt: Option<(String, String)>,
+) -> Result<(String, String)> {
     let soc = match soc_override {
         Some(s) => s.trim().to_ascii_lowercase(),
         None => match (&dt, chip_id) {
@@ -496,6 +511,21 @@ pub fn detect_soc_board(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_tests_are_host_independent_but_live_compatibility_takes_precedence() {
+        let chip = Some("0x8112");
+        let board = Some("j413ap");
+        let fixture = detect_soc_board(None, None, chip, board).unwrap();
+        assert_eq!(fixture, ("t8112".into(), "j413".into()));
+        for (host, soc) in [("j316s", "t6000"), ("j615", "t8122")] {
+            let compatible = format!("apple,{host}\0apple,{soc}\0apple,arm-platform\0");
+            let dt = soc_board_from_compatible(compatible.as_bytes());
+            let live = resolve_soc_board(None, None, chip, board, dt).unwrap();
+            assert_eq!(live, (soc.into(), host.into()));
+            assert_ne!(live.0, fixture.0);
+        }
+    }
 
     #[test]
     fn builtin_table_parses_and_refuses_unqualified_j316s_and_cross_build_k114s() {
