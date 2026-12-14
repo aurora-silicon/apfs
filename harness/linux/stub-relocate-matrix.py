@@ -8,7 +8,9 @@ Proves `aurora-stub shrink-root` + `aurora-stub relocate-grow` end-to-end across
     /boot p12 (ext4), LUKS2+btrfs root p13 (dm-crypt and keyring/systemd-cryptsetup,
     shrunk online then locked offline during raw shift), and protected Apple
     System Recovery p14 (verified byte-for-byte untouched).
-  - External A/B journal file mode (`--journal-file`).
+  - External A/B journal file mode (`--journal-file`). Use `--journal-vm` on
+    virtual storage to run these two cases with a second persistent virtio disk.
+    Requires qemu-system-x86_64, a readable running kernel and matching modules.
   - 512B-sector multi-partition layout (APFS stub + ESP + /boot + LUKS2+btrfs).
   - Plain Btrfs root and plain offline ext4 root layouts behind APFS stub + ESP.
   - Power-cut injection at EVERY phase boundary (after-journal-init,
@@ -1063,6 +1065,7 @@ def case_loop_relocate(
     root_kind: str = "luks2-btrfs",
     open_mode: str = "dm-crypt",
     external_journal: bool = False,
+    journal_vm: bool = False,
     fault_at: str | None = None,
     rollback: bool = False,
     rollback_fault: str | None = None,
@@ -1076,6 +1079,18 @@ def case_loop_relocate(
             case_dir, apfuse_bin, layout=layout, sector_size=sector_size, root_kind=root_kind
         )
         shrink_fixture_root(aurora_stub, fix, case_dir, open_mode=open_mode)
+        if external_journal and journal_vm:
+            # The CI checkout may itself be on a virtual block stack.
+            # Keep the same loop fixture and cold host checks, but supply
+            # two persistent disks to the production mover in a guest.
+            exercise_external_journal(aurora_stub, apfuse_bin, initramfs_hook, fix, case_dir, fault_at)
+            verify_fixture_cold(apfuse_bin, fix, case_dir, expect_grown=True)
+            return CaseResult(
+                name, "loop", f"{layout} ({root_kind})", sector_size,
+                f"cut@{fault_at}->resume" if fault_at else "full", "grow+verify",
+                "PASS", time.monotonic() - t0,
+                "QEMU two-disk journal, loop verification of GPT, APFS, ESP, boot, root and protected partitions",
+            )
 
         pwr = case_dir / "power"
         if desktop_chassis:
@@ -1563,6 +1578,7 @@ def run_kvm_guest(
     sector_size: int,
     guest_script: str,
     *,
+    journal_img: Path | None = None,
     kill_on_line: str | None = None,
     timeout: int = 180,
 ) -> tuple[int, str, bool]:
@@ -1592,6 +1608,11 @@ def run_kvm_guest(
         "-drive", f"file={disk_img},if=none,id=d0,format=raw,cache=none",
         "-device", f"virtio-blk-pci,drive=d0,logical_block_size={sector_size},physical_block_size={sector_size}",
     ]
+    if journal_img is not None:
+        qemu += [
+            "-drive", f"file={journal_img},if=none,id=d1,format=raw,cache=none",
+            "-device", "virtio-blk-pci,drive=d1",
+        ]
     proc = subprocess.Popen(qemu, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     lines: list[str] = []
     guest_rc = None
@@ -1672,6 +1693,88 @@ def kvm_power_setup_bash(
         if bat_cap is not None:
             lines.append(f"echo {bat_cap} > /tmp/pwr/BAT0/capacity")
     return "\n".join(lines)
+
+
+def exercise_external_journal(
+    aurora_stub: Path, apfuse_bin: Path, hook: Path, fix: FixtureInfo,
+    work: Path, fault_at: str | None,
+) -> None:
+    """Use a real second block device even when the runner uses virtual storage."""
+    kernel = find_host_kernel()
+    if kernel is None:
+        raise RuntimeError("external journal VM needs the running kernel and its modules")
+    initrd = build_kvm_initrd(aurora_stub, apfuse_bin, hook, work.parent / "kvm-cache")
+    journal = work / "journal.img"
+    with journal.open("xb") as f:
+        f.truncate(64 * MIB)
+    run_cmd(["mkfs.ext4", "-q", "-F", str(journal)])
+    setup = f"""set -euo pipefail
+for m in virtio_pci virtio_blk ext4; do modprobe "$m" || true; done
+for i in {{1..50}}; do
+    if test -b /dev/vda{fix.stub_part} && test -b /dev/vdb; then break; fi
+    sleep 0.1
+done
+mount -t ext4 /dev/vdb /mnt
+{kvm_power_setup_bash(True, 51)}
+args=(--chassis-type laptop --power-supply-root /tmp/pwr --journal-file /mnt/ext.journal)
+"""
+    start = f"""move=(aurora-stub relocate-grow --disk /dev/vda --device /dev/vda{fix.stub_part}
+      --target-mb {fix.stub_target_mib} --chunk-mb 4 --commit)
+# Volatile storage must still refuse before the first disk write.
+before=$(sha256sum /dev/vda)
+if msg=$("${{move[@]}}" --power-supply-root /tmp/pwr --chassis-type laptop --journal-file /tmp/unsafe 2>&1); then
+    exit 1
+fi
+[[ $msg == *"external journal needs persistent storage"* ]]
+[[ ! -e /tmp/unsafe && $(sha256sum /dev/vda) == "$before" ]]
+"${{move[@]}}" "${{args[@]}}"
+"""
+    marker = None
+    if fault_at:
+        marker = f"RELOCATE_CHECKPOINT {fault_at}"
+        start = f"""export AURORA_STUB_RELOCATE_FAULT_AT={fault_at}
+export AURORA_STUB_RELOCATE_FAULT_MODE=marker-wait
+""" + start
+    finish = """
+test -s /mnt/ext.journal
+aurora-stub relocate-grow --status --disk /dev/vda "${args[@]}" | grep 'active=false phase=completed'
+umount /mnt
+echo JOURNAL_VERIFIED
+"""
+    rc, out, killed = run_kvm_guest(
+        initrd, kernel, fix.img, fix.sector_size, setup + start + finish,
+        journal_img=journal, kill_on_line=marker,
+    )
+    if fault_at:
+        if not killed:
+            raise AssertionError(f"missing {marker}, rc={rc}: {out[-600:]}")
+        # Record the real util-linux invocations on the cold boot.
+        resume = """
+test -s /mnt/ext.journal
+mkdir /tmp/tools
+for tool in partx blockdev; do
+    cat >"/tmp/tools/$tool" <<'SCRIPT'
+#!/bin/sh
+case "$1" in -u|--rereadpt) echo "REFRESH $*" >> /tmp/calls ;; esac
+exec "/usr/bin/${0##*/}" "$@"
+SCRIPT
+    chmod 755 "/tmp/tools/$tool"
+done
+PATH=/tmp/tools:$PATH aurora-relocate-initramfs.sh /dev/vda "${args[@]}"
+cat /tmp/calls
+"""
+        rc, out, _ = run_kvm_guest(
+            initrd, kernel, fix.img, fix.sector_size, setup + resume + finish, journal_img=journal,
+        )
+        if "RELOCATE_STATUS active=true phase=shifting" not in out:
+            raise AssertionError(f"cold boot missed the external journal: {out[-600:]}")
+        calls = [line.removeprefix("REFRESH ") for line in out.splitlines() if line.startswith("REFRESH ")]
+        if calls != [f"-u --nr {n} /dev/vda" for n in (13, 12, 11, 10)]:
+            raise AssertionError(f"unexpected cold refresh: {calls} {out[-400:]}")
+    required = ("RELOCATE_OK", "RELOCATE_PROGRESS", "eta=", "JOURNAL_VERIFIED")
+    if rc or any(token not in out for token in required):
+        raise AssertionError(f"external journal VM failed rc={rc}: {out[-600:]}")
+    run_cmd(["e2fsck", "-fn", str(journal)])
 
 
 def case_kvm_relocate(
@@ -1945,6 +2048,8 @@ def main() -> int:
     ap.add_argument("--workdir", type=Path, help="Scratch directory for disposable disk images (loop needs persistent storage, defaults to the current directory)")
     ap.add_argument("--report-md", type=Path)
     ap.add_argument("--report-tsv", type=Path)
+    ap.add_argument("--journal-vm", action="store_true",
+                    help="Run external loop journal cases with a second persistent QEMU disk")
     ap.add_argument("--only", help="Comma-separated list of case names")
     args = ap.parse_args()
 
@@ -1996,8 +2101,8 @@ def main() -> int:
                 # Layouts
                 ("j616s-4k-full-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-full-grow", layout="j616s-4k", sector_size=4096)),
                 ("j616s-4k-keyring-systemd-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-keyring-systemd-grow", layout="j616s-4k", sector_size=4096, open_mode="systemd-cryptsetup")),
-                ("j616s-4k-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True)),
-                ("cut-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="cut-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True, fault_at="after-chunk-checkpoint:1")),
+                ("j616s-4k-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True, journal_vm=args.journal_vm)),
+                ("cut-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="cut-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True, journal_vm=args.journal_vm, fault_at="after-chunk-checkpoint:1")),
                 ("multi-512-luks2-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="multi-512-luks2-grow", layout="multi-512", sector_size=512)),
                 ("plain-btrfs-4k-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="plain-btrfs-4k-grow", layout="j616s-4k", sector_size=4096, root_kind="plain-btrfs")),
                 ("plain-ext4-4k-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="plain-ext4-4k-grow", layout="plain-ext4-4k", sector_size=4096, root_kind="plain-ext4")),

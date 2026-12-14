@@ -43,6 +43,7 @@ jobs:
             e2fsprogs \
             keyutils \
             python3 \
+            qemu-system-x86 \
             util-linux
           if apt-cache show systemd-cryptsetup >/dev/null 2>&1; then
             sudo apt-get install -y systemd-cryptsetup
@@ -59,7 +60,7 @@ jobs:
       - name: Run in-place stub grow and power-cut loop matrix
         run: |
           sudo python3 harness/linux/stub-relocate-matrix.py \
-            --backend loop \
+            --backend loop --journal-vm \
             --bin target/release/aurora-stub \
             --apfuse-bin target/release/apfuse \
             --report-md "$RUNNER_TEMP/relocate-matrix.md" \
