@@ -642,6 +642,7 @@ pub struct MainFullOutcome {
 ///
 /// Returns `Ok(Some(manifest))` when a personalized manifest was fetched
 /// (phases `txn`, `write`, `commit`) and `Ok(None)` in `plan`.
+#[allow(dead_code)]
 pub fn run_main_full<E, F>(
     sep: &mut E,
     isc: &mut Isc,
