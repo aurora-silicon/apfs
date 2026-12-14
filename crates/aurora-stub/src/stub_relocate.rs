@@ -2914,6 +2914,26 @@ fn verify_kernel_partitions(
     Ok(())
 }
 
+// Updating all slots in GPT index order can remove a partition before its
+// destination is free. partx may still report success. Free each destination
+// first, following the physical order of the verified layout, not slot numbers.
+fn refresh_order(journal: &RelocateJournal, gpt: &RawGptCopy) -> Result<Vec<u32>> {
+    let entries = parse_gpt_entries(gpt)?;
+    let mut parts = Vec::with_capacity(journal.moving.len() + 1);
+    for num in std::iter::once(journal.stub_part_num)
+        .chain(journal.moving.iter().map(|p| p.part_num))
+    {
+        let entry = entries.iter().find(|part| part.part_num == num)
+            .ok_or_else(|| Error::Verify(format!("missing partition {num} in committed GPT")))?;
+        parts.push((entry.start_lba, num));
+    }
+    parts.sort_unstable();
+    if journal.phase != RelocatePhase::RollingBack {
+        parts.reverse();
+    }
+    Ok(parts.into_iter().map(|(_, num)| num).collect())
+}
+
 fn refresh_kernel_partitions(
     disk: &File,
     path: &Path,
@@ -2926,22 +2946,20 @@ fn refresh_kernel_partitions(
     if verify().is_ok() {
         return Ok(());
     }
-    let node = fs::metadata(path)?;
-    if !node.file_type().is_block_device() || node.rdev() != disk.metadata()?.rdev() {
-        refuse!("relocation disk node changed before partition refresh");
-    }
-    for (program, flag) in [("partx", "-u"), ("blockdev", "--rereadpt")] {
-        match Command::new(program).arg(flag).arg(path).stdout(Stdio::null()).status() {
-            Ok(status) if status.success() => (),
-            Ok(status) => {
-                eprintln!("relocate-grow: {program} {flag} failed ({status})");
-                continue;
-            }
-            Err(e) => {
-                eprintln!("relocate-grow: cannot execute {program} {flag}: {e}");
-                continue;
-            }
+    let dev = disk.metadata()?.rdev();
+    let run = |program: &str, args: &[&str]| -> Result<bool> {
+        let node = fs::metadata(path)?;
+        if !node.file_type().is_block_device() || node.rdev() != dev {
+            refuse!("relocation disk node changed before partition refresh");
         }
+        match Command::new(program).args(args).arg(path).stdout(Stdio::null()).status() {
+            Ok(status) if status.success() => return Ok(true),
+            Ok(status) => eprintln!("relocate-grow: {program} {args:?} failed ({status})"),
+            Err(e) => eprintln!("relocate-grow: cannot execute {program} {args:?}: {e}"),
+        }
+        Ok(false)
+    };
+    let confirmed = |program: &str| -> Result<bool> {
         // Minimal initramfs images can use devtmpfs without udev. In both
         // cases the kernel device, offset and size must match the GPT.
         match Command::new("udevadm").args(["settle", "--timeout=10"]).status() {
@@ -2949,10 +2967,29 @@ fn refresh_kernel_partitions(
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
             _ => (),
         }
-        match verify() {
-            Ok(()) => return Ok(()),
-            Err(e) => eprintln!("relocate-grow: kernel view after {program} {flag}: {e}"),
+        if let Err(e) = verify() {
+            eprintln!("relocate-grow: kernel view after {program}: {e}");
+            return Ok(false);
         }
+        Ok(true)
+    };
+
+    // If a torn primary GPT left no partitions, use the full reread to
+    // re-enumerate stationary partitions too.
+    if has_partitions(&fs::canonicalize(sys_block_path(dev))?)? {
+        let mut updated = true;
+        for num in refresh_order(journal, gpt)? {
+            if !run("partx", &["-u", "--nr", &num.to_string()])? {
+                updated = false;
+                break;
+            }
+        }
+        if updated && confirmed("partx -u")? {
+            return Ok(());
+        }
+    }
+    if run("blockdev", &["--rereadpt"])? && confirmed("blockdev --rereadpt")? {
+        return Ok(());
     }
     refuse!("cannot confirm kernel partition offsets and sizes; keep volumes offline and retry recovery")
 }
@@ -3400,6 +3437,23 @@ mod tests {
         assert_eq!(j.moving[1].part_num, 12);
         assert_eq!(j.moving[2].part_num, 13);
         assert_eq!(j.shift_sectors, 1024);
+
+        let old = checked_snapshot(&j.orig_gpt_header, &j.orig_gpt_array, total_sectors, ss).unwrap();
+        let mut new = checked_snapshot(&j.target_gpt_header, &j.target_gpt_array, total_sectors, ss).unwrap();
+        let mut plan = j.clone();
+        plan.phase = RelocatePhase::GptUpdated;
+        plan.moving.reverse();
+        assert_eq!(refresh_order(&plan, &new).unwrap(), [13, 12, 11, 10]);
+        // Swap slots 11 and 12 without changing the set of affected slots.
+        let size = new.entry_size as usize;
+        for offset in 0..size {
+            new.entry_array.swap(10 * size + offset, 11 * size + offset);
+        }
+        assert_eq!(refresh_order(&plan, &new).unwrap(), [13, 11, 12, 10]);
+        plan.phase = RelocatePhase::RollingBack;
+        assert_eq!(refresh_order(&plan, &old).unwrap(), [10, 11, 12, 13]);
+        plan.moving[0].part_num = 99;
+        assert!(refresh_order(&plan, &old).is_err());
 
         // Progress across three partitions with different short end chunks.
         let mut uneven = j.clone();

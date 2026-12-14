@@ -1023,6 +1023,34 @@ def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> Case
     return CaseResult(name, "image", "LUKS2", ss, case, expected, status, time.monotonic() - start, detail)
 
 
+def trace_partition_refresh(work: Path, env: dict[str, str]) -> Path:
+    """Record updates in the cold hook while executing the real util-linux tools."""
+    tools = work / "trace-refresh"
+    tools.mkdir()
+    trace = tools / "calls"
+    for name in ("partx", "blockdev"):
+        program = shutil.which(name)
+        if not program:
+            raise RuntimeError(f"missing {name} for refresh test")
+        env[f"REAL_{name}"] = program
+        script = tools / name
+        script.write_text(
+            '#!/bin/sh\nset -eu\n'
+            'case "$1" in -u|--rereadpt) echo "$*" >>"$REFRESH_LOG" ;; esac\n'
+            f'exec "$REAL_{name}" "$@"\n'
+        )
+        script.chmod(0o755)
+    env.update(PATH=f"{tools}:{env['PATH']}", REFRESH_LOG=str(trace))
+    return trace
+
+
+def check_refresh_order(trace: Path, loop: str, numbers: list[int]) -> None:
+    expected = [f"-u --nr {n} {loop}" for n in numbers]
+    calls = trace.read_text().splitlines()
+    if calls != expected:
+        raise AssertionError(f"expected {expected}, got {calls}")
+
+
 def case_loop_relocate(
     aurora_stub: Path,
     apfuse_bin: Path,
@@ -1152,7 +1180,11 @@ def case_loop_relocate(
                     clean_env["AURORA_STUB"] = str(aurora_stub)
                     clean_env["AURORA_POWER_WAIT_SECS"] = "0"
                     j_args = ["--journal-file", str(jfile)] if jfile else []
+                    if check_intent:
+                        trace = trace_partition_refresh(case_dir, clean_env)
                     run_cmd([str(initramfs_hook), loop, "--power-supply-root", str(pwr), *chassis_args, *j_args], env=clean_env)
+                    if check_intent:
+                        check_refresh_order(trace, loop, [10, 11, 12, 13])
                 else:
                     clean_env = os.environ.copy()
                     run_cmd(rb_cmd, env=clean_env)
@@ -1168,10 +1200,14 @@ def case_loop_relocate(
                     link = case_dir / "resume-by-id"
                     link.symlink_to(loop)
                     resume_disk = str(link)
+                if name == "cut-external-journal":
+                    trace = trace_partition_refresh(case_dir, clean_env)
                 res = run_cmd(
                     [str(initramfs_hook), resume_disk, "--power-supply-root", str(pwr), *chassis_args, *j_args],
                     env=clean_env,
                 )
+                if name == "cut-external-journal":
+                    check_refresh_order(trace, loop, [13, 12, 11, 10])
                 if "RELOCATE_OK" not in res.stdout.decode(errors="replace"):
                     raise AssertionError(f"initramfs resume missing RELOCATE_OK:\n{res.stdout.decode()}")
         else:
