@@ -143,14 +143,24 @@ fn geometry(
     let available = next - limit;
     let extra = target.saturating_sub(current).div_ceil(sector);
     if extra > available {
+        let boundary = if next == end {
+            format!("The usable disk area ends at sector {}.", end - 1)
+        } else {
+            format!(
+                "The next partition starts at sector {next}. \
+                 Shrinking the tail of a Linux partition, including a LUKS root, \
+                 leaves its start unchanged and cannot open this gap. \
+                 This upgrade cannot relocate partitions."
+            )
+        };
         refuse!(
-            "{} needs {} more sectors but only {} are free immediately after it. \
-            Shrinking a following Linux partition cannot open that gap. \
-            Automatic relocation and Linux root shrink (including LUKS) are unsupported. \
-            No partition was resized.",
+            "{} needs {} more sectors of {} bytes but only {} are free immediately after it. \
+             {} No partition was resized.",
             partition.display(),
             extra,
-            available
+            sector,
+            available,
+            boundary
         );
     }
     Ok(Growth {
@@ -204,6 +214,54 @@ mod tests {
             read(&TABLE.replace("4096", "512"), 512, 101).unwrap().extra,
             1
         );
+    }
+
+    #[test]
+    fn shrinking_root_behind_esp_and_boot_does_not_make_the_stub_growable() {
+        // A 4 KiB-sector Mac with an ESP, /boot, LUKS root and system Recovery.
+        let table = r#"{"partitiontable":{"label":"gpt","device":"/dev/nvme0n1",
+            "unit":"sectors","sectorsize":4096,"firstlba":6,"lastlba":122138127,"partitions":[
+            {"node":"/dev/nvme0n1p10","start":67891712,"size":1464832,"type":"7C3457EF-0000-11AA-AA11-00306543ECAC"},
+            {"node":"/dev/nvme0n1p11","start":69356544,"size":131072,"type":"esp"},
+            {"node":"/dev/nvme0n1p12","start":69487616,"size":262144,"type":"linux"},
+            {"node":"/dev/nvme0n1p13","start":69749760,"size":51077632,"type":"linux"},
+            {"node":"/dev/nvme0n1p14","start":120827419,"size":1310709,"type":"recovery"}
+        ]}}"#;
+        let check = |text: &str| {
+            geometry(
+                &json::parse(text).unwrap(),
+                Path::new("/dev/nvme0n1"),
+                Path::new("/dev/nvme0n1p10"),
+                5_999_951_872,
+                10240 << 20,
+            )
+        };
+        let shorter = table.replace("51077632", "49921024");
+        for layout in [table, &shorter] {
+            let message = check(layout).unwrap_err().to_string();
+            assert!(message.contains("1156608 more sectors of 4096 bytes but only 0"));
+            assert!(message.contains("next partition starts at sector 69356544"));
+            assert!(message.contains("cannot relocate"));
+        }
+        // The same amount of space immediately following the stub is usable.
+        let adjacent = shorter
+            .replace("69356544", "70513152")
+            .replace("69487616", "70644224")
+            .replace("69749760", "70906368");
+        assert_eq!(check(&adjacent).unwrap().extra, 1_156_608);
+    }
+
+    #[test]
+    fn disk_end_is_distinct_from_a_blocking_partition() {
+        let table = r#"{"partitiontable":{"label":"gpt","device":"/dev/nvme0n1",
+            "unit":"sectors","sectorsize":4096,"firstlba":6,"lastlba":119,"partitions":[
+            {"node":"/dev/nvme0n1p3","start":10,"size":100,"type":"7C3457EF-0000-11AA-AA11-00306543ECAC"}
+        ]}}"#;
+        let message = read(table, 4096, 111).unwrap_err().to_string();
+        assert!(message.contains("only 10"));
+        assert!(message.contains("disk area ends at sector 119"));
+        assert!(!message.contains("next partition"));
+        assert_eq!(read(table, 4096, 110).unwrap().extra, 10);
     }
 
     #[test]
