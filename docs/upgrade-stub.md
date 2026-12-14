@@ -6,8 +6,35 @@ from Linux in a single command: it updates the stub's OS firmware (default
 Stage 1 Aura bootloader, leaving macOS volumes and the Linux root filesystem
 untouched.
 
-Without `--commit`, `upgrade-stub` performs read-only preflight checks and prints
-the full plan without writing to any disk or NVRAM.
+## Interactive preview and staging
+
+Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
+`sudo aurora-stub upgrade-aura --dry-run` for a Stage 1 preview. Without
+`--device`, both commands match the booted volume group to a unique APFS
+container on the disk containing iSCPreboot. They also check the chosen
+container UUID when available. A missing or ambiguous match stops the command.
+
+**Omitting `--dry-run` in automatic mode requests a real upgrade.** The
+command asks for confirmation in a terminal before staging and asks again
+before powering off. With an explicit `--device`, writes still require
+`--commit`. A dry run cannot be combined with a write.
+
+This draft still needs the read-only owner Preboot mount and container for
+a Full policy commit, an explicit fallback name when upgrading the startup
+default, and explicit growth options when needed. Production release keys
+and image integration are pending.
+
+## First Linux boot
+
+The draft unit `crates/aurora-stub/systemd/aurora-stub-finish.service` runs
+`aurora-stub finish-upgrade`. The distribution must install and enable the
+unit. It only handles records created by confirmed automatic staging. A
+matching boot group, completed handoff and unambiguous policy state are
+required. The helper verifies the running firmware and Stage 1, the enrolled
+image, policies and journal before cleanup. A changed record or another
+startup selection stops cleanup. Keep all records and backups if verification
+fails. Use `--status` and `--verify` to inspect the upgrade before retrying.
+Older records and explicit-device upgrades retain manual finalization.
 
 ## Stage 1 only
 

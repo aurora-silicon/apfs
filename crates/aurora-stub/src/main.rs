@@ -7,12 +7,11 @@
 //! stub's paired-recovery LocalPolicy from Linux and writes it to iSCPreboot;
 //! Permissive Security and Stage 1 (`fuOS`) enrollment remain in One True
 //! recoveryOS (1TR) via `bputil` and `kmutil configure-boot`. Update
-//! commands stage changes beside
-//! what they replace for the owner's single 1TR step. Only `policy` writes
-//! `iSCPreboot`.
+//! commands stage changes beside what they replace for the owner's 1TR step.
+//! Full upgrades also change the paired policies on iSCPreboot.
 //!
-//! Without `--commit` every command prints the operations it would carry out
-//! and writes nothing.
+//! Explicit device writes require `--commit`. Automatic upgrades require
+//! interactive confirmation and can opt in to verified first-boot cleanup.
 
 // This binary runs a single subcommand. During upgrade writes all progress,
 // including nested journal and firmware messages, must tolerate lost pipes.
@@ -72,6 +71,7 @@ mod stub;
 mod system;
 mod sysfw;
 mod tss;
+mod upgrade_host;
 mod upgrade_stub;
 mod zip;
 
@@ -203,11 +203,15 @@ commands:
       --owner-volume-group <uuid>
                                the macOS install, by volume group UUID (default:
                                the only one in the container)
+  finish-upgrade    verify and close a pending automatic handoff on the booted stub
   upgrade-aura      replace only Stage 1 and leave firmware and policies in place
       --list                   list the installed version and signed channel releases
   upgrade-stub      one-command in-place stub firmware + Stage 1 upgrade
                     (default Full main and Recovery policy pair from Linux,
                     single Recovery visit, --two-trip fallback)
+      Both upgrade commands detect the booted stub and ask before staging.
+      --dry-run                preview without staging
+      --device <stub>          explicit device mode requires --commit for writes
       --status | --rollback | --verify | --finalize
       --firmware <ver>         target OS firmware (default 27.2, checked against
                                the schema v1 qualification table)
@@ -253,9 +257,9 @@ options:
   --device <path>              the stub container's partition, or an image of it
   --container-uuid <uuid>      required by mutating commands on existing stubs;
                                optional explicit UUID for `create`
-  --isc <path>                 the iSCPreboot partition or image (read only)
+  --isc <path>                 the iSCPreboot partition or image
   --journal <path>             default /var/lib/aurora-stub/<container>.journal
-  --commit                     write; without it nothing is written
+  --commit                     permit writes in explicit device mode
 ";
 
 #[derive(Default)]
@@ -323,6 +327,7 @@ struct Args {
     aura_version: Option<String>,
     custom: bool,
     list_releases: bool,
+    interactive: bool,
     stage1: Option<String>,
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
@@ -355,6 +360,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     }
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
+        "finish-upgrade" => {
+            if argv.next().is_some() {
+                return Err(usage("finish-upgrade takes no options".into()));
+            }
+            return Ok(a);
+        }
         "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
         "create" => &[
             "--ipsw",
@@ -426,10 +437,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-cacert",
         ],
         "upgrade-aura" => &[
+            "--dry-run",
             "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
+            "--dry-run",
             "--version", "--i-know-this-is-custom",
             "--status",
             "--rollback",
@@ -719,6 +732,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             return Err(usage(format!("{flag} given twice")));
         }
     }
+    if matches!(a.command.as_str(), "upgrade-aura" | "upgrade-stub")
+        && a.mode == Some(firmware::Mode::DryRun)
+        && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
+    {
+        return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
     if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
         || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
         || a.aura_version.is_some() || a.allow_downgrade || a.custom || a.upgrade_status
@@ -767,9 +786,15 @@ fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
     }
 }
 
-fn run(a: Args) -> Result<(), Error> {
+fn run(mut a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
     if a.list_releases { return stage1_catalog::list(); }
+    if a.command == "finish-upgrade" {
+        return upgrade_host::finish();
+    }
+    if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
+        upgrade_host::configure(&mut a)?;
+    }
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
             return Err(usage(
@@ -1047,6 +1072,8 @@ fn upgrade_stub_command(
     let owner = uuid_arg("--owner", a.owner.as_deref())?;
     let owner_volume_group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
     let up_args = upgrade_stub::Args {
+        interactive: a.interactive,
+        automatic_handoff: None,
         action,
         device,
         container,
@@ -1601,6 +1628,22 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn automatic_upgrade_modes_do_not_mix_with_manual_writes() {
+        assert!(parse_args(&["finish-upgrade"]).is_ok());
+        assert!(parse_args(&["finish-upgrade", "--device=/dev/other"]).is_err());
+        for cmd in ["upgrade-aura", "upgrade-stub"] {
+            for flag in ["--commit", "--status", "--rollback", "--verify", "--finalize"] {
+                assert!(parse_args(&[cmd, "--dry-run", flag]).is_err());
+            }
+            let mut a = parse_args(&[cmd, "--device=/dev/test", "--dry-run"]).unwrap();
+            upgrade_host::configure(&mut a).unwrap();
+            assert!(!a.commit && !a.interactive);
+            let mut a = parse_args(&[cmd, "--isc=/dev/test"]).unwrap();
+            assert!(upgrade_host::configure(&mut a).is_err());
+        }
     }
 
     #[test]

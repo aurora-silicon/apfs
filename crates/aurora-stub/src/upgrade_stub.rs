@@ -228,6 +228,7 @@ pub struct UpgradeState {
     pub input_stage1_sha256: Option<String>,
     pub staged_stage1_sha256: Option<String>,
     pub staged_stage1_version: Option<String>,
+    pub auto_finalize: bool,
     pub source_sha256: Option<String>,
     pub staged_journal_sha256: Option<String>,
     pub closed_journal_sha256: Option<String>,
@@ -373,6 +374,7 @@ impl UpgradeState {
             input_stage1_sha256: opt_str("input_stage1_sha256")?,
             staged_stage1_sha256: opt_str("staged_stage1_sha256")?,
             staged_stage1_version: opt_str("staged_stage1_version")?,
+            auto_finalize: doc.get("auto_finalize").is_some() && req_bool("auto_finalize")?,
             source_sha256: opt_str("source_sha256")?,
             staged_journal_sha256: opt_str("staged_journal_sha256")?,
             closed_journal_sha256: opt_str("closed_journal_sha256")?,
@@ -405,6 +407,9 @@ impl UpgradeState {
                 None => Value::Null,
             },
         );
+        if self.auto_finalize {
+            map.insert("auto_finalize".into(), Value::Bool(true));
+        }
         map.insert("boot_restitched".into(), Value::Bool(self.boot_restitched));
         map.insert(
             "proposed_lpnh_sha256".into(),
@@ -820,6 +825,8 @@ pub struct Args {
     pub journal: Option<PathBuf>,
     pub state_path: Option<PathBuf>,
     pub commit: bool,
+    pub interactive: bool,
+    pub automatic_handoff: Option<UpgradeState>,
 
     // Target firmware & qualification
     pub firmware: String,
@@ -881,6 +888,8 @@ impl Default for Args {
             journal: None,
             state_path: None,
             commit: false,
+            interactive: false,
+            automatic_handoff: None,
             firmware: DEFAULT_TARGET_FIRMWARE.into(),
             ipsw: None,
             basesystem: None,
@@ -987,6 +996,7 @@ fn new_upgrade_state(
         input_stage1_sha256: None,
         staged_stage1_sha256: Some(staged_sha),
         staged_stage1_version: staged_version,
+        auto_finalize: args.interactive,
     }
 }
 
@@ -1067,6 +1077,11 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if boot::startup_group(&original).is_none() {
         refuse!("cannot identify the original startup volume");
     }
+    if args.interactive && !crate::upgrade_host::confirm(&format!(
+        "Replace Stage 1 on {name:?} and select it for Finish Installation?"
+    ))? {
+        refuse!("Stage 1 upgrade cancelled");
+    }
     let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro.stub, &sys, args)?;
     if &incoming.boot_bin == current {
         refuse!("the requested Stage 1 is already installed");
@@ -1123,8 +1138,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     select_for_recovery(startup, &mut state)?;
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
-    print_user_steps(&state, args);
-    Ok(())
+    finish_handoff(&state, args)
 }
 
 fn state_path_for(args: &Args, container: &[u8; 16]) -> PathBuf {
@@ -1704,6 +1718,11 @@ pub fn run_finalize(args: &Args) -> Result<()> {
     )?;
     let state_path = state_path_for(args, &s.stub.uuid);
     let mut st = postboot_record(&state_path, &s.stub)?;
+    if let Some(expected) = &args.automatic_handoff
+        && &st != expected
+    {
+        refuse!("the upgrade record changed during boot verification");
+    }
     let archived = st.phase == Phase::Closing && s.journal.is_empty();
     if archived {
         s.journal = find_closed_journal(&st, &s.journal)?;
@@ -2360,6 +2379,12 @@ where
         );
     }
 
+    if args.interactive && !crate::upgrade_host::confirm(&format!(
+        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.",
+        args.firmware
+    ))? {
+        refuse!("stub upgrade cancelled");
+    }
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro.stub, &sys, args)?;
@@ -2999,10 +3024,13 @@ where
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
 
-    print_user_steps(&state, args);
+    finish_handoff(&state, args)
+}
 
-    if args.poweroff {
-        say!("Powering off now (--poweroff) ...");
+fn finish_handoff(state: &UpgradeState, args: &Args) -> Result<()> {
+    print_user_steps(state, args);
+    if args.poweroff || (args.interactive && crate::upgrade_host::confirm("Power off now?")?) {
+        say!("Powering off now ...");
         let status = Command::new("systemctl").arg("poweroff").status()?;
         if !status.success() {
             refuse!("systemctl poweroff exited with status {status}");
@@ -5573,6 +5601,7 @@ mod tests {
             input_stage1_sha256: None,
             staged_stage1_sha256: None,
             staged_stage1_version: None,
+            auto_finalize: false,
             source_sha256: None,
             staged_journal_sha256: None,
             closed_journal_sha256: None,
@@ -7075,6 +7104,31 @@ mod tests {
         assert_eq!(st.phase, Phase::ReadyForRecovery);
 
         assert!(st.handoff_boot_volume_raw.is_some());
+        let check_auto = |record: &UpgradeState| {
+            use crate::upgrade_host::may_finish;
+            assert!(!may_finish(record, env.vgid).unwrap());
+            let mut auto = record.clone();
+            auto.auto_finalize = true;
+            auto.dev_allow_unqualified = false;
+            let file = env.tmp.0.join("auto.json");
+            auto.save(&file).unwrap();
+            let mut auto = UpgradeState::load(&file, &env.container_uuid, &env.vgid).unwrap().unwrap();
+            assert!(may_finish(&auto, env.vgid).unwrap());
+            assert!(may_finish(&auto, SIBLING_VGID).is_err());
+            auto.phase = Phase::Closing;
+            assert!(may_finish(&auto, env.vgid).unwrap());
+            auto.phase = Phase::Finalized;
+            assert!(!may_finish(&auto, env.vgid).unwrap());
+            auto.phase = Phase::Staged;
+            assert!(may_finish(&auto, env.vgid).is_err());
+            auto.phase = Phase::ReadyForRecovery;
+            auto.policy_commit_ambiguous = true;
+            assert!(may_finish(&auto, env.vgid).is_err());
+            auto.policy_commit_ambiguous = false;
+            auto.handoff_boot_volume_raw = None;
+            assert!(may_finish(&auto, env.vgid).is_err());
+        };
+        check_auto(&st);
         let mut props = [
             ("os-fw-version", st.target_firmware.clone()),
             ("aura-stage1-version", st.staged_stage1_version.clone().unwrap()),
@@ -7270,6 +7324,7 @@ mod tests {
         assert!(run_aura(&only, &mut startup).is_err());
         assert!(run_verify(&verify_args).is_err());
         let staged = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        check_auto(&staged);
         assert_eq!(staged.policy_mode, PolicyMode::Stage1Only);
         assert_eq!(staged.phase, Phase::ReadyForRecovery);
         assert_eq!(staged.target_firmware, "27.2");
@@ -7309,6 +7364,9 @@ mod tests {
         enroll(true);
         status_with_startup(&only, &startup).unwrap();
         run_verify(&verify_args).unwrap();
+        fin_args.automatic_handoff = Some(st);
+        assert!(run_finalize(&fin_args).unwrap_err().to_string().contains("record changed"));
+        fin_args.automatic_handoff = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap();
         run_finalize(&fin_args).unwrap();
         let done = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
         assert_eq!(done.policy_mode, PolicyMode::Stage1Only);
