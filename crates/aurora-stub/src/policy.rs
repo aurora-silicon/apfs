@@ -614,6 +614,15 @@ pub enum PolicyKind {
     FullMainAndRecovery,
 }
 
+impl PolicyKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecoveryOnly => "recovery-only",
+            Self::FullMainAndRecovery => "full-main-and-recovery",
+        }
+    }
+}
+
 /// Outcome returned by [`run_main_full_with_hook`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MainFullOutcome {

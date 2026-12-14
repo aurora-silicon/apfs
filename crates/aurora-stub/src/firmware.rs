@@ -1396,9 +1396,23 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
 /// `snuf`-bound ticket saved by `policy --create-main-full --save-ticket`).
 pub fn restitch_boot(s: &mut Session, isc: &Path, apticket_path: &Path) -> Result<()> {
     let ticket = std::fs::read(apticket_path)?;
-    let manifest = Manifest::parse(&ticket)?;
     let id = crate::tss::identity_from_isc(isc)?;
-    let ticket_id = crate::tss::identity_from_apticket(&ticket)?;
+    restitch_boot_bytes(s, &id, &ticket)
+}
+
+/// Same as [`restitch_boot`], taking an in-memory personalized `IM4M` ticket
+/// and already-read [`crate::tss::IscIdentity`] so callers such as
+/// `policy --create-main-full` and `upgrade-stub` can stage and verify the
+/// `snuf`-bound `boot/<nsih>` tree inside `before_commit` while `iSCPreboot`
+/// is already held open exclusively, before any `iSCPreboot` write or
+/// irreversible `0x03` commit.
+pub fn restitch_boot_bytes(
+    s: &mut Session,
+    id: &crate::tss::IscIdentity,
+    ticket: &[u8],
+) -> Result<()> {
+    let manifest = Manifest::parse(ticket)?;
+    let ticket_id = crate::tss::identity_from_apticket(ticket)?;
     if ticket_id.ecid != id.ecid
         || ticket_id.board_id != id.board_id
         || ticket_id.chip_id != id.chip_id
@@ -1431,7 +1445,7 @@ pub fn restitch_boot(s: &mut Session, isc: &Path, apticket_path: &Path) -> Resul
         &bootcaches_xml,
         &identity,
         &items,
-        &ticket,
+        ticket,
         &manifest,
         id.ecid,
     )?;
