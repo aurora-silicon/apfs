@@ -1801,6 +1801,14 @@ aurora-stub relocate-grow --rollback --disk /dev/vda --power-supply-root /tmp/pw
         cold_power_refusals = ""
         if fault_at == "after-primary-gpt-write":
             cold_power_refusals = f"""
+# Simulate a recovery image that contains the mover but lacks blockdev.
+if msg=$(PATH=/nonexistent AURORA_STUB=/usr/bin/aurora-stub /usr/bin/aurora-relocate-initramfs.sh /dev/vda 2>&1); then
+  echo "FAIL_MISSING_BLOCKDEV"; exit 1
+fi
+case "$msg" in
+  *"missing blockdev. Keep volumes locked and offline."*) echo "VM_MISSING_BLOCKDEV_OK" ;;
+  *) echo "$msg"; exit 1 ;;
+esac
 # Verify #502 fail-closed power refusals on BOTH cold resume and rollback after torn primary GPT!
 for mode in resume rollback; do
   for state in empty mains_only present0 periph unknown; do

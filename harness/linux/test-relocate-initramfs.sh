@@ -55,6 +55,11 @@ run_hook
 test "$rc" = 7
 test ! -e "$observed"
 unset settle_failure
+AURORA_STUB="$tmp/missing-stub" run_hook
+test "$rc" = 1
+grep -F 'missing-stub. Keep volumes locked and offline.' "$tmp/log" >/dev/null
+test ! -e "$observed"
+test ! -s "$calls"
 AURORA_POWER_WAIT_SECS=0 run_hook
 test "$rc" = 0
 test -e "$observed"
