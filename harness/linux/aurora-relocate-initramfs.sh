@@ -30,52 +30,36 @@ shift
 AURORA_STUB=${AURORA_STUB:-aurora-stub}
 POWER_WAIT_SECS=${AURORA_POWER_WAIT_SECS:-10}
 
-STATUS_OUT=$("$AURORA_STUB" relocate-grow --status --disk "$DISK")
+STATUS_OUT=$("$AURORA_STUB" relocate-grow --status --disk "$DISK" "$@")
 printf '%s\n' "$STATUS_OUT"
 
-case "$STATUS_OUT" in
-    *"active=true"*)
-        ;;
+# Status must query the same journal as the action, including an explicit
+# --journal-file or --journal-lba. Only a known inactive result permits boot.
+case "$STATUS_OUT " in
+    "RELOCATE_STATUS active=false "*) exit 0 ;;
+    "RELOCATE_STATUS active=true phase=rolling-back "*) action=--rollback ;;
+    "RELOCATE_STATUS active=true phase="*) action=--resume ;;
     *)
-        exit 0
+        echo "aurora-relocate-initramfs: unexpected journal status" >&2
+        exit 1
         ;;
 esac
 
-# Wait briefly for early initramfs SMC / battery / AC drivers to populate sysfs.
+# AC may appear before a laptop battery. The read-only plan checks the live
+# chassis and the journal's battery requirement, even on a different boot.
 if [ "$POWER_WAIT_SECS" -gt 0 ] 2>/dev/null; then
     command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 2>/dev/null || true
-    POWER_DIR=/sys/class/power_supply
-    PREV=""
-    for arg in "$@"; do
-        if [ "$PREV" = "--power-supply-root" ]; then
-            POWER_DIR=$arg
-            break
-        fi
-        case "$arg" in
-            --power-supply-root=*)
-                POWER_DIR=${arg#--power-supply-root=}
-                break
-                ;;
-        esac
-        PREV=$arg
-    done
     i=0
-    while [ "$i" -lt "$POWER_WAIT_SECS" ]; do
-        if [ -d "$POWER_DIR" ] && [ -n "$(ls -A "$POWER_DIR" 2>/dev/null || true)" ]; then
+    while ! "$AURORA_STUB" relocate-grow "$action" --disk "$DISK" --dry-run "$@" >/dev/null 2>&1; do
+        i=$((i + 1))
+        sleep 1
+        if [ "$i" -ge "$POWER_WAIT_SECS" ]; then
+            # Report the last refusal and stop before commit if still unsafe.
+            "$AURORA_STUB" relocate-grow "$action" --disk "$DISK" --dry-run "$@"
             break
         fi
-        sleep 1
-        i=$((i + 1))
     done
 fi
 
-case "$STATUS_OUT" in
-    *"phase=rolling-back"*)
-        echo "aurora-relocate-initramfs: resuming interrupted rollback on $DISK"
-        exec "$AURORA_STUB" relocate-grow --rollback --disk "$DISK" --commit "$@"
-        ;;
-    *)
-        echo "aurora-relocate-initramfs: resuming interrupted offline relocation on $DISK (LUKS locked)"
-        exec "$AURORA_STUB" relocate-grow --resume --disk "$DISK" --commit "$@"
-        ;;
-esac
+echo "aurora-relocate-initramfs: continuing offline relocation ($action), LUKS locked"
+exec "$AURORA_STUB" relocate-grow "$action" --disk "$DISK" --commit "$@"

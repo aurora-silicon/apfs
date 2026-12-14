@@ -420,7 +420,7 @@ fn is_explicit_battery_free_dt_chassis(raw: &str) -> bool {
 ///     and a valid integer `capacity` strictly above 50 (`51..=100`).
 ///   - Requires at least one host external supply (`Mains`/`USB*`) with `online == 1`.
 /// - On explicit battery-free desktops (`require_battery == false` and no host
-///   battery): passes unless a host external supply explicitly reports offline.
+///   battery): ignore USB ports. If host Mains is present, require online Mains.
 pub fn check_relocate_power_in(root: &Path, require_battery: bool) -> Result<()> {
     fn optional(path: &Path) -> io::Result<Option<String>> {
         match fs::read_to_string(path) {
@@ -439,7 +439,8 @@ pub fn check_relocate_power_in(root: &Path, require_battery: bool) -> Result<()>
 
     let entries = fs::read_dir(root).map_err(unreadable)?;
     let mut has_battery = false;
-    let mut has_external = false;
+    let mut has_mains = false;
+    let mut mains_online = false;
     let mut ac_online = false;
     let mut min_battery: Option<u8> = None;
 
@@ -497,12 +498,13 @@ pub fn check_relocate_power_in(root: &Path, require_battery: bool) -> Result<()>
             }
             "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD"
             | "USB_PD_DRP" => {
-                has_external = true;
+                has_mains |= kind == "Mains";
                 if optional(&p.join("online"))
                     .map_err(unreadable)?
                     .is_some_and(|s| s.trim() == "1")
                 {
                     ac_online = true;
+                    mains_online |= kind == "Mains";
                 }
             }
             other => {
@@ -533,7 +535,8 @@ pub fn check_relocate_power_in(root: &Path, require_battery: bool) -> Result<()>
                 "battery capacity is {cap}% (must be strictly above 50% with AC connected before relocating partitions)"
             );
         }
-    } else if has_external && !ac_online {
+    } else if has_mains && !mains_online {
+        // A desktop's idle USB ports do not measure AC input. Only Mains does.
         refuse!("AC power supply reports offline; refusing partition relocation");
     }
 
@@ -2620,6 +2623,25 @@ mod tests {
         let mut data = vec![0u8; len];
         f.read_exact_at(&mut data, offset).unwrap();
         sha256(&data)
+    }
+
+    #[test]
+    fn power_gate_desktop_usb_does_not_measure_mains() {
+        let d = temp_dir("desktop-usb");
+        fs::create_dir_all(d.join("port")).unwrap();
+        fs::write(d.join("port/type"), "USB").unwrap();
+        fs::write(d.join("port/online"), "0").unwrap();
+        assert!(check_relocate_power_in(&d, false).is_ok());
+        assert!(check_relocate_power_in(&d, true).is_err());
+        fs::create_dir_all(d.join("AC")).unwrap();
+        fs::write(d.join("AC/type"), "Mains").unwrap();
+        fs::write(d.join("AC/online"), "0").unwrap();
+        assert!(check_relocate_power_in(&d, false).is_err());
+        fs::write(d.join("port/online"), "1").unwrap();
+        assert!(check_relocate_power_in(&d, false).is_err());
+        fs::write(d.join("AC/online"), "1").unwrap();
+        assert!(check_relocate_power_in(&d, false).is_ok());
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
