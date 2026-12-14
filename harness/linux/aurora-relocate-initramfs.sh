@@ -36,6 +36,17 @@ if command -v udevadm >/dev/null 2>&1; then
     udevadm settle --timeout=5
 fi
 
+# A missing recovery binary must never be mistaken for an idle journal.
+# Block devices need blockdev even for status. Regular test images do not.
+if ! command -v "$AURORA_STUB" >/dev/null 2>&1; then
+    echo "aurora-relocate-initramfs: missing $AURORA_STUB. Keep volumes locked and offline. Boot a recovery image with aurora-stub." >&2
+    exit 1
+fi
+if [ -b "$DISK" ] && ! command -v blockdev >/dev/null 2>&1; then
+    echo "aurora-relocate-initramfs: missing blockdev. Keep volumes locked and offline. Boot a recovery image with util-linux blockdev." >&2
+    exit 1
+fi
+
 STATUS_OUT=$("$AURORA_STUB" relocate-grow --status --disk "$DISK" "$@")
 printf '%s\n' "$STATUS_OUT"
 
