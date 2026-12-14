@@ -1467,20 +1467,42 @@ pub fn restitch_boot_bytes(
         "restitch-boot: nsih={} ({} stitched + {} raw objects)",
         pb.nsih, pb.stitched_count, pb.raw_count
     );
-    let ticket_op = Op::Write {
-        path: format!(
-            "{vgid}/{bundle}/{}",
-            pb.restore_ticket_name(&release.device_class)
-        ),
-        content: Content::Bytes(pb.ticket.clone()),
-        mode: 0o644,
-    };
-    let (mut write_p, swap_p) = if old_active_p.is_empty() {
+    let ticket_path = format!(
+        "{vgid}/{bundle}/{}",
+        pb.restore_ticket_name(&release.device_class)
+    );
+    let ticket_exists = s
+        .stub
+        .read_optional(Role::Preboot, &ticket_path, 1 << 20)?;
+    let (mut write_p, mut swap_p) = if old_active_p.is_empty() {
         (pb.preboot_ops(&vgid), Vec::new())
     } else {
         boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active_p)
     };
-    write_p.push(ticket_op);
+    if let Some(old_ticket) = ticket_exists {
+        let old_hash = hex_upper(&sha384(&old_ticket));
+        let prev_tag = short(&old_hash);
+        let ticket_next = format!("{ticket_path}{NEXT}");
+        write_p.push(Op::Write {
+            path: ticket_next.clone(),
+            content: Content::Bytes(pb.ticket.clone()),
+            mode: 0o644,
+        });
+        swap_p.push(Op::Rename {
+            from: ticket_path.clone(),
+            to: format!("{ticket_path}.prev-{prev_tag}"),
+        });
+        swap_p.push(Op::Rename {
+            from: ticket_next,
+            to: ticket_path,
+        });
+    } else {
+        write_p.push(Op::Write {
+            path: ticket_path,
+            content: Content::Bytes(pb.ticket.clone()),
+            mode: 0o644,
+        });
+    }
     let (write_r, swap_r) = if old_active_r.is_empty() {
         (pb.recovery_ops(&vgid), Vec::new())
     } else {
