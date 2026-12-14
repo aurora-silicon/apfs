@@ -5338,14 +5338,16 @@ mod tests {
         let vgid_text = crate::stub::uuid_text(&vgid);
 
         let build_stub_with_update = |path: &Path| -> usize {
+            // Keep one writer while building both directories. Reopen the
+            // container after each transaction to read the new checkpoint.
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
             let upd_slot = {
-                let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
                 let mut data_opts = VolumeOptions::new("Aurora - Data");
                 data_opts.role = VolumeRole::DATA;
                 data_opts.uuid = Some(vgid);
                 data_opts.volume_group_id = Some(vgid);
                 let cx = format_container(
-                    dev,
+                    dev.clone(),
                     FormatOptions {
                         block_size: NX_DEFAULT_BLOCK_SIZE,
                         block_count: None,
@@ -5387,8 +5389,7 @@ mod tests {
                 rdev: 0,
             };
             for role in [VolumeRole::PREBOOT, VolumeRole::RECOVERY] {
-                let dev_r: Arc<dyn Device> = Arc::new(FileDevice::open(path, false).unwrap());
-                let cx_r = Arc::new(Container::open(dev_r).unwrap());
+                let cx_r = Arc::new(Container::open(dev.clone()).unwrap());
                 let vol_oid = cx_r
                     .volume_slots()
                     .into_iter()
@@ -5404,6 +5405,7 @@ mod tests {
                 txn.container_omap_put(oid, paddr).unwrap();
                 txn.commit().unwrap();
             }
+            drop(dev);
             refresh_inode(path);
             upd_slot
         };
@@ -5415,6 +5417,8 @@ mod tests {
         let stub = Stub::open(dev).expect("single Update volume is tolerated");
         assert_eq!(stub.vgid_text(), vgid_text);
         drop(stub);
+        // A parallel test's child can still hold the shared reader until exec.
+        refresh_inode(&img);
 
         // A second Update volume is refused.
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
