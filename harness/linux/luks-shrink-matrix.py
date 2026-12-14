@@ -361,7 +361,15 @@ def create_gpt_disk(img: Path, sector_size: int, disk_mib: int = DISK_MIB, part_
     start_sec = (PART_START_MIB * MIB) // sector_size
     size_sec = (part_mib * MIB) // sector_size
     script = f"label: gpt\nstart={start_sec}, size={size_sec}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=\"AuroraRoot\"\n"
-    run_cmd(["sfdisk", "--sector-size", str(sector_size), str(img)], input_bytes=script.encode())
+    # Partition via a temporary loop device configured with --sector-size so
+    # util-linux < 2.40 (Ubuntu 24.04 CI, where sfdisk lacks --sector-size) works.
+    loop = run_cmd([
+        "losetup", "--find", "--show", "--sector-size", str(sector_size), str(img),
+    ]).stdout.decode().strip()
+    try:
+        run_cmd(["sfdisk", "--no-reread", loop], input_bytes=script.encode())
+    finally:
+        run_cmd(["losetup", "-d", loop], check=False)
 
 
 def populate_payload(mp: Path) -> dict[str, str]:
