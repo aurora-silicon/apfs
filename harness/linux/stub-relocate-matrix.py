@@ -25,6 +25,10 @@ Proves `aurora-stub shrink-root` + `aurora-stub relocate-grow` end-to-end across
     control, mid-move AC drop + resume after restore, unlocked LUKS root,
     mounted ESP, and insufficient tail space.
 
+Run `--backend image --bin PATH` without root for synthetic GPT and LUKS2
+recovery, including partial sectors, repeated interruption and late telemetry.
+These tests skip APFS growth. They also run before the loop suite.
+
 Supports `--backend loop` (GitHub Actions CI + local) and `--backend kvm`
 (real QEMU/KVM guests with virtio-blk 4K/512B disks and real QEMU SIGKILL
 power-cut injection).
@@ -878,6 +882,127 @@ def verify_fixture_cold(
         env.detach_loop(loop)
     finally:
         env.cleanup()
+
+
+def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> CaseResult:
+    """Unprivileged raw relocation checks. APFS growth is covered in loop/KVM."""
+    start = time.monotonic()
+    ss = 4096
+    name = "image-" + case
+    rollback = case == "rollback-sector"
+    expected = "rollback" if rollback else "resume"
+    try:
+        # Leave half a MiB of the stub above a whole MiB boundary.
+        # Both shifts are non-integral. The short shift clamps the 4 MiB
+        # request, and the 19 MiB root normally has a final 3 MiB chunk.
+        target = 5 if case == "short-shift" else 8
+        delta = target * MIB - 7 * MIB // 2
+        root = 16 * MIB
+        img = work / "disk.img"
+        parts = [
+            (10, GUID_APFS, MIB // (2 * ss), 7 * MIB // (2 * ss), "stub"),
+            (11, GUID_ESP, 4 * MIB // ss, 4 * MIB // ss, "ESP"),
+            (12, GUID_LINUX_FS, 8 * MIB // ss, 8 * MIB // ss, "boot"),
+            (13, GUID_LINUX_FS, root // ss, 19 * MIB // ss, "root"),
+            (14, GUID_RECOVERY, 44 * MIB // ss, MIB // ss, "protected"),
+        ]
+        write_pure_gpt(img, 48 * MIB, ss, parts)
+        old = verify_dual_gpt_entries(img, ss)
+        luks = work / "luks.img"
+        luks.write_bytes(det_bytes(b"root", 19 * MIB))
+        run_cmd(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode",
+                 "--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "10000",
+                 "--key-file", "-", str(luks)], input_bytes=TEST_PASSPHRASE.encode())
+        with img.open("r+b") as f:
+            for n, _, first, length, tag in parts:
+                f.seek(first * ss)
+                f.write(luks.read_bytes() if n == 13 else det_bytes(tag.encode(), length * ss))
+            f.flush()
+            os.fsync(f.fileno())
+        hashes = {n: sha256_range(img, first * ss, size * ss)
+                  for n, (first, size) in old.items()}
+        power = work / "power"
+        write_synthetic_power(power, battery_cap=51)
+        flags = ["--chassis-type", "laptop", "--power-supply-root", str(power)]
+        cmd = [str(binary), "relocate-grow", "--disk", str(img), "--commit", *flags]
+        env = dict(os.environ, AURORA_STUB=str(binary), AURORA_POWER_WAIT_SECS="4")
+        env.pop("AURORA_STUB_RELOCATE_FAULT_MODE", None)
+        env.pop("AURORA_STUB_RELOCATE_FAULT_AT", None)
+
+        def cut(args, marker):
+            proc = run_cmd([*cmd, *args], check=False,
+                           env=dict(env, AURORA_STUB_RELOCATE_FAULT_AT=marker))
+            if proc.returncode != -9 or f"RELOCATE_CHECKPOINT {marker}\n".encode() not in proc.stdout:
+                raise AssertionError(f"missed {marker}: {proc.stderr[-160:]!r}")
+
+        marker = {
+            "forward-sector": "after-chunk-checkpoint:4",
+            "rollback-sector": "after-copy-complete",
+            "primary-crc": "after-primary-gpt-write",
+            "backup-crc": "after-primary-gpt-write",
+        }.get(case, "after-chunk-checkpoint:2")
+        cut(["--device", f"{img}p10", "--target-mb", str(target),
+             "--chunk-mb", "4", "--no-grow-apfs"], marker)
+        if rollback:
+            cut(["--rollback"], "mid-rollback-chunk:3")
+        if case == "repeat-resume":
+            cut(["--resume"], "after-chunk-checkpoint:2")
+        with img.open("r+b") as f:
+            if case.endswith("-sector"):
+                # The next uncommitted copy starts at the LUKS2 header.
+                src, dst = (root + delta, root) if rollback else (root, root + delta)
+                f.seek(src)
+                block = f.read(4 * MIB)
+                f.seek(dst)
+                before = f.read(len(block))
+                if not block.startswith(b"LUKS\xba\xbe") or block[:ss] == before[:ss] or block[ss:] == before[ss:]:
+                    raise AssertionError("fixture does not expose a distinct LUKS2 header tear")
+                f.seek(dst)
+                f.write(block[:ss])
+                f.seek(dst)
+                if f.read(len(block)) != block[:ss] + before[ss:]:
+                    raise AssertionError("expected exactly one replaced sector")
+            elif case.endswith("-crc"):
+                offset = ss if case == "primary-crc" else img.stat().st_size - ss
+                f.seek(offset + 16)
+                crc = f.read(1)[0]
+                f.seek(offset + 16)
+                f.write(bytes([crc ^ 1]))
+            elif case == "journal-slot":
+                # Generation 3 is in slot B after the second checkpoint.
+                offset = old[14][0] * ss - 128 * 1024
+                f.seek(offset)
+                if f.read(8) != b"AURRELOC":
+                    raise AssertionError("expected the second journal slot")
+                f.seek(offset)
+                f.write(bytes(ss))
+            f.flush()
+            os.fsync(f.fileno())
+
+        # Delay the host battery until after the first dry-run. Force a
+        # real failed poll by publishing capacity only on the first sleep.
+        if case == "late-battery":
+            cap = power / "BAT0" / "capacity"
+            cap.unlink()
+            sleeper = work / "sleep"
+            sleeper.write_text('#!/bin/sh\n/bin/sleep "$@" || exit 1\necho 51 > "$CAPACITY"\n')
+            sleeper.chmod(0o755)
+            env.update(PATH=f"{work}:{env['PATH']}", CAPACITY=str(cap))
+        result = run_cmd(["sh", str(hook), str(img), *flags], env=env)
+        if case == "late-battery" and not cap.exists():
+            raise AssertionError("recovery never waited for battery telemetry")
+        if (b"RELOCATE_ROLLBACK_OK" if rollback else b"RELOCATE_OK") not in result.stdout:
+            raise AssertionError("hook did not complete the selected action")
+        final = verify_dual_gpt_entries(img, ss)
+        for n, (first, size) in old.items():
+            dest = first if rollback or n in (10, 14) else first + delta // ss
+            length = target * MIB // ss if n == 10 and not rollback else size
+            if final[n] != (dest, length) or sha256_range(img, dest * ss, size * ss) != hashes[n]:
+                raise AssertionError(f"partition {n} geometry or content changed")
+        status, detail = "PASS", f"shift {delta // 1024} KiB, both GPTs and all original payload hashes"
+    except Exception as exc:
+        status, detail = "FAIL", str(exc)[-300:]
+    return CaseResult(name, "image", "LUKS2", ss, case, expected, status, time.monotonic() - start, detail)
 
 
 def case_loop_relocate(
@@ -1752,21 +1877,23 @@ def format_tsv(results: list[CaseResult]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Crash-safe in-place stub grow & relocation VM/loop matrix")
-    ap.add_argument("--backend", choices=["loop", "kvm", "both"], default="loop")
+    ap.add_argument("--backend", choices=["image", "loop", "kvm", "both"], default="loop")
     ap.add_argument("--bin", type=Path, required=True, help="Path to aurora-stub binary")
-    ap.add_argument("--apfuse-bin", type=Path, required=True, help="Path to apfuse binary")
+    ap.add_argument("--apfuse-bin", type=Path, help="Path to apfuse binary")
     ap.add_argument("--workdir", type=Path, help="Scratch directory for disposable disk images (loop needs persistent storage, defaults to the current directory)")
     ap.add_argument("--report-md", type=Path)
     ap.add_argument("--report-tsv", type=Path)
     ap.add_argument("--only", help="Comma-separated list of case names")
     args = ap.parse_args()
 
-    if os.geteuid() != 0:
-        print("error: stub-relocate-matrix.py requires root (sudo)", file=sys.stderr)
+    if args.backend != "image" and os.geteuid() != 0:
+        print("error: loop and KVM backends require root (sudo)", file=sys.stderr)
         return 2
 
     aurora_stub = args.bin.resolve()
-    apfuse_bin = args.apfuse_bin.resolve()
+    if args.backend != "image" and not args.apfuse_bin:
+        ap.error("--apfuse-bin is required for loop or KVM")
+    apfuse_bin = args.apfuse_bin.resolve() if args.apfuse_bin else None
     initramfs_hook = (Path(__file__).resolve().parent / "aurora-relocate-initramfs.sh").resolve()
     only_set = set(args.only.split(",")) if args.only else None
 
@@ -1795,6 +1922,13 @@ def main() -> int:
         )
 
     try:
+        if args.backend in ("image", "loop", "both"):
+            for case in ("forward-sector", "rollback-sector", "short-shift", "primary-crc",
+                         "backup-crc", "repeat-resume", "journal-slot", "late-battery"):
+                if want("image-" + case):
+                    with tempfile.TemporaryDirectory(dir=work_root) as tmp:
+                        record(case_image_recovery(aurora_stub, initramfs_hook, Path(tmp), case))
+
         if args.backend in ("loop", "both"):
             loop_cases = [
                 # Layouts

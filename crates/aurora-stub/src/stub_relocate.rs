@@ -311,6 +311,7 @@ impl JournalStore<'_> {
             JournalStore::External { file } => {
                 file.write_all_at(data, slot_off)?;
                 file.sync_all()?;
+                drop_page_cache(file, slot_off, data.len() as u64);
                 let mut rb = vec![0u8; data.len()];
                 file.read_exact_at(&mut rb, slot_off)?;
                 if rb != data {
@@ -671,6 +672,9 @@ fn run_start(opts: &RelocateOptions) -> Result<()> {
         return Ok(());
     }
 
+    let claims = claim_partitions(&disk_file, &opts.disk, &journal)?;
+    verify_recovery_layout(&disk_file, &journal)?;
+    verify_moving_headers(&disk_file, &journal, false)?;
     let store = open_journal_store(&disk_file, &journal, opts.journal_file.as_deref(), true)?;
     // The plan checked both GPT copies and every partition is offline.
     // Retire known terminal slots before starting at generation one.
@@ -680,7 +684,7 @@ fn run_start(opts: &RelocateOptions) -> Result<()> {
             clear_inactive_slots(&old)?;
         }
     }
-    execute_initial_and_forward(&disk_file, &store, &mut journal, opts)
+    execute_initial_and_forward(&disk_file, &store, &mut journal, opts, claims)
 }
 
 fn run_resume(opts: &RelocateOptions) -> Result<()> {
@@ -742,7 +746,8 @@ fn run_resume(opts: &RelocateOptions) -> Result<()> {
         refuse!("relocation was already rolled back; start a fresh relocation if desired");
     }
 
-    verify_partitions_offline(&opts.disk, &journal)?;
+    let claims = claim_partitions(&disk_file, &opts.disk, &journal)?;
+    verify_recovery_layout(&disk_file, &journal)?;
 
     if opts.dry_run || !opts.commit {
         println!(
@@ -759,7 +764,7 @@ fn run_resume(opts: &RelocateOptions) -> Result<()> {
     if store.read_best()?.as_ref() != Some(&journal) {
         refuse!("relocation checkpoint changed while opening it for recovery");
     }
-    execute_forward_from_journal(&disk_file, &store, &mut journal, opts)
+    execute_forward_from_journal(&disk_file, &store, &mut journal, opts, claims)
 }
 
 fn run_rollback(opts: &RelocateOptions) -> Result<()> {
@@ -804,7 +809,8 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
         );
     }
 
-    verify_partitions_offline(&opts.disk, &journal)?;
+    let claims = claim_partitions(&disk_file, &opts.disk, &journal)?;
+    verify_recovery_layout(&disk_file, &journal)?;
 
     if opts.dry_run || !opts.commit {
         let to_restore = journal
@@ -823,7 +829,7 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
     if store.read_best()?.as_ref() != Some(&journal) {
         refuse!("relocation checkpoint changed while opening it for recovery");
     }
-    execute_rollback_from_journal(&disk_file, &store, &mut journal, opts)
+    execute_rollback_from_journal(&disk_file, &store, &mut journal, opts, claims)
 }
 
 fn clear_inactive_slots(store: &JournalStore<'_>) -> Result<()> {
@@ -844,6 +850,7 @@ fn execute_initial_and_forward(
     store: &JournalStore<'_>,
     journal: &mut RelocateJournal,
     opts: &RelocateOptions,
+    claims: Vec<File>,
 ) -> Result<()> {
     // Clear any prior completed/rolled-back journal slots before writing generation 1
     // so a stale higher generation in the inactive slot can never shadow the new run.
@@ -859,7 +866,7 @@ fn execute_initial_and_forward(
     persist_journal(store, journal)?;
     maybe_inject_relocate_fault("after-journal-init");
 
-    execute_forward_from_journal(disk, store, journal, opts)
+    execute_forward_from_journal(disk, store, journal, opts, claims)
 }
 
 fn execute_forward_from_journal(
@@ -867,6 +874,7 @@ fn execute_forward_from_journal(
     store: &JournalStore<'_>,
     journal: &mut RelocateJournal,
     opts: &RelocateOptions,
+    claims: Vec<File>,
 ) -> Result<()> {
     // Phase 2: Back-to-front chunk copy (descending chunk index).
     if matches!(
@@ -1046,7 +1054,12 @@ fn execute_forward_from_journal(
             &journal.target_gpt_array,
         )?;
         // Leave GptUpdated recoverable until the kernel sees the new layout.
+        // BLKRRPART must be able to close the old partition devices.
+        drop(claims);
         refresh_kernel_partitions(disk, &opts.disk, journal, &gpt)?;
+        // The APFS writer takes its own writable O_EXCL stub claim.
+        let moved: Vec<_> = journal.moving.iter().map(|p| p.part_num).collect();
+        let _refreshed = verify_part_nums_offline(&opts.disk, &moved)?;
         if journal.grow_apfs && journal.stub_container_uuid != [0u8; 16] {
             check_power_if_enabled(opts, Some(journal.require_battery))?;
             if journal.phase != RelocatePhase::GrowingApfs {
@@ -1099,6 +1112,7 @@ fn execute_rollback_from_journal(
     store: &JournalStore<'_>,
     journal: &mut RelocateJournal,
     opts: &RelocateOptions,
+    claims: Vec<File>,
 ) -> Result<()> {
     // Make rollback durable before restoring any data. The original GPT
     // must only be published after every chunk is back at its source.
@@ -1174,7 +1188,9 @@ fn execute_rollback_from_journal(
         journal.sector_size,
         &journal.orig_gpt_array,
     )?;
+    drop(claims);
     refresh_kernel_partitions(disk, &opts.disk, journal, &gpt)?;
+    let _refreshed = claim_partitions(disk, &opts.disk, journal)?;
     verify_moving_headers(disk, journal, false)?;
 
     journal.phase = RelocatePhase::RolledBack;
@@ -2275,7 +2291,10 @@ fn read_and_verify_dual_gpt(
     if bak.my_lba != total_lbas - 1 || bak.alt_lba != 1 {
         return Err(Error::Verify("backup GPT LBA pointers invalid".into()));
     }
-    if pri.num_entries != bak.num_entries
+    if pri.disk_guid != bak.disk_guid
+        || pri.first_usable_lba != bak.first_usable_lba
+        || pri.last_usable_lba != bak.last_usable_lba
+        || pri.num_entries != bak.num_entries
         || pri.entry_size != bak.entry_size
         || pri.entries_crc != bak.entries_crc
         || pri.entry_array != bak.entry_array
@@ -2307,6 +2326,26 @@ fn read_gpt_copy(
     let expected_my_lba = if primary { 1 } else { total_lbas - 1 };
     let mut header_sector = vec![0u8; sector_size as usize];
     disk.read_exact_at(&mut header_sector, expected_my_lba * sector_size)?;
+    decode_gpt_copy(header_sector, total_lbas, sector_size, primary, |offset, len| {
+        let mut bytes = vec![0u8; len];
+        disk.read_exact_at(&mut bytes, offset)?;
+        Ok(bytes)
+    })
+}
+
+// Use the same geometry and checksum rules on live media and on the two
+// snapshots that can later be written back by recovery.
+fn decode_gpt_copy(
+    header_sector: Vec<u8>,
+    total_lbas: u64,
+    sector_size: u64,
+    primary: bool,
+    read_array: impl FnOnce(u64, usize) -> Result<Vec<u8>>,
+) -> Result<RawGptCopy> {
+    if total_lbas < 6 || header_sector.len() as u64 != sector_size || sector_size < 92 {
+        refuse!("invalid GPT sector geometry");
+    }
+    let expected_my_lba = if primary { 1 } else { total_lbas - 1 };
     if &header_sector[0..8] != b"EFI PART" {
         return Err(Error::Verify(format!(
             "{} GPT missing EFI PART",
@@ -2348,8 +2387,26 @@ fn read_gpt_copy(
             "unsupported GPT partition array geometry ({num_entries} x {entry_size})"
         )));
     }
-    let mut entry_array = vec![0u8; arr_len];
-    disk.read_exact_at(&mut entry_array, entries_lba * sector_size)?;
+    let sectors = (arr_len as u64).div_ceil(sector_size);
+    let backup_start = (total_lbas - 1).checked_sub(sectors)
+        .ok_or_else(|| Error::Refused("GPT arrays exceed disk".into()))?;
+    // The writer places the backup array immediately before its header.
+    // Never silently relocate it into space owned by another partition.
+    if alt_lba != (if primary { total_lbas - 1 } else { 1 })
+        || first_usable_lba < 2 + sectors
+        || first_usable_lba > last_usable_lba
+        || last_usable_lba >= backup_start
+        || (primary && !(2..=first_usable_lba - sectors).contains(&entries_lba))
+        || (!primary && entries_lba != backup_start)
+    {
+        refuse!("invalid GPT usable bounds or partition array position");
+    }
+    let offset = entries_lba.checked_mul(sector_size)
+        .ok_or_else(|| Error::Refused("GPT array offset overflow".into()))?;
+    let entry_array = read_array(offset, arr_len)?;
+    if entry_array.len() != arr_len {
+        refuse!("GPT array length differs from the header");
+    }
     if crc32_ieee(&entry_array) != entries_crc {
         return Err(Error::Verify(format!(
             "{} GPT partition array CRC32 mismatch",
@@ -2439,6 +2496,57 @@ fn build_target_gpt(
     Ok((new_hdr, new_array))
 }
 
+fn checked_snapshot(header: &[u8], array: &[u8], lbas: u64, ss: u64) -> Result<RawGptCopy> {
+    let gpt = decode_gpt_copy(header.to_vec(), lbas, ss, true, |_, _| Ok(array.to_vec()))?;
+    parse_gpt_entries(&gpt)?;
+    Ok(gpt)
+}
+
+fn verify_recovery_layout(disk: &File, j: &RelocateJournal) -> Result<()> {
+    let ss = j.sector_size;
+    let lbas = j.disk_bytes / ss;
+    let old = checked_snapshot(&j.orig_gpt_header, &j.orig_gpt_array, lbas, ss)?;
+    let new = checked_snapshot(&j.target_gpt_header, &j.target_gpt_array, lbas, ss)?;
+    let mut valid = false;
+    for primary in [true, false] {
+        let live = match read_gpt_copy(disk, j.disk_bytes, ss, primary) {
+            Ok(copy) => copy,
+            // A torn copy may have an invalid signature or CRC. The other
+            // must still identify a known layout. Never ignore I/O errors.
+            Err(Error::Verify(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let matches = |saved: &RawGptCopy| {
+            live.disk_guid == j.disk_guid && saved.disk_guid == j.disk_guid
+                && live.first_usable_lba == saved.first_usable_lba
+                && live.last_usable_lba == saved.last_usable_lba
+                && live.entry_size == saved.entry_size
+                && live.num_entries == saved.num_entries
+                && (!primary || live.entries_lba == saved.entries_lba)
+                && live.entry_array == saved.entry_array
+        };
+        let original = matches(&old);
+        let target = matches(&new);
+        let accepted = match j.phase {
+            RelocatePhase::Planned | RelocatePhase::Shifting | RelocatePhase::Copied
+            | RelocatePhase::RolledBack => original,
+            RelocatePhase::GrowingApfs | RelocatePhase::Completed => target,
+            // Either copy can be mid-publication. Older rollback attempts
+            // could already have written the old table at GptUpdated.
+            RelocatePhase::UpdatingGpt | RelocatePhase::GptUpdated
+            | RelocatePhase::RollingBack => original || target,
+        };
+        if !accepted {
+            refuse!("live GPT differs from the recorded relocation layouts");
+        }
+        valid = true;
+    }
+    if !valid {
+        refuse!("no intact GPT copy matches the relocation journal");
+    }
+    Ok(())
+}
+
 fn write_dual_gpt_from_primary(
     disk: &File,
     disk_bytes: u64,
@@ -2448,7 +2556,8 @@ fn write_dual_gpt_from_primary(
     fault_after_primary: Option<&str>,
 ) -> Result<()> {
     let total_lbas = disk_bytes / sector_size;
-    let pri_entries_lba = u64::from_le_bytes(primary_header[72..80].try_into().unwrap());
+    let checked = checked_snapshot(primary_header, entry_array, total_lbas, sector_size)?;
+    let pri_entries_lba = checked.entries_lba;
     let arr_sectors = (entry_array.len() as u64).div_ceil(sector_size);
     let bak_hdr_lba = total_lbas - 1;
     let bak_entries_lba = bak_hdr_lba - arr_sectors;
@@ -2504,7 +2613,41 @@ fn detect_stub_apfs_uuid(disk: &File, stub_byte_offset: u64) -> Result<[u8; 16]>
     Ok(uuid)
 }
 
-fn verify_partitions_offline(disk_path: &Path, journal: &RelocateJournal) -> Result<()> {
+fn claim_partitions(disk: &File, disk_path: &Path, journal: &RelocateJournal) -> Result<Vec<File>> {
+    if disk.metadata()?.rdev() != fs::metadata(disk_path)?.rdev() {
+        refuse!("relocation disk changed before claiming partitions");
+    }
+    // A torn primary can leave Linux with no partitions at all. Only
+    // recover table publication in this state. A missing /dev node on
+    // an enumerated disk must still fail the per-partition checks below.
+    let meta = disk.metadata()?;
+    if meta.file_type().is_block_device()
+        && matches!(journal.phase, RelocatePhase::UpdatingGpt | RelocatePhase::RollingBack)
+        && matches!(
+            read_gpt_copy(disk, journal.disk_bytes, journal.sector_size, true),
+            Err(Error::Verify(_))
+        )
+    {
+        let sys = fs::canonicalize(sys_block_path(meta.rdev()))?;
+        if !has_partitions(&sys)? {
+            let claim = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+                .open(disk_path)?;
+            let opened = claim.metadata()?;
+            if !opened.file_type().is_block_device() || opened.rdev() != meta.rdev()
+                || sys.join("partition").try_exists()?
+                || fs::read_dir(sys.join("holders"))?.next().is_some()
+                || has_partitions(&sys)?
+            {
+                refuse!("cannot establish exclusive disk access for GPT recovery");
+            }
+            // The caller revalidates the surviving copy against the
+            // journal while this claim is held, before any writes.
+            read_gpt_copy(disk, journal.disk_bytes, journal.sector_size, false)?;
+            return Ok(vec![claim]);
+        }
+    }
     let mut nums = vec![journal.stub_part_num];
     for p in &journal.moving {
         nums.push(p.part_num);
@@ -2512,17 +2655,33 @@ fn verify_partitions_offline(disk_path: &Path, journal: &RelocateJournal) -> Res
     verify_part_nums_offline(disk_path, &nums)
 }
 
-fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<()> {
+fn has_partitions(sys: &Path) -> Result<bool> {
+    for entry in fs::read_dir(sys)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Keep the descriptors alive through the last data and GPT write. Mount
+// listings alone cannot see other mount namespaces or every Btrfs device.
+fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<Vec<File>> {
+    let mut claims = Vec::new();
     let meta = fs::metadata(disk_path)?;
     if meta.is_file() {
         // Synthetic disk images have no kernel partition devices.
-        return Ok(());
+        return Ok(claims);
     }
     if !meta.file_type().is_block_device() {
         refuse!("expected a block device or disk image at {}", disk_path.display());
     }
 
     let disk_sys = fs::canonicalize(sys_block_path(meta.rdev()))?;
+    if fs::read_dir(disk_sys.join("holders"))?.next().is_some() {
+        refuse!("whole relocation disk has active holders");
+    }
     let mounts = fs::read_to_string("/proc/self/mounts")?;
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     let swaps = fs::read_to_string("/proc/swaps")?;
@@ -2604,9 +2763,19 @@ fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<()> {
                 holder?.file_name().to_string_lossy()
             );
         }
+        let claim = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EXCL | libc::O_NOFOLLOW)
+            .open(&ppath)
+            .map_err(|e| Error::Refused(format!("cannot claim {} exclusively: {e}", ppath.display())))?;
+        let opened = claim.metadata()?;
+        if !opened.file_type().is_block_device() || opened.rdev() != pmeta.rdev() {
+            refuse!("partition {} changed while claiming it", ppath.display());
+        }
+        claims.push(claim);
     }
 
-    Ok(())
+    Ok(claims)
 }
 
 fn sys_block_path(dev: u64) -> PathBuf {
@@ -3108,6 +3277,42 @@ mod tests {
     }
 
     #[test]
+    fn gpt_metadata_must_fit_outside_the_usable_range() {
+        let dir = temp_dir("bounds");
+        let path = dir.join("disk.img");
+        for ss in [512u64, 4096] {
+            let n = 16384;
+            make_gpt_image(&path, ss, n, [0x12; 16], &[]);
+            let f = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+            let (pri, bak) = read_and_verify_dual_gpt(&f, n * ss, ss).unwrap();
+            for (copy, off, value) in [
+                (&pri, 40, pri.first_usable_lba - 1),
+                (&pri, 48, bak.entries_lba),
+                (&pri, 72, u64::MAX),
+                (&bak, 72, bak.entries_lba - 1),
+                (&bak, 72, bak.entries_lba + 1),
+            ] {
+                let mut hdr = copy.header_sector.clone();
+                hdr[off..off + 8].copy_from_slice(&value.to_le_bytes());
+                hdr[16..20].fill(0);
+                let crc = crc32_ieee(&hdr[..92]);
+                hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+                let bad = decode_gpt_copy(hdr.clone(), n, ss, copy.my_lba == 1, |_, _| {
+                    panic!("invalid GPT geometry must be rejected before reading the array");
+                });
+                assert!(bad.is_err());
+                if copy.my_lba == 1 {
+                    assert!(write_dual_gpt_from_primary(
+                        &f, n * ss, ss, &hdr, &pri.entry_array, None
+                    ).is_err());
+                }
+            }
+            read_and_verify_dual_gpt(&f, n * ss, ss).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn journal_ab_ping_pong_roundtrip_and_torn_slot_recovery() {
         let dir = temp_dir("journal-ab");
         let img = dir.join("disk.img");
@@ -3369,6 +3574,27 @@ mod tests {
         f.write_all_at(&vec![0xFFu8; torn_spec.len], torn_spec.dst_offset)
             .unwrap();
 
+        // A valid, unrelated edit on either side of an otherwise familiar
+        // disk must stop both recovery directions before any new writes.
+        let original = j.orig_gpt_header.clone();
+        let mut changed = j.orig_gpt_array.clone();
+        changed[56] ^= 1; // protected partition name
+        let mut hdr = original.clone();
+        hdr[88..92].copy_from_slice(&crc32_ieee(&changed).to_le_bytes());
+        hdr[16..20].fill(0);
+        let crc = crc32_ieee(&hdr[..92]);
+        hdr[16..20].copy_from_slice(&crc.to_le_bytes());
+        f.write_all_at(&changed, 2 * ss).unwrap();
+        f.write_all_at(&hdr, ss).unwrap();
+        for action in [RelocateAction::Resume, RelocateAction::Rollback] {
+            let attempt = RelocateOptions { action, ..opts.clone() };
+            let err = run_relocate_grow(&attempt).unwrap_err().to_string();
+            assert!(err.contains("live GPT differs"), "{err}");
+            assert_eq!(store.read_best().unwrap().as_ref(), Some(&j));
+        }
+        f.write_all_at(&j.orig_gpt_array, 2 * ss).unwrap();
+        f.write_all_at(&original, ss).unwrap();
+
         // Execute rollback!
         let rb_opts = RelocateOptions {
             action: RelocateAction::Rollback,
@@ -3384,7 +3610,7 @@ mod tests {
         assert_eq!(read_range_sha(&f, 2304 * ss, (2048 * ss) as usize), p13_sha);
         assert_eq!(read_range_sha(&f, 6400 * ss, (512 * ss) as usize), p14_sha);
 
-        // Test 2: Full forward relocation, simulate torn primary GPT at UpdatingGpt, then RESUME!
+        // Test 2: Full uninterrupted forward relocation.
         run_start(&opts).unwrap();
         // Verify all shifted partitions at their NEW LBAs (+1024 sectors) and protected p1/p14 untouched!
         assert_eq!(read_range_sha(&f, 64 * ss, (128 * ss) as usize), p1_sha);
