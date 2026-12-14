@@ -2900,8 +2900,12 @@ mod tests {
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
+        temp_dir_in(&std::env::temp_dir(), tag)
+    }
+
+    fn temp_dir_in(root: &Path, tag: &str) -> PathBuf {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = root.join(format!(
             "aurora-stub-relocate-test-{}-{}-{n}",
             std::process::id(),
             tag
@@ -3171,7 +3175,19 @@ mod tests {
         run_status(&query).unwrap();
         query.journal_lba = Some(j.journal_lba);
         assert!(run_status(&query).is_err());
-        let ext = dir.join("external.journal");
+        // On tmpfs hosts, exercise the real refusal before placing the
+        // external fixture beside the Cargo test executable on disk.
+        let mut ext = dir.join("external.journal");
+        let mut persistent = None;
+        if let Err(err) = journal_directory(&f, &ext) {
+            assert!(err.to_string().contains("tmpfs or ramfs"), "{err}");
+            assert!(open_journal_store(&f, &j, Some(&ext), true).is_err());
+            assert!(!ext.exists());
+            let exe = std::env::current_exe().unwrap();
+            let base = temp_dir_in(exe.parent().unwrap(), "journal-store");
+            ext = base.join("external.journal");
+            persistent = Some(base);
+        }
         query.journal_file = Some(ext.clone());
         assert!(run_relocate_grow(&query).is_err());
         query.journal_lba = None;
@@ -3264,6 +3280,9 @@ mod tests {
         persist_journal(&prior, &stale).unwrap();
         assert!(discover().unwrap_err().to_string().contains("multiple active"));
 
+        if let Some(base) = persistent {
+            fs::remove_dir_all(base).unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

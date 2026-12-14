@@ -1755,7 +1755,7 @@ def main() -> int:
     ap.add_argument("--backend", choices=["loop", "kvm", "both"], default="loop")
     ap.add_argument("--bin", type=Path, required=True, help="Path to aurora-stub binary")
     ap.add_argument("--apfuse-bin", type=Path, required=True, help="Path to apfuse binary")
-    ap.add_argument("--workdir", type=Path, help="Scratch directory for disposable disk images")
+    ap.add_argument("--workdir", type=Path, help="Scratch directory for disposable disk images (loop needs persistent storage, defaults to the current directory)")
     ap.add_argument("--report-md", type=Path)
     ap.add_argument("--report-tsv", type=Path)
     ap.add_argument("--only", help="Comma-separated list of case names")
@@ -1775,7 +1775,10 @@ def main() -> int:
         work_root = args.workdir.resolve()
         cleanup_work = False
     else:
-        work_root = Path(tempfile.mkdtemp(prefix="aurora-relocate-matrix-"))
+        # Loop cases exercise a real external journal. TMPDIR is often
+        # tmpfs, which must remain ineligible for live recovery.
+        parent = Path.cwd() if args.backend in ("loop", "both") else None
+        work_root = Path(tempfile.mkdtemp(prefix="aurora-relocate-matrix-", dir=parent))
         cleanup_work = True
 
     results: list[CaseResult] = []
