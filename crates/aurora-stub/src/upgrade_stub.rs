@@ -685,6 +685,23 @@ fn handoff_warning(st: &UpgradeState) -> Option<&'static str> {
     None
 }
 
+/// Recovery can change the installation markers without updating Linux's
+/// saved phase. The marker alone cannot establish a verified boot.
+fn post_visit_guidance(st: &UpgradeState, markers: Markers) -> Option<&'static str> {
+    if st.phase != Phase::ReadyForRecovery || !st.policy_committed || handoff_warning(st).is_some() {
+        return None;
+    }
+    match markers {
+        Markers::Armed => None,
+        Markers::Installed => Some(
+            "Check that Linux booted from the upgraded stub. Run `upgrade-stub --verify` before cleanup.",
+        ),
+        Markers::Inconsistent => Some(
+            "Installation markers disagree. Keep the upgrade records and check the stub before rebooting.",
+        ),
+    }
+}
+
 /// The saved phase can lag the policy rename, or still describe the earlier
 /// startup switch. Report observed state without claiming which write landed.
 fn interrupted_handoff(
@@ -799,8 +816,11 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             let interrupted = interrupted_handoff(
                 &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
             );
+            let post_visit = post_visit_guidance(&st, sys.markers());
             if interrupted.is_some() {
                 println!("  upgrade state:   incomplete, do not start Recovery");
+                println!("  saved phase:     {} ({})", st.phase.as_str(), state_path.display());
+            } else if post_visit.is_some() {
                 println!("  saved phase:     {} ({})", st.phase.as_str(), state_path.display());
             } else {
                 println!("  upgrade state:   {} ({})", st.phase.as_str(), state_path.display());
@@ -829,6 +849,8 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             }
             if let Some(warning) = interrupted.or_else(|| handoff_warning(&st)) {
                 println!("  ACTION REQUIRED: {warning}");
+            } else if let Some(note) = post_visit {
+                println!("  next step:       {note}");
             } else if st.phase == Phase::Closing {
                 println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
@@ -4236,6 +4258,26 @@ mod tests {
         assert_eq!(st.staged_stage1_version, m1n1::version(&new_boot_bin));
         assert!(st.policy_committed);
         assert!(!st.rollback_permitted());
+
+        assert!(post_visit_guidance(&st, Markers::Armed).is_none());
+        let installed = post_visit_guidance(&st, Markers::Installed).unwrap();
+        assert!(installed.contains("--verify"));
+        assert!(!installed.contains("Recovery") && !installed.contains("--finalize"));
+        let mixed = post_visit_guidance(&st, Markers::Inconsistent).unwrap();
+        assert!(mixed.contains("disagree") && !mixed.contains("--finalize"));
+        let mut other = st.clone();
+        other.policy_commit_ambiguous = true;
+        assert!(post_visit_guidance(&other, Markers::Installed).is_none());
+        other.policy_commit_ambiguous = false;
+        for phase in [Phase::PolicyCommitted, Phase::Closing, Phase::Finalized] {
+            other.phase = phase;
+            assert!(post_visit_guidance(&other, Markers::Installed).is_none());
+        }
+        other.phase = Phase::ReadyForRecovery;
+        other.policy_committed = false;
+        other.policy_commit_sent = false;
+        other.policy_mode = PolicyMode::TwoTrip;
+        assert!(post_visit_guidance(&other, Markers::Installed).is_none());
 
         // 7. --status works; --rollback --commit MUST REFUSE post-commit!
         let mut status_args = base_upgrade_args(&env);
