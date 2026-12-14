@@ -9,6 +9,8 @@ on:
       - 'harness/linux/stub-relocate-matrix.py'
       - 'harness/linux/aurora-relocate-initramfs.sh'
       - 'harness/linux/test-relocate-initramfs.sh'
+      - 'harness/linux/aurora-relocate.install'
+      - 'harness/linux/test-relocate-install.sh'
       - '.github/workflows/stub-relocate-matrix.yml'
   workflow_dispatch:
 
@@ -25,7 +27,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Exercise initramfs journal and power wait
-        run: sh harness/linux/test-relocate-initramfs.sh
+        run: |
+          sh harness/linux/test-relocate-initramfs.sh
+          bash harness/linux/test-relocate-install.sh
 
       - name: Install storage and filesystem tools
         run: |

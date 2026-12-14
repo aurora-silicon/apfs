@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+# Opt in only on an independent systemd recovery image, after the systemd hook.
+# This integration supports the automatic on-disk journal, not an external file.
+
+build() {
+    local disk=${AURORA_RELOCATE_DISK:-}
+    local stub=${AURORA_RELOCATE_STUB:-/usr/bin/aurora-stub}
+    local hook=${AURORA_RELOCATE_HOOK:-/usr/lib/aurora/aurora-relocate-initramfs.sh}
+    local tool unit
+    # mkinitcpio sources hooks. A plain return from build need not fail the build.
+    declare -F add_systemd_drop_in >/dev/null ||
+        die 'aurora-relocate requires the systemd hook first'
+    if [[ ! $disk =~ ^/dev/disk/by-id/[a-zA-Z0-9][a-zA-Z0-9._:+-]*$ || $disk =~ -part[0-9]+$ ]]; then
+        die 'aurora-relocate needs AURORA_RELOCATE_DISK set to a stable whole-disk by-id path'
+    fi
+    for tool in "$stub" "$hook"; do
+        [[ $tool = /* && -f $tool && -x $tool ]] ||
+            die 'aurora-relocate needs an executable at %s' "$tool"
+    done
+    add_binary "$stub" /usr/bin/aurora-stub 755 || die 'cannot stage aurora-stub'
+    add_file "$hook" /usr/bin/aurora-relocate-initramfs.sh 755 || die 'cannot stage relocation hook'
+    # Keep the shell and sleep applet selected by the base hook.
+    for tool in sh sleep; do
+        [[ -x $BUILDROOT/usr/bin/$tool ]] || add_binary "/usr/bin/$tool" ||
+            die 'cannot stage %s' "$tool"
+    done
+    for tool in udevadm blockdev partx; do
+        add_binary "/usr/bin/$tool" || die 'cannot stage %s' "$tool"
+    done
+
+    add_file - /usr/lib/systemd/system/aurora-relocate.service 644 <<EOF || die 'cannot stage relocation service'
+[Unit]
+Description=Recover an interrupted Aurora partition move before unlock
+DefaultDependencies=no
+Wants=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
+After=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+ExecStartPre=/usr/bin/udevadm wait --timeout=15 $disk
+ExecStart=/usr/bin/aurora-relocate-initramfs.sh $disk
+EOF
+
+    # Each consumer can be started independently. After alone would still
+    # let it run if the recovery job failed. Do not make consumers optional
+    # by putting a condition on the recovery service.
+    for unit in aurora-vendor-firmware.service aurora-vendorfw-initrd.service \
+                omarchy-vendorfw-initrd.service aurora-initrd-root.service \
+                cryptsetup-pre.target systemd-cryptsetup@.service sysroot.mount; do
+        add_systemd_drop_in "$unit" 10-aurora-relocate <<'EOF' || die 'cannot gate %s' "$unit"
+[Unit]
+Requires=aurora-relocate.service
+After=aurora-relocate.service
+EOF
+    done
+}
+
+help() {
+    echo 'Gate early Aurora firmware, root and unlock consumers on recovery of the on-disk journal.'
+    echo 'Use only in a separately bootable systemd initramfs with a pinned AURORA_RELOCATE_DISK.'
+}
