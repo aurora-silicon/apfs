@@ -990,6 +990,9 @@ def case_loop_relocate(
                 if jfile:
                     rb_cmd += ["--journal-file", str(jfile)]
                 if rollback_fault:
+                    check_intent = rollback_fault == "after-rollback-intent"
+                    if check_intent:
+                        committed_gpt = verify_dual_gpt_entries(fix.img, fix.sector_size)
                     rb_env = run_env.copy()
                     rb_env["AURORA_STUB_RELOCATE_FAULT_AT"] = rollback_fault
                     prb = subprocess.run(rb_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=rb_env, timeout=240)
@@ -998,6 +1001,8 @@ def case_loop_relocate(
                         raise AssertionError(f"expected rollback kill at {rollback_fault}, rc={prb.returncode}:\n{rb_out[-500:]}")
                     env.detach_loop(loop)
                     sync_path(fix.img)
+                    if check_intent and verify_dual_gpt_entries(fix.img, fix.sector_size) != committed_gpt:
+                        raise AssertionError("rollback published the original GPT before restoring the payload")
                     # Cold reboot 2: initramfs hook must auto-detect phase=rolling-back and finish rollback!
                     loop = env.attach_loop(fix.img, fix.sector_size)
                     clean_env = os.environ.copy()
@@ -1811,6 +1816,7 @@ def main() -> int:
                 # Crash-safe rollback (including power cut DURING rollback and torn GPT rollback)
                 ("rollback-after-mid-luks-cut", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="rollback-after-mid-luks-cut", layout="j616s-4k", sector_size=4096, fault_at="after-chunk-checkpoint:mid", rollback=True)),
                 ("rollback-cut-mid-rollback", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="rollback-cut-mid-rollback", layout="j616s-4k", sector_size=4096, fault_at="after-chunk-checkpoint:mid", rollback=True, rollback_fault="mid-rollback-chunk:2")),
+                ("rollback-cut-after-intent", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="rollback-cut-after-intent", layout="j616s-4k", sector_size=4096, fault_at="after-gpt-update", rollback=True, rollback_fault="after-rollback-intent")),
                 ("rollback-after-primary-gpt-torn", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="rollback-after-primary-gpt-torn", layout="j616s-4k", sector_size=4096, fault_at="after-primary-gpt-write", rollback=True)),
                 # Mid-move AC drop refusal + resume after AC restored
                 ("pause-resume-mid-move-ac-loss", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="pause-resume-mid-move-ac-loss", layout="j616s-4k", sector_size=4096, fault_at="after-chunk-checkpoint:3", mid_ac_drop=True)),
