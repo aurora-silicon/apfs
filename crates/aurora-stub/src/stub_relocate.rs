@@ -395,6 +395,25 @@ fn check_power_if_enabled(opts: &RelocateOptions, journal_require_battery: Optio
     check_relocate_power_in(root, require_battery)
 }
 
+// A chunk or journal sync can outlast the power sample that allowed it.
+// Check once for the whole GPT pair, never between primary and backup.
+fn check_gpt_power(opts: &RelocateOptions, journal: &RelocateJournal) -> Result<()> {
+    let direction = if journal.phase == RelocatePhase::RollingBack {
+        "rollback"
+    } else {
+        "forward"
+    };
+    let result = check_power_if_enabled(opts, Some(journal.require_battery));
+    if let Err(err) = &result {
+        eprintln!("RELOCATE_GPT_POWER direction={direction} decision=pause reason={err}");
+    } else if journal.phase != RelocatePhase::Copied {
+        // Copied is the earlier guard before persisting UpdatingGpt.
+        let decision = if opts.skip_power_check { "skipped" } else { "allow" };
+        eprintln!("RELOCATE_GPT_POWER direction={direction} decision={decision}");
+    }
+    result
+}
+
 /// Fail-closed chassis classification from Device Tree (`/proc/device-tree/chassis-type`)
 /// or SMBIOS DMI (`/sys/class/dmi/id/chassis_type`).
 ///
@@ -977,14 +996,15 @@ fn execute_forward_from_journal(
         journal.phase,
         RelocatePhase::Copied | RelocatePhase::UpdatingGpt
     ) {
-        check_power_if_enabled(opts, Some(journal.require_battery))?;
         if journal.phase != RelocatePhase::UpdatingGpt {
+            check_gpt_power(opts, journal)?;
             journal.phase = RelocatePhase::UpdatingGpt;
             journal.generation += 1;
             persist_journal(store, journal)?;
         }
         maybe_inject_relocate_fault("before-gpt-update");
 
+        check_gpt_power(opts, journal)?;
         write_dual_gpt_from_primary(
             disk,
             journal.disk_bytes,
@@ -1144,6 +1164,7 @@ fn execute_rollback_from_journal(
     }
 
     // Ensure original dual GPT is in place and matches, and verify original partition header digests.
+    check_gpt_power(opts, journal)?;
     write_dual_gpt_from_primary(
         disk,
         journal.disk_bytes,
@@ -3707,6 +3728,37 @@ mod tests {
             ..opts.clone()
         };
         run_rollback(&rb_opts).unwrap();
+
+        // Recreate the last rollback checkpoint with restored data but shifted GPTs.
+        // No chunk remains to trigger a power check inside the copy loop.
+        let mut restored = store.read_best().unwrap().unwrap();
+        restored.phase = RelocatePhase::RollingBack;
+        restored.generation += 1;
+        assert_eq!(restored.rollback_next, restored.total_chunks);
+        persist_journal(&store, &restored).unwrap();
+        write_dual_gpt_from_primary(
+            &f, restored.disk_bytes, ss, &restored.target_gpt_header, &restored.target_gpt_array, None,
+        ).unwrap();
+        let power = dir.join("power");
+        fs::create_dir_all(power.join("BAT")).unwrap();
+        fs::write(power.join("BAT/type"), "Battery").unwrap();
+        fs::write(power.join("BAT/capacity"), "51").unwrap();
+        fs::create_dir_all(power.join("AC")).unwrap();
+        fs::write(power.join("AC/type"), "Mains").unwrap();
+        fs::write(power.join("AC/online"), "0").unwrap();
+        let checked = RelocateOptions {
+            skip_power_check: false,
+            power_supply_root: Some(power.clone()),
+            ..rb_opts
+        };
+        let err = execute_rollback_from_journal(&f, &store, &mut restored, &checked, vec![])
+            .unwrap_err();
+        assert!(err.to_string().contains("AC power adapter"), "{err}");
+        assert_eq!(store.read_best().unwrap().as_ref(), Some(&restored));
+        verify_gpt_matches_snapshot(&f, restored.disk_bytes, ss, &restored.target_gpt_array).unwrap();
+        fs::write(power.join("AC/online"), "1").unwrap();
+        run_rollback(&checked).unwrap();
+        verify_gpt_matches_snapshot(&f, restored.disk_bytes, ss, &restored.orig_gpt_array).unwrap();
 
         // Every single partition must be byte-for-byte identical at its ORIGINAL LBA!
         assert_eq!(read_range_sha(&f, 64 * ss, (128 * ss) as usize), p1_sha);
