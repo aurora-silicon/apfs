@@ -1154,11 +1154,16 @@ fn handoff_warning(st: &UpgradeState) -> Option<&'static str> {
 /// Recovery can change the installation markers without updating Linux's
 /// saved phase. The marker alone cannot establish a verified boot.
 fn post_visit_guidance(st: &UpgradeState, markers: Markers) -> Option<&'static str> {
-    if st.phase != Phase::ReadyForRecovery || !st.policy_committed || handoff_warning(st).is_some() {
+    if st.phase != Phase::ReadyForRecovery
+        || (!st.policy_committed && st.policy_mode != PolicyMode::Stage1Only)
+        || handoff_warning(st).is_some() {
         return None;
     }
     match markers {
         Markers::Armed => None,
+        Markers::Installed if st.policy_mode == PolicyMode::Stage1Only => Some(
+            "Check the running Stage 1 with `upgrade-aura --verify` before `--finalize --commit`.",
+        ),
         Markers::Installed => Some(
             "Check that Linux booted from the upgraded stub. Run `upgrade-stub --verify` before cleanup.",
         ),
@@ -1177,6 +1182,11 @@ fn interrupted_handoff(
     live: bool,
     retry_checked: bool,
 ) -> Option<&'static str> {
+    if st.policy_mode == PolicyMode::Stage1Only {
+        return (!live && st.phase == Phase::ReadyForRecovery).then_some(
+            "The live policy is missing. Keep the upgrade records and check the policy before rebooting.",
+        );
+    }
     // The saved journal spans an interrupted update to the final boot files.
     // Only offer a preview if the same checks as explicit rollback passed.
     if matches!(st.phase, Phase::PolicyRetired | Phase::PolicyReset)
@@ -1206,6 +1216,14 @@ fn interrupted_handoff(
 /// upgrade state file, and whether rollback or finalization is permitted.
 pub fn run_status(args: &Args) -> Result<()> {
     status_with_startup(args, &SystemStartupControl)
+}
+
+fn status_selection<S: StartupControl>(
+    s: &Session, st: &UpgradeState, archived: bool, live: bool, startup: &S,
+) -> Result<bool> {
+    // Only a firmware transaction owns a retired policy directory.
+    check_undo(s, st, archived && st.policy_mode != PolicyMode::Stage1Only, live)?;
+    check_selection(st, startup)
 }
 
 fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()> {
@@ -1290,8 +1308,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             println!("  rollback safe:   {}", yes(false));
         }
         Some(st) => {
-            let selection = check_undo(&s, &st, retired_policy, live_policy)
-                .and_then(|_| check_selection(&st, startup));
+            let selection = status_selection(&s, &st, retired_policy, live_policy, startup);
             let interrupted = interrupted_handoff(
                 &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
             );
@@ -1338,6 +1355,12 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             } else if st.phase == Phase::Closing {
                 println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
+            } else if st.policy_mode == PolicyMode::Stage1Only && st.phase == Phase::ReadyForRecovery {
+                if selection.is_ok() {
+                    println!("  next step:       Hold power, pick {:?}, then Continue. Finish Installation will enroll Stage 1. Check `upgrade-aura --verify` on return to Linux.", st.stub_name);
+                } else {
+                    println!("  ACTION REQUIRED: Check the journal and startup selection before starting Recovery.");
+                }
             } else if st.policy_committed && st.phase != Phase::Finalized {
                 match st.policy_kind {
                     Some(PolicyKind::FullMainAndRecovery) => println!(
@@ -1821,6 +1844,9 @@ fn check_restore(s: &Session, st: &UpgradeState) -> Result<()> {
 }
 
 fn check_undo(s: &Session, st: &UpgradeState, retired: bool, live: bool) -> Result<()> {
+    if st.policy_mode == PolicyMode::Stage1Only && s.journal.steps.iter().any(|step| step.role != Role::System) {
+        refuse!("Stage 1 cancellation cannot modify firmware or policy volumes");
+    }
     if !st.rollback_permitted() || retired == live || st.source_sha256.is_none() {
         refuse!("cannot confirm the original policy and pre-commit state");
     }
@@ -1936,9 +1962,6 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     let stage1_only = state.as_ref().is_some_and(|st| st.policy_mode == PolicyMode::Stage1Only);
     let archived = boot::has_retired_policy(&args.isc, &vgid_str)?;
     let has_retired = !stage1_only && archived;
-    if stage1_only && ro.journal.steps.iter().any(|step| step.role != Role::System) {
-        refuse!("Stage 1 cancellation cannot modify firmware or policy volumes");
-    }
     let has_live = boot::policies_opt(&args.isc, &vgid_str)?.is_some();
     if has_retired && has_live {
         refuse!(
@@ -7253,17 +7276,45 @@ mod tests {
         assert_eq!(staged.input_stage1_sha256, Some(hex(&sha256(&local))));
         assert_eq!(staged.staged_stage1_version.as_deref(), Some("1.0.0b21.1"));
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        status_with_startup(&only, &startup).unwrap();
+        {
+            let s = Session::open(Options {
+                device: only.device.clone(), container: only.container, journal: only.journal.clone(),
+                isc: Some(only.isc.clone()), commit: false,
+            }, false).unwrap();
+            for archived in [false, true] {
+                assert!(status_selection(&s, &staged, archived, true, &startup).is_ok());
+                assert!(status_selection(&s, &staged, archived, false, &startup).is_err());
+                assert!(interrupted_handoff(&staged, Markers::Armed, archived, true, true).is_none());
+            }
+            assert!(post_visit_guidance(&staged, Markers::Armed).is_none());
+            assert!(post_visit_guidance(&staged, Markers::Installed).unwrap().contains("upgrade-aura --verify"));
+            assert!(post_visit_guidance(&staged, Markers::Inconsistent).unwrap().contains("disagree"));
+        }
         run_rollback(&only, &mut startup).unwrap();
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        // The second fixture has no historical policy at the reserved path.
+        {
+            let dev = crate::stub::open_device(&env.isc_img, true).unwrap();
+            let cx = Arc::new(apfuse_fs::Container::open(dev.clone()).unwrap());
+            let oid = cx.volume_slots().into_iter().next().unwrap().1;
+            crate::edit::apply_volume_as(&dev, &cx, Role::Preboot, oid, &[crate::edit::Op::Rename {
+                from: format!("{}/LocalPolicy.before-upgrade", staged.vgid),
+                to: format!("{}/historical", staged.vgid),
+            }], crate::edit::ROOT_WHEEL).unwrap();
+        }
+        assert!(!boot::has_retired_policy(&env.isc_img, &staged.vgid).unwrap());
         run_aura(&only, &mut startup).unwrap();
+        status_with_startup(&only, &startup).unwrap();
         enroll(true);
+        status_with_startup(&only, &startup).unwrap();
         run_verify(&verify_args).unwrap();
         run_finalize(&fin_args).unwrap();
         let done = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
         assert_eq!(done.policy_mode, PolicyMode::Stage1Only);
         assert_eq!(done.phase, Phase::Finalized);
         assert_eq!(done.target_firmware, "27.2");
-        assert!(boot::has_retired_policy(&env.isc_img, &done.vgid).unwrap());
+        assert!(!boot::has_retired_policy(&env.isc_img, &done.vgid).unwrap());
     }
 
     fn check_reset_cancellation(args: &Args, startup: &mut MockStartup, env: &Env) {
