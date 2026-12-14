@@ -208,6 +208,15 @@ const RECOVERY_CONTAINER_TYPE: [u8; 16] = [
 /// scanned as a disk image, a block device with its logical sector size from
 /// sysfs. Opened read only.
 pub fn read_recovery_container(disk: &Path) -> Result<RecoveryContainer> {
+    let map = read_gpt(disk)?;
+    Ok(recovery_container_of(
+        map.partitions()
+            .iter()
+            .map(|p| (p.number, p.type_guid, p.length)),
+    ))
+}
+
+pub(crate) fn read_gpt(disk: &Path) -> Result<apfuse_fs::partition::Gpt> {
     let dev = Arc::new(apfuse_fs::FileDevice::open(disk, true)?);
     let map = if std::fs::metadata(disk)?.is_file() {
         apfuse_fs::partition::Gpt::read_image(dev)?
@@ -220,11 +229,7 @@ pub fn read_recovery_container(disk: &Path) -> Result<RecoveryContainer> {
             disk.display()
         );
     };
-    Ok(recovery_container_of(
-        map.partitions()
-            .iter()
-            .map(|p| (p.number, p.type_guid, p.length)),
-    ))
+    Ok(map)
 }
 
 /// The first `(number, type GUID, length in bytes)` entry of the
@@ -1429,6 +1434,31 @@ mod tests {
         0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec,
         0xac,
     ];
+
+    #[test]
+    fn growth_requires_both_gpt_copies_even_when_recovery_is_readable() {
+        let a = gpt_image("growth-gap", &[(APFS_TYPE, 6, 20), (RECOVERY_CONTAINER_TYPE, 25, 58)]);
+        let b = gpt_image("growth-tight", &[(APFS_TYPE, 6, 20), (RECOVERY_CONTAINER_TYPE, 21, 58)]);
+        let good = std::fs::read(&a).unwrap();
+        let tight = std::fs::read(&b).unwrap();
+        let check = || crate::growth::growth_map(&a);
+        assert!(check().is_ok());
+        // Both headers and arrays have correct checksums, but the gap differs.
+        let mut split = good.clone();
+        split[59 * 4096..].copy_from_slice(&tight[59 * 4096..]);
+        std::fs::write(&a, &split).unwrap();
+        assert!(check().is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), split);
+        // A single usable copy is sufficient for inspection only.
+        for at in [510, 4096 + 16, 2 * 4096, 59 * 4096, 63 * 4096 + 16] {
+            let mut broken = good.clone();
+            broken[at] ^= 1;
+            std::fs::write(&a, &broken).unwrap();
+            assert!(read_recovery_container(&a).is_ok());
+            assert!(check().is_err());
+            assert_eq!(std::fs::read(&a).unwrap(), broken);
+        }
+    }
 
     #[test]
     fn recovery_container_from_gpt() {

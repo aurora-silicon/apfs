@@ -245,7 +245,7 @@ pub(crate) fn find_live_boot_disk_conflict(
 
 /// The GPT partition type of an APFS container, as stored on disk (the GUID
 /// 7C3457EF-0000-11AA-AA11-00306543ECAC in mixed-endian byte order).
-const GPT_TYPE_APFS: [u8; 16] = [
+pub(crate) const GPT_TYPE_APFS: [u8; 16] = [
     0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
 ];
 

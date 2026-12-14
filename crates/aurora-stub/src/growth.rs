@@ -10,8 +10,25 @@ use std::process::Command;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Growth {
     pub number: usize,
+    offset: u64,
+    sector: u64,
     pub extra: u64,
     pub bytes: u64,
+}
+
+// A successful sfdisk listing can silently select one of two disagreeing
+// maps. Growth needs both copies even if read-only recovery can use one.
+pub(crate) fn growth_map(disk: &Path) -> Result<apfuse_fs::partition::Gpt> {
+    let map = crate::sysfw::read_gpt(disk).map_err(|e| {
+        Error::Refused(format!(
+            "cannot verify both GPT copies on {} before growth: {e}",
+            disk.display()
+        ))
+    })?;
+    if let Some(warning) = map.warning() {
+        refuse!("cannot grow a stub on {}: {warning}", disk.display());
+    }
+    Ok(map)
 }
 
 pub(crate) fn plan(
@@ -26,13 +43,30 @@ pub(crate) fn plan(
     }
     let text = std::str::from_utf8(&out.stdout)
         .map_err(|_| Error::Refused("invalid partition listing".into()))?;
-    geometry(
-        &json::parse(text)?,
-        disk,
-        partition,
-        current_bytes,
-        target_bytes,
-    )
+    let doc = json::parse(text)?;
+    let growth = geometry(&doc, disk, partition, current_bytes, target_bytes)?;
+    let map = growth_map(disk)?;
+    let selected = map
+        .partitions()
+        .iter()
+        .find(|p| p.number as usize == growth.number);
+    let Some(stub) = selected else {
+        refuse!("stub partition missing from the verified GPT");
+    };
+    let end = stub.offset.checked_add(growth.bytes);
+    if stub.offset != growth.offset
+        || stub.length != current_bytes
+        || stub.type_guid != crate::stub::GPT_TYPE_APFS
+        || map.sector_size() as u64 != growth.sector
+        || end.is_none_or(|end| {
+            map.partitions()
+                .iter()
+                .any(|p| p.offset > stub.offset && p.offset < end)
+        })
+    {
+        refuse!("the verified GPT disagrees with the proposed stub growth");
+    }
+    Ok(growth)
 }
 
 fn geometry(
@@ -97,14 +131,14 @@ fn geometry(
             if number == 0 || number.to_string() != suffix {
                 return Err(bad());
             }
-            selected = Some((number, limit));
+            selected = Some((number, start, limit));
         }
     }
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
         return Err(bad());
     }
-    let (number, limit) = selected.ok_or_else(bad)?;
+    let (number, start, limit) = selected.ok_or_else(bad)?;
     let next = ranges.iter().find(|r| r.0 >= limit).map_or(end, |r| r.0);
     let available = next - limit;
     let extra = target.saturating_sub(current).div_ceil(sector);
@@ -121,6 +155,8 @@ fn geometry(
     }
     Ok(Growth {
         number,
+        offset: start * sector,
+        sector,
         extra,
         bytes: current + extra * sector,
     })
@@ -155,6 +191,8 @@ mod tests {
                 read(&table, 4096, 140).unwrap(),
                 Growth {
                     number: 3,
+                    offset: 10 * 4096,
+                    sector: 4096,
                     extra: 40,
                     bytes: 140 * 4096
                 }
