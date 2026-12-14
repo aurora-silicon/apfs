@@ -65,6 +65,18 @@ pub fn default_path(container: &[u8; 16]) -> PathBuf {
 impl Journal {
     /// Read the journal at `path`, or start an empty one if there is none.
     pub fn load(path: &Path, container: [u8; 16]) -> Result<Self> {
+        Self::read(path, container).inspect_err(|_| {
+            // Keep the original error, including its I/O kind, even if the
+            // diagnostics stream has gone away.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Keep the journal and any upgrade record. Check the journal path and \
+                 container before retrying. Do not retry a write."
+            );
+        })
+    }
+
+    fn read(path: &Path, container: [u8; 16]) -> Result<Self> {
         let mut journal = Self {
             path: path.to_path_buf(),
             container,
@@ -413,6 +425,33 @@ pub(crate) fn sync_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_journal_is_preserved_with_its_original_error() {
+        let dir = std::env::temp_dir().join(format!("journal-read-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("upgrade.journal");
+        let container = [7; 16];
+
+        assert!(Journal::load(&path, container).unwrap().is_empty());
+        assert!(!path.exists());
+
+        fs::write(&path, [0xff]).unwrap();
+        assert!(matches!(
+            Journal::load(&path, container),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_eq!(fs::read(&path).unwrap(), [0xff]);
+
+        let bad_step = format!("{MAGIC}\nstep\tbad\n");
+        fs::write(&path, &bad_step).unwrap();
+        assert!(matches!(
+            Journal::load(&path, container),
+            Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn archive_never_replaces_an_existing_file() {

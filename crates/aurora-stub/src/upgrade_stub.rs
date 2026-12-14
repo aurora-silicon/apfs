@@ -69,6 +69,9 @@ use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
 use crate::system::{Markers, SystemState};
 
 const STATE_SCHEMA_VERSION: u64 = 1;
+const RECORD_HINT: &str = "Keep the upgrade record and journal. Use the helper that started \
+    this upgrade or a compatible newer version to check --status. Do not restart the upgrade \
+    or retry a write.";
 const DEFAULT_GROW_TARGET_MB: u64 = 8192;
 const BACKUP_CHUNK: usize = 4 << 20;
 
@@ -103,7 +106,7 @@ impl PolicyMode {
         match s {
             "one-trip" => Ok(Self::OneTrip),
             "two-trip" => Ok(Self::TwoTrip),
-            other => refuse!("invalid upgrade state policy_mode {other:?}"),
+            other => refuse!("invalid upgrade state policy_mode {other:?}. {RECORD_HINT}"),
         }
     }
 }
@@ -157,7 +160,7 @@ impl Phase {
             "ready-for-recovery" => Ok(Self::ReadyForRecovery),
             "closing" => Ok(Self::Closing),
             "finalized" => Ok(Self::Finalized),
-            other => refuse!("unknown upgrade state phase {other:?}"),
+            other => refuse!("unknown upgrade state phase {other:?}. {RECORD_HINT}"),
         }
     }
 }
@@ -232,7 +235,7 @@ impl UpgradeState {
         };
         if ver != STATE_SCHEMA_VERSION {
             refuse!(
-                "upgrade state {} has unsupported schema_version {ver}",
+                "upgrade state {} has unsupported schema_version {ver}. {RECORD_HINT}",
                 path.display()
             );
         }
@@ -5295,6 +5298,54 @@ mod tests {
         assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
         args.action = Action::Rollback;
         (env, args, startup)
+    }
+
+    #[test]
+    fn unsupported_state_with_pending_step_preserves_records() {
+        let (env, mut args, mut startup) = staged_pair("unsupported-state", true);
+        let state = args.state_path.clone().unwrap();
+        let journal = args.journal.clone().unwrap();
+        let mut pending = crate::journal::Journal::load(&journal, env.container_uuid).unwrap();
+        pending.steps.last_mut().unwrap().xid = None;
+        let text = pending.encode_prefix(pending.steps.len());
+        fs::write(&journal, &text).unwrap();
+
+        let original = fs::read_to_string(&state).unwrap();
+        let selected = startup.current_raw.clone();
+        let history = startup.history.clone();
+        for (field, unknown) in [
+            ("schema_version", Value::Int(STATE_SCHEMA_VERSION as i64 + 1)),
+            ("policy_mode", Value::Str("future-mode".into())),
+            ("phase", Value::Str("future-phase".into())),
+        ] {
+            let Value::Object(mut record) = json::parse(&original).unwrap() else {
+                panic!("expected an upgrade record");
+            };
+            assert!(record.insert(field.into(), unknown).is_some());
+            let saved = Value::Object(record).to_pretty_string();
+            fs::write(&state, &saved).unwrap();
+
+            args.action = Action::Status;
+            args.commit = false;
+            let error = status_with_startup(&args, &startup).unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+            assert!(
+                error.contains("Keep the upgrade record and journal"),
+                "{error}"
+            );
+            assert!(
+                error.contains("--status") && !error.contains("--commit"),
+                "{error}"
+            );
+
+            args.action = Action::Rollback;
+            args.commit = true;
+            assert!(run_rollback(&args, &mut startup).is_err());
+            assert_eq!(fs::read_to_string(&state).unwrap(), saved);
+            assert_eq!(fs::read_to_string(&journal).unwrap(), text);
+            assert_eq!(startup.current_raw, selected);
+            assert_eq!(startup.history, history);
+        }
     }
 
     fn exercise_interruption(case: &str) {

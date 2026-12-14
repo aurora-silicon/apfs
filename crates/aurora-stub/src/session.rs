@@ -94,7 +94,7 @@ impl Session {
             }
             journal.settle(&stub)?;
         } else if journal.steps.last().is_some_and(|s| s.xid.is_none()) {
-            println!("journal: the last step was interrupted; a run with --commit settles it");
+            println!("journal: the last step was interrupted. Keep the journal for recovery.");
         }
         Ok(Self {
             stub,
