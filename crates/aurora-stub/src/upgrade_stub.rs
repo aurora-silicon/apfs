@@ -2583,17 +2583,18 @@ where
                     None,
                     Some((&state_path, &state)),
                 )?;
-                if let Err(err) = firmware::restitch_boot_bytes(&mut restitch_sess, &isc_id, manifest_bytes) {
-                    let j = &mut restitch_sess.journal;
-                    interrupted_writer = j.progress.take().map(|p| (p, j.path().to_owned()));
-                    return Err(err);
-                }
+                let restitch = firmware::restitch_boot_bytes(
+                    &mut restitch_sess, &isc_id, manifest_bytes,
+                );
+                // No further journal writes occur in this hook. Retain the writer
+                // before propagating any error, including verification and saving
+                // commit intent. Only the policy transaction can confirm a reset.
+                let journal = &mut restitch_sess.journal;
+                interrupted_writer = journal.progress.take().map(|p| (p, journal.path().to_owned()));
+                restitch?;
                 firmware::check_restitched_for_commit(&restitch_sess)?;
                 let journal = &restitch_sess.journal;
-                let progress = journal
-                    .progress
-                    .as_ref()
-                    .expect("tracked pre-commit restitch");
+                let (progress, _) = interrupted_writer.as_ref().expect("tracked pre-commit restitch");
                 progress.verify(journal.path())?;
                 state = progress.state.clone();
                 state.staging_before = None;
@@ -2646,31 +2647,29 @@ where
                     "Full-Security policy commit returned without committed confirmation; do not reboot or restore old policies".into(),
                 ));
             }
-            Err(Error::Refused(why)) if !hook_marked_commit_sent => {
-                // A clean reset does not prove that this is still our saved
-                // state. Let unwind_precommit compare it before any write.
-                let err = Error::Refused(policy::redact(&why));
-                unwind_precommit(args, startup, &mut state, &state_path, &err);
-                return Err(err);
-            }
-            Err(Error::Io(io_err)) if !hook_marked_commit_sent => {
-                // Only this writer's returned I/O failure reaches here after
-                // a confirmed reset. A failed reset returns Verify instead.
-                if let Some((progress, path)) = interrupted_writer {
+            Err(err @ (Error::Refused(_) | Error::Io(_))) if !hook_marked_commit_sent => {
+                // abort() preserves these error types only after a confirmed
+                // reset. A refused reset returns Verify and remains ambiguous.
+                let err = match err {
+                    Error::Refused(why) => Error::Refused(policy::redact(&why)),
+                    other => other,
+                };
+                if let Some((progress, path)) = interrupted_writer
+                    && (progress.state.staging_before.is_some() || progress.state.staging_after.is_some())
+                {
+                    // Never fall back to automatic unwind after a tracked write.
+                    // record_reset checks the saved state and both possible digests.
                     if progress.record_reset(&path).is_ok() {
                         warn_line!("Boot file update stopped. Keep the fallback selected. Review --rollback without --commit.");
                     } else {
                         warn_line!("Could not save the reset record. Keep the fallback and upgrade records.");
                     }
+                } else if matches!(err, Error::Refused(_)) {
+                    unwind_precommit(args, startup, &mut state, &state_path, &err);
+                } else {
+                    warn_line!("Pre-commit I/O error. Keep the fallback and upgrade records.");
                 }
-                // Hook hit an I/O error before commit and 0x04 reset succeeded
-                // (a refused reset returns Error::Verify). Preserve Error::Io
-                // and avoid generic rollback on uncertain disk/journal state.
-                warn_line!(
-                    "Pre-commit I/O error ({io_err}); SEP transaction was reset without writing \
-                     iSCPreboot. Keeping upgrade records and fallback without generic rollback."
-                );
-                return Err(Error::Io(io_err));
+                return Err(err);
             }
             Err(e) => {
                 // Refused 0x04 reset (Error::Verify) or unknown commit outcome
@@ -7010,6 +7009,44 @@ mod tests {
         assert!(final_st.boot_restitched);
     }
 
+    fn check_reset_cancellation(args: &Args, startup: &mut MockStartup, env: &Env) {
+        let mut check = base_upgrade_args(env);
+        check.commit = false;
+        check.action = Action::Status;
+        run_status(&check).unwrap();
+        run_rollback(&check, startup).unwrap();
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        run_rollback(args, startup).unwrap();
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert!(!boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
+        assert!(boot::policies_opt(&env.isc_img, &uuid_text(&env.vgid)).unwrap().is_some());
+    }
+
+    #[test]
+    fn full_main_policy_hook_refusal_after_restitch_allows_checked_cancellation() {
+        let env = build_env("refused-after-restitch", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        let err = run_upgrade_with_hooks(
+            &args, &mut startup, Some(&mut sep), Some(auth),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            Some(|| Err(Error::Refused("stop after restitch".into()))),
+        ).unwrap_err();
+        assert!(matches!(err, Error::Refused(_)));
+        assert!(!sep.ops.contains(&0x03));
+        assert_eq!(sep.ops.last(), Some(&0x04));
+        let saved = UpgradeState::load(
+            args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid,
+        ).unwrap().unwrap();
+        assert_eq!(saved.phase, Phase::PolicyReset);
+        check_reset_cancellation(&args, &mut startup, &env);
+    }
+
     #[test]
     fn full_main_policy_hook_io_failure_preserves_io_and_refused_reset_marks_ambiguous() {
         // Case A: Hook returns Error::Io and SEP 0x04 reset succeeds ->
@@ -7066,6 +7103,9 @@ mod tests {
         other = st_a.clone();
         other.policy_mode = PolicyMode::TwoTrip;
         assert!(advice(&other, true).is_none());
+
+        assert_eq!(st_a.phase, Phase::PolicyReset);
+        check_reset_cancellation(&args_a, &mut startup_a, &env_a);
 
         // Case B: Hook returns Error::Io and SEP 0x04 reset is REFUSED ->
         // returns Error::Verify and marks PolicyCommitAmbiguous (forbids rollback).
