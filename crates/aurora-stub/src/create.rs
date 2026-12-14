@@ -4296,6 +4296,8 @@ mod tests {
         nsih_hex: &str,
         coih_hex: Option<&str>,
     ) {
+        // Isolate this synthetic write from descriptors inherited by parallel curl tests.
+        refresh_inode(isc);
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
         let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
         let oid = cx.volume_slots()[0].1;
@@ -4338,6 +4340,8 @@ mod tests {
     }
 
     fn rename_synthetic_policy_dir(isc: &Path, from: &str, to: &str) {
+        // Isolate this synthetic write from descriptors inherited by parallel curl tests.
+        refresh_inode(isc);
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
         let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
         let oid = cx.volume_slots()[0].1;
