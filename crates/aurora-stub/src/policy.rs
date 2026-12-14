@@ -599,6 +599,34 @@ where
     }
 }
 
+/// Kind of LocalPolicy pair created from Linux, kept distinct in persisted
+/// upgrade state and status output so a Full-Security main+recovery commit is
+/// never confused with a legacy Recovery-only commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum PolicyKind {
+    /// Legacy one-trip path: only `<lpnh>.recovery.img4` was created from Linux
+    /// (mode 2 Reduced); `<lpnh>.img4` (main) is left to iBoot / Recovery.
+    RecoveryOnly,
+    /// Full-Security Linux path: both `<lpnh>.img4` (main, `0x4E` mode 1) and
+    /// `<lpnh>.recovery.img4` (recovery, `0x52` mode 1) were created and paired
+    /// from Linux against a `snuf`-bound personalized IM4M.
+    FullMainAndRecovery,
+}
+
+/// Outcome returned by [`run_main_full_with_hook`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MainFullOutcome {
+    /// The personalized IM4M bound to `proposed_lpnh` (`Ap,SoftwareNonceForUpdateFreshness`).
+    pub manifest: Vec<u8>,
+    /// The 48-byte proposed local-policy nonce the new policies were signed under.
+    pub proposed_lpnh: [u8; 48],
+    /// Distinguishes this Full pair from legacy Recovery-only transactions.
+    pub kind: PolicyKind,
+    /// `true` only when `0x03 commit` was sent and post-commit verification passed.
+    pub committed: bool,
+}
+
 /// Full-Security (`mode = 1`) paired recovery (`0x52`) + main (`0x4E`)
 /// LocalPolicy transaction for a new volume group, using a personalized IM4M
 /// bound to the open transaction's proposed local-policy nonce (`snuf`).
@@ -616,6 +644,36 @@ pub fn run_main_full<E, F>(
 where
     E: Enclave,
     F: FnOnce([u8; 48]) -> Result<Vec<u8>>,
+{
+    Ok(
+        run_main_full_with_hook(sep, isc, inp, phase, personalize, |_, _| Ok(()), log)?
+            .map(|o| o.manifest),
+    )
+}
+
+/// Same as [`run_main_full`], with a `before_commit` hook invoked in `write`
+/// and `commit` phases **after** `0x52(1)`, `0x4E(1)`, `0x13`, `0x50`, `0x44`,
+/// and all sibling group re-signs succeed, and **before** any `iSCPreboot`
+/// writes or `0x03 commit`.
+///
+/// Callers such as `upgrade-stub` use `before_commit` to stitch and verify
+/// `Preboot`/`Recovery` `boot/<nsih>` + `boot/active` inside their tracked
+/// staging journal and record the final digest while the SEP transaction is
+/// still 100% reversible via `0x04 reset`. If `before_commit` returns `Err`,
+/// nothing is written to `iSCPreboot` and the SEP transaction is reset cleanly.
+pub fn run_main_full_with_hook<E, F, B>(
+    sep: &mut E,
+    isc: &mut Isc,
+    inp: &Inputs<'_>,
+    phase: Phase,
+    personalize: F,
+    before_commit: B,
+    log: &mut dyn FnMut(&str),
+) -> Result<Option<MainFullOutcome>>
+where
+    E: Enclave,
+    F: FnOnce([u8; 48]) -> Result<Vec<u8>>,
+    B: FnOnce(&[u8], [u8; 48]) -> Result<()>,
 {
     // ---- plan ----
     let mode = body(&sep.exchange(&bootpolicy::read(Read::BootMode))?)?;
@@ -782,8 +840,16 @@ where
             ))
         })?;
         log("txn(main-full): the transaction is reset");
-        return Ok(Some(manifest));
+        return Ok(Some(MainFullOutcome {
+            manifest,
+            proposed_lpnh: proposed,
+            kind: PolicyKind::FullMainAndRecovery,
+            committed: false,
+        }));
     }
+
+    // ---- pre-commit hook (before any iSCPreboot write or 0x03 commit) ----
+    t!(before_commit(&manifest, proposed));
 
     // ---- write ----
     for (vg, p) in &old {
@@ -850,7 +916,12 @@ where
     if phase == Phase::Write {
         clean_up(isc, &undo, txn)?;
         log("write(main-full): test files removed and transaction reset");
-        return Ok(Some(manifest));
+        return Ok(Some(MainFullOutcome {
+            manifest,
+            proposed_lpnh: proposed,
+            kind: PolicyKind::FullMainAndRecovery,
+            committed: false,
+        }));
     }
 
     // ---- commit ----
@@ -915,7 +986,12 @@ where
     match verified {
         Ok(true) => {
             log("commit(main-full): the new nonce is in force and every group (including the new stub) pairs");
-            Ok(Some(manifest))
+            Ok(Some(MainFullOutcome {
+                manifest,
+                proposed_lpnh: proposed,
+                kind: PolicyKind::FullMainAndRecovery,
+                committed: true,
+            }))
         }
         Ok(false) => Err(Error::Verify(
             "the commit was sent, but the nonce in force or a new pair does not check out: do not reboot; \
@@ -1473,6 +1549,67 @@ mod tests {
         let new_parts = &listing[&NEW][&hex_upper(&[2u8; 48])];
         assert!(new_parts.contains(&Part::Main), "{new_parts:?}");
         assert!(new_parts.contains(&Part::Recovery), "{new_parts:?}");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn run_main_full_with_hook_runs_before_isc_write_and_commit() {
+        let path = isc_image("mainfull-hook-ok");
+        let mut sep = fake();
+        let mut hook_called = false;
+        let mut isc = open(&path);
+        let before_gen = isc.listing().unwrap()[&GROUP].len();
+        let out = run_main_full_with_hook(
+            &mut sep,
+            &mut isc,
+            &inputs(),
+            Phase::Commit,
+            |p| {
+                assert_eq!(p, [2u8; 48]);
+                Ok(b"snuf-im4m".to_vec())
+            },
+            |manifest, lpnh| {
+                hook_called = true;
+                assert_eq!(manifest, b"snuf-im4m");
+                assert_eq!(lpnh, [2u8; 48]);
+                assert_eq!(before_gen, 1);
+                Ok(())
+            },
+            &mut |_| {},
+        )
+        .unwrap()
+        .unwrap();
+        drop(isc);
+        assert!(hook_called);
+        assert_eq!(out.kind, PolicyKind::FullMainAndRecovery);
+        assert!(out.committed);
+        assert_eq!(out.proposed_lpnh, [2u8; 48]);
+        assert_eq!(sep.blessed, 2);
+        assert_eq!(generations(&path), [(uuid_text(&GROUP), 2), (uuid_text(&NEW), 1)]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn run_main_full_with_hook_aborts_and_resets_when_before_commit_fails() {
+        let path = isc_image("mainfull-hook-fail");
+        let mut sep = fake();
+        let err = run_main_full_with_hook(
+            &mut sep,
+            &mut open(&path),
+            &inputs(),
+            Phase::Commit,
+            |_| Ok(b"snuf-im4m".to_vec()),
+            |_, _| Err(Error::Refused("staged boot verification failed".into())),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Refused(_)), "{err:?}");
+        // SEP transaction must be reset via 0x04 and never committed (0x03).
+        assert!(!sep.ops.contains(&0x03), "{:?}", sep.ops);
+        assert_eq!(sep.ops.last(), Some(&0x04));
+        assert_eq!(sep.blessed, 1);
+        // Zero writes to iSCPreboot.
+        assert_eq!(generations(&path), [(uuid_text(&GROUP), 1)]);
         std::fs::remove_file(path).unwrap();
     }
 }
