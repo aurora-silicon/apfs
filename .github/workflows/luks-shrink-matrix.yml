@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: LUKS2 and root shrink matrix
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/aurora-stub/**'
+      - 'harness/linux/luks-shrink-matrix.py'
+      - '.github/workflows/luks-shrink-matrix.yml'
+  pull_request:
+    paths:
+      - 'crates/aurora-stub/**'
+      - 'harness/linux/luks-shrink-matrix.py'
+      - '.github/workflows/luks-shrink-matrix.yml'
+permissions:
+  contents: read
+jobs:
+  luks-shrink-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install storage tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cryptsetup btrfs-progs lvm2 e2fsprogs util-linux keyutils
+      - name: Build aurora-stub and run shrink unit tests
+        run: |
+          cargo build --locked -p aurora-stub
+          cargo test --locked -p aurora-stub -- luks_shrink
+      - name: Run LUKS2 and root shrink loop matrix
+        run: |
+          sudo python3 harness/linux/luks-shrink-matrix.py \
+            --backend loop \
+            --bin target/debug/aurora-stub \
+            --report-md "$RUNNER_TEMP/luks-matrix.md" \
+            --report-tsv "$RUNNER_TEMP/luks-matrix.tsv"
+      - name: Publish matrix table
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/luks-matrix.md" ]; then
+            cat "$RUNNER_TEMP/luks-matrix.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
