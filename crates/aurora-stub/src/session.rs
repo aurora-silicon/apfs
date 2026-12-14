@@ -19,6 +19,7 @@ pub struct Options {
 }
 
 pub struct Session {
+    pub is_image: bool,
     pub stub: Stub,
     pub journal: Journal,
     pub commit: bool,
@@ -66,7 +67,8 @@ impl Session {
             refuse!("name the container with --container-uuid");
         }
         let commit = writes && opts.commit;
-        let dev = stub::open_device(&opts.device, commit)?;
+        let dev = stub::open_file_device(&opts.device, commit)?;
+        let is_image = dev.metadata()?.is_file();
         let stub = Stub::open(dev)?;
         if let Some(want) = opts.container
             && want != stub.uuid
@@ -97,6 +99,7 @@ impl Session {
             println!("journal: the last step was interrupted. Keep the journal for recovery.");
         }
         Ok(Self {
+            is_image,
             stub,
             journal,
             commit,

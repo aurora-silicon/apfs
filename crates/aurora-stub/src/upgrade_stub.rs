@@ -1041,9 +1041,19 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         refuse!("no installed Stage 1 to back up");
     };
     let installed = firmware::installed_release(&ro.stub)?;
-    let Some(sfr) = firmware::system_firmware_from_isc(Some(&args.isc))? else {
+    let Some(sfr) = firmware::system_firmware_from_isc_only(&args.isc)? else {
         refuse!("cannot confirm the system firmware floor");
     };
+    let sfr = firmware::validate_version(&sfr)?;
+    if !ro.is_image {
+        let facts = crate::sysfw::gather(Some(&args.isc), Path::new("/proc/device-tree/chosen"), Path::new("/sys/class/mtd"));
+        if facts.chosen_system_fw.as_deref().and_then(firmware::parse_version_parts).is_none_or(|v| v.len() < 2)
+            || facts.chosen_iboot1.as_deref().and_then(firmware::parse_iboot_version).is_none_or(|v| v.len() < 3)
+            || !matches!(facts.verdict("27.2"), crate::sysfw::Verdict::Meets)
+        {
+            refuse!("cannot confirm running system firmware and iBoot1 for Stage 1");
+        }
+    }
     if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
         refuse!("the system firmware is below the required floor");
     }
@@ -2188,12 +2198,13 @@ where
     )?;
 
     // Check system firmware floor (HARD refuse, never overridable).
-    let Some(sfr) = firmware::system_firmware_from_isc(Some(&args.isc))? else {
+    let Some(sfr) = firmware::system_firmware_from_isc_only(&args.isc)? else {
         refuse!(
             "cannot read system firmware version from {} (SFR/current/SystemVersion.plist)",
             args.isc.display()
         );
     };
+    let sfr = firmware::validate_version(&sfr)?;
     if firmware::version_gt(&args.firmware, &sfr) {
         refuse!(
             "target firmware {} is newer than system firmware {sfr}; update system firmware first",
@@ -2202,7 +2213,7 @@ where
     }
 
     // Check AC power on laptops (unless skipped for offline/image runs).
-    if !args.skip_power_check {
+    if !args.skip_power_check || is_partition {
         check_ac_power()?;
     }
 

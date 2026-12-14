@@ -526,6 +526,7 @@ pub(crate) enum Item {
 
 /// Everything the restore image provides, checked.
 pub(crate) struct Plan {
+    target_iboot: Option<String>,
     pub release: Release,
     pub identity: Value,
     pub bootcaches: Vec<u8>,
@@ -1058,6 +1059,7 @@ pub(crate) fn plan_ipsw(
         })
     };
     Ok(Plan {
+        target_iboot,
         release,
         identity,
         bootcaches,
@@ -1068,6 +1070,78 @@ pub(crate) fn plan_ipsw(
         system,
         basesystem,
     })
+}
+
+// A matching product version does not imply a sufficient iBoot point release.
+fn require_live_floor(
+    target: &str,
+    target_iboot: Option<&str>,
+    running: Option<&str>,
+    iboot1: Option<&str>,
+) -> Result<()> {
+    fn numeric(value: Option<&str>, label: &str, boot: bool) -> Result<Vec<u32>> {
+        let parsed = value.and_then(|raw| {
+            if boot {
+                let (name, _) = raw.split_once('-')?;
+                if !matches!(name, "iBoot" | "mBoot") {
+                    return None;
+                }
+                parse_iboot_version(raw)
+            } else {
+                parse_version_parts(raw)
+            }
+        });
+        parsed
+            .filter(|v| v.len() >= if boot { 3 } else { 2 })
+            .ok_or_else(|| crate::Error::Refused(format!("missing or invalid {label}")))
+    }
+    let required = numeric(Some(target), "target firmware", false)?;
+    let system = numeric(running, "running system firmware", false)?;
+    if version_slices_gt(&required, &system) {
+        refuse!("running system firmware is below {target}; update system firmware first");
+    }
+    let minimum = numeric(target_iboot, "target iBoot", true)?;
+    let current = numeric(iboot1, "system iBoot1", true)?;
+    if version_slices_gt(&minimum, &current) {
+        refuse!(
+            "system iBoot1 {} is below target {}; update system firmware first",
+            iboot1.unwrap_or_default(),
+            target_iboot.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn check_live_plan(s: &Session, plan: &Plan) -> Result<()> {
+    if !s.is_image {
+        require_live_floor(
+            &plan.release.version,
+            plan.target_iboot.as_deref(),
+            system_firmware_from_chosen().as_deref(),
+            system_iboot_from_chosen().as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn live_floor_checks_both_running_versions() {
+    let target = Some("mBoot-20457.80.1");
+    let current = Some("27.2");
+    let check = |fw, boot| require_live_floor("27.2", target, fw, boot);
+    check(current, target).unwrap();
+    check(Some("27.2.1"), Some("iBoot-20457.100.1")).unwrap();
+    check(Some("27.2.0"), Some("mBoot-20457.80.1.0")).unwrap();
+    for fw in [None, Some("26.6.2"), Some("27"), Some("27.2x")] {
+        assert!(check(fw, target).is_err());
+    }
+    for boot in [None, Some("mBoot-20457.41.3"), Some("mBoot-20458.1"),
+                 Some("mBoot-20457.80.a"), Some("other-20458.80.1")] {
+        assert!(check(current, boot).is_err());
+    }
+    for value in [None, Some(""), Some("unrecognized")] {
+        assert!(require_live_floor("27.2", value, current, target).is_err());
+    }
 }
 
 fn plan(s: &Session, current: &Installed, args: &Args, skip_kernel_gate: bool) -> Result<Plan> {
@@ -1247,6 +1321,7 @@ impl UpgradeMedia {
     ) -> Result<Self> {
         let installed = installed(&s.stub)?;
         let plan = plan(s, &installed, &args, true)?;
+        check_live_plan(s, &plan)?;
         if plan.release.version != version || plan.release.build != build {
             refuse!("restore image changed after qualification. Check the IPSW and plan again");
         }
@@ -1261,7 +1336,7 @@ impl UpgradeMedia {
     pub(crate) fn stage(self, s: &mut Session, incoming: StagedBootObject) -> Result<()> {
         let Self { args, plan, installed, system_firmware: expected } = self;
         if args.mode == Mode::Finalize || s.commit != (args.mode == Mode::Stage)
-            || system_firmware(s)?.as_deref() != Some(expected.as_str())
+            || s.isc.as_deref().map(system_firmware_from_isc_only).transpose()?.flatten().as_deref() != Some(expected.as_str())
         {
             refuse!("upgrade mode or system firmware changed after preflight");
         }
@@ -1390,6 +1465,7 @@ fn stage(
         }
         None => plan(s, &current, args, false)?,
     };
+    check_live_plan(s, &plan)?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
             "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
