@@ -8,6 +8,7 @@ on:
       - 'crates/apfuse-cli/**'
       - 'harness/linux/stub-relocate-matrix.py'
       - 'harness/linux/aurora-relocate-initramfs.sh'
+      - 'harness/linux/test-relocate-initramfs.sh'
       - '.github/workflows/stub-relocate-matrix.yml'
   workflow_dispatch:
 
@@ -22,6 +23,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: Exercise initramfs journal and power wait
+        run: sh harness/linux/test-relocate-initramfs.sh
 
       - name: Install storage and filesystem tools
         run: |

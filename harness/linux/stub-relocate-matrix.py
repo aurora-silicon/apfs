@@ -1768,6 +1768,7 @@ def main() -> int:
                 ("j616s-4k-full-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-full-grow", layout="j616s-4k", sector_size=4096)),
                 ("j616s-4k-keyring-systemd-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-keyring-systemd-grow", layout="j616s-4k", sector_size=4096, open_mode="systemd-cryptsetup")),
                 ("j616s-4k-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="j616s-4k-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True)),
+                ("cut-external-journal", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="cut-external-journal", layout="j616s-4k", sector_size=4096, external_journal=True, fault_at="after-chunk-checkpoint:1")),
                 ("multi-512-luks2-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="multi-512-luks2-grow", layout="multi-512", sector_size=512)),
                 ("plain-btrfs-4k-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="plain-btrfs-4k-grow", layout="j616s-4k", sector_size=4096, root_kind="plain-btrfs")),
                 ("plain-ext4-4k-grow", lambda d: case_loop_relocate(aurora_stub, apfuse_bin, initramfs_hook, d, name="plain-ext4-4k-grow", layout="plain-ext4-4k", sector_size=4096, root_kind="plain-ext4")),
