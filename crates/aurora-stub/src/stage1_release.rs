@@ -11,7 +11,7 @@
 //!   resolved from a JSON release manifest (`--stage1-manifest <path|url>`).
 //! - Anti-downgrade refusal: refuses to replace a newer already-enrolled Stage 1
 //!   (e.g., slim `1.0.0b20-179-gb8c198bd`) with an older release channel build
-//!   (e.g., `v1.0.0b18` or `v1.0.0b20`) unless `--dev-allow-unqualified`.
+//!   (e.g., `v1.0.0b18` or `v1.0.0b20`) unless `--allow-downgrade`.
 
 use std::path::Path;
 
@@ -51,7 +51,7 @@ pub struct Stage1Spec {
     pub expected_sha256: Option<String>,
     /// Optional release channel manifest JSON path (for tag / `"latest"` resolution).
     pub manifest: Option<std::path::PathBuf>,
-    /// Allow unverified URLs or Stage 1 downgrades (dev override only).
+    /// Allow unverified URLs (dev override only).
     pub allow_unqualified: bool,
 }
 
@@ -530,6 +530,7 @@ pub struct AuraVersion {
     /// `0` for beta (`bN`), `1` for final release (so `1.0.0` > `1.0.0b20`).
     pub is_final: u8,
     pub beta: u32,
+    pub maintenance: u32,
     pub commits_ahead: u32,
 }
 
@@ -538,26 +539,39 @@ pub fn parse_aura_version(raw: &str) -> Option<AuraVersion> {
     if s.is_empty() {
         return None;
     }
-    // Split optional `-<commits>-g<sha>` suffix.
+    fn number(s: &str) -> Option<u32> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0')) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    // Installed development builds use git describe. Never silently truncate
+    // malformed versions to their release prefix for the downgrade check.
     let (base, commits_ahead) = match s.split_once('-') {
-        Some((b, rest)) => {
-            let commits = rest
-                .split('-')
-                .next()
-                .and_then(|c| c.parse::<u32>().ok())
-                .unwrap_or(0);
-            (b, commits)
+        Some((base, rest)) => {
+            let (count, hash) = rest.split_once("-g")?;
+            let hash = hash.strip_suffix("-dirty").unwrap_or(hash);
+            if !(4..=64).contains(&hash.len()) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            (base, number(count)?)
         }
         None => (s, 0),
     };
-    let (nums, is_final, beta) = match base.split_once('b') {
-        Some((n, b)) => (n, 0u8, b.parse::<u32>().ok()?),
-        None => (base, 1u8, 0u32),
+    let (nums, is_final, beta, maintenance) = match base.split_once('b') {
+        Some((n, b)) => {
+            let (beta, maintenance) = match b.split_once('.') {
+                Some((beta, rev)) => (beta, number(rev).filter(|&x| x > 0)?),
+                None => (b, 0),
+            };
+            (n, 0, number(beta)?, maintenance)
+        }
+        None => (base, 1, 0, 0),
     };
     let mut parts = nums.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    let patch = parts.next().map(|p| p.parse::<u32>().ok()).unwrap_or(Some(0))?;
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    let patch = number(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -567,6 +581,7 @@ pub fn parse_aura_version(raw: &str) -> Option<AuraVersion> {
         patch,
         is_final,
         beta,
+        maintenance,
         commits_ahead,
     })
 }
@@ -602,9 +617,7 @@ pub fn classify_stage1_version(raw: Option<&str>, force_aura: bool) -> Stage1Ide
         || lower.contains("aura")
         || parse_aura_version(ver).is_some_and(|v| v.is_final == 0);
     if looks_aura {
-        if let Some(av) = parse_aura_version(ver) {
-            return Stage1Identity::Aura(av);
-        }
+        return parse_aura_version(ver).map_or(Stage1Identity::Unknown, Stage1Identity::Aura);
     }
     if ver.starts_with('v') || ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         // Explicit `aura` or `1.0.0bN` is Aura; plain `v1.5.2` without beta/aura
@@ -623,35 +636,35 @@ pub fn check_no_downgrade_identity(
     current_label: Option<&str>,
     candidate: &Stage1Identity,
     candidate_label: Option<&str>,
-    allow_unqualified: bool,
+    allow_downgrade: bool,
 ) -> Result<()> {
     match (current, candidate) {
         (Stage1Identity::Aura(cur), Stage1Identity::Aura(cand)) if cand < cur => {
             let cs = current_label.unwrap_or("installed Aura");
             let ns = candidate_label.unwrap_or("candidate Aura");
-            if allow_unqualified {
+            if allow_downgrade {
                 println!(
-                    "WARNING: --dev-allow-unqualified permitting Stage 1 downgrade from {cs} to {ns}"
+                    "WARNING: --allow-downgrade permitting Stage 1 downgrade from {cs} to {ns}"
                 );
                 return Ok(());
             }
             refuse!(
                 "refusing Stage 1 downgrade: installed Aura Stage 1 is {cs}, candidate is {ns}; \
-                 pass a newer Stage 1 or --dev-allow-unqualified"
+                 pass a newer Stage 1 or --allow-downgrade"
             );
         }
         (Stage1Identity::Aura(_), Stage1Identity::Unknown | Stage1Identity::LegacyM1n1(_)) => {
             let cs = current_label.unwrap_or("installed Aura");
             let ns = candidate_label.unwrap_or("unknown");
-            if allow_unqualified {
+            if allow_downgrade {
                 println!(
-                    "WARNING: --dev-allow-unqualified permitting replacement of Aura Stage 1 ({cs}) with unverified/legacy candidate ({ns})"
+                    "WARNING: --allow-downgrade permitting replacement of Aura Stage 1 ({cs}) with unverified/legacy candidate ({ns})"
                 );
                 return Ok(());
             }
             refuse!(
                 "refusing to replace Aura Stage 1 ({cs}) with candidate ({ns}) that has no newer Aura version; \
-                 pass a versioned Aura Stage 1 or --dev-allow-unqualified"
+                 pass a versioned Aura Stage 1 or --allow-downgrade"
             );
         }
         // Migrating from legacy Asahi m1n1 (e.g. v1.5.2) to Aura is a valid forward migration.
@@ -665,11 +678,11 @@ pub fn check_no_downgrade_identity(
 pub fn check_no_downgrade(
     current_version: Option<&str>,
     candidate_version: Option<&str>,
-    allow_unqualified: bool,
+    allow_downgrade: bool,
 ) -> Result<()> {
     let cur = classify_stage1_version(current_version, false);
     let cand = classify_stage1_version(candidate_version, false);
-    check_no_downgrade_identity(&cur, current_version, &cand, candidate_version, allow_unqualified)
+    check_no_downgrade_identity(&cur, current_version, &cand, candidate_version, allow_downgrade)
 }
 
 struct MemSource(Vec<u8>);
@@ -703,6 +716,15 @@ mod tests {
         let b20 = parse_aura_version("v1.0.0b20").unwrap();
         let slim = parse_aura_version("1.0.0b20-179-gb8c198bd").unwrap();
         let final_100 = parse_aura_version("v1.0.0").unwrap();
+        let maintenance = parse_aura_version("v1.0.0b21.1").unwrap();
+        assert_eq!(parse_aura_version("1.0.0b21.1"), Some(maintenance.clone()));
+        assert!(parse_aura_version("1.0.0b21").unwrap() < maintenance);
+        assert!(maintenance < parse_aura_version("1.0.0b22").unwrap());
+        assert!(check_no_downgrade(Some("1.0.0b21.1"), Some("1.0.0b21"), false).is_err());
+        for bad in ["1.0.0b21.", "1.0.0b21.0", "1.0.0b21.01", "1.0.0b21.1.2",
+                    "1.0.0b21-oops", "1.0.0b+21", "1.0.0b21-1-gxxx", "1.0.0b21.4294967296"] {
+            assert_eq!(classify_stage1_version(Some(bad), true), Stage1Identity::Unknown);
+        }
         assert!(b18 < b20);
         assert!(b20 < slim);
         assert!(slim < final_100);

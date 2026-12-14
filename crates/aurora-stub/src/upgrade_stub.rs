@@ -29,7 +29,7 @@
 //!      no-live-policy state).
 //!    - Prompts the Mac owner password once in memory (never written to disk,
 //!      logs, or environment) and runs `policy::run(..., Phase::Commit)` through
-//!      the Secure Enclave to create the new-firmware Recovery policy and
+//!      the Secure Enclave to commit paired Full main and Recovery policies and
 //!      re-sign all sibling groups (preserving their `fuos.im4m`).
 //!    - Fail-closed on ambiguous/post-commit verification failure: forbids
 //!      reboot and permanently refuses blind pre-commit rollback.
@@ -708,6 +708,7 @@ pub struct Args {
     pub board: Option<String>,
 
     // Stage 1 Aura release input
+    pub allow_downgrade: bool,
     pub stage1: Option<String>,
     pub stage1_format: Option<Format>,
     pub stage1_sha256: Option<String>,
@@ -762,6 +763,7 @@ impl Default for Args {
             dev_allow_unqualified: false,
             soc: None,
             board: None,
+            allow_downgrade: false,
             stage1: None,
             stage1_format: None,
             stage1_sha256: None,
@@ -769,7 +771,7 @@ impl Default for Args {
             step2: None,
             launcher_files: Vec::new(),
             esp: None,
-            policy_mode: PolicyMode::OneTrip,
+            policy_mode: PolicyMode::FullMainAndRecovery,
             owner_container: None,
             owner_mount: None,
             owner: None,
@@ -2802,7 +2804,7 @@ fn prepare_stage1_replacement(
         current_ver.as_deref(),
         &candidate_id,
         resolved.version.as_deref(),
-        args.dev_allow_unqualified,
+        args.allow_downgrade,
     )?;
     let Some(vars) = m1n1::variables(current_boot_bin).filter(|v| !v.is_empty()) else {
         refuse!("current boot.bin carries no chainload variables to preserve");
@@ -4637,6 +4639,8 @@ mod tests {
             from_this_stub: true,
             backup_dir: Some(env.tmp.0.join("backups")),
             skip_power_check: true,
+            // Keep the legacy recovery-only transaction covered explicitly.
+            policy_mode: PolicyMode::OneTrip,
             skip_container_backup_for_test: true,
             ..Default::default()
         }
@@ -6627,7 +6631,8 @@ mod tests {
     fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
         let env = build_env("full-main-ok", "27.2", false);
         let mut args = base_upgrade_args(&env);
-        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        args.policy_mode = Args::default().policy_mode;
+        assert_eq!(args.policy_mode, PolicyMode::FullMainAndRecovery);
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
         let auth = (

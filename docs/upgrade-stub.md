@@ -36,7 +36,7 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      `>= 26`, verifies the Stage 2 target on the ESP, allows clean forward
      migration from legacy `m1n1` (e.g. `v1.5.2`) to Aura, and refuses
      downgrading an Aura Stage 1 to an older or unversioned candidate unless
-     `--dev-allow-unqualified`.
+     `--allow-downgrade`. Firmware qualification overrides do not grant downgrade consent.
    - Supports updated delegating launchers via `--step2` plus repeatable
      `--launcher-file <path>` companions (staged into
      `Finish Installation.app/Contents/Resources/` and journaled before
@@ -79,15 +79,16 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - Prompts the Mac owner's password once in memory (from `--password-fd` or
      no-echo `/dev/tty`, zeroized on drop, never written to disk/logs/env) and
      runs `aurora-stub policy` (`Phase::Commit`) through `/dev/sep-pnon` to
-     create the target's new-firmware Recovery policy and re-sign all sibling
-     groups with their `fuos.im4m` preserved.
+     prepare Full main and Recovery policies for the target. The pre-commit
+     hook checks the restitched boot files before committing the pair. Earlier
+     recovery-only upgrade records retain their original verification rules.
    - Restores the target stub as NVRAM default (or keeps the fallback with
      `--fallback-default`) and prints the single Recovery visit steps.
 6. **Single Recovery visit**:
    - Shut down (`sudo poweroff`, or pass `--poweroff`), hold the power button
      until Startup Options loads, and select the stub.
    - Enter the Mac owner's password in the paired Recovery window so Finish
-     Installation creates the main LocalPolicy, enrolls Stage 1 (`bputil -nc` +
+     Installation enrolls Stage 1 (`bputil -nc` +
      `kmutil configure-boot`), and restarts directly into Linux.
 7. **Post-boot verification and finalization**:
    - `sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>`

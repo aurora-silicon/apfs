@@ -203,15 +203,15 @@ commands:
                                the macOS install, by volume group UUID (default:
                                the only one in the container)
   upgrade-stub      one-command in-place stub firmware + Stage 1 upgrade
-                    (default one-trip: retire old policy + Linux SEP recovery
-                    policy commit -> single Recovery visit; --two-trip fallback)
+                    (default Full main and Recovery policy pair from Linux,
+                    single Recovery visit, --two-trip fallback)
       --status | --rollback | --verify | --finalize
       --firmware <ver>         target OS firmware (default 27.2, checked against
                                the schema v1 qualification table)
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
       --qualified-data <path>  override built-in qualified-firmware.json
-      --dev-allow-unqualified  dev override: allow unqualified firmware/Stage 1
+      --dev-allow-unqualified  dev override: allow unqualified firmware or URL
                                (also accepted as --allow-missing-fwabi)
       --soc <soc>              override detected SoC (offline image runs)
       --board <board>          override detected board (offline image runs)
@@ -224,8 +224,8 @@ commands:
                                (may be repeated)
       --esp <directory>        the mounted ESP, to check the Stage 2 target
       --two-trip               skip Linux SEP commit (two-visit Recovery fallback)
-      --full-main-policy       commit Full-Security main (0x4E) + recovery (0x52)
-                               LocalPolicy pair from Linux with pre-commit boot restitch
+      --full-main-policy       explicitly select the default Full policy pair
+      --allow-downgrade        permit an older Aura Stage 1 version
       --fallback <name>        fallback startup volume name for temporary NVRAM swap
       --fallback-default       keep the fallback as NVRAM default until 1TR completes
       --from-this-stub         confirm upgrading the stub that booted this Linux
@@ -322,6 +322,7 @@ struct Args {
     launcher_files: Vec<PathBuf>,
     two_trip: bool,
     full_main_policy: bool,
+    allow_downgrade: bool,
     fallback: Option<String>,
     fallback_default: bool,
     backup_dir: Option<PathBuf>,
@@ -439,6 +440,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--step2",
             "--launcher-file",
             "--esp",
+            "--allow-downgrade",
             "--two-trip",
             "--full-main-policy",
             "--fallback",
@@ -493,6 +495,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--verify"
                 | "--dev-allow-unqualified"
                 | "--allow-missing-fwabi"
+                | "--allow-downgrade"
                 | "--two-trip"
                 | "--full-main-policy"
                 | "--fallback-default"
@@ -555,6 +558,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--dev-allow-unqualified" | "--allow-missing-fwabi" => {
                     if std::mem::replace(&mut a.dev_allow_unqualified, true) {
                         return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--allow-downgrade" => {
+                    if std::mem::replace(&mut a.allow_downgrade, true) {
+                        return Err(usage("--allow-downgrade given twice".into()));
                     }
                     continue;
                 }
@@ -927,6 +936,16 @@ fn run(a: Args) -> Result<(), Error> {
     }
 }
 
+fn upgrade_policy_mode(two_trip: bool, full: bool) -> Result<upgrade_stub::PolicyMode, Error> {
+    match (two_trip, full) {
+        (true, true) => Err(Error::Usage(
+            "--two-trip and --full-main-policy cannot be used together".into(),
+        )),
+        (true, false) => Ok(upgrade_stub::PolicyMode::TwoTrip),
+        (false, _) => Ok(upgrade_stub::PolicyMode::FullMainAndRecovery),
+    }
+}
+
 fn upgrade_stub_command(
     a: Args,
     device: PathBuf,
@@ -1015,17 +1034,8 @@ fn upgrade_stub_command(
         step2: a.step2,
         launcher_files: a.launcher_files,
         esp: a.esp,
-        policy_mode: if a.two_trip && a.full_main_policy {
-            return Err(Error::Usage(
-                "--two-trip and --full-main-policy cannot be used together".into(),
-            ));
-        } else if a.two_trip {
-            upgrade_stub::PolicyMode::TwoTrip
-        } else if a.full_main_policy {
-            upgrade_stub::PolicyMode::FullMainAndRecovery
-        } else {
-            upgrade_stub::PolicyMode::OneTrip
-        },
+        policy_mode: upgrade_policy_mode(a.two_trip, a.full_main_policy)?,
+        allow_downgrade: a.allow_downgrade,
         owner_container: a.owner_container,
         owner_mount: a.owner_mount,
         owner,
@@ -1568,6 +1578,19 @@ mod tests {
             "--commit",
         ])
         .unwrap();
+        assert!(!a.allow_downgrade);
+        for (flags, expected) in [
+            (vec!["upgrade-stub"], upgrade_stub::PolicyMode::FullMainAndRecovery),
+            (vec!["upgrade-stub", "--full-main-policy"], upgrade_stub::PolicyMode::FullMainAndRecovery),
+            (vec!["upgrade-stub", "--two-trip"], upgrade_stub::PolicyMode::TwoTrip),
+        ] {
+            let opts = parse_args(&flags).unwrap();
+            assert_eq!(upgrade_policy_mode(opts.two_trip, opts.full_main_policy).unwrap(), expected);
+        }
+        assert!(upgrade_policy_mode(true, true).is_err());
+        let downgrade = parse_args(&["upgrade-stub", "--allow-downgrade"]).unwrap();
+        assert!(downgrade.allow_downgrade && !downgrade.dev_allow_unqualified);
+        assert!(parse_args(&["upgrade-stub", "--allow-downgrade", "--allow-downgrade"]).is_err());
         assert_eq!(a.command, "upgrade-stub");
         assert_eq!(a.firmware.as_deref(), Some("27.2"));
         assert!(a.dev_allow_unqualified);
