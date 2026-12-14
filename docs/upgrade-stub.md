@@ -308,3 +308,43 @@ Live single-visit hardware proof on the J316s disposable 13.5 test stub
 (`0CAF5A8A`) and non-default Recovery picker behavior (`aurora-installer#391`)
 remain unproven on physical hardware and require Ryan's hands-on enrollment
 window and explicit GO.
+
+## Offline recovery in a systemd initramfs
+
+The optional [mkinitcpio install hook](../harness/linux/aurora-relocate.install)
+gates early consumers on recovery of a pending on-disk relocation journal.
+It does not initiate a move. It cannot find an external journal file.
+Keep this integration confined to a separately bootable recovery image.
+Its kernel, initramfs and boot chain must remain readable even when the
+target ESP, boot filesystem and encrypted root are in transit.
+
+Package the hook as `/usr/lib/initcpio/install/aurora-relocate` and add
+`aurora-relocate` after `base` and `systemd` in the recovery preset's
+`HOOKS`. Keep the image's usual storage and unlock hooks, including
+`sd-encrypt` where applicable. Set `AURORA_RELOCATE_DISK` in the build
+configuration to a verified, unique whole-disk path under `/dev/disk/by-id/`.
+The hook checks the syntax and embeds that path. The packager must verify
+that it resolves to the intended disk in early userspace. A missing link
+fails the service after a 15-second device wait.
+
+The default inputs are `/usr/bin/aurora-stub` and
+`/usr/lib/aurora/aurora-relocate-initramfs.sh`. Use absolute paths in
+`AURORA_RELOCATE_STUB` and `AURORA_RELOCATE_HOOK` to stage other build
+inputs. Include the platform's storage, power supply and chassis support
+in the independent image. Verify AC and host battery detection there.
+
+The firmware and root units listed in the hook, `cryptsetup-pre.target`,
+`systemd-cryptsetup@.service` and `sysroot.mount` each require the recovery
+service and wait for it to succeed. Ordering alone lets a failed job
+release its dependents. A long replay has no service start timeout.
+Progress goes to the console. On failure keep the volumes locked and
+offline, correct the cause and retry from independent recovery.
+
+Before shipping, inspect the generated units and boot transaction for
+other consumers. The drop-ins do not cover bootloader reads, udev probes,
+custom unlock scripts or mounts outside the listed units. Check the final
+signed image on the target architecture. Test an idle disk, interrupted
+move, interrupted rollback, torn GPT publication, missing tools, absent
+disk and unsafe power. Confirm no consumer enters on failure and compare
+the entire refused disk with its input. On success verify both GPTs, APFS
+identity, relocated data and a cold unlock before enabling the workflow.
