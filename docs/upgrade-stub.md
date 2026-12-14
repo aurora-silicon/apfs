@@ -42,9 +42,23 @@ integration are pending.
 
 ## First Linux boot
 
-The draft unit `crates/aurora-stub/systemd/aurora-stub-finish.service` runs
-`aurora-stub finish-upgrade`. The distribution must install and enable the
-unit. It only handles records created by confirmed automatic staging. A
+The unit `aurora-stub-finish.service` runs `aurora-stub finish-upgrade`.
+To build and stage the helper and enable the matching service in a fresh
+Linux image, set `DESTDIR` to the existing image root and run these commands
+from the source tree.
+
+```sh
+make -C crates/aurora-stub all
+make -C crates/aurora-stub install-image DESTDIR="$DESTDIR"
+```
+
+For a cross build, pass `AURORA_STUB` pointing to the matching target
+binary at installation time. Package builders can use `install` instead of
+`install-image` to leave enablement to the distribution. Image assembly must
+include the Linux APFS module with owner record support, util-linux, the
+Aurora startup tools, release keys and the configured channel.
+
+The service only handles records created by confirmed automatic staging. A
 matching boot group, completed handoff and unambiguous policy state are
 required. The helper verifies the running firmware and Stage 1, the enrolled
 image, policies and journal before cleanup. A changed record or another
