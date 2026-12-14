@@ -1130,7 +1130,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     let armed = SystemState::read(&s.stub)?;
     if armed.markers() != Markers::Armed
         || armed.boot_bin.as_ref() != Some(&incoming.boot_bin)
-        || s.stub.read_optional(Role::System, &backup, stage1::OBJECT_LIMIT as u64)?.as_ref() != Some(current)
+        || s.stub.read_optional(Role::System, &backup, boot::OBJECT_LIMIT)?.as_ref() != Some(current)
         || !s.baseline_unchanged()?
     {
         refuse!("Stage 1, its backup, the installation markers or the original policy failed verification");
@@ -3236,8 +3236,8 @@ fn prepare_stage1_replacement(
     sys: &SystemState,
     args: &Args,
 ) -> Result<(StagedBootObject, String, Option<String>, String)> {
+    let installed = firmware::installed_release(stub)?;
     let resolved = if args.aura_version.is_some() || (args.stage1.is_none() && args.stage1_manifest.is_none()) {
-        let installed = firmware::installed_release(stub)?;
         let soc = qualify::soc_from_chip_id(&installed.chip)?;
         let (host, _) = qualify::detect_soc_board(None, None, Some(&installed.chip), Some(&installed.device_class))?;
         if host != soc {
@@ -3365,6 +3365,7 @@ fn prepare_stage1_replacement(
         .as_deref()
         .or(sys.step2.as_deref())
         .unwrap_or_default();
+    crate::window::check(&installed.chip, &prepared, enrolling)?;
     validate_launcher_bundle(stub, enrolling, &companions, resolved.format, &prepared)?;
     let prepared_sha = hex(&sha256(&prepared));
     println!(
