@@ -25,7 +25,7 @@ build() {
         [[ -x $BUILDROOT/usr/bin/$tool ]] || add_binary "/usr/bin/$tool" ||
             die 'cannot stage %s' "$tool"
     done
-    for tool in udevadm blockdev partx; do
+    for tool in udevadm blockdev partx systemctl; do
         add_binary "/usr/bin/$tool" || die 'cannot stage %s' "$tool"
     done
 
@@ -33,6 +33,7 @@ build() {
 [Unit]
 Description=Recover an interrupted Aurora partition move before unlock
 DefaultDependencies=no
+OnFailure=emergency.target
 Wants=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
 After=systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
 
@@ -45,6 +46,18 @@ StandardError=tty
 TTYPath=/dev/console
 ExecStartPre=/usr/bin/udevadm wait --timeout=15 $disk
 ExecStart=/usr/bin/aurora-relocate-initramfs.sh $disk
+EOF
+
+    # Some initrds have a locked root account. Give the user a way back
+    # after Plymouth quits, even when the disk wait failed before ExecStart.
+    # Leave emergency access and unrelated failures to the distribution.
+    add_systemd_drop_in emergency.service 10-aurora-relocate <<'EOF' || die 'cannot stage recovery guidance'
+[Service]
+ExecStartPre=-/usr/bin/sh -c 'if /usr/bin/systemctl is-failed --quiet aurora-relocate.service; then \
+    echo "Aurora could not finish checking or recovering the partition move."; \
+    echo "Keep the affected volumes locked and unmounted."; \
+    echo "Check the disk connection and AC power. On laptops, charge above 50%%."; \
+    echo "Restart from the independent Aurora recovery image to retry."; fi'
 EOF
 
     # Each consumer can be started independently. After alone would still
