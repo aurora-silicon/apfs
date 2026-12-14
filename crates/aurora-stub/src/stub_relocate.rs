@@ -335,9 +335,7 @@ impl JournalStore<'_> {
                 }
                 JournalStore::External { file } => file.read_exact_at(&mut buf, slot_off),
             };
-            if read_res.is_err() {
-                continue;
-            }
+            read_res?;
             if let Ok(j) = decode_journal_slot(&buf) {
                 let replace = match &best {
                     None => true,
@@ -354,6 +352,9 @@ impl JournalStore<'_> {
 
 /// Top-level entry point for `aurora-stub relocate-grow`.
 pub fn run_relocate_grow(opts: &RelocateOptions) -> Result<()> {
+    if opts.journal_lba == Some(0) {
+        refuse!("journal LBA zero is reserved for the protective MBR");
+    }
     if opts.journal_file.is_some() && opts.journal_lba.is_some() {
         refuse!("select either --journal-file or --journal-lba, not both");
     }
@@ -628,18 +629,18 @@ fn run_start(opts: &RelocateOptions) -> Result<()> {
     let writable = !opts.dry_run && opts.commit;
     let (disk_file, disk_bytes, sector_size) = open_disk(&opts.disk, writable)?;
 
-    // Refuse if an active/incomplete relocation journal already exists.
-    if let Some((existing, _)) = load_existing_journal(&disk_file, disk_bytes, sector_size, opts)? {
-        if !matches!(
-            existing.phase,
-            RelocatePhase::Completed | RelocatePhase::RolledBack
-        ) {
-            refuse!(
-                "an incomplete relocation journal already exists (phase={}, gen={}); \
-                 run --resume or --rollback instead of starting a new relocation",
-                existing.phase.name(),
-                existing.generation
-            );
+    // An explicit location does not exempt a new move from checking the
+    // other GPT gaps. Generations only order slots in the same journal.
+    let previous = scan_disk_journals(&disk_file, disk_bytes, sector_size)?;
+    if previous.iter().any(|(j, _)| is_active(j)) {
+        refuse!("an incomplete relocation journal exists on disk; resume or roll it back first");
+    }
+
+    if opts.journal_file.is_some() || opts.journal_lba.is_some() {
+        if let Some((existing, _)) = load_selected_journal(&disk_file, sector_size, opts)? {
+            if is_active(&existing) {
+                refuse!("the selected relocation journal is still active; resume or roll it back first");
+            }
         }
     }
 
@@ -663,6 +664,14 @@ fn run_start(opts: &RelocateOptions) -> Result<()> {
     }
 
     let store = open_journal_store(&disk_file, &journal, opts.journal_file.as_deref(), true)?;
+    // The plan checked both GPT copies and every partition is offline.
+    // Retire known terminal slots before starting at generation one.
+    for (terminal, location) in previous {
+        if terminal.journal_lba != journal.journal_lba {
+            let old = open_journal_store_from_loc(&disk_file, location, true)?;
+            clear_inactive_slots(&old)?;
+        }
+    }
     execute_initial_and_forward(&disk_file, &store, &mut journal, opts)
 }
 
@@ -755,6 +764,11 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
             opts.disk.display()
         );
     };
+    if let Some(part) = &opts.stub_partition {
+        if parse_part_num_from_device(&opts.disk, part)? != journal.stub_part_num as usize {
+            refuse!("requested stub partition does not match the relocation journal");
+        }
+    }
     check_power_if_enabled(opts, Some(journal.require_battery))?;
 
     if journal.disk_bytes != disk_bytes || journal.sector_size != sector_size {
@@ -798,6 +812,19 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
     execute_rollback_from_journal(&disk_file, &store, &mut journal, opts)
 }
 
+fn clear_inactive_slots(store: &JournalStore<'_>) -> Result<()> {
+    // Clear the older checkpoint first. Losing power between these
+    // writes must not resurrect a superseded active checkpoint.
+    let latest = match store.read_best()? {
+        Some(j) if is_active(&j) => refuse!("cannot clear an active relocation journal"),
+        Some(j) => (j.generation % 2) as usize,
+        None => 1,
+    };
+    let zero = vec![0; JOURNAL_SLOT_BYTES as usize];
+    store.write_slot(1 - latest, &zero)?;
+    store.write_slot(latest, &zero)
+}
+
 fn execute_initial_and_forward(
     disk: &File,
     store: &JournalStore<'_>,
@@ -806,9 +833,7 @@ fn execute_initial_and_forward(
 ) -> Result<()> {
     // Clear any prior completed/rolled-back journal slots before writing generation 1
     // so a stale higher generation in the inactive slot can never shadow the new run.
-    let zero_slot = vec![0u8; JOURNAL_SLOT_BYTES as usize];
-    store.write_slot(0, &zero_slot)?;
-    store.write_slot(1, &zero_slot)?;
+    clear_inactive_slots(store)?;
 
     // Phase 1: write initial journal checkpoint (generation 1, Planned -> Shifting).
     journal.generation = 1;
@@ -999,6 +1024,14 @@ fn execute_forward_from_journal(
         journal.phase,
         RelocatePhase::GptUpdated | RelocatePhase::GrowingApfs
     ) {
+        // A resumed GptUpdated checkpoint may predate a rollback that
+        // rewrote GPT too early. Never start growth against the old layout.
+        verify_gpt_matches_snapshot(
+            disk,
+            journal.disk_bytes,
+            journal.sector_size,
+            &journal.target_gpt_array,
+        )?;
         if journal.grow_apfs && journal.stub_container_uuid != [0u8; 16] {
             check_power_if_enabled(opts, Some(journal.require_battery))?;
             if journal.phase != RelocatePhase::GrowingApfs {
@@ -1052,33 +1085,14 @@ fn execute_rollback_from_journal(
     journal: &mut RelocateJournal,
     opts: &RelocateOptions,
 ) -> Result<()> {
-    // If GPT was being updated or already updated (before APFS resize), restore original dual GPT first.
-    if matches!(
-        journal.phase,
-        RelocatePhase::UpdatingGpt | RelocatePhase::GptUpdated
-    ) {
-        write_dual_gpt_from_primary(
-            disk,
-            journal.disk_bytes,
-            journal.sector_size,
-            &journal.orig_gpt_header,
-            &journal.orig_gpt_array,
-            None,
-        )?;
-        verify_gpt_matches_snapshot(
-            disk,
-            journal.disk_bytes,
-            journal.sector_size,
-            &journal.orig_gpt_array,
-        )?;
-        refresh_kernel_partitions(&opts.disk);
-    }
-
+    // Make rollback durable before restoring any data. The original GPT
+    // must only be published after every chunk is back at its source.
     if journal.phase != RelocatePhase::RollingBack {
         journal.rollback_next = journal.completed_tail_start;
         journal.phase = RelocatePhase::RollingBack;
         journal.generation += 1;
         persist_journal(store, journal)?;
+        maybe_inject_relocate_fault("after-rollback-intent");
     }
 
     let mut buf = vec![0u8; journal.chunk_bytes as usize];
@@ -1331,12 +1345,25 @@ fn build_relocation_plan(
     };
 
     // Verify journal region (if on-disk) is strictly disjoint from stub target AND all moving src/dst AND all other partitions!
-    if journal_lba != 0 {
+    if opts.journal_file.is_none() {
         let j_end = journal_lba
             .checked_add(journal_reserve_sectors)
             .ok_or_else(|| Error::Refused("journal LBA overflow".into()))?;
         if journal_lba < pri.first_usable_lba || j_end > pri.last_usable_lba + 1 {
             refuse!("on-disk journal region {journal_lba}..{j_end} outside usable GPT range");
+        }
+        // New records must remain discoverable from both GPT layouts.
+        // Recovery can still explicitly select a legacy nonstandard LBA.
+        let visible = |end: u64| {
+            end.checked_sub(journal_reserve_sectors)
+                .is_some_and(|lba| align_down_4k_lba(lba, sector_size) == journal_lba)
+        };
+        if !visible(pri.last_usable_lba + 1)
+            && !ordered.iter().any(|p| {
+                visible(p.start_lba) && !moving_raw.iter().any(|m| m.part_num == p.part_num)
+            })
+        {
+            refuse!("on-disk journal must end at a discoverable, stationary GPT gap boundary");
         }
         let stub_new_end = stub_part.start_lba + stub_new_sectors;
         if ranges_overlap(journal_lba, j_end, stub_part.start_lba, stub_new_end) {
@@ -1728,8 +1755,31 @@ fn load_existing_journal(
     sector_size: u64,
     opts: &RelocateOptions,
 ) -> Result<Option<(RelocateJournal, JournalLocation)>> {
+    let discovered = discover_on_disk_journal(disk, disk_bytes, sector_size)?;
+    if opts.journal_file.is_none() && opts.journal_lba.is_none() {
+        return Ok(discovered);
+    }
+    if let Some((active, _)) = discovered {
+        if is_active(&active) && Some(active.journal_lba) != opts.journal_lba {
+            refuse!("selected journal conflicts with an active relocation elsewhere on disk");
+        }
+    }
+    let selected = load_selected_journal(disk, sector_size, opts)?;
+    if let Some((j, _)) = &selected {
+        if j.journal_lba != opts.journal_lba.unwrap_or(0) {
+            refuse!("selected journal does not match the requested location");
+        }
+    }
+    Ok(selected)
+}
+
+fn load_selected_journal(
+    disk: &File,
+    sector_size: u64,
+    opts: &RelocateOptions,
+) -> Result<Option<(RelocateJournal, JournalLocation)>> {
     if let Some(ext) = &opts.journal_file {
-        if !ext.exists() {
+        if !ext.try_exists()? {
             return Ok(None);
         }
         let store = open_journal_store_from_loc(
@@ -1752,9 +1802,11 @@ fn load_existing_journal(
             .map(|j| (j, JournalLocation::OnDisk(base_offset))));
     }
 
-    // Auto-discover on-disk journal from ALL unallocated GPT gap ends across
-    // whichever valid GPT copy (primary and/or backup) is currently readable.
-    discover_on_disk_journal(disk, disk_bytes, sector_size)
+    Ok(None)
+}
+
+fn is_active(j: &RelocateJournal) -> bool {
+    !matches!(j.phase, RelocatePhase::Completed | RelocatePhase::RolledBack)
 }
 
 fn discover_on_disk_journal(
@@ -1762,6 +1814,26 @@ fn discover_on_disk_journal(
     disk_bytes: u64,
     sector_size: u64,
 ) -> Result<Option<(RelocateJournal, JournalLocation)>> {
+    let mut best: Option<(RelocateJournal, JournalLocation)> = None;
+    for (j, location) in scan_disk_journals(disk, disk_bytes, sector_size)? {
+        if let Some((previous, _)) = &best {
+            if is_active(previous) && is_active(&j) {
+                refuse!("multiple active relocation journals; keep moving volumes offline");
+            }
+            if is_active(previous) || (!is_active(&j) && previous.generation >= j.generation) {
+                continue;
+            }
+        }
+        best = Some((j, location));
+    }
+    Ok(best)
+}
+
+fn scan_disk_journals(
+    disk: &File,
+    disk_bytes: u64,
+    sector_size: u64,
+) -> Result<Vec<(RelocateJournal, JournalLocation)>> {
     let journal_sectors = JOURNAL_TOTAL_BYTES / sector_size;
     let mut candidates = BTreeSet::new();
     let mut expected_guid: Option<[u8; 16]> = None;
@@ -1773,8 +1845,12 @@ fn discover_on_disk_journal(
     .into_iter()
     .flatten()
     {
-        expected_guid.get_or_insert(copy.disk_guid);
-        if let Ok(mut parts) = parse_gpt_entries(&copy) {
+        if expected_guid.is_some_and(|guid| guid != copy.disk_guid) {
+            refuse!("GPT copies identify different disks");
+        }
+        expected_guid = Some(copy.disk_guid);
+        {
+            let mut parts = parse_gpt_entries(&copy)?;
             parts.sort_by_key(|p| p.start_lba);
             let mut prev_end = copy.first_usable_lba;
             for p in &parts {
@@ -1796,28 +1872,24 @@ fn discover_on_disk_journal(
         }
     }
 
-    let mut best: Option<(RelocateJournal, JournalLocation)> = None;
+    if expected_guid.is_none() {
+        refuse!("no valid GPT copy for relocation journal discovery");
+    }
+    let mut journals = Vec::new();
     for lba in candidates {
         let base_offset = lba * sector_size;
         let store = JournalStore::OnDisk { disk, base_offset };
-        if let Ok(Some(j)) = store.read_best() {
-            if j.journal_lba != lba {
+        if let Some(j) = store.read_best()? {
+            if j.journal_lba != lba || Some(j.disk_guid) != expected_guid {
                 continue;
             }
-            if expected_guid.is_some_and(|g| g != j.disk_guid) {
-                continue;
+            if j.disk_bytes != disk_bytes || j.sector_size != sector_size {
+                refuse!("relocation journal geometry does not match this disk");
             }
-            let replace = match &best {
-                None => true,
-                Some((prev, _)) => j.generation > prev.generation,
-            };
-            if replace {
-                best = Some((j, JournalLocation::OnDisk(base_offset)));
-            }
+            journals.push((j, JournalLocation::OnDisk(base_offset)));
         }
     }
-
-    Ok(best)
+    Ok(journals)
 }
 
 /// Encode a [`RelocateJournal`] into a fixed 128 KiB checksummed binary slot.
@@ -2919,6 +2991,42 @@ mod tests {
         run_status(&query).unwrap();
         assert_eq!(recovered.generation, 1);
         assert_eq!(recovered.completed_tail_start, j.total_chunks);
+
+        // Generations are local to one A/B pair. A prior completed move
+        // before p10 must never hide generation 1 in the tail gap.
+        let mut stale = j.clone();
+        stale.journal_lba = 256 - JOURNAL_TOTAL_BYTES / ss;
+        stale.generation = 500;
+        stale.phase = RelocatePhase::Completed;
+        let prior = open_journal_store(&f, &stale, None, true).unwrap();
+        persist_journal(&prior, &stale).unwrap();
+        let discover = || discover_on_disk_journal(&f, total_sectors * ss, ss);
+        assert!(clear_inactive_slots(&store).is_err());
+        clear_inactive_slots(&prior).unwrap();
+        assert!(prior.read_best().unwrap().is_none());
+        persist_journal(&prior, &stale).unwrap();
+        assert_eq!(discover().unwrap().unwrap().0.generation, 1);
+        query.journal_lba = Some(stale.journal_lba);
+        assert!(run_status(&query).is_err());
+        let mut attempt = opts.clone();
+        attempt.journal_file = Some(ext);
+        attempt.dry_run = true;
+        attempt.commit = false;
+        assert!(run_start(&attempt).unwrap_err().to_string().contains("incomplete"));
+        attempt.journal_file = None;
+        attempt.journal_lba = Some(0);
+        assert!(run_relocate_grow(&attempt).unwrap_err().to_string().contains("LBA zero"));
+        for lba in [0, stale.journal_lba - 1] {
+            attempt.journal_lba = Some(lba);
+            assert!(build_relocation_plan(
+                &f, &img, opts.stub_partition.as_deref().unwrap(), total_sectors * ss,
+                ss, opts.target_bytes.unwrap(), &attempt,
+            ).is_err());
+        }
+        stale.generation += 1;
+        stale.phase = RelocatePhase::Shifting;
+        persist_journal(&prior, &stale).unwrap();
+        assert!(discover().unwrap_err().to_string().contains("multiple active"));
 
         let _ = fs::remove_dir_all(&dir);
     }
