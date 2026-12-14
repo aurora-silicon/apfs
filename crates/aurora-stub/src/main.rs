@@ -886,6 +886,25 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         let tss_url = a.tss_url.as_deref().unwrap_or(tss::DEFAULT_TSS_URL);
         let tss_cacert = a.tss_cacert.as_deref();
         let vgid = s.stub.vgid;
+        // Pre-open `--save-ticket` before starting the SEP transaction so an
+        // unwritable path fails cleanly before `0x03 commit`.
+        let mut ticket_file = if phase > policy::Phase::Plan {
+            if let Some(path) = &a.save_ticket {
+                use std::os::unix::fs::OpenOptionsExt;
+                Some(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(path)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let result = policy::run_main_full_with_hook(
             &mut sep,
             &mut isc,
@@ -924,15 +943,8 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
         drop(password);
         if let Ok(Some(outcome)) = &result {
             log_line(&format!("policy-kind: {}", outcome.kind.as_str()));
-            if let Some(path) = &a.save_ticket {
+            if let Some(mut f) = ticket_file.take() {
                 use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(path)?;
                 f.write_all(&outcome.manifest)?;
                 f.sync_all()?;
             }

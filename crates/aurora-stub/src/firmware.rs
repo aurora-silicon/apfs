@@ -1449,9 +1449,16 @@ pub fn restitch_boot_bytes(
         &manifest,
         id.ecid,
     )?;
-    let old_active = match s
+    let old_active_p = match s
         .stub
         .read_optional(Role::Preboot, &format!("{vgid}/boot/active"), 256)?
+    {
+        Some(b) => String::from_utf8_lossy(&b).trim().to_string(),
+        None => String::new(),
+    };
+    let old_active_r = match s
+        .stub
+        .read_optional(Role::Recovery, &format!("{vgid}/boot/active"), 256)?
     {
         Some(b) => String::from_utf8_lossy(&b).trim().to_string(),
         None => String::new(),
@@ -1468,16 +1475,16 @@ pub fn restitch_boot_bytes(
         content: Content::Bytes(pb.ticket.clone()),
         mode: 0o644,
     };
-    let (mut write_p, swap_p) = if old_active.is_empty() {
+    let (mut write_p, swap_p) = if old_active_p.is_empty() {
         (pb.preboot_ops(&vgid), Vec::new())
     } else {
-        boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active)
+        boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active_p)
     };
     write_p.push(ticket_op);
-    let (write_r, swap_r) = if old_active.is_empty() {
+    let (write_r, swap_r) = if old_active_r.is_empty() {
         (pb.recovery_ops(&vgid), Vec::new())
     } else {
-        boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active)
+        boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active_r)
     };
     if !s.commit {
         crate::edit::print_plan(Role::Preboot, "write restitched boot dir + ticket", &write_p);
