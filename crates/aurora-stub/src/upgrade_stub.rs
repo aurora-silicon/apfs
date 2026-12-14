@@ -214,6 +214,7 @@ pub struct UpgradeState {
     pub backup_dir: Option<String>,
     pub switched_default: bool,
     pub original_boot_volume_raw: Option<String>,
+    pub handoff_boot_volume_raw: Option<String>,
     pub fallback_vgid: Option<String>,
     pub fallback_name: Option<String>,
     pub retired_policy: bool,
@@ -357,6 +358,7 @@ impl UpgradeState {
             backup_dir: opt_str("backup_dir")?,
             switched_default: req_bool("switched_default")?,
             original_boot_volume_raw: opt_str("original_boot_volume_raw")?,
+            handoff_boot_volume_raw: opt_str("handoff_boot_volume_raw")?,
             fallback_vgid: opt_str("fallback_vgid")?,
             fallback_name: opt_str("fallback_name")?,
             retired_policy: req_bool("retired_policy")?,
@@ -427,6 +429,9 @@ impl UpgradeState {
             "staged_stage1_version".into(),
             opt_val(&self.staged_stage1_version),
         );
+        if self.handoff_boot_volume_raw.is_some() {
+            map.insert("handoff_boot_volume_raw".into(), opt_val(&self.handoff_boot_volume_raw));
+        }
         map.insert("source_sha256".into(), opt_val(&self.source_sha256));
         map.insert(
             "staged_journal_sha256".into(),
@@ -626,6 +631,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 /// exercised offline without touching host NVRAM.
 pub trait StartupControl {
     fn read_boot_volume_raw(&self) -> Result<String>;
+    fn verify_picker(&self, name: &str) -> Result<()>;
+    fn check_name(&self, name: &str) -> Result<()>;
     fn current_default(&self) -> Result<[u8; 16]> {
         let raw = self.read_boot_volume_raw()?;
         boot::startup_group(&raw).ok_or_else(|| {
@@ -636,10 +643,120 @@ pub trait StartupControl {
     fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()>;
 }
 
+fn check_picker(list: &str, name: &str, selected: bool) -> Result<()> {
+    if name.is_empty() || name.trim() != name || name.chars().any(char::is_control)
+        || name.starts_with('-') || name.bytes().all(|c| c.is_ascii_digit())
+    {
+        refuse!("invalid startup volume name");
+    }
+    let mut matching = 0;
+    let mut stars = 0;
+    let mut correct = false;
+    for line in list.lines() {
+        let (star, rest) = match line.as_bytes().first() {
+            Some(b'*') => (true, &line[1..]),
+            Some(b' ') => (false, &line[1..]),
+            _ => refuse!("unexpected aurora-bless volume listing"),
+        };
+        let Some((index, label)) = rest.split_once(") ") else {
+            refuse!("unexpected aurora-bless volume listing");
+        };
+        if index.parse::<usize>().ok().is_none_or(|n| n == 0) || label.is_empty() {
+            refuse!("unexpected aurora-bless volume entry");
+        }
+        stars += usize::from(star);
+        if label.to_lowercase() == name.to_lowercase() {
+            matching += 1;
+            correct = label == name && (!selected || star);
+        }
+    }
+    if matching != 1 || !correct || stars != 1 {
+        refuse!("cannot confirm a unique startup entry for {name:?}");
+    }
+    Ok(())
+}
+
+fn bless_read(option: &str) -> Result<String> {
+    let out = Command::new("aurora-bless").arg(option).output()?;
+    if !out.status.success() {
+        refuse!("aurora-bless {option} failed");
+    }
+    String::from_utf8(out.stdout).map_err(|_| Error::Verify("invalid startup volume output".into()))
+}
+
+// Never signal readiness until all three observations identify the target.
+// When the stub started out as the default, restore its exact NVRAM tuple.
+fn select_for_recovery<S: StartupControl>(
+    startup: &mut S,
+    st: &mut UpgradeState,
+) -> Result<()> {
+    let target = parse_uuid(&st.vgid).ok_or_else(|| Error::Refused("invalid target group".into()))?;
+    let changed = check_selection(st, startup)?;
+    let Some(saved) = st.original_boot_volume_raw.as_deref() else {
+        refuse!("missing original startup selection");
+    };
+    if boot::startup_group(saved) == Some(target) {
+        if changed {
+            startup.restore_boot_volume_raw(saved)?;
+        }
+    } else {
+        if changed || startup.set_default_by_name(&st.stub_name)? != target {
+            refuse!("startup volume did not resolve to the upgrade target");
+        }
+    }
+    let raw = startup.read_boot_volume_raw()?;
+    if boot::startup_group(&raw) != Some(target) {
+        refuse!("startup readback does not name the upgrade target");
+    }
+    startup.verify_picker(&st.stub_name)?;
+    st.switched_default = !saved.eq_ignore_ascii_case(&raw);
+    st.handoff_boot_volume_raw = Some(raw);
+    Ok(())
+}
+
+// Idempotent across a stop after restoration but before journal cleanup.
+// A later user selection takes precedence over the saved upgrade intent.
+fn restore_after_recovery<S: StartupControl>(startup: &mut S, st: &UpgradeState) -> Result<()> {
+    let Some(handoff) = &st.handoff_boot_volume_raw else {
+        return Ok(()); // older records never authorized post-boot NVRAM writes
+    };
+    let Some(original) = &st.original_boot_volume_raw else {
+        refuse!("no saved startup volume for the Recovery handoff");
+    };
+    if boot::startup_group(original).is_none() || boot::startup_group(handoff).is_none()
+        || boot::startup_group(handoff) != parse_uuid(&st.vgid)
+    {
+        refuse!("invalid startup volume in upgrade state");
+    }
+    let now = startup.read_boot_volume_raw()?;
+    if now.eq_ignore_ascii_case(original) {
+        return Ok(());
+    }
+    if !now.eq_ignore_ascii_case(handoff) {
+        refuse!("startup selection changed since staging. Keeping the current default and backups");
+    }
+    startup.restore_boot_volume_raw(original)?;
+    if !startup.read_boot_volume_raw()?.eq_ignore_ascii_case(original) {
+        refuse!("startup restoration did not persist. Keep the upgrade records");
+    }
+    Ok(())
+}
+
 /// Real Linux host implementation backed by `aurora-nvram` and `aurora-bless`.
 pub struct SystemStartupControl;
 
 impl StartupControl for SystemStartupControl {
+    fn check_name(&self, name: &str) -> Result<()> {
+        check_picker(&bless_read("--list-volumes")?, name, false)
+    }
+
+    fn verify_picker(&self, name: &str) -> Result<()> {
+        if bless_read("--get-boot")?.trim_end_matches(['\r', '\n']) != name {
+            refuse!("aurora-bless --get-boot disagrees with the target name");
+        }
+        check_picker(&bless_read("--list-volumes")?, name, true)
+    }
+
     fn read_boot_volume_raw(&self) -> Result<String> {
         let out = Command::new("aurora-nvram")
             .args(["read", "system:boot-volume"])
@@ -1053,6 +1170,31 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
     Ok(())
 }
 
+// boot::chosen returns None when Linux booted from a different volume group.
+// A correct on-disk policy alone cannot establish which OS just booted.
+fn check_running_boot(st: &UpgradeState, chosen: Option<&[(&str, String)]>) -> Result<()> {
+    let Some(props) = chosen else {
+        refuse!("boot Linux from the upgraded stub before verification or cleanup");
+    };
+    let value = |key: &str| props.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+    if value("os-fw-version") != Some(st.target_firmware.as_str()) {
+        refuse!("the running OS firmware does not match the upgrade record");
+    }
+    let Some(expected) = st.staged_stage1_version.as_deref().filter(|v| !v.is_empty()) else {
+        refuse!("cannot verify the running Stage 1 without a recorded version");
+    };
+    let Some(running) = value("aura-stage1-version").or_else(|| value("m1n1-stage1-version")) else {
+        refuse!("the running Stage 1 did not report a version");
+    };
+    if running.strip_prefix('v').unwrap_or(running) != expected.strip_prefix('v').unwrap_or(expected) {
+        refuse!("the running Stage 1 does not match the upgrade record");
+    }
+    if st.staged_stage1_sha256.is_none() {
+        refuse!("missing Stage 1 digest in the upgrade record");
+    }
+    Ok(())
+}
+
 /// Validate the recorded upgrade state against the post-boot stub and
 /// `iSCPreboot` state (installer #421): refuses unresolved/ambiguous SEP
 /// commits, mismatched target firmware, or mismatched staged Stage 1 SHA-256
@@ -1089,6 +1231,12 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
         let Some(boot_bin) = &sys.boot_bin else {
             refuse!("boot.bin missing while upgrade state expects staged Stage 1 {want_sha}");
         };
+        if let Some(want) = st.staged_stage1_version.as_deref()
+            && let Some(actual) = m1n1::version(boot_bin)
+            && actual.strip_prefix('v').unwrap_or(&actual) != want.strip_prefix('v').unwrap_or(want)
+        {
+            refuse!("boot.bin version does not match the staged Stage 1 version");
+        }
         let got_boot_sha = hex(&sha256(boot_bin));
         if !got_boot_sha.eq_ignore_ascii_case(want_sha) {
             refuse!(
@@ -1252,6 +1400,9 @@ pub fn run_verify(args: &Args) -> Result<()> {
     }
     check_upgrade_journal(&st, &s.journal)?;
     check_state_matches_postboot(&s, &st)?;
+    if is_block_device(&args.device) {
+        check_running_boot(&st, boot::chosen(&s.stub.vgid_text()).as_deref())?;
+    }
     let active = firmware::verify_post_boot(&s)?;
     println!(
         "upgrade-stub --verify: PASS (active boot {}, markers Installed, LocalPolicy + enrolled Stage 1 verified).",
@@ -1334,7 +1485,14 @@ pub fn run_finalize(args: &Args) -> Result<()> {
     }
     check_upgrade_journal(&st, &s.journal)?;
     check_state_matches_postboot(&s, &st)?;
+    if is_block_device(&args.device) {
+        check_running_boot(&st, boot::chosen(&s.stub.vgid_text()).as_deref())?;
+    }
     if st.phase != Phase::Closing {
+        if args.commit && is_block_device(&args.device) && st.handoff_boot_volume_raw.is_some() {
+            firmware::verify_post_boot(&s)?;
+            restore_after_recovery(&mut SystemStartupControl, &st)?;
+        }
         firmware::finalize_steps(&mut s)?;
         if !args.commit {
             return Ok(());
@@ -1944,6 +2102,9 @@ where
     let current_default = boot::startup_group(&original_boot_raw).ok_or_else(|| {
         Error::Refused("cannot parse system:boot-volume from NVRAM".into())
     })?;
+    if args.policy_mode == PolicyMode::FullMainAndRecovery && !args.fallback_default {
+        startup.check_name(&stub_name)?;
+    }
     let need_default_swap = current_default == vgid;
     if need_default_swap && args.fallback.is_none() {
         refuse!(
@@ -2127,6 +2288,7 @@ where
         backup_dir: None,
         switched_default: false,
         original_boot_volume_raw: Some(original_boot_raw.clone()),
+        handoff_boot_volume_raw: None,
         fallback_vgid: None,
         fallback_name: args.fallback.clone(),
         retired_policy: false,
@@ -2530,18 +2692,11 @@ where
             }
         }
 
-        // Restore target stub as NVRAM default unless --fallback-default was requested.
-        if state.switched_default && !args.fallback_default {
-            if let Some(raw) = &state.original_boot_volume_raw {
-                say!("Restoring {stub_name:?} as NVRAM startup default ...");
-                if let Err(error) = startup.restore_boot_volume_raw(raw) {
-                    if let Some(warning) = handoff_warning(&state) {
-                        warn_line!("{warning}");
-                    }
-                    return Err(error);
-                }
-                state.switched_default = false;
-            }
+        if !args.fallback_default
+            && let Err(error) = select_for_recovery(startup, &mut state)
+        {
+            warn_line!("Policy committed. Startup verification failed. Do not reboot or restore old policies.");
+            return Err(error);
         }
     } else if args.policy_mode == PolicyMode::OneTrip {
         let sep = enclave.as_deref_mut().expect("checked in preflight");
@@ -2701,20 +2856,14 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
     match state.policy_mode {
         PolicyMode::FullMainAndRecovery => {
             say!(
-                "\nREADY FOR RECOVERY (Full-Security main+recovery LocalPolicy pair committed):\n  \
-                 1. Shut down this Mac (`sudo poweroff`) and wait 25 seconds.\n  \
-                 2. Press and hold the power button until \"Loading startup options...\" appears,\n     \
-                    then select {:?}.\n  \
-                 3. Enter the Mac owner's password in the paired macOS {} 1TR window.\n     \
-                    Finish Installation will enroll Stage 1 against the committed macOS {}\n     \
-                    policy pair and restart directly into Linux.\n  \
-                 4. Back in Linux, run:\n     \
-                    sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>\n     \
-                    sudo aurora-stub upgrade-stub --finalize --commit --device <stub> --container-uuid {} --isc <isc>\n     \
-                    Then check the running radio firmware as described by --finalize.\n\n  \
-                 Note: the new Secure Enclave policy generation is already committed;\n  \
-                 do NOT restore pre-commit iSCPreboot backups.",
-                state.stub_name, state.target_firmware, state.target_firmware, state.container_uuid
+                "\nREADY FOR RECOVERY\n  \
+                 1. Shut down and wait for the Mac to power off.\n  \
+                 2. Hold the power button until Startup Options loads.\n  \
+                 3. Select {:?}, then Continue. Leave the Options icon alone.\n  \
+                 4. Enter the Mac owner's password when Finish Installation asks. It will enroll Stage 1 and restart.\n  \
+                 If you see \"not paired\", power off and repeat the same selection once.\n  \
+                 If it happens again, stop and keep the upgrade records. Do not restore old policies.",
+                state.stub_name
             );
         }
         PolicyMode::OneTrip => {
@@ -4405,6 +4554,12 @@ mod tests {
     }
 
     impl StartupControl for MockStartup {
+        fn check_name(&self, _name: &str) -> Result<()> { Ok(()) }
+        fn verify_picker(&self, _name: &str) -> Result<()> {
+            if self.cut == Some("picker") { refuse!("picker mismatch"); }
+            Ok(())
+        }
+
         fn read_boot_volume_raw(&self) -> Result<String> {
             Ok(self.current_raw.clone())
         }
@@ -5186,6 +5341,7 @@ mod tests {
             backup_dir: None,
             switched_default: false,
             original_boot_volume_raw: None,
+            handoff_boot_volume_raw: None,
             fallback_vgid: None,
             fallback_name: None,
             retired_policy: false,
@@ -6628,6 +6784,19 @@ mod tests {
     }
 
     #[test]
+    fn picker_requires_one_exact_unambiguous_default() {
+        let list = " 1) Other\n*2) Aurora Test\n";
+        check_picker(list, "Aurora Test", true).unwrap();
+        check_picker(list, "Other", false).unwrap();
+        assert!(check_picker(list, "Other", true).is_err());
+        for bad in ["*1) Aurora Test\n 2) aurora test", "*1) Aurora Test\n*2) Other",
+                    " 1) Aurora Test", "*foo) Aurora Test", "*1) Aurora Test Extra",
+                    "*1) Aurora Test\ntrailing", "*1) aurora test"] {
+            assert!(check_picker(bad, "Aurora Test", true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
         let env = build_env("full-main-ok", "27.2", false);
         let mut args = base_upgrade_args(&env);
@@ -6681,6 +6850,45 @@ mod tests {
         assert_eq!(st.proposed_lpnh_sha256, Some(hex(&sha256(&[2u8; 48]))));
         assert!(st.policy_committed);
         assert_eq!(st.phase, Phase::ReadyForRecovery);
+
+        assert!(st.handoff_boot_volume_raw.is_some());
+        let mut props = [
+            ("os-fw-version", st.target_firmware.clone()),
+            ("aura-stage1-version", st.staged_stage1_version.clone().unwrap()),
+        ];
+        check_running_boot(&st, Some(&props)).unwrap();
+        assert!(check_running_boot(&st, None).is_err());
+        assert!(check_running_boot(&st, Some(&props[..1])).is_err());
+        props[0].1 = "13.5".to_owned();
+        assert!(check_running_boot(&st, Some(&props)).is_err());
+        props[0].1 = st.target_firmware.clone();
+        props[1].1.push_str(".1");
+        assert!(check_running_boot(&st, Some(&props)).is_err());
+
+        // If another group started out as default, select the target for
+        // Recovery, then restore exactly once after a successful return.
+        let mut other = MockStartup::new(SIBLING_VGID, &st.stub_name, env.vgid);
+        let before = other.current_raw.clone();
+        let mut handoff = st.clone();
+        handoff.original_boot_volume_raw = Some(before.clone());
+        handoff.handoff_boot_volume_raw = None;
+        other.cut = Some("picker");
+        assert!(select_for_recovery(&mut other, &mut handoff).is_err());
+        assert!(handoff.handoff_boot_volume_raw.is_none());
+        other.cut = None;
+        other.current_raw = before.clone();
+        select_for_recovery(&mut other, &mut handoff).unwrap();
+        let selected = other.current_raw.clone();
+        assert_eq!(other.current_default().unwrap(), env.vgid);
+        other.current_raw = format!("changed:partition:{}", st.vgid);
+        assert!(restore_after_recovery(&mut other, &handoff).is_err());
+        assert!(other.current_raw.starts_with("changed:"));
+        other.current_raw = selected;
+        restore_after_recovery(&mut other, &handoff).unwrap();
+        assert_eq!(other.current_raw, before);
+        let n = other.history.len();
+        restore_after_recovery(&mut other, &handoff).unwrap();
+        assert_eq!(other.history.len(), n);
 
         // Preboot and Recovery boot/active BOTH point to the restitched snuf nsih.
         let stub_ro = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();

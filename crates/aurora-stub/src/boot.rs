@@ -459,6 +459,7 @@ pub fn chosen(vgid: &str) -> Option<Vec<(&'static str, String)>> {
             ("os-fw-version", "asahi,os-fw-version"),
             ("system-fw-version", "asahi,system-fw-version"),
             ("iboot2-version", "asahi,iboot2-version"),
+            ("aura-stage1-version", "aurora,aura-stage1-version"),
             ("m1n1-stage1-version", "asahi,m1n1-stage1-version"),
             ("m1n1-stage2-version", "asahi,m1n1-stage2-version"),
         ]

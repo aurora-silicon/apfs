@@ -82,11 +82,15 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      prepare Full main and Recovery policies for the target. The pre-commit
      hook checks the restitched boot files before committing the pair. Earlier
      recovery-only upgrade records retain their original verification rules.
-   - Restores the target stub as NVRAM default (or keeps the fallback with
-     `--fallback-default`) and prints the single Recovery visit steps.
+   - Selects the target for Recovery unless `--fallback-default` was requested.
+     Before displaying the picker instructions it checks the volume group in
+     NVRAM, the name from `aurora-bless --get-boot` and the starred volume in
+     `aurora-bless --list-volumes`. Duplicate names stop the upgrade.
 6. **Single Recovery visit**:
    - Shut down (`sudo poweroff`, or pass `--poweroff`), hold the power button
-     until Startup Options loads, and select the stub.
+     until Startup Options loads, select the named stub and choose Continue.
+     If Recovery reports “not paired”, power off and repeat the same selection
+     once. If it happens again, stop and keep the upgrade records.
    - Enter the Mac owner's password in the paired Recovery window so Finish
      Installation enrolls Stage 1 (`bputil -nc` +
      `kmutil configure-boot`), and restarts directly into Linux.
@@ -101,8 +105,11 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      require the matching upgrade record. A standalone firmware operation
      has no unified upgrade record.
    - `sudo aurora-stub upgrade-stub --finalize --commit --device <stub> --container-uuid <uuid> --isc <isc>`
-     enforces the same state-to-disk verification, removes `.prev-*` backups
-     inside the stub, archives the journal, and marks the upgrade state
+     requires a Linux boot from the upgraded group on physical devices. It
+     compares both running versions and verifies the enrolled Stage 1 digest.
+     It restores the saved startup volume before removing `.prev-*` backups
+     inside the stub. A changed startup selection stops cleanup. Success archives
+     the journal and marks the upgrade state
      `finalized`. If the record reads `closing`, rerun verification and then
      retry finalization with the original paths. The command checks the
      completed cleanup and its journal before saving the final record.
