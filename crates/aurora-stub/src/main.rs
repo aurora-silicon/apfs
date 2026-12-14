@@ -55,6 +55,7 @@ mod iscp;
 mod journal;
 mod json;
 mod keys;
+mod luks_shrink;
 mod m1n1;
 mod owner;
 mod plist;
@@ -255,6 +256,14 @@ commands:
       --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
       --poweroff               power off automatically after ReadyForRecovery
+  shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
+      --disk <path>            whole disk containing the GPT partition table
+      --device <path>          partition to shrink from its tail
+      --target-mb <mb>         new partition size in MiB (must be smaller than current)
+      --mount <path>           mounted filesystem path (auto-detected when omitted)
+      --dry-run                verify layout and print shrink plan without writing
+      --token-only             require non-interactive or enrolled-token cryptsetup resize
+      --non-interactive        never prompt interactively on a terminal
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -349,6 +358,11 @@ struct Args {
     grow_target_mb: Option<String>,
     skip_power_check: bool,
     poweroff: bool,
+    // shrink-root options
+    target_mb: Option<String>,
+    mount: Option<PathBuf>,
+    token_only: bool,
+    non_interactive: bool,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -492,6 +506,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--skip-power-check",
             "--poweroff",
         ],
+        "shrink-root" => &[
+            "--disk",
+            "--target-mb",
+            "--mount",
+            "--dry-run",
+            "--token-only",
+            "--non-interactive",
+        ],
         "-h" | "--help" | "help" => return Err(Error::Usage(USAGE.into())),
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
@@ -536,6 +558,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--grow-stub"
                 | "--skip-power-check"
                 | "--poweroff"
+                | "--token-only"
+                | "--non-interactive"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -644,6 +668,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--token-only" => {
+                    if std::mem::replace(&mut a.token_only, true) {
+                        return Err(usage("--token-only given twice".into()));
+                    }
+                    continue;
+                }
+                "--non-interactive" => {
+                    if std::mem::replace(&mut a.non_interactive, true) {
+                        return Err(usage("--non-interactive given twice".into()));
+                    }
+                    continue;
+                }
                 "--probe-main-full" => {
                     if std::mem::replace(&mut a.probe_main_full, true) {
                         return Err(usage("--probe-main-full given twice".into()));
@@ -732,6 +768,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--backup-dir" => a.backup_dir.replace(value.into()).map(drop),
             "--state" => a.state.replace(value.into()).map(drop),
             "--grow-target-mb" => a.grow_target_mb.replace(value).map(drop),
+            "--target-mb" => a.target_mb.replace(value).map(drop),
+            "--mount" => a.mount.replace(value.into()).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -806,6 +844,46 @@ fn run(mut a: Args) -> Result<(), Error> {
     if a.list_releases { return stage1_catalog::list(); }
     if a.command == "finish-upgrade" {
         return upgrade_host::finish();
+    }
+    if a.command == "shrink-root" {
+        let Some(disk) = a.disk.clone() else {
+            return Err(usage("shrink-root needs --disk <whole-disk>"));
+        };
+        let Some(partition) = a.device.clone() else {
+            return Err(usage("shrink-root needs --device <partition>"));
+        };
+        let Some(target_mb_str) = a.target_mb.as_deref() else {
+            return Err(usage("shrink-root needs --target-mb <mib>"));
+        };
+        let target_mb: u64 = target_mb_str
+            .parse()
+            .map_err(|_| usage("--target-mb must be a positive integer MiB value"))?;
+        let target_bytes = target_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| usage("--target-mb overflow"))?;
+        if a.token_only && a.non_interactive {
+            return Err(usage("use at most one of --token-only and --non-interactive"));
+        }
+        let auth_policy = if a.token_only {
+            luks_shrink::ResizeAuthPolicy::TokenOnly
+        } else if a.non_interactive {
+            luks_shrink::ResizeAuthPolicy::NonInteractiveOnly
+        } else {
+            luks_shrink::ResizeAuthPolicy::TryNonInteractiveThenPrompt
+        };
+        let dry_run = a.mode == Some(firmware::Mode::DryRun);
+        if dry_run && a.commit {
+            return Err(usage("shrink-root cannot combine --dry-run and --commit"));
+        }
+        return luks_shrink::run_shrink_root(&luks_shrink::ShrinkOptions {
+            disk,
+            partition,
+            target_bytes,
+            mountpoint: a.mount.clone(),
+            auth_policy,
+            dry_run,
+            commit: a.commit,
+        });
     }
     if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
         upgrade_host::configure(&mut a)?;
