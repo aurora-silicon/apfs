@@ -1125,6 +1125,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                     .is_none_or(|i| i.security_mode),
                 ap_nonce,
                 sep_nonce,
+                snuf: None,
             })
         } else {
             None

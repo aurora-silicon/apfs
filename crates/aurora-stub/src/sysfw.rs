@@ -410,6 +410,7 @@ fn walk_adt_node(
     let mut ean_present_prop = false;
     let mut reg_val: Option<&[u8]> = None;
     let mut ns_val: Option<&[u8]> = None;
+    let mut repeated_ns = false;
 
     for _ in 0..nprops {
         let Some(hdr) = data.get(off..off.saturating_add(ADT_PROP_HDR_LEN)) else {
@@ -437,7 +438,7 @@ fn walk_adt_node(
             "snap-has-combined-images" => snap_combined_prop = true,
             "ean-storage-present" => ean_present_prop = true,
             "reg" => reg_val = Some(val),
-            "namespaces" => ns_val = Some(val),
+            "namespaces" => repeated_ns |= ns_val.replace(val).is_some(),
             _ => {}
         }
     }
@@ -464,14 +465,29 @@ fn walk_adt_node(
         {
             out.spinor_firmware_slots = reg.len() / 8;
         }
-    } else if cur_path.ends_with("/ans")
-        && out.ans_namespaces.is_empty()
+    } else if cur_path == "/arm-io/ans"
         && let Some(raw) = ns_val
     {
+        if repeated_ns || !out.ans_namespaces.is_empty() {
+            refuse!("multiple ANS namespace tables");
+        }
+        if raw.is_empty() || !raw.len().is_multiple_of(12) {
+            refuse!("invalid ANS namespace table length");
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut roles = std::collections::BTreeSet::new();
         for chunk in raw.chunks_exact(12) {
             let nsid = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
             let kind = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
             let blocks_4k = u32::from_le_bytes(chunk[8..12].try_into().unwrap());
+            if nsid == 0 || nsid == u32::MAX || !ids.insert(nsid) {
+                refuse!("reserved or duplicate ANS namespace ID");
+            }
+            if matches!(kind, ANS_NS_EAN | ANS_NS_FW_BOOT)
+                && (blocks_4k == 0 || !roles.insert(kind))
+            {
+                refuse!("empty or ambiguous ANS firmware namespace");
+            }
             out.ans_namespaces.push(AnsNamespace {
                 nsid,
                 kind,
@@ -530,7 +546,7 @@ pub fn find_ans_block_dev(sys_block: &Path, ns: AnsNamespace) -> Option<String> 
     let Ok(dir) = std::fs::read_dir(sys_block) else {
         return None;
     };
-    let mut matches: Vec<String> = dir
+    let matches: Vec<String> = dir
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -557,8 +573,40 @@ pub fn find_ans_block_dev(sys_block: &Path, ns: AnsNamespace) -> Option<String> 
             Some(name)
         })
         .collect();
-    matches.sort();
+    // Sorting the names cannot establish which controller owns this namespace.
+    if matches.len() != 1 {
+        return None;
+    }
     matches.into_iter().next()
+}
+
+fn probe_ans(storage: &AdtStorage, sys_block: &Path, dev_root: &Path, facts: &mut Facts) {
+    let find = |kind| {
+        storage
+            .namespace_by_kind(kind)
+            .and_then(|ns| find_ans_block_dev(sys_block, ns))
+    };
+    let fw = find(ANS_NS_FW_BOOT);
+    let ean = find(ANS_NS_EAN);
+
+    // Both roles came from a single ANS node. Two independent, unique matches
+    // can still belong to different controllers using the same driver.
+    if let (Some(boot), Some(aux)) = (&fw, &ean) {
+        let controller = |dev: &str| sys_block.join(dev).join("device").canonicalize();
+        if !matches!((controller(boot), controller(aux)), (Ok(a), Ok(b)) if a == b) {
+            facts.ean_error =
+                Some("cannot confirm a common ANS controller for boot and EAN".into());
+            return;
+        }
+    }
+    facts.fw_block_dev = fw;
+    facts.ean_block_dev = ean;
+    if let Some(dev) = &facts.ean_block_dev {
+        match read_ean_summary(&dev_root.join(dev)) {
+            Ok(summary) => facts.ean_summary = Some(summary),
+            Err(e) => facts.ean_error = Some(e.to_string()),
+        }
+    }
 }
 
 const EAN_MAGIC: u32 = 0xeaea_eaea;
@@ -1116,25 +1164,16 @@ pub fn run(a: &Args) -> Result<Verdict> {
                 // Only probe live Linux NVMe block devices when reading the live
                 // host ADT (never probe host /dev when inspecting an offline --adt).
                 if !explicit {
-                    let sys_block = Path::new("/sys/class/block");
-                    if let Some(fw_ns) = storage.namespace_by_kind(ANS_NS_FW_BOOT) {
-                        facts.fw_block_dev = find_ans_block_dev(sys_block, fw_ns);
-                    }
-                    if let Some(ean_ns) = storage.namespace_by_kind(ANS_NS_EAN) {
-                        facts.ean_block_dev = find_ans_block_dev(sys_block, ean_ns);
-                        if let Some(dev) = &facts.ean_block_dev {
-                            let dev_path = Path::new("/dev").join(dev);
-                            match read_ean_summary(&dev_path) {
-                                Ok(summary) => facts.ean_summary = Some(summary),
-                                Err(e) => facts.ean_error = Some(e.to_string()),
-                            }
-                        }
-                    }
+                    probe_ans(
+                        &storage,
+                        Path::new("/sys/class/block"),
+                        Path::new("/dev"),
+                        &mut facts,
+                    );
                 }
                 facts.adt_storage = Some(storage);
             }
-            Err(e) if explicit => facts.adt_error = Some(e.to_string()),
-            Err(_) => {}
+            Err(e) => facts.adt_error = Some(e.to_string()),
         }
     }
     if let Some(disk) = a.disk.as_deref() {
@@ -1629,6 +1668,39 @@ mod tests {
     }
 
     #[test]
+    fn storage_mapping_requires_one_complete_ans_table() {
+        let ans = |ns: &[u8]| build_adt_node("ans", &[("namespaces", ns)], &[]);
+        let tree = |nodes: &[Vec<u8>]| {
+            build_adt_node("device-tree", &[], &[build_adt_node("arm-io", &[], nodes)])
+        };
+        let ean = ns_bytes(&[(3, ANS_NS_EAN, 32)]);
+        let mut truncated = ean.clone();
+        truncated.push(0);
+        for raw in [
+            vec![],
+            truncated,
+            ns_bytes(&[(0, ANS_NS_EAN, 32)]),
+            ns_bytes(&[(u32::MAX, ANS_NS_FW_BOOT, 32)]),
+            ns_bytes(&[(3, ANS_NS_EAN, 0)]),
+            ns_bytes(&[(3, ANS_NS_FW_BOOT, 0)]),
+            ns_bytes(&[(3, ANS_NS_EAN, 32), (3, 1, 0)]),
+            ns_bytes(&[(3, ANS_NS_EAN, 32), (4, ANS_NS_EAN, 32)]),
+            ns_bytes(&[(3, ANS_NS_FW_BOOT, 32), (4, ANS_NS_FW_BOOT, 32)]),
+        ] {
+            assert!(parse_adt_storage(&tree(&[ans(&raw)])).is_err());
+        }
+        let repeated = build_adt_node("ans", &[("namespaces", &ean), ("namespaces", &ean)], &[]);
+        assert!(parse_adt_storage(&tree(&[repeated])).is_err());
+        assert!(parse_adt_storage(&tree(&[ans(&ean), ans(&ean)])).is_err());
+        // Ignore a different bus with a child of the same name. Other
+        // namespace types need not have unique roles or nonzero sizes.
+        let other = build_adt_node("other", &[], &[ans(&ean)]);
+        let raw = ns_bytes(&[(1, 1, 0), (2, 1, 0), (5, ANS_NS_EAN, 32)]);
+        let parsed = parse_adt_storage(&tree(&[other, ans(&raw)])).unwrap();
+        assert_eq!(parsed.namespace_by_kind(ANS_NS_EAN).unwrap().nsid, 5);
+    }
+
+    #[test]
     fn ean_header_parse_and_validation() {
         let mut buf = vec![0u8; 4096];
         buf[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -1702,6 +1774,11 @@ mod tests {
         std::fs::remove_file(&driver).unwrap();
         symlink("../../../drivers/nvme-apple", &driver).unwrap();
         assert_eq!(find_ans_block_dev(&d, fw_ns).as_deref(), Some("nvme0n2"));
+        let second = d.join("nvme1n2");
+        symlink(&n2, &second).unwrap();
+        assert_eq!(find_ans_block_dev(&d, fw_ns), None);
+        std::fs::remove_file(second).unwrap();
+        assert_eq!(find_ans_block_dev(&d, fw_ns).as_deref(), Some("nvme0n2"));
         let wrong_id = AnsNamespace { nsid: 4, ..fw_ns };
         let wrong_size = AnsNamespace {
             blocks_4k: 0x8000,
@@ -1711,6 +1788,68 @@ mod tests {
         assert_eq!(find_ans_block_dev(&d, wrong_size), None);
         std::fs::write(n2.join("partition"), "1\n").unwrap();
         assert_eq!(find_ans_block_dev(&d, fw_ns), None);
+    }
+
+    #[test]
+    fn boot_and_ean_must_share_a_controller() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let root = tmp("ans-pair");
+        let sys = root.join("block");
+        let boot = AnsNamespace {
+            nsid: 2,
+            kind: ANS_NS_FW_BOOT,
+            blocks_4k: 2048,
+        };
+        let ean = AnsNamespace {
+            nsid: 4,
+            kind: ANS_NS_EAN,
+            blocks_4k: 32768,
+        };
+        let mut storage = AdtStorage {
+            pcie_nand_boot: true,
+            ean_storage_present: true,
+            ans_namespaces: vec![boot, ean],
+            ..Default::default()
+        };
+        for (name, ns, ctrl) in [("nvme0n2", boot, "a"), ("nvme1n4", ean, "b")] {
+            let disk = sys.join(name);
+            let parent = root.join(ctrl);
+            fs::create_dir_all(&disk).unwrap();
+            fs::create_dir_all(parent.join("device")).unwrap();
+            symlink("../../drivers/nvme-apple", parent.join("device/driver")).unwrap();
+            symlink(parent, disk.join("device")).unwrap();
+            fs::write(disk.join("nsid"), ns.nsid.to_string()).unwrap();
+            fs::write(disk.join("size"), (ns.bytes() / 512).to_string()).unwrap();
+        }
+        let mut header = [0u8; 4096];
+        header[..4].copy_from_slice(&1u32.to_le_bytes());
+        header[4..8].copy_from_slice(&EAN_MAGIC.to_le_bytes());
+        header[12..16].copy_from_slice(&(ean.bytes() as u32).to_le_bytes());
+        fs::write(root.join("nvme1n4"), header).unwrap();
+        let probe = |storage: &AdtStorage| {
+            let mut facts = Facts::default();
+            probe_ans(storage, &sys, &root, &mut facts);
+            facts
+        };
+        let split = probe(&storage);
+        assert!(split.ean_summary.is_none());
+        assert!(split.fw_block_dev.is_none() && split.ean_block_dev.is_none());
+        assert!(split.ean_error.unwrap().contains("controller"));
+
+        // Follow sysfs links. Neither disk names nor matching driver names identify the controller.
+        fs::remove_file(sys.join("nvme1n4/device")).unwrap();
+        symlink("../../a", sys.join("nvme1n4/device")).unwrap();
+        let paired = probe(&storage);
+        assert_eq!(paired.fw_block_dev.as_deref(), Some("nvme0n2"));
+        assert_eq!(paired.ean_block_dev.as_deref(), Some("nvme1n4"));
+        assert!(paired.ean_summary.is_some());
+
+        storage.ans_namespaces = vec![ean];
+        storage.pcie_nand_boot = false;
+        assert!(probe(&storage).ean_summary.is_some());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
