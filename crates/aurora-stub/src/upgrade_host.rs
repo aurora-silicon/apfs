@@ -11,7 +11,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::Command;
 
-const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+pub(crate) const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
 const ISC: &str = "69646961-6700-11aa-aa11-00306543ecac";
 const IPSW: &str = concat!(
     "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/",

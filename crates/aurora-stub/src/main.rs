@@ -48,6 +48,7 @@ mod create;
 mod edit;
 mod error;
 mod firmware;
+mod growth;
 mod hash;
 mod image4;
 mod inspect;
