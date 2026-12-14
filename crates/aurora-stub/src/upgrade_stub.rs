@@ -1711,6 +1711,27 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
 
     check_backup_destination(&backup_dir)?;
 
+    // Read the required Restore bundle before any owner prompt, backup,
+    // container growth or owner sync. A failed transfer needs no rollback.
+    let media = firmware::UpgradeMedia::prepare(
+        &ro,
+        firmware::Args {
+            ipsw: Some(ipsw_loc.to_string()),
+            basesystem: args.basesystem.clone(),
+            mode: if args.commit { FwMode::Stage } else { FwMode::DryRun },
+            personalize: Some(Personalize {
+                apticket: args.apticket.clone(),
+                tss_url: args.tss_url.clone(),
+                tss_cacert: args.tss_cacert.clone(),
+            }),
+        },
+        &args.firmware,
+        &ipsw_build,
+        &sfr,
+    ).map_err(|e| Error::Refused(format!(
+        "restore media preflight failed before backup. No upgrade started. {e}"
+    )))?;
+
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
         println!("  backup plan:     {}", backup_dir.display());
@@ -1741,20 +1762,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             },
             false,
         )?;
-        firmware::run_unified(
-            &mut dry_session,
-            &firmware::Args {
-                ipsw: Some(ipsw_loc.to_string()),
-                basesystem: args.basesystem.clone(),
-                mode: FwMode::DryRun,
-                personalize: Some(Personalize {
-                    apticket: args.apticket.clone(),
-                    tss_url: args.tss_url.clone(),
-                    tss_cacert: args.tss_cacert.clone(),
-                }),
-            },
-            Some(staged_boot_obj),
-        )?;
+        media.stage(&mut dry_session, staged_boot_obj)?;
         println!("plan only: nothing was written without --commit.");
         return Ok(());
     }
@@ -1886,20 +1894,7 @@ pub fn run_upgrade_with_backends<S: StartupControl, E: Enclave>(
             None,
             Some((&state_path, &state)),
         )?;
-        firmware::run_unified(
-            &mut stage_sess,
-            &firmware::Args {
-                ipsw: Some(ipsw_loc.to_string()),
-                basesystem: args.basesystem.clone(),
-                mode: FwMode::Stage,
-                personalize: Some(Personalize {
-                    apticket: args.apticket.clone(),
-                    tss_url: args.tss_url.clone(),
-                    tss_cacert: args.tss_cacert.clone(),
-                }),
-            },
-            Some(staged_boot_obj),
-        )?;
+        media.stage(&mut stage_sess, staged_boot_obj)?;
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
         firmware::verify_staged_boot(&stage_sess.stub)?;
@@ -5517,6 +5512,86 @@ mod tests {
             fs::remove_file(&dest).unwrap();
         }
         check_backup_destination(dir).unwrap();
+    }
+
+    #[test]
+    fn prepared_restore_members_are_bound_to_qualification_and_reused() {
+        let env = build_env("prepared-media", "27.2", false);
+        let args = base_upgrade_args(&env);
+        let mut s = Session::open(Options {
+            device: env.stub_img.clone(),
+            container: args.container,
+            journal: args.journal.clone(),
+            isc: Some(env.isc_img.clone()),
+            commit: false,
+        }, false).unwrap();
+        let sys = SystemState::read(&s.stub).unwrap();
+        let (incoming, _, _) = prepare_stage1_replacement(&s.stub, &sys, &args).unwrap();
+        let prepare = |version, build| firmware::UpgradeMedia::prepare(
+            &s,
+            firmware::Args {
+                ipsw: args.ipsw.clone(),
+                basesystem: None,
+                mode: FwMode::DryRun,
+                personalize: Some(Personalize {
+                    apticket: args.apticket.clone(),
+                    tss_url: None,
+                    tss_cacert: None,
+                }),
+            },
+            version,
+            build,
+            "27.2",
+        );
+        for (version, build) in [("27.1", "26B123"), ("27.2", "26B124")] {
+            let reason = prepare(version, build).err().unwrap().to_string();
+            assert!(reason.contains("changed after qualification"), "{reason}");
+        }
+        let media = prepare("27.2", "26B123").unwrap();
+        fs::remove_file(&env.ipsw_new).unwrap();
+        media.stage(&mut s, incoming).unwrap();
+        assert!(s.journal.is_empty());
+    }
+
+    #[test]
+    fn missing_restore_member_after_plan_leaves_no_upgrade_to_cancel() {
+        let env = build_env("lost-member", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let before = startup.current_raw.clone();
+        let checkpoint = || {
+            Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+                .unwrap().cx.xid()
+        };
+        let xid = checkpoint();
+        let isc = sha256(&fs::read(&env.isc_img).unwrap());
+        args.commit = false;
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+
+        // Both zip headers still agree. The manifest remains readable, but
+        // the server's replacement archive no longer contains a required file.
+        let mut archive = fs::read(&env.ipsw_new).unwrap();
+        let name = b"PlatformSupport.plist";
+        let offsets: Vec<_> = archive.windows(name.len()).enumerate()
+            .filter_map(|(i, bytes)| (bytes == name).then_some(i)).collect();
+        assert_eq!(offsets.len(), 2);
+        for i in offsets {
+            archive[i] = b'X';
+        }
+        fs::write(&env.ipsw_new, archive).unwrap();
+        args.commit = true;
+        let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+            .unwrap_err().to_string();
+        assert!(err.contains("restore media preflight failed before backup"), "{err}");
+        assert!(err.contains("PlatformSupport.plist"), "{err}");
+        assert!(!args.state_path.as_ref().unwrap().exists(), "{err}");
+        assert!(!args.backup_dir.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+        assert_eq!(checkpoint(), xid);
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
+        assert_eq!(startup.current_raw, before);
+        assert!(startup.history.is_empty());
     }
 
     #[test]

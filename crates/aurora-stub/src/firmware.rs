@@ -117,6 +117,7 @@ pub struct Personalize {
 }
 
 /// The release a bundle was built from, read from its reduced manifest.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Release {
     pub version: String,
     pub build: String,
@@ -213,6 +214,7 @@ pub(crate) fn installed_release(stub: &Stub) -> Result<Release> {
 }
 
 /// The installed Restore bundle: its spelling in Preboot and its release.
+#[derive(PartialEq, Eq)]
 struct Installed {
     bundle: String,
     release: Release,
@@ -1171,21 +1173,51 @@ pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
 pub fn run(s: &mut Session, args: &Args) -> Result<()> {
     match args.mode {
         Mode::Finalize => finalize(s),
-        Mode::DryRun | Mode::Stage => stage(s, args, StageCaller::Standalone, None),
+        Mode::DryRun | Mode::Stage => stage(s, args, None, None),
     }
 }
 
-/// Stage firmware (and optional replacement Stage 1) for `upgrade-stub`,
-/// bypassing the legacy `CHIP_OS_FIRMWARE` check because `upgrade-stub` has
-/// already evaluated `qualified-firmware.json`.
-pub(crate) fn run_unified(
-    s: &mut Session,
-    args: &Args,
-    stage1_override: Option<StagedBootObject>,
-) -> Result<()> {
-    match args.mode {
-        Mode::Finalize => finalize(s),
-        Mode::DryRun | Mode::Stage => stage(s, args, StageCaller::UpgradeStub, stage1_override),
+/// Retain the verified Restore members for this invocation only. BaseSystem
+/// remains a stream and personalization still runs against the live device.
+pub(crate) struct UpgradeMedia {
+    args: Args,
+    plan: Plan,
+    installed: Installed,
+    system_firmware: String,
+}
+
+impl UpgradeMedia {
+    /// Only upgrade-stub uses the data-driven qualification decision in
+    /// place of the standalone kernel support list. Bind the loaded bundle
+    /// to the exact version and build checked in that decision.
+    pub(crate) fn prepare(
+        s: &Session,
+        args: Args,
+        version: &str,
+        build: &str,
+        system_firmware: &str,
+    ) -> Result<Self> {
+        let installed = installed(&s.stub)?;
+        let plan = plan(s, &installed, &args, true)?;
+        if plan.release.version != version || plan.release.build != build {
+            refuse!("restore image changed after qualification. Check the IPSW and plan again");
+        }
+        Ok(Self {
+            args,
+            plan,
+            installed,
+            system_firmware: system_firmware.to_owned(),
+        })
+    }
+
+    pub(crate) fn stage(self, s: &mut Session, incoming: StagedBootObject) -> Result<()> {
+        let Self { args, plan, installed, system_firmware: expected } = self;
+        if args.mode == Mode::Finalize || s.commit != (args.mode == Mode::Stage)
+            || system_firmware(s)?.as_deref() != Some(expected.as_str())
+        {
+            refuse!("upgrade mode or system firmware changed after preflight");
+        }
+        stage(s, &args, Some((installed, plan)), Some(incoming))
     }
 }
 
@@ -1243,7 +1275,7 @@ pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
 fn stage(
     s: &mut Session,
     args: &Args,
-    caller: StageCaller,
+    prepared: Option<(Installed, Plan)>,
     stage1_override: Option<StagedBootObject>,
 ) -> Result<()> {
     let sys = SystemState::read(&s.stub)?;
@@ -1292,11 +1324,24 @@ fn stage(
             }
         }
     }
+    let caller = if prepared.is_some() {
+        StageCaller::UpgradeStub
+    } else {
+        StageCaller::Standalone
+    };
     println!(
         "{}",
         caller.plan_text(&s.stub, &sys, stage1_override.as_ref())?
     );
-    let mut plan = plan(s, &current, args, matches!(caller, StageCaller::UpgradeStub))?;
+    let mut plan = match prepared {
+        Some((prior, plan)) => {
+            if prior != current {
+                refuse!("installed Restore bundle changed after preflight");
+            }
+            plan
+        }
+        None => plan(s, &current, args, false)?,
+    };
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
             "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
