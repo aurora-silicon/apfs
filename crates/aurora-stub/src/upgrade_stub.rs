@@ -2523,31 +2523,42 @@ fn check_ac_power() -> Result<()> {
 }
 
 fn check_ac_power_in(root: &Path) -> Result<()> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Ok(());
+    fn optional(path: &Path) -> std::io::Result<Option<String>> {
+        match fs::read_to_string(path) {
+            Ok(value) => Ok(Some(value)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    let unreadable = |err| {
+        Error::Refused(format!(
+            "Cannot check external power. Check the power adapter and try again. {err}"
+        ))
     };
     let mut has_battery = false;
     let mut ac_online = false;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        // A peripheral can report both a battery and its own USB supply.
-        if fs::read_to_string(p.join("scope")).is_ok_and(|scope| scope.trim() == "Device") {
+    for entry in fs::read_dir(root).map_err(unreadable)? {
+        let p = entry.map_err(unreadable)?.path();
+        // Older drivers can omit scope. A read error cannot identify a host supply.
+        if optional(&p.join("scope"))
+            .map_err(unreadable)?
+            .is_some_and(|scope| scope.trim() == "Device")
+        {
             continue;
         }
-        let kind = fs::read_to_string(p.join("type"))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if kind.eq_ignore_ascii_case("Battery") {
-            has_battery = true;
-        } else if kind.eq_ignore_ascii_case("Mains") || kind.eq_ignore_ascii_case("USB") {
-            if fs::read_to_string(p.join("online"))
-                .unwrap_or_default()
-                .trim()
-                == "1"
-            {
-                ac_online = true;
+        let kind = fs::read_to_string(p.join("type")).map_err(unreadable)?;
+        match kind.trim() {
+            "Battery" => has_battery = true,
+            "Mains" | "USB" => {
+                if optional(&p.join("online"))
+                    .map_err(unreadable)?
+                    .is_some_and(|s| s.trim() == "1")
+                {
+                    ac_online = true;
+                }
             }
+            _ => {}
         }
     }
     if has_battery && !ac_online {
@@ -3054,6 +3065,35 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn power_check_refuses_unknown_supply_data() {
+        let dir = TestDir::new("power-errors");
+        let check = || check_ac_power_in(&dir.0);
+        let supply = dir.0.join("supply");
+        fs::create_dir(&supply).unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::create_dir(supply.join("type")).unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::write(supply.join("scope"), "Device\n").unwrap();
+        assert!(check().is_ok());
+
+        let host = dir.0.join("battery");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("type"), "Battery\n").unwrap();
+        fs::remove_dir(supply.join("type")).unwrap();
+        fs::write(supply.join("type"), "USB\n").unwrap();
+        fs::write(supply.join("online"), "1\n").unwrap();
+        fs::remove_file(supply.join("scope")).unwrap();
+        fs::create_dir(supply.join("scope")).unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::remove_dir(supply.join("scope")).unwrap();
+        assert!(check().is_ok());
+        fs::remove_file(supply.join("online")).unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
+        fs::create_dir(supply.join("online")).unwrap();
+        assert!(matches!(check(), Err(Error::Refused(_))));
     }
 
     #[test]
