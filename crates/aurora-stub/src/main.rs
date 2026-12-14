@@ -211,7 +211,8 @@ commands:
   upgrade-stub      one-command in-place stub firmware + Stage 1 upgrade
                     (default Full main and Recovery policy pair from Linux,
                     single Recovery visit, --two-trip fallback)
-      Both upgrade commands detect the booted stub and ask before staging.
+      --target <name|VG UUID>  upgrade-stub only, select a different stub on this disk
+      Without --target both commands use the stub that booted Linux.
       --dry-run                preview without staging
       --device <stub>          explicit device mode requires --commit for writes
       --status | --rollback | --verify | --finalize
@@ -331,6 +332,7 @@ struct Args {
     list_releases: bool,
     interactive: bool,
     peers: Option<Vec<PathBuf>>,
+    selection: Option<upgrade_host::Selection>,
     stage1: Option<String>,
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
@@ -445,6 +447,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
+            "--target",
             "--dry-run",
             "--version", "--i-know-this-is-custom",
             "--status",
@@ -740,6 +743,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
     {
         return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
+    if a.command == "upgrade-stub" && let Some(target) = &a.target {
+        if a.device.is_some() || a.container.is_some() || a.from_this_stub || a.isc.is_some() {
+            return Err(usage("--target cannot be combined with an explicit device or --from-this-stub".into()));
+        }
+        if target.trim().is_empty() || target.trim() != target
+            || target.starts_with('-') || target.contains('/') || target.chars().any(char::is_control) {
+            return Err(usage("--target needs an exact volume name or volume group UUID".into()));
+        }
     }
     if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
         || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
@@ -1077,6 +1089,7 @@ fn upgrade_stub_command(
     let up_args = upgrade_stub::Args {
         interactive: a.interactive,
         peers: a.peers,
+        selection: a.selection,
         automatic_handoff: None,
         action,
         device,
@@ -1632,6 +1645,22 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn target_names_another_stub_without_changing_the_default_command() {
+        assert!(parse_args(&["upgrade-stub"]).unwrap().target.is_none());
+        let a = parse_args(&["upgrade-stub", "--target", "Linux Test", "--dry-run"]).unwrap();
+        assert_eq!(a.target.as_deref(), Some("Linux Test"));
+        assert!(!a.commit && !a.from_this_stub);
+        assert!(parse_args(&["upgrade-stub", "--target=Linux Test", "--status"]).is_ok());
+        assert!(parse_args(&["upgrade-aura", "--target=test"]).is_err());
+        for bad in ["--target=another", "--device=/dev/example", "--from-this-stub", "--isc=x"] {
+            assert!(parse_args(&["upgrade-stub", "--target=test", bad]).is_err());
+        }
+        for bad in ["", " test", "/dev/example", "-v", "a\nb"] {
+            assert!(parse_args(&["upgrade-stub", "--target", bad]).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
-//! Locate the booted stub by its volume group. Never infer a target from a
-//! startup name, a partition number, the order of disks or the saved default.
+//! Resolve the booted group first. An explicit upgrade target must identify
+//! a unique additional stub on that same disk.
 
 use crate::error::{Error, Result, refuse};
 use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
@@ -121,6 +121,131 @@ fn select(
     })
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Identity {
+    container: [u8; 16],
+    group: [u8; 16],
+    name: String,
+}
+
+impl Identity {
+    fn read(path: &std::path::Path) -> Result<Self> {
+        let s = Stub::open(stub::open_device(path, false)?)?;
+        Ok(Self::from_stub(&s))
+    }
+
+    fn from_stub(s: &Stub) -> Self {
+        Self {
+            container: s.uuid,
+            group: s.vgid,
+            name: s.vol(Role::System).name.clone(),
+        }
+    }
+
+    fn matches(&self, selector: &str) -> bool {
+        match parse_uuid(selector) {
+            Some(id) => id == self.group,
+            None => self.name == selector,
+        }
+    }
+
+    fn check_idle(&self) -> Result<()> {
+        let state = UpgradeState::load(
+            &UpgradeState::default_path(&self.container),
+            &self.container,
+            &self.group,
+        )?;
+        let journal = crate::journal::Journal::load(
+            &crate::journal::default_path(&self.container),
+            self.container,
+        )?;
+        if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+            || !journal.is_empty()
+        {
+            refuse!(
+                "the booted stub has an unfinished upgrade. Check its --status before upgrading another stub"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Selection {
+    running: Identity,
+    running_path: PathBuf,
+    selected: Identity,
+}
+
+impl Selection {
+    pub fn recheck(&self, target: &Stub) -> Result<()> {
+        if self.running.group != uuid("apfs-preboot-uuid")?
+            || self.running != Identity::read(&self.running_path)?
+            || self.selected != Identity::from_stub(target)
+        {
+            refuse!("the selected or booted stub changed during preflight");
+        }
+        self.running.check_idle()
+    }
+}
+
+impl Target {
+    fn choose(
+        &mut self,
+        requested: &str,
+        staging: bool,
+        mut read: impl FnMut(&std::path::Path) -> Option<Identity>,
+    ) -> Result<Option<Selection>> {
+        let running = Identity {
+            container: self.container,
+            group: self.group,
+            name: self.name.clone(),
+        };
+        let mut candidates = Vec::new();
+        for (index, path) in self.peers.iter().enumerate() {
+            let Some(id) = read(path) else {
+                continue;
+            };
+            if id.matches(requested) {
+                candidates.push((index, id));
+            }
+        }
+        if running.matches(requested) {
+            if !candidates.is_empty() {
+                refuse!("ambiguous --target matches the running stub and another volume");
+            }
+            if staging {
+                refuse!(
+                    "--target selects the running stub. Check its --status and omit --target to upgrade it"
+                );
+            }
+            return Ok(None);
+        }
+        let [(index, selected)] = candidates.as_slice() else {
+            refuse!(
+                "--target must match exactly one stub on the startup disk by name or volume group UUID"
+            );
+        };
+        if selected.group == running.group
+            || selected.container == running.container
+            || selected.group == [0; 16]
+            || selected.container == [0; 16]
+        {
+            refuse!("the selected stub does not have an independent container and volume group");
+        }
+        let selection = Selection {
+            running,
+            running_path: self.device.clone(),
+            selected: selected.clone(),
+        };
+        std::mem::swap(&mut self.device, &mut self.peers[*index]);
+        self.name = selected.name.clone();
+        self.group = selected.group;
+        self.container = selected.container;
+        Ok(Some(selection))
+    }
+}
+
 fn discover() -> Result<Target> {
     let group = uuid("apfs-preboot-uuid")?;
     let out = Command::new("lsblk")
@@ -194,7 +319,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
             "automatic target selection cannot use low-level device, policy or media overrides"
         );
     }
-    let target = discover()?;
+    let mut target = discover()?;
     let staging = !args.upgrade_status
         && !args.upgrade_rollback
         && !args.upgrade_verify
@@ -204,9 +329,21 @@ pub fn configure(args: &mut Args) -> Result<()> {
         target.name,
         target.device.display()
     );
+    if let Some(requested) = &args.target {
+        args.selection = target.choose(requested, staging, |path| Identity::read(path).ok())?;
+        println!(
+            "Selected stub {:?} on {} (group {})",
+            target.name,
+            target.device.display(),
+            uuid_text(&target.group)
+        );
+        if staging && let Some(selection) = &args.selection {
+            selection.running.check_idle()?;
+        }
+    }
     if staging {
         if args.command == "upgrade-stub" {
-            args.from_this_stub = true;
+            args.from_this_stub = args.selection.is_none();
             args.disk = Some(target.disk);
             args.peers = Some(target.peers);
             if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
@@ -289,6 +426,91 @@ pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn running() -> Target {
+        Target {
+            device: "/dev/boot".into(),
+            isc: "/dev/isc".into(),
+            disk: "/dev/d".into(),
+            peers: vec!["/dev/peer".into(), "/dev/other".into()],
+            container: [1; 16],
+            group: [2; 16],
+            name: "Current".into(),
+        }
+    }
+
+    fn peer() -> Identity {
+        Identity {
+            container: [3; 16],
+            group: [4; 16],
+            name: "Other Linux".into(),
+        }
+    }
+
+    #[test]
+    fn selects_exact_name_or_group_and_keeps_booted_peer_as_fallback() {
+        for text in ["Other Linux", &uuid_text(&peer().group).to_lowercase()] {
+            let mut target = running();
+            let selection = target
+                .choose(text, true, |p| p.ends_with("peer").then(peer))
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.running.group, running().group);
+            assert_eq!(selection.selected, peer());
+            assert_eq!(target.container, peer().container);
+            assert_eq!(target.device, PathBuf::from("/dev/peer"));
+            assert_eq!(target.peers[0], running().device);
+            assert_eq!(target.isc, running().isc);
+            assert_eq!(target.disk, running().disk);
+        }
+    }
+
+    #[test]
+    fn never_falls_back_to_booted_stub_for_unresolved_or_ambiguous_target() {
+        for bad in [
+            "Other",
+            "other linux",
+            "Current",
+            &uuid_text(&running().group),
+            &uuid_text(&peer().container),
+        ] {
+            let mut t = running();
+            assert!(
+                t.choose(bad, true, |p| p.ends_with("peer").then(peer))
+                    .is_err()
+            );
+            assert_eq!(t.device, running().device);
+        }
+        assert!(
+            running()
+                .choose("Other Linux", true, |_| Some(peer()))
+                .is_err()
+        );
+        assert!(
+            running()
+                .choose("Current", false, |_| None)
+                .unwrap()
+                .is_none()
+        );
+        for other in [
+            Identity {
+                container: running().container,
+                ..peer()
+            },
+            Identity {
+                group: running().group,
+                ..peer()
+            },
+        ] {
+            assert!(
+                running()
+                    .choose("Other Linux", true, |p| p
+                        .ends_with("peer")
+                        .then(|| other.clone()))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn uses_the_booted_group_on_the_isc_disk_only() {
         let isc = format!(r#"{{"path":"/dev/d1","pkname":"/dev/d","parttype":"{ISC}"}}"#);

@@ -14,6 +14,15 @@ Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
 
+To preview a different stub on the same disk, run
+`sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
+Use its exact volume name or volume group UUID. An explicit target never
+defaults to the booted stub when a lookup fails. Check the printed booted
+and selected names, partitions and selected group. The upgrade stops if
+the booted stub has an unfinished transaction. The target must already be
+installed. Finish a new stub's enrollment before upgrading it.
+Use `--target` with `--status` to inspect either volume.
+
 **Omitting `--dry-run` in automatic mode requests a real upgrade.** The
 command asks for confirmation in a terminal before staging and asks again
 before powering off. With an explicit `--device`, writes still require

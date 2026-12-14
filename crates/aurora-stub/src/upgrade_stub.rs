@@ -827,6 +827,7 @@ pub struct Args {
     pub commit: bool,
     pub interactive: bool,
     pub peers: Option<Vec<PathBuf>>,
+    pub selection: Option<crate::upgrade_host::Selection>,
     pub automatic_handoff: Option<UpgradeState>,
 
     // Target firmware & qualification
@@ -891,6 +892,7 @@ impl Default for Args {
             commit: false,
             interactive: false,
             peers: None,
+            selection: None,
             automatic_handoff: None,
             firmware: DEFAULT_TARGET_FIRMWARE.into(),
             ipsw: None,
@@ -2176,6 +2178,9 @@ where
     let stub_name = ro.stub.vol(Role::System).name.clone();
     let state_path = state_path_for(args, &container_uuid);
 
+    if let Some(selection) = &args.selection {
+        selection.recheck(&ro.stub)?;
+    }
     // Check existing state file (refuse running a new upgrade over an active/ambiguous one).
     if let Some(existing) = UpgradeState::load(&state_path, &container_uuid, &vgid)? {
         if existing.policy_commit_ambiguous {
@@ -2376,7 +2381,7 @@ where
         startup.verify_picker(if need_default_swap { &stub_name } else { &plan.fallback })?;
         startup.check_name(&plan.fallback)?;
         let policies = boot::policies_opt(&args.isc, &uuid_text(&plan.group))?;
-        boot::check_retire(&vgid, &plan.group, policies.as_ref(), true, args.from_this_stub)?;
+        boot::check_retire(&vgid, &plan.group, policies.as_ref(), boot::chosen(&vgid_str).is_some(), args.from_this_stub)?;
         println!("  fallback:        {:?} ({})", plan.fallback,
             if need_default_swap { "temporary startup selection" } else { "current default" });
         Ok::<_, Error>(plan)
@@ -2561,6 +2566,9 @@ where
         args, &ro.stub, args.firmware.clone(), original_boot_raw.clone(),
         source_digest(&ro)?, staged_sha, staged_version,
     );
+    if let Some(selection) = &args.selection {
+        selection.recheck(&ro.stub)?;
+    }
     drop(ro);
     if let Some(plan) = &automatic {
         if startup.read_boot_volume_raw()? != original_boot_raw {
