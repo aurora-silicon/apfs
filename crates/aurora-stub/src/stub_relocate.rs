@@ -42,7 +42,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -636,7 +636,15 @@ fn run_start(opts: &RelocateOptions) -> Result<()> {
         refuse!("an incomplete relocation journal exists on disk; resume or roll it back first");
     }
 
-    if opts.journal_file.is_some() || opts.journal_lba.is_some() {
+    if let Some(path) = &opts.journal_file {
+        // Check the destination even for a preview, without creating a file.
+        if path.try_exists()? {
+            open_external_journal(&disk_file, path, false, true)?;
+        } else {
+            journal_directory(&disk_file, path)?;
+        }
+    }
+    if opts.journal_lba.is_some() {
         if let Some((existing, _)) = load_selected_journal(&disk_file, sector_size, opts)? {
             if is_active(&existing) {
                 refuse!("the selected relocation journal is still active; resume or roll it back first");
@@ -748,6 +756,9 @@ fn run_resume(opts: &RelocateOptions) -> Result<()> {
     }
 
     let store = open_journal_store_from_loc(&disk_file, loc, true)?;
+    if store.read_best()?.as_ref() != Some(&journal) {
+        refuse!("relocation checkpoint changed while opening it for recovery");
+    }
     execute_forward_from_journal(&disk_file, &store, &mut journal, opts)
 }
 
@@ -809,6 +820,9 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
     }
 
     let store = open_journal_store_from_loc(&disk_file, loc, true)?;
+    if store.read_best()?.as_ref() != Some(&journal) {
+        refuse!("relocation checkpoint changed while opening it for recovery");
+    }
     execute_rollback_from_journal(&disk_file, &store, &mut journal, opts)
 }
 
@@ -1715,7 +1729,7 @@ fn open_journal_store<'a>(
     writable: bool,
 ) -> Result<JournalStore<'a>> {
     if let Some(ext) = external {
-        open_journal_store_from_loc(disk, JournalLocation::External(ext.to_path_buf()), writable)
+        open_external_journal(disk, ext, writable, true)
     } else {
         open_journal_store_from_loc(
             disk,
@@ -1732,22 +1746,124 @@ fn open_journal_store_from_loc<'a>(
 ) -> Result<JournalStore<'a>> {
     match loc {
         JournalLocation::OnDisk(base_offset) => Ok(JournalStore::OnDisk { disk, base_offset }),
-        JournalLocation::External(path) => {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(writable)
-                .create(writable)
-                .open(&path)?;
-            if writable {
-                let len = file.metadata()?.len();
-                if len < JOURNAL_TOTAL_BYTES {
-                    file.set_len(JOURNAL_TOTAL_BYTES)?;
-                    file.sync_all()?;
-                }
-            }
-            Ok(JournalStore::External { file })
+        JournalLocation::External(path) => open_external_journal(disk, &path, writable, false),
+    }
+}
+
+// Btrfs st_dev identifies an anonymous subvolume device. Resolve the mounted
+// filesystem by FSID and require exactly one present backing block device.
+fn btrfs_device(dir: &File) -> Result<PathBuf> {
+    let mut info = [0u8; 1024];
+    // SAFETY: BTRFS_IOC_FS_INFO writes a 1024-byte btrfs_ioctl_fs_info_args.
+    // The fd stays open and the reserved bytes and input flags are zero.
+    let request = libc::_IOR::<[u8; 1024]>(0x94, 31);
+    if unsafe { libc::ioctl(dir.as_raw_fd(), request, info.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let id = u128::from_be_bytes(info[16..32].try_into().unwrap());
+    let hex = format!("{id:032x}");
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]
+    );
+    let devices = fs::read_dir(format!("/sys/fs/btrfs/{uuid}/devices"))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    if u64::from_ne_bytes(info[8..16].try_into().unwrap()) != 1 || devices.len() != 1 {
+        refuse!("external journal requires a single independent Btrfs device");
+    }
+    Ok(fs::canonicalize(devices[0].path())?)
+}
+
+fn journal_directory(disk: &File, path: &Path) -> Result<File> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(parent)?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: fstatfs initializes stat on success. dir owns the live fd.
+    if unsafe { libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the call above succeeded.
+    let kind = unsafe { stat.assume_init() }.f_type;
+    const RAMFS_MAGIC: u32 = 0x8584_58f6; // linux/magic.h
+    if kind == libc::TMPFS_MAGIC || kind as u32 == RAMFS_MAGIC {
+        refuse!("external journal needs persistent storage, not tmpfs or ramfs");
+    }
+    let target = disk.metadata()?;
+    if target.is_file() {
+        // Regular-file fixtures have no partition devices to relocate.
+        return Ok(dir);
+    }
+    let target_sys = fs::canonicalize(sys_block_path(target.rdev()))?;
+    let backing = match kind {
+        libc::BTRFS_SUPER_MAGIC => btrfs_device(&dir)?,
+        libc::EXT4_SUPER_MAGIC | libc::XFS_SUPER_MAGIC => {
+            fs::canonicalize(sys_block_path(dir.metadata()?.dev()))?
+        }
+        _ => refuse!("cannot establish persistent backing for the external journal"),
+    };
+    // Only a directly attached disk or partition can establish independence
+    // here. A loop, device mapper or other virtual stack can hide the target.
+    if backing.starts_with(&target_sys) || backing.starts_with("/sys/devices/virtual") {
+        refuse!("external journal must be on a separate directly backed disk");
+    }
+    Ok(dir)
+}
+
+fn open_external_journal<'a>(
+    disk: &File,
+    path: &Path,
+    writable: bool,
+    start: bool,
+) -> Result<JournalStore<'a>> {
+    let dir = journal_directory(disk, path)?;
+    let name = path.file_name().ok_or_else(|| Error::Refused("missing journal filename".into()))?;
+    // Pin the directory used for both creation and the subsequent fsync.
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name);
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (file, created) = match options.open(&pinned) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && start && writable => {
+            (options.create_new(true).open(&pinned)?, true)
+        }
+        result => (result?, false),
+    };
+    let target = disk.metadata()?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.dev() != dir.metadata()?.dev()
+        || (meta.dev(), meta.ino()) == (target.dev(), target.ino())
+    {
+        refuse!("expected a separate regular journal file in the selected directory");
+    }
+    if !created && meta.len() != JOURNAL_TOTAL_BYTES {
+        refuse!("cannot verify the selected relocation journal length");
+    }
+    if writable {
+        // SAFETY: file owns this fd. No other writer may use the two slots
+        // between validation, allocation and the final checkpoint.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
         }
     }
+    let store = JournalStore::External { file };
+    if start && !created {
+        match store.read_best()? {
+            Some(j) if !is_active(&j) && j.journal_lba == 0 => {}
+            _ => refuse!("refusing to overwrite an active or unrecognized external journal"),
+        }
+    }
+    if writable {
+        let JournalStore::External { file } = &store else {
+            unreachable!()
+        };
+        // Reserve both slots before any payload or on-disk checkpoint write.
+        // SAFETY: the fd is open for writing, and this range fits off_t.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, JOURNAL_TOTAL_BYTES as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        file.sync_all()?;
+        dir.sync_all()?;
+    }
+    Ok(store)
 }
 
 fn load_existing_journal(
@@ -3065,7 +3181,18 @@ mod tests {
         assert!(run_status(&query).is_err());
         fs::write(&ext, vec![0; JOURNAL_TOTAL_BYTES as usize]).unwrap();
         assert!(run_status(&query).is_err());
+        // A start cannot repurpose an unknown file, and recovery must
+        // never create a missing checkpoint.
+        assert!(open_journal_store(&f, &j, Some(&ext), true).is_err());
+        fs::remove_file(&ext).unwrap();
+        let loc = JournalLocation::External(ext.clone());
+        assert!(open_journal_store_from_loc(&f, loc, true).is_err());
+        assert!(!ext.exists());
         let external = open_journal_store(&f, &j, Some(&ext), true).unwrap();
+        let attrs = ext.metadata().unwrap();
+        assert_eq!(attrs.len(), JOURNAL_TOTAL_BYTES);
+        assert!(attrs.blocks() * 512 >= JOURNAL_TOTAL_BYTES);
+        assert!(open_journal_store(&f, &j, Some(&ext), true).is_err());
         let mut other = j.clone();
         other.journal_lba = 0;
         other.phase = RelocatePhase::Completed;
