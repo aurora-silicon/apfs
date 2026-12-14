@@ -354,6 +354,9 @@ impl JournalStore<'_> {
 
 /// Top-level entry point for `aurora-stub relocate-grow`.
 pub fn run_relocate_grow(opts: &RelocateOptions) -> Result<()> {
+    if opts.journal_file.is_some() && opts.journal_lba.is_some() {
+        refuse!("select either --journal-file or --journal-lba, not both");
+    }
     // Resolve persistent links once. A by-id name uses "-partN", while
     // the kernel node behind it may use either "N" or "pN".
     let mut resolved = opts.clone();
@@ -562,11 +565,29 @@ fn run_status(opts: &RelocateOptions) -> Result<()> {
     let (disk_file, disk_bytes, sector_size) = open_disk(&opts.disk, false)?;
     let found = load_existing_journal(&disk_file, disk_bytes, sector_size, opts)?;
     match found {
+        // Automatic discovery is also used on ordinary boots without a move.
+        // An explicit selector, however, must identify a readable journal.
+        None if opts.journal_file.is_some() || opts.journal_lba.is_some() => {
+            refuse!(
+                "cannot verify the selected relocation journal; keep moving volumes offline and check the journal location"
+            );
+        }
         None => {
             println!("RELOCATE_STATUS active=false disk={}", opts.disk.display());
             Ok(())
         }
         Some((journal, _loc)) => {
+            // A completed record for another disk must not authorize boot.
+            if opts.journal_file.is_some() || opts.journal_lba.is_some() {
+                let gpt = read_any_valid_gpt(&disk_file, disk_bytes, sector_size)?;
+                if journal.disk_bytes != disk_bytes
+                    || journal.sector_size != sector_size
+                    || journal.disk_guid != gpt.disk_guid
+                    || journal.journal_lba != opts.journal_lba.unwrap_or(0)
+                {
+                    refuse!("selected relocation journal does not match this disk or location");
+                }
+            }
             let active = !matches!(
                 journal.phase,
                 RelocatePhase::Completed | RelocatePhase::RolledBack
@@ -2845,6 +2866,39 @@ mod tests {
         assert_eq!(j.moving[2].part_num, 13);
         assert_eq!(j.shift_sectors, 1024);
 
+        let mut query = opts.clone();
+        query.action = RelocateAction::Status;
+        query.commit = false;
+        // No automatic journal is a normal clean boot. Explicit recovery
+        // must not treat an unavailable or unreadable journal as clean.
+        run_status(&query).unwrap();
+        query.journal_lba = Some(j.journal_lba);
+        assert!(run_status(&query).is_err());
+        let ext = dir.join("external.journal");
+        query.journal_file = Some(ext.clone());
+        assert!(run_relocate_grow(&query).is_err());
+        query.journal_lba = None;
+        assert!(run_status(&query).is_err());
+        assert!(!ext.exists());
+        fs::write(&ext, b"short").unwrap();
+        assert!(run_status(&query).is_err());
+        fs::write(&ext, vec![0; JOURNAL_TOTAL_BYTES as usize]).unwrap();
+        assert!(run_status(&query).is_err());
+        let external = open_journal_store(&f, &j, Some(&ext), true).unwrap();
+        let mut other = j.clone();
+        other.journal_lba = 0;
+        other.phase = RelocatePhase::Completed;
+        other.generation = 1;
+        other.disk_guid[0] ^= 1;
+        persist_journal(&external, &other).unwrap();
+        assert!(run_status(&query).is_err());
+        other.disk_guid = j.disk_guid;
+        other.generation += 1;
+        persist_journal(&external, &other).unwrap();
+        run_status(&query).unwrap();
+        query.journal_file = None;
+        query.journal_lba = Some(j.journal_lba);
+
         let store = open_journal_store(&f, &j, None, true).unwrap();
         j.generation = 1;
         j.phase = RelocatePhase::Shifting;
@@ -2862,6 +2916,7 @@ mod tests {
         let (recovered, _) = discover_on_disk_journal(&f, total_sectors * ss, ss)
             .unwrap()
             .expect("must recover valid slot 1");
+        run_status(&query).unwrap();
         assert_eq!(recovered.generation, 1);
         assert_eq!(recovered.completed_tail_start, j.total_chunks);
 
