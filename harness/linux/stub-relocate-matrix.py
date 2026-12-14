@@ -889,7 +889,7 @@ def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> Case
     start = time.monotonic()
     ss = 4096
     name = "image-" + case
-    rollback = case == "rollback-sector"
+    rollback = case in ("rollback-sector", "partial-rollback")
     expected = "rollback" if rollback else "resume"
     try:
         # Leave half a MiB of the stub above a whole MiB boundary.
@@ -935,7 +935,10 @@ def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> Case
             if proc.returncode != -9 or f"RELOCATE_CHECKPOINT {marker}\n".encode() not in proc.stdout:
                 raise AssertionError(f"missed {marker}: {proc.stderr[-160:]!r}")
 
+            return proc.stdout
+
         marker = {
+            "partial-rollback": "after-chunk-checkpoint:5",
             "forward-sector": "after-chunk-checkpoint:4",
             "rollback-sector": "after-copy-complete",
             "primary-crc": "after-primary-gpt-write",
@@ -944,7 +947,7 @@ def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> Case
         cut(["--device", f"{img}p10", "--target-mb", str(target),
              "--chunk-mb", "4", "--no-grow-apfs"], marker)
         if rollback:
-            cut(["--rollback"], "mid-rollback-chunk:3")
+            before_cut = cut(["--rollback"], "mid-rollback-chunk:3")
         if case == "repeat-resume":
             cut(["--resume"], "after-chunk-checkpoint:2")
         with img.open("r+b") as f:
@@ -989,6 +992,21 @@ def case_image_recovery(binary: Path, hook: Path, work: Path, case: str) -> Case
             sleeper.chmod(0o755)
             env.update(PATH=f"{work}:{env['PATH']}", CAPACITY=str(cap))
         result = run_cmd(["sh", str(hook), str(img), *flags], env=env)
+        if rollback:
+            # Partial reversal covers only p13. In both cases the last
+            # chunk restored is the 3 MiB tail, even after a reboot.
+            count = 5 if case == "partial-rollback" else 8
+            total = (4 * count - 1) * MIB
+            pattern = (rb"RELOCATE_ROLLBACK_PROGRESS part=\d+ chunk=(\d+)/(\d+) "
+                       rb"pct=[0-9.]+% done=(\d+)B total=(\d+)B rate=[0-9.]+MiB/s eta=(\d+)s")
+            for log, indexes in [(before_cut, range(1, 4)), (result.stdout, range(4, count + 1))]:
+                rows = re.findall(pattern, log)
+                if len(rows) != len(indexes):
+                    raise AssertionError(f"missing rollback progress: {rows!r}")
+                for i, row in zip(indexes, rows):
+                    done = min(4 * i * MIB, total)
+                    if tuple(map(int, row[:4])) != (i, count, done, total) or (int(row[4]) == 0) != (i == count):
+                        raise AssertionError(f"incorrect rollback progress: {row!r}")
         if case == "late-battery" and not cap.exists():
             raise AssertionError("recovery never waited for battery telemetry")
         if (b"RELOCATE_ROLLBACK_OK" if rollback else b"RELOCATE_OK") not in result.stdout:
@@ -1920,7 +1938,7 @@ def main() -> int:
 
     try:
         if args.backend in ("image", "loop", "both"):
-            for case in ("forward-sector", "rollback-sector", "short-shift", "primary-crc",
+            for case in ("forward-sector", "rollback-sector", "partial-rollback", "short-shift", "primary-crc",
                          "backup-crc", "repeat-resume", "journal-slot", "late-battery"):
                 if want("image-" + case):
                     with tempfile.TemporaryDirectory(dir=work_root) as tmp:

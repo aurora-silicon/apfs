@@ -895,15 +895,9 @@ fn execute_forward_from_journal(
             }
         }
 
-        let total_bytes: u64 = journal
-            .moving
-            .iter()
-            .map(|p| p.size_sectors * journal.sector_size)
-            .sum();
         let start_done_chunks = journal.total_chunks - journal.completed_tail_start;
-        let mut moved_this_session: u64 = 0;
+        let mut progress = CopyProgress::new(journal, false)?;
         let mut session_chunks: u64 = 0;
-        let t0 = Instant::now();
         let mut buf = vec![0u8; journal.chunk_bytes as usize];
         let mut readback = vec![0u8; journal.chunk_bytes as usize];
 
@@ -960,34 +954,8 @@ fn execute_forward_from_journal(
             journal.phase = RelocatePhase::Shifting;
             persist_journal(store, journal)?;
 
-            moved_this_session += spec.len as u64;
             let done_chunks = journal.total_chunks - journal.completed_tail_start;
-            let done_bytes = compute_completed_bytes(journal);
-            let elapsed = t0.elapsed().as_secs_f64().max(1e-6);
-            let rate_bps = moved_this_session as f64 / elapsed;
-            let remaining_bytes = total_bytes.saturating_sub(done_bytes);
-            let eta_s = if rate_bps > 0.0 {
-                (remaining_bytes as f64 / rate_bps).ceil() as u64
-            } else {
-                0
-            };
-            let pct = if total_bytes > 0 {
-                (done_bytes as f64 * 100.0) / total_bytes as f64
-            } else {
-                100.0
-            };
-            println!(
-                "RELOCATE_PROGRESS part={} chunk={}/{} pct={:.1}% done={}B total={}B rate={:.1}MiB/s eta={}s",
-                spec.part_num,
-                done_chunks,
-                journal.total_chunks,
-                pct,
-                done_bytes,
-                total_bytes,
-                rate_bps / (1024.0 * 1024.0),
-                eta_s
-            );
-            let _ = io::stdout().flush();
+            progress.checkpoint(&spec, done_chunks);
 
             maybe_inject_chunk_fault("after-chunk-checkpoint", session_chunks, spec.part_num);
             if start_done_chunks == 0 && done_chunks == journal.total_chunks / 2 && journal.total_chunks >= 2 {
@@ -1124,6 +1092,7 @@ fn execute_rollback_from_journal(
         maybe_inject_relocate_fault("after-rollback-intent");
     }
 
+    let mut progress = CopyProgress::new(journal, true)?;
     let mut buf = vec![0u8; journal.chunk_bytes as usize];
     let mut readback = vec![0u8; journal.chunk_bytes as usize];
     let mut session_chunks: u64 = 0;
@@ -1170,6 +1139,7 @@ fn execute_rollback_from_journal(
         persist_journal(store, journal)?;
 
         session_chunks += 1;
+        progress.checkpoint(&spec, journal.rollback_next - journal.completed_tail_start);
         maybe_inject_chunk_fault("mid-rollback-chunk", session_chunks, spec.part_num);
     }
 
@@ -1692,14 +1662,73 @@ pub fn chunk_spec(journal: &RelocateJournal, chunk_idx: u64) -> Result<ChunkSpec
     refuse!("chunk index {chunk_idx} did not map to any moving partition")
 }
 
-fn compute_completed_bytes(journal: &RelocateJournal) -> u64 {
-    let mut done = 0u64;
-    for idx in journal.completed_tail_start..journal.total_chunks {
-        if let Ok(spec) = chunk_spec(journal, idx) {
-            done += spec.len as u64;
-        }
+// Count only the copied tail when reversing an interrupted move. A partial
+// chunk can occur at the end of each partition, so chunk count * chunk size
+// is not a reliable byte offset. Compute the baseline once per session.
+fn tail_bytes(journal: &RelocateJournal, first: u64) -> Result<u64> {
+    if first > journal.total_chunks || journal.chunk_bytes == 0 {
+        refuse!("invalid relocation progress boundary");
     }
-    done
+    let mut chunks = journal.total_chunks - first;
+    let mut total = 0u64;
+    for part in journal.moving.iter().rev() {
+        if chunks == 0 {
+            break;
+        }
+        let bytes = part.size_sectors.checked_mul(journal.sector_size)
+            .ok_or_else(|| Error::Refused("relocation partition size overflow".into()))?;
+        let count = bytes.div_ceil(journal.chunk_bytes);
+        let take = chunks.min(count);
+        let used = bytes - (count - take) * journal.chunk_bytes;
+        total = total.checked_add(used)
+            .ok_or_else(|| Error::Refused("relocation size overflow".into()))?;
+        chunks -= take;
+    }
+    if chunks != 0 {
+        refuse!("relocation progress exceeds the recorded partitions");
+    }
+    Ok(total)
+}
+
+struct CopyProgress {
+    label: &'static str,
+    chunks: u64,
+    total: u64,
+    previous: u64,
+    copied: u64,
+    start: Instant,
+}
+
+impl CopyProgress {
+    fn new(journal: &RelocateJournal, rollback: bool) -> Result<Self> {
+        let moved = tail_bytes(journal, journal.completed_tail_start)?;
+        let (label, chunks, total, previous) = if rollback {
+            if journal.rollback_next < journal.completed_tail_start {
+                refuse!("rollback progress precedes the moved region");
+            }
+            let remaining = tail_bytes(journal, journal.rollback_next)?;
+            ("RELOCATE_ROLLBACK_PROGRESS", journal.total_chunks - journal.completed_tail_start,
+             moved, moved - remaining)
+        } else {
+            ("RELOCATE_PROGRESS", journal.total_chunks, tail_bytes(journal, 0)?, moved)
+        };
+        Ok(Self { label, chunks, total, previous, copied: 0, start: Instant::now() })
+    }
+
+    // Publish only after the alternate journal slot has synced and verified.
+    fn checkpoint(&mut self, spec: &ChunkSpec, done_chunks: u64) {
+        self.copied += spec.len as u64;
+        let done = self.previous + self.copied;
+        let rate = self.copied as f64 / self.start.elapsed().as_secs_f64().max(1e-6);
+        let eta = (self.total.saturating_sub(done) as f64 / rate).ceil() as u64;
+        let pct = done as f64 * 100.0 / self.total as f64;
+        println!(
+            "{} part={} chunk={}/{} pct={:.1}% done={}B total={}B rate={:.1}MiB/s eta={}s",
+            self.label, spec.part_num, done_chunks, self.chunks, pct, done, self.total,
+            rate / (1024.0 * 1024.0), eta
+        );
+        let _ = io::stdout().flush();
+    }
 }
 
 fn verify_moving_headers(disk: &File, journal: &RelocateJournal, at_destination: bool) -> Result<()> {
@@ -3367,6 +3396,29 @@ mod tests {
         assert_eq!(j.moving[1].part_num, 12);
         assert_eq!(j.moving[2].part_num, 13);
         assert_eq!(j.shift_sectors, 1024);
+
+        // Progress across three partitions with different short end chunks.
+        let mut uneven = j.clone();
+        uneven.moving[0].size_sectors = 511;
+        uneven.moving[1].size_sectors = 509;
+        uneven.moving[2].size_sectors = 2043;
+        let mut expected = 0;
+        for first in (0..=uneven.total_chunks).rev() {
+            assert_eq!(tail_bytes(&uneven, first).unwrap(), expected);
+            if first > 0 {
+                expected += chunk_spec(&uneven, first - 1).unwrap().len as u64;
+            }
+        }
+        uneven.completed_tail_start = uneven.total_chunks - 5;
+        uneven.rollback_next = uneven.total_chunks - 3;
+        let reverse = CopyProgress::new(&uneven, true).unwrap();
+        assert_eq!(reverse.chunks, 5);
+        assert_eq!(reverse.previous, 2 * uneven.chunk_bytes);
+        assert_eq!(reverse.total, 5 * uneven.chunk_bytes - 5 * ss);
+        assert_eq!(CopyProgress::new(&uneven, false).unwrap().previous, reverse.total);
+        uneven.rollback_next = uneven.completed_tail_start - 1;
+        assert!(CopyProgress::new(&uneven, true).is_err());
+        assert!(tail_bytes(&uneven, uneven.total_chunks + 1).is_err());
 
         let mut query = opts.clone();
         query.action = RelocateAction::Status;
