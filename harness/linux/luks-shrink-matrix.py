@@ -510,6 +510,15 @@ def case_luks2_shrink(
         mp = case_dir / "mnt"
         env.mount_fs(mdev, mp, "btrfs")
         expected_sums = populate_payload(mp)
+        def mounted_lengths():
+            show = run_cmd(["btrfs", "filesystem", "show", "--raw", str(mp)]).stdout
+            sizes = re.findall(rb"devid\s+\d+\s+size\s+(\d+)", show)
+            if len(sizes) != 1:
+                raise AssertionError("expected one Btrfs device")
+            mapping = run_cmd(["blockdev", "--getsize64", mdev]).stdout
+            return int(sizes[0]), int(mapping)
+
+        lengths_before = mounted_lengths()
         gpt_before = read_gpt_snapshot(img, sector_size)
 
         cmd = [
@@ -581,6 +590,9 @@ def case_luks2_shrink(
                 raise AssertionError(f"expected exactly 1 prompt on cancel, got {prompts}\n{out}")
             if auth_mode == "token-only-refuse" and prompts != 0:
                 raise AssertionError(f"expected 0 prompts with --token-only, got {prompts}\n{out}")
+            lengths_after = mounted_lengths()
+            if lengths_after != lengths_before:
+                raise AssertionError(f"refused resize changed lengths {lengths_before} -> {lengths_after}")
             gpt_after = read_gpt_snapshot(img, sector_size)
             if gpt_after != gpt_before:
                 raise AssertionError("GPT modified on refused auth")
