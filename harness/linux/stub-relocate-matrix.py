@@ -1013,7 +1013,17 @@ def case_loop_relocate(
                 clean_env["AURORA_STUB"] = str(aurora_stub)
                 clean_env["AURORA_POWER_WAIT_SECS"] = "0"
                 j_args = ["--journal-file", str(jfile)] if jfile else []
-                res = run_cmd([str(initramfs_hook), loop, "--power-supply-root", str(pwr), *chassis_args, *j_args], env=clean_env)
+                # Cold resume has no --device hint. With a persistent disk
+                # link, the APFS grow step must derive the real stub node.
+                resume_disk = loop
+                if name == "cut-after-journal-init":
+                    link = case_dir / "resume-by-id"
+                    link.symlink_to(loop)
+                    resume_disk = str(link)
+                res = run_cmd(
+                    [str(initramfs_hook), resume_disk, "--power-supply-root", str(pwr), *chassis_args, *j_args],
+                    env=clean_env,
+                )
                 if "RELOCATE_OK" not in res.stdout.decode(errors="replace"):
                     raise AssertionError(f"initramfs resume missing RELOCATE_OK:\n{res.stdout.decode()}")
         else:
@@ -1103,10 +1113,20 @@ def case_loop_refusal(
         else:
             raise ValueError(kind)
 
+        # A persistent disk alias is not a prefix of the kernel partition
+        # nodes. Exercise both the alias and the direct path in this matrix.
+        disk, stub = loop, f"{loop}p10"
+        if name.endswith("-alias"):
+            disk_link = case_dir / "by-id"
+            part_link = case_dir / "by-id-part10"
+            disk_link.symlink_to(loop)
+            part_link.symlink_to(stub)
+            disk, stub = str(disk_link), str(part_link)
+
         p = subprocess.run(
             [
                 str(aurora_stub), "relocate-grow",
-                "--disk", loop, "--device", f"{loop}p10",
+                "--disk", disk, "--device", stub,
                 "--target-mb", str(fix.stub_target_mib),
                 "--power-supply-root", str(pwr),
                 "--chassis-type", "laptop",
@@ -1120,6 +1140,11 @@ def case_loop_refusal(
 
         if p.returncode == 0:
             raise AssertionError(f"relocate-grow unexpectedly succeeded for {kind}:\n{out}")
+
+        if name.endswith("-alias"):
+            expected = "active holder" if kind == "luks-unlocked" else "currently mounted"
+            if expected not in out:
+                raise AssertionError(f"expected {expected} for {name}, got {out[-400:]}")
 
         disk_sha_after = sha256_file(fix.img)
         if disk_sha_after != disk_sha_before:
@@ -1799,7 +1824,9 @@ def main() -> int:
                 ("refuse-power-laptop-periph-only", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-power-laptop-periph-only", kind="power-laptop-periph-only")),
                 ("refuse-power-laptop-unknown-type", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-power-laptop-unknown-type", kind="power-laptop-unknown-type")),
                 ("refuse-luks-unlocked", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-luks-unlocked", kind="luks-unlocked")),
+                ("refuse-luks-unlocked-alias", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-luks-unlocked-alias", kind="luks-unlocked")),
                 ("refuse-esp-mounted", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-esp-mounted", kind="esp-mounted")),
+                ("refuse-esp-mounted-alias", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-esp-mounted-alias", kind="esp-mounted")),
                 ("refuse-insufficient-space", lambda d: case_loop_refusal(aurora_stub, apfuse_bin, d, name="refuse-insufficient-space", kind="insufficient-space")),
             ]
             for cname, fn in loop_cases:

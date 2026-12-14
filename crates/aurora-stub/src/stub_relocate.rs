@@ -354,6 +354,21 @@ impl JournalStore<'_> {
 
 /// Top-level entry point for `aurora-stub relocate-grow`.
 pub fn run_relocate_grow(opts: &RelocateOptions) -> Result<()> {
+    // Resolve persistent links once. A by-id name uses "-partN", while
+    // the kernel node behind it may use either "N" or "pN".
+    let mut resolved = opts.clone();
+    if fs::metadata(&opts.disk)?.file_type().is_block_device() {
+        resolved.disk = fs::canonicalize(&opts.disk)?;
+        if let Some(part) = &opts.stub_partition {
+            let part = fs::canonicalize(part)?;
+            let n = parse_part_num_from_device(&resolved.disk, &part)?;
+            if part != partition_node_path(&resolved.disk, n) {
+                refuse!("{} is not a partition of {}", part.display(), resolved.disk.display());
+            }
+            resolved.stub_partition = Some(part);
+        }
+    }
+    let opts = &resolved;
     match opts.action {
         RelocateAction::Status => run_status(opts),
         RelocateAction::Start => run_start(opts),
@@ -643,6 +658,11 @@ fn run_resume(opts: &RelocateOptions) -> Result<()> {
             opts.disk.display()
         );
     };
+    if let Some(part) = &opts.stub_partition {
+        if parse_part_num_from_device(&opts.disk, part)? != journal.stub_part_num as usize {
+            refuse!("requested stub partition does not match the relocation journal");
+        }
+    }
     check_power_if_enabled(opts, Some(journal.require_battery))?;
 
     if journal.disk_bytes != disk_bytes || journal.sector_size != sector_size {
@@ -2283,25 +2303,46 @@ fn verify_partitions_offline(disk_path: &Path, journal: &RelocateJournal) -> Res
 }
 
 fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<()> {
-    let Ok(meta) = fs::metadata(disk_path) else {
-        return Ok(());
-    };
-    if !meta.file_type().is_block_device() {
+    let meta = fs::metadata(disk_path)?;
+    if meta.is_file() {
+        // Synthetic disk images have no kernel partition devices.
         return Ok(());
     }
+    if !meta.file_type().is_block_device() {
+        refuse!("expected a block device or disk image at {}", disk_path.display());
+    }
 
-    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+    let disk_sys = fs::canonicalize(sys_block_path(meta.rdev()))?;
+    let mounts = fs::read_to_string("/proc/self/mounts")?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    let swaps = fs::read_to_string("/proc/swaps")?;
 
     for &pnum in part_nums {
         let ppath = partition_node_path(disk_path, pnum as usize);
-        let Ok(pmeta) = fs::metadata(&ppath) else {
-            continue;
-        };
+        let pmeta = fs::metadata(&ppath).map_err(|e| {
+            Error::Refused(format!("cannot inspect partition {}: {e}", ppath.display()))
+        })?;
         if !pmeta.file_type().is_block_device() {
-            continue;
+            refuse!("{} is not a block device", ppath.display());
+        }
+        let part_sys = fs::canonicalize(sys_block_path(pmeta.rdev()))?;
+        if part_sys.parent() != Some(disk_sys.as_path())
+            || fs::read_to_string(part_sys.join("partition"))?.trim() != pnum.to_string()
+        {
+            refuse!("{} does not identify partition {} of {}", ppath.display(), pnum, disk_path.display());
         }
         let prdev = (libc_major(pmeta.rdev()), libc_minor(pmeta.rdev()));
+
+        // mountinfo supplies the device number even when a mount source
+        // no longer resolves. Keep the source check for multi-device filesystems.
+        let dev = format!("{}:{}", prdev.0, prdev.1);
+        if mountinfo.lines().any(|line| line.split_whitespace().nth(2) == Some(dev.as_str())) {
+            refuse!(
+                "partition {} (part {}) is currently mounted; unmount it before offline relocation",
+                ppath.display(),
+                pnum
+            );
+        }
 
         // Check active mounts by major:minor so symlinks (/dev/disk/by-uuid/...) cannot hide a mount.
         for line in mounts.lines() {
@@ -2345,24 +2386,21 @@ fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<()> {
         }
 
         // Check sysfs holders (catches open LUKS / dm-crypt mappings, LVM, mdraid, etc.).
-        let holders_dir = PathBuf::from(format!("/sys/dev/block/{}:{}/holders", prdev.0, prdev.1));
-        if let Ok(rd) = fs::read_dir(&holders_dir) {
-            let holders: Vec<String> = rd
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
-            if !holders.is_empty() {
-                refuse!(
-                    "partition {} (part {}) has active holder(s) ({}); close/lock LUKS or dm mappings before offline relocation",
-                    ppath.display(),
-                    pnum,
-                    holders.join(", ")
-                );
-            }
+        if let Some(holder) = fs::read_dir(part_sys.join("holders"))?.next() {
+            refuse!(
+                "partition {} (part {}) has active holder(s) ({}); close/lock LUKS or dm mappings before offline relocation",
+                ppath.display(),
+                pnum,
+                holder?.file_name().to_string_lossy()
+            );
         }
     }
 
     Ok(())
+}
+
+fn sys_block_path(dev: u64) -> PathBuf {
+    PathBuf::from(format!("/sys/dev/block/{}:{}", libc_major(dev), libc_minor(dev)))
 }
 
 fn partition_node_path(disk: &Path, part_num: usize) -> PathBuf {
