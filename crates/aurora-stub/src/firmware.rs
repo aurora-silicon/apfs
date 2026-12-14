@@ -1507,60 +1507,9 @@ fn stage(
     } else {
         None
     };
-    let mut companion_swaps = Vec::new();
-    let stage1_ops = match stage1_override.as_ref() {
-        Some(s1) => {
-            let mut ops = vec![Op::Write {
-                path: format!("{}{NEXT}", crate::system::BOOT_BIN),
-                content: Content::Bytes(s1.boot_bin.clone()),
-                mode: 0o644,
-            }];
-            if let Some(text) = &s1.step2 {
-                ops.push(Op::Write {
-                    path: format!("{}{NEXT}", crate::system::STEP2),
-                    content: Content::Bytes(text.as_bytes().to_vec()),
-                    mode: 0o755,
-                });
-            }
-            for comp in &s1.companions {
-                let rel = format!("Finish Installation.app/Contents/Resources/{}", comp.name);
-                if let Some(existing) = s.stub.read_optional(Role::System, &rel, 8 << 20)? {
-                    ops.push(Op::Write {
-                        path: format!("{rel}{NEXT}"),
-                        content: Content::Bytes(comp.bytes.clone()),
-                        mode: comp.mode,
-                    });
-                    companion_swaps.push(Op::Rename {
-                        from: rel.clone(),
-                        to: format!("{rel}.prev-{}", crate::boot::sha8(&existing)),
-                    });
-                    companion_swaps.push(Op::Rename {
-                        from: format!("{rel}{NEXT}"),
-                        to: rel,
-                    });
-                } else {
-                    // New companion file: written directly in stage-stage1 so
-                    // journal rollback removes it cleanly on pre-commit undo.
-                    ops.push(Op::Write {
-                        path: rel,
-                        content: Content::Bytes(comp.bytes.clone()),
-                        mode: comp.mode,
-                    });
-                }
-            }
-            Some(ops)
-        }
-        None => None,
-    };
-    let stage1_flags = match &stage1_override {
-        Some(s1) => (true, s1.step2.is_some()),
-        None => (false, false),
-    };
-    let mut b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], stage1_flags)?;
-    if !companion_swaps.is_empty() {
-        companion_swaps.extend(b);
-        b = companion_swaps;
-    }
+    let (stage1_ops, b) = stage1_operations(
+        s, &sys, stage1_override.as_ref(), &[SV, PLATFORM, BOOTCACHES],
+    )?;
 
     if args.mode == Mode::DryRun {
         crate::edit::print_plan(Role::Preboot, "write the new Restore bundle", &c);
@@ -2109,38 +2058,13 @@ pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
     }
 }
 
-/// Read-only post-boot verification of a completed firmware / Stage 1 upgrade
-/// (shared by `--finalize` and `upgrade-stub --verify`).
-pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
-    if s.journal.is_empty() {
-        refuse!(
-            "no update in progress ({} is empty)",
-            s.journal.path().display()
-        );
-    }
-    let Some(isc) = s.isc.clone() else {
-        refuse!("verification checks the LocalPolicy: pass --isc <iSCPreboot partition>");
-    };
-    if s.baseline_unchanged()? {
-        refuse!(
-            "Finish Installation has not run yet: the stub still boots what it booted before the update"
-        );
-    }
-    let sys = SystemState::read(&s.stub)?;
-    if sys.markers() != Markers::Installed {
-        refuse!(
-            "Finish Installation has not completed: the stub is {:?}",
-            sys.markers()
-        );
-    }
+pub(crate) fn verify_paired_stage1(
+    s: &Session, sys: &SystemState, active: &str, require_recovery: bool,
+) -> Result<()> {
+    let Some(isc) = &s.isc else { refuse!("paired policy verification needs --isc"); };
     let vgid = s.stub.vgid_text();
-    let fail = |what: String| -> Result<String> { refuse!("{what}") };
-
-    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
-        return fail("Preboot has no boot/active".into());
-    };
-    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
-    let generations = boot::policy_generations(&isc, &vgid)?;
+    let fail = |what: String| -> Result<()> { refuse!("{what}") };
+    let generations = boot::policy_generations(isc, &vgid)?;
     let has_any_boot = generations.values().any(|g| g.boot.is_some());
     if !has_any_boot {
         return fail("no LocalPolicy for this volume group".into());
@@ -2171,7 +2095,7 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
                 continue;
             }
         }
-        if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
+        if boot::policy_hash(policy, "nsih").as_deref() != Some(active) {
             last_reason = "the LocalPolicy's nsih is not Preboot's active boot directory".into();
             continue;
         }
@@ -2186,13 +2110,13 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
                 continue;
             }
         }
-        if firmware
+        if require_recovery
             && group
                 .recovery
                 .as_ref()
                 .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
                 .as_deref()
-                != Some(&active)
+                != Some(active)
         {
             last_reason = "the recovery LocalPolicy does not name the new firmware".into();
             continue;
@@ -2209,6 +2133,105 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
         short(&enrolled.coih)
     );
 
+    Ok(())
+}
+
+pub(crate) fn stage1_operations(
+    s: &Session,
+    sys: &SystemState,
+    stage1_override: Option<&StagedBootObject>,
+    staged: &[&str],
+) -> Result<(Option<Vec<Op>>, Vec<Op>)> {
+    let mut companion_swaps = Vec::new();
+    let stage1_ops = match stage1_override {
+        Some(s1) => {
+            let mut ops = vec![Op::Write {
+                path: format!("{}{NEXT}", crate::system::BOOT_BIN),
+                content: Content::Bytes(s1.boot_bin.clone()),
+                mode: 0o644,
+            }];
+            if let Some(text) = &s1.step2 {
+                ops.push(Op::Write {
+                    path: format!("{}{NEXT}", crate::system::STEP2),
+                    content: Content::Bytes(text.as_bytes().to_vec()),
+                    mode: 0o755,
+                });
+            }
+            for comp in &s1.companions {
+                let rel = format!("Finish Installation.app/Contents/Resources/{}", comp.name);
+                if let Some(existing) = s.stub.read_optional(Role::System, &rel, 8 << 20)? {
+                    ops.push(Op::Write {
+                        path: format!("{rel}{NEXT}"),
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: rel.clone(),
+                        to: format!("{rel}.prev-{}", crate::boot::sha8(&existing)),
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: format!("{rel}{NEXT}"),
+                        to: rel,
+                    });
+                } else {
+                    // New companion file: written directly in stage-stage1 so
+                    // journal rollback removes it cleanly on pre-commit undo.
+                    ops.push(Op::Write {
+                        path: rel,
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                }
+            }
+            Some(ops)
+        }
+        None => None,
+    };
+    let stage1_flags = match stage1_override {
+        Some(s1) => (true, s1.step2.is_some()),
+        None => (false, false),
+    };
+    let mut b = stage1::arm_ops(sys, staged, stage1_flags)?;
+    if !companion_swaps.is_empty() {
+        companion_swaps.extend(b);
+        b = companion_swaps;
+    }
+
+    Ok((stage1_ops, b))
+}
+
+/// Read-only post-boot verification of a completed firmware / Stage 1 upgrade
+/// (shared by `--finalize` and `upgrade-stub --verify`).
+pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
+    if s.journal.is_empty() {
+        refuse!(
+            "no update in progress ({} is empty)",
+            s.journal.path().display()
+        );
+    }
+    let Some(_) = &s.isc else {
+        refuse!("verification checks the LocalPolicy: pass --isc <iSCPreboot partition>");
+    };
+    if s.baseline_unchanged()? {
+        refuse!(
+            "Finish Installation has not run yet: the stub still boots what it booted before the update"
+        );
+    }
+    let sys = SystemState::read(&s.stub)?;
+    if sys.markers() != Markers::Installed {
+        refuse!(
+            "Finish Installation has not completed: the stub is {:?}",
+            sys.markers()
+        );
+    }
+    let vgid = s.stub.vgid_text();
+    let fail = |what: String| -> Result<String> { refuse!("{what}") };
+
+    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+        return fail("Preboot has no boot/active".into());
+    };
+    let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
+    verify_paired_stage1(s, &sys, &active, firmware)?;
     if firmware {
         let current = installed(&s.stub)?;
         verify_staged_boot(&s.stub)?;

@@ -67,6 +67,7 @@ mod session;
 mod source;
 mod stage1;
 mod stage1_release;
+mod stage1_catalog;
 mod stub;
 mod system;
 mod sysfw;
@@ -202,6 +203,8 @@ commands:
       --owner-volume-group <uuid>
                                the macOS install, by volume group UUID (default:
                                the only one in the container)
+  upgrade-aura      replace only Stage 1 and leave firmware and policies in place
+      --list                   list the installed version and signed channel releases
   upgrade-stub      one-command in-place stub firmware + Stage 1 upgrade
                     (default Full main and Recovery policy pair from Linux,
                     single Recovery visit, --two-trip fallback)
@@ -215,6 +218,8 @@ commands:
                                (also accepted as --allow-missing-fwabi)
       --soc <soc>              override detected SoC (offline image runs)
       --board <board>          override detected board (offline image runs)
+      --version <selection>    stable, beta, nightly, edge, exact tag or ./build/
+      --i-know-this-is-custom  acknowledge an unsigned local Stage 1 image
       --stage1 <path|ver>      Stage 1 binary, .zip, or tag (default latest)
       --stage1-format raw|macho Stage 1 format (auto-detected if omitted)
       --stage1-sha256 <hex>    expected SHA-256 of the Stage 1 artifact
@@ -315,6 +320,9 @@ struct Args {
     dev_allow_unqualified: bool,
     soc: Option<String>,
     board: Option<String>,
+    aura_version: Option<String>,
+    custom: bool,
+    list_releases: bool,
     stage1: Option<String>,
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
@@ -417,7 +425,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-url",
             "--tss-cacert",
         ],
+        "upgrade-aura" => &[
+            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
+            "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
+        ],
         "upgrade-stub" => &[
+            "--version", "--i-know-this-is-custom",
             "--status",
             "--rollback",
             "--verify",
@@ -495,6 +508,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--verify"
                 | "--dev-allow-unqualified"
                 | "--allow-missing-fwabi"
+                | "--list"
+                | "--i-know-this-is-custom"
                 | "--allow-downgrade"
                 | "--two-trip"
                 | "--full-main-policy"
@@ -557,6 +572,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 }
                 "--dev-allow-unqualified" | "--allow-missing-fwabi" => {
                     if std::mem::replace(&mut a.dev_allow_unqualified, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--list" | "--i-know-this-is-custom" => {
+                    let slot = if flag == "--list" { &mut a.list_releases } else { &mut a.custom };
+                    if std::mem::replace(slot, true) {
                         return Err(usage(format!("{flag} given twice")));
                     }
                     continue;
@@ -678,6 +700,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--qualified-data" => a.qualified_data.replace(value.into()).map(drop),
             "--soc" => a.soc.replace(value).map(drop),
             "--board" => a.board.replace(value).map(drop),
+            "--version" => a.aura_version.replace(value).map(drop),
             "--stage1" => a.stage1.replace(value).map(drop),
             "--stage1-format" => a.stage1_format.replace(value).map(drop),
             "--stage1-sha256" => a.stage1_sha256.replace(value).map(drop),
@@ -695,6 +718,21 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         if slot.is_some() {
             return Err(usage(format!("{flag} given twice")));
         }
+    }
+    if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
+        || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
+        || a.aura_version.is_some() || a.allow_downgrade || a.custom || a.upgrade_status
+        || a.upgrade_verify || a.upgrade_rollback || a.mode.is_some())
+    {
+        return Err(usage("use upgrade-aura --list by itself".into()));
+    }
+    if a.aura_version.is_some() && (a.stage1.is_some() || a.stage1_manifest.is_some()
+        || a.stage1_format.is_some() || a.stage1_sha256.is_some())
+    {
+        return Err(usage("--version cannot be combined with --stage1 options".into()));
+    }
+    if a.custom && !a.aura_version.as_deref().is_some_and(stage1_release::custom_path) {
+        return Err(usage("--i-know-this-is-custom requires --version with an explicit local path".into()));
     }
     Ok(a)
 }
@@ -731,6 +769,7 @@ fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
 
 fn run(a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    if a.list_releases { return stage1_catalog::list(); }
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
             return Err(usage(
@@ -832,7 +871,7 @@ fn run(a: Args) -> Result<(), Error> {
     if a.command == "policy" {
         return policy_command(a, device, container);
     }
-    if a.command == "upgrade-stub" {
+    if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
         return upgrade_stub_command(a, device, container);
     }
     if matches!(a.command.as_str(), "policy-retire" | "policy-restore") {
@@ -1034,7 +1073,13 @@ fn upgrade_stub_command(
         step2: a.step2,
         launcher_files: a.launcher_files,
         esp: a.esp,
-        policy_mode: upgrade_policy_mode(a.two_trip, a.full_main_policy)?,
+        policy_mode: if a.command == "upgrade-aura" {
+            upgrade_stub::PolicyMode::Stage1Only
+        } else {
+            upgrade_policy_mode(a.two_trip, a.full_main_policy)?
+        },
+        aura_version: a.aura_version,
+        custom: a.custom,
         allow_downgrade: a.allow_downgrade,
         owner_container: a.owner_container,
         owner_mount: a.owner_mount,
@@ -1556,6 +1601,25 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn aura_flags_never_select_a_firmware_or_policy_change() {
+        assert!(parse_args(&["upgrade-aura", "--list"]).unwrap().list_releases);
+        for bad in ["--commit", "--verify", "--rollback", "--status", "--device=x", "--version=edge"] {
+            assert!(parse_args(&["upgrade-aura", "--list", bad]).is_err());
+        }
+        for bad in ["--ipsw=media", "--full-main-policy", "--two-trip", "--firmware=27.2",
+                    "--password-fd=0", "--dev-allow-unqualified", "--skip-power-check"] {
+            assert!(parse_args(&["upgrade-aura", bad]).is_err());
+        }
+        for cmd in ["upgrade-stub", "upgrade-aura"] {
+            let args = parse_args(&[cmd, "--version", "./build/", "--i-know-this-is-custom"]).unwrap();
+            assert!(args.custom && !args.allow_downgrade);
+            assert!(parse_args(&[cmd, "--version=edge", "--i-know-this-is-custom"]).is_err());
+            assert!(parse_args(&[cmd, "--version=edge", "--version=beta"]).is_err());
+            assert!(parse_args(&[cmd, "--version=edge", "--stage1=./build/aura.bin"]).is_err());
+        }
     }
 
     #[test]

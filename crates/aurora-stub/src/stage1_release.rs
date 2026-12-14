@@ -155,6 +155,97 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
     }
 }
 
+/// Only explicit paths may select unsigned builds. A file in the current
+/// directory with the same name as a release cannot shadow that release.
+pub fn custom_path(value: &str) -> bool {
+    value.starts_with("./") || value.starts_with("../") || value.starts_with('/')
+}
+
+pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<ResolvedStage1> {
+    use std::io::{IsTerminal, Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !custom_path(value) || value.chars().any(char::is_control) {
+        refuse!("use an explicit path such as ./build/ for a custom Stage 1");
+    }
+    let mut path = Path::new(value).to_owned();
+    if path.is_dir() {
+        path.push("aura.bin");
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > OBJECT_LIMIT as u64 {
+        refuse!("custom Stage 1 must be a regular file of at most {OBJECT_LIMIT} bytes");
+    }
+    let mut bytes = Vec::new();
+    file.take(OBJECT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    let (format, version) = check_custom_image(&bytes, soc)?;
+    let digest = sha256(&bytes);
+    eprintln!("UNSIGNED custom Stage 1 {version} for {soc} from {}", path.display());
+    eprintln!("SHA-256 {}", hex(&digest));
+    if !acknowledged {
+        if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+            refuse!("an unsigned build requires --i-know-this-is-custom or interactive confirmation");
+        }
+        eprint!("Trust this unsigned Stage 1 to boot this Mac? Type yes to proceed: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            refuse!("custom Stage 1 declined");
+        }
+    }
+    Ok(ResolvedStage1 {
+        source_label: format!("UNSIGNED custom {}", path.display()),
+        bytes, format, sha256: digest, version: Some(version), verified_digest: false,
+    })
+}
+
+fn check_custom_image(bytes: &[u8], soc: &str) -> Result<(Format, String)> {
+    if !(m1n1::PAGE..=OBJECT_LIMIT).contains(&bytes.len()) || bytes.len() % m1n1::PAGE != 0 {
+        refuse!("custom Stage 1 must use complete 16 KiB pages within the size limit");
+    }
+    let format = resolve_format(bytes, None)?;
+    match format {
+        Format::Raw => {
+            // AArch64 Aura entry loads the boot context and branches to startup.
+            if bytes[7] & 0xfc != 0x14 || !bytes.ends_with(b"STACKBOT") {
+                refuse!("invalid raw Aura entry or missing STACKBOT");
+            }
+        }
+        Format::MachO => {
+            if bytes[4..8] != 0x0100000cu32.to_le_bytes() {
+                refuse!("custom Stage 1 must be an arm64 Mach-O image");
+            }
+        }
+    }
+    if !bytes.windows(16).any(|w| w == b"AURORA-S1-CFG01\0") {
+        refuse!("custom Aura image lacks the Stage 1 configuration block");
+    }
+    let Some(version) = m1n1::version(bytes).filter(|v| parse_aura_version(v).is_some()) else {
+        refuse!("a custom Stage 1 must carry a comparable Aura version");
+    };
+    let marker = format!("chosen.aurora,aura-stage1-version={version}\0");
+    if !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+        refuse!("custom Stage 1 has inconsistent Aura version information");
+    }
+    // Universal builds contain exact, NUL-terminated driver compatibility
+    // strings. Do not accept a substring of another SoC or a filename hint.
+    if soc.len() != 5 || !soc.starts_with('t') || !soc.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+        || !["mcc", "apcie", "atc-phy", "usb-drd", "pmgr2"].iter().any(|driver| {
+            let id = format!("{driver},{soc}");
+            bytes.split(|b| *b == 0).any(|s| s == id.as_bytes())
+        })
+    {
+        refuse!("cannot establish custom Stage 1 compatibility with {soc}");
+    }
+    Ok((format, version))
+}
+
+
 fn resolve_local_path(
     path: &Path,
     format_override: Option<Format>,
@@ -685,7 +776,7 @@ pub fn check_no_downgrade(
     check_no_downgrade_identity(&cur, current_version, &cand, candidate_version, allow_downgrade)
 }
 
-struct MemSource(Vec<u8>);
+pub(crate) struct MemSource(pub(crate) Vec<u8>);
 
 impl source::Source for MemSource {
     fn len(&self) -> u64 {

@@ -86,6 +86,8 @@ pub enum Action {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyMode {
+    /// Re-enroll Stage 1 without changing firmware or retiring a policy.
+    Stage1Only,
     /// Full-Security (`mode = 1`) paired recovery (`0x52`) + main (`0x4E`)
     /// LocalPolicy commit from Linux using a `snuf`-bound personalized IM4M
     /// with pre-commit `boot/<nsih>` restitch inside the tracked staging journal.
@@ -102,6 +104,7 @@ impl PolicyMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FullMainAndRecovery => "full-main-and-recovery",
+            Self::Stage1Only => "stage1-only",
             Self::OneTrip => "one-trip",
             Self::TwoTrip => "two-trip",
         }
@@ -114,6 +117,7 @@ impl PolicyMode {
     fn parse(s: &str) -> Result<Self> {
         match s {
             "full-main-and-recovery" => Ok(Self::FullMainAndRecovery),
+            "stage1-only" => Ok(Self::Stage1Only),
             "one-trip" => Ok(Self::OneTrip),
             "two-trip" => Ok(Self::TwoTrip),
             other => refuse!("invalid upgrade state policy_mode {other:?}. {RECORD_HINT}"),
@@ -221,6 +225,7 @@ pub struct UpgradeState {
     pub policy_commit_sent: bool,
     pub policy_committed: bool,
     pub policy_commit_ambiguous: bool,
+    pub input_stage1_sha256: Option<String>,
     pub staged_stage1_sha256: Option<String>,
     pub staged_stage1_version: Option<String>,
     pub source_sha256: Option<String>,
@@ -365,6 +370,7 @@ impl UpgradeState {
             policy_commit_sent,
             policy_committed,
             policy_commit_ambiguous,
+            input_stage1_sha256: opt_str("input_stage1_sha256")?,
             staged_stage1_sha256: opt_str("staged_stage1_sha256")?,
             staged_stage1_version: opt_str("staged_stage1_version")?,
             source_sha256: opt_str("source_sha256")?,
@@ -421,6 +427,9 @@ impl UpgradeState {
             "policy_commit_ambiguous".into(),
             Value::Bool(self.policy_commit_ambiguous),
         );
+        if self.input_stage1_sha256.is_some() {
+            map.insert("input_stage1_sha256".into(), opt_val(&self.input_stage1_sha256));
+        }
         map.insert(
             "staged_stage1_sha256".into(),
             opt_val(&self.staged_stage1_sha256),
@@ -825,6 +834,8 @@ pub struct Args {
     pub board: Option<String>,
 
     // Stage 1 Aura release input
+    pub aura_version: Option<String>,
+    pub custom: bool,
     pub allow_downgrade: bool,
     pub stage1: Option<String>,
     pub stage1_format: Option<Format>,
@@ -880,6 +891,8 @@ impl Default for Args {
             dev_allow_unqualified: false,
             soc: None,
             board: None,
+            aura_version: None,
+            custom: false,
             allow_downgrade: false,
             stage1: None,
             stage1_format: None,
@@ -922,6 +935,7 @@ pub fn run(args: &Args) -> Result<()> {
         Action::Verify => run_verify(args),
         Action::Finalize => run_finalize(args),
         Action::Rollback => run_rollback(args, &mut startup),
+        Action::Upgrade if args.policy_mode == PolicyMode::Stage1Only => run_aura(args, &mut startup),
         Action::Upgrade => {
             if args.commit && args.policy_mode.uses_sep() {
                 let mut sep = crate::sepdev::SepPnon::open()?;
@@ -936,6 +950,171 @@ pub fn run(args: &Args) -> Result<()> {
             }
         }
     }
+}
+
+fn new_upgrade_state(
+    args: &Args, stub: &Stub, target_firmware: String, original_boot_raw: String,
+    source: String, staged_sha: String, staged_version: Option<String>,
+) -> UpgradeState {
+    UpgradeState {
+        schema_version: STATE_SCHEMA_VERSION,
+        container_uuid: uuid_text(&stub.uuid),
+        vgid: stub.vgid_text(),
+        stub_name: stub.vol(Role::System).name.clone(),
+        target_firmware,
+        policy_mode: args.policy_mode,
+        policy_kind: None,
+        boot_restitched: false,
+        proposed_lpnh_sha256: None,
+        phase: Phase::Preflight,
+        source_sha256: Some(source),
+        staged_journal_sha256: None,
+        closed_journal_sha256: None,
+        rollback_prefixes: Vec::new(),
+        staging_before: None,
+        staging_after: None,
+        dev_allow_unqualified: args.dev_allow_unqualified,
+        backup_dir: None,
+        switched_default: false,
+        original_boot_volume_raw: Some(original_boot_raw),
+        handoff_boot_volume_raw: None,
+        fallback_vgid: None,
+        fallback_name: args.fallback.clone(),
+        retired_policy: false,
+        policy_commit_sent: false,
+        policy_committed: false,
+        policy_commit_ambiguous: false,
+        input_stage1_sha256: None,
+        staged_stage1_sha256: Some(staged_sha),
+        staged_stage1_version: staged_version,
+    }
+}
+
+fn seal_staging(journal: &crate::journal::Journal) -> Result<UpgradeState> {
+    let progress = journal.progress.as_ref().expect("tracked staging");
+    progress.verify(journal.path())?;
+    let mut state = progress.state.clone();
+    state.staging_before = None;
+    state.staging_after = None;
+    let full = journal.encode_prefix(journal.steps.len());
+    if journal.is_empty() || fs::read(journal.path())? != full.as_bytes() {
+        refuse!("cannot confirm staging journal before handoff");
+    }
+    state.staged_journal_sha256 = Some(hex(&sha256(full.as_bytes())));
+    state.rollback_prefixes = (1..journal.steps.len())
+        .map(|count| hex(&sha256(journal.encode_prefix(count).as_bytes())))
+        .collect();
+    Ok(state)
+}
+
+// A Stage 1-only update owns the same journal and startup handoff, but never
+// opens a policy transport or writes Preboot, Recovery or iSCPreboot.
+fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
+    if args.commit && args.container.is_none() {
+        refuse!("name the container with --container-uuid when passing --commit");
+    }
+    if args.commit {
+        ignore_sigpipe();
+    }
+    let options = |commit| Options {
+        device: args.device.clone(),
+        container: args.container,
+        journal: args.journal.clone(),
+        isc: Some(args.isc.clone()),
+        commit,
+    };
+    let ro = Session::open(options(false), false)?;
+    let state_path = state_path_for(args, &ro.stub.uuid);
+    let previous = UpgradeState::load(&state_path, &ro.stub.uuid, &ro.stub.vgid)?;
+    if previous.as_ref().is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+        || !ro.journal.is_empty()
+    {
+        refuse!("an upgrade is already in progress. Check --status before staging Stage 1");
+    }
+    if !args.skip_power_check || is_block_device(&args.device) {
+        check_ac_power()?;
+    }
+    let source = source_digest(&ro)?;
+    let sys = SystemState::read(&ro.stub)?;
+    sys.check_app(&ro.stub)?;
+    let Some(current) = &sys.boot_bin else {
+        refuse!("no installed Stage 1 to back up");
+    };
+    let installed = firmware::installed_release(&ro.stub)?;
+    let Some(sfr) = firmware::system_firmware_from_isc(Some(&args.isc))? else {
+        refuse!("cannot confirm the system firmware floor");
+    };
+    if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
+        refuse!("the system firmware is below the required floor");
+    }
+    let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
+        refuse!("no active boot directory");
+    };
+    firmware::verify_paired_stage1(&ro, &sys, &active, true)?;
+    let name = &ro.stub.vol(Role::System).name;
+    startup.check_name(name)?;
+    let original = startup.read_boot_volume_raw()?;
+    if boot::startup_group(&original).is_none() {
+        refuse!("cannot identify the original startup volume");
+    }
+    let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro.stub, &sys, args)?;
+    if &incoming.boot_bin == current {
+        refuse!("the requested Stage 1 is already installed");
+    }
+    if version.is_none() {
+        refuse!("the requested Stage 1 does not report a version");
+    }
+    let needed = incoming.boot_bin.len() + incoming.step2.as_ref().map_or(0, String::len)
+        + incoming.companions.iter().map(|f| f.bytes.len()).sum::<usize>();
+    if ro.stub.free_bytes()? < needed as u64 + (16 << 20) {
+        refuse!("insufficient free space for Stage 1 and transaction metadata");
+    }
+    let (stage, arm) = firmware::stage1_operations(&ro, &sys, Some(&incoming), &[])?;
+    let stage = stage.ok_or_else(|| Error::Refused("missing Stage 1 operations".into()))?;
+    let backup = format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(current));
+    if ro.stub.find(Role::System, &backup)?.is_some() {
+        refuse!("the previous Stage 1 backup is still present");
+    }
+    if !args.commit {
+        crate::edit::print_plan(Role::System, "stage-stage1", &stage);
+        crate::edit::print_plan(Role::System, "arm-finish", &arm);
+        return Ok(());
+    }
+    let mut state = new_upgrade_state(args, &ro.stub, installed.version, original, source, digest, version);
+    state.input_stage1_sha256 = Some(input_sha);
+    state.policy_mode = PolicyMode::Stage1Only;
+    let planned = ro.journal;
+    drop(ro.stub);
+    // Recheck under the exclusive device open, before publishing any intent.
+    let mut s = Session::open_matching(options(true), true, Some(&planned))?;
+    if Some(source_digest(&s)?) != state.source_sha256
+        || UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)? != previous
+        || !s.journal.is_empty()
+    {
+        refuse!("the installed stub or upgrade record changed during preflight");
+    }
+    state.phase = Phase::BackedUp;
+    state.save(&state_path)?;
+    s.journal.progress = Some(StageProgress::attach(&state_path, &state, &s.journal, s.stub.vgid)?);
+    s.step(Role::System, "stage-stage1", stage)?;
+    s.step(Role::System, "arm-finish", arm)?;
+    let armed = SystemState::read(&s.stub)?;
+    if armed.markers() != Markers::Armed
+        || armed.boot_bin.as_ref() != Some(&incoming.boot_bin)
+        || s.stub.read_optional(Role::System, &backup, stage1::OBJECT_LIMIT as u64)?.as_ref() != Some(current)
+        || !s.baseline_unchanged()?
+    {
+        refuse!("Stage 1, its backup, the installation markers or the original policy failed verification");
+    }
+    state = seal_staging(&s.journal)?;
+    state.phase = Phase::Staged;
+    state.save(&state_path)?;
+    drop(s);
+    select_for_recovery(startup, &mut state)?;
+    state.phase = Phase::ReadyForRecovery;
+    state.save(&state_path)?;
+    print_user_steps(&state, args);
+    Ok(())
 }
 
 fn state_path_for(args: &Args, container: &[u8; 16]) -> PathBuf {
@@ -1217,6 +1396,19 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
             st.policy_mode.as_str(),
             st.phase.as_str()
         );
+    }
+    if st.policy_mode == PolicyMode::Stage1Only {
+        let sys = SystemState::read(&s.stub)?;
+        let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+            refuse!("missing active boot directory");
+        };
+        if s.journal.baseline.as_ref().is_none_or(|base| base.active != active)
+            || boot::active(&s.stub, Role::Recovery)?.as_ref() != Some(&active)
+            || s.journal.steps.iter().any(|step| step.role != Role::System)
+        {
+            refuse!("firmware changed during the Stage 1 update");
+        }
+        firmware::verify_paired_stage1(s, &sys, &active, true)?;
     }
     let inst = firmware::installed_release(&s.stub)?;
     if inst.version != st.target_firmware {
@@ -1674,6 +1866,12 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
     if current.eq_ignore_ascii_case(original) {
         return Ok(false);
     }
+    if st.policy_mode == PolicyMode::Stage1Only && st.switched_default
+        && st.handoff_boot_volume_raw.as_ref().is_some_and(|raw| raw.eq_ignore_ascii_case(&current))
+        && boot::startup_group(&current) == parse_uuid(&st.vgid)
+    {
+        return Ok(true);
+    }
     if st.switched_default
         && let Some(fallback) = st.fallback_vgid.as_deref().and_then(parse_uuid)
         && boot::startup_group(&current) == Some(fallback)
@@ -1723,7 +1921,14 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     // policy exists on iSCPreboot beside a retired directory (post-commit),
     // and refuse rolling back a retired directory when no upgrade state file
     // proves that SEP commit was never sent!
-    let has_retired = boot::has_retired_policy(&args.isc, &vgid_str)?;
+    // A completed firmware upgrade may leave an archived policy directory.
+    // A Stage 1-only journal has no authority to rename that directory.
+    let stage1_only = state.as_ref().is_some_and(|st| st.policy_mode == PolicyMode::Stage1Only);
+    let archived = boot::has_retired_policy(&args.isc, &vgid_str)?;
+    let has_retired = !stage1_only && archived;
+    if stage1_only && ro.journal.steps.iter().any(|step| step.role != Role::System) {
+        refuse!("Stage 1 cancellation cannot modify firmware or policy volumes");
+    }
     let has_live = boot::policies_opt(&args.isc, &vgid_str)?.is_some();
     if has_retired && has_live {
         refuse!(
@@ -1822,7 +2027,9 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         },
         false,
     )?;
-    if after.stub.vgid != vgid || boot::has_retired_policy(&args.isc, &vgid_str)? {
+    if after.stub.vgid != vgid
+        || boot::has_retired_policy(&args.isc, &vgid_str)? != (stage1_only && archived)
+    {
         refuse!("could not verify the restored volume group");
     }
     check_restore(&after, st)?;
@@ -2120,7 +2327,7 @@ where
     }
 
     // Every new upgrade includes a verified channel release or an explicit override.
-    let (staged_boot_obj, staged_sha, staged_version) =
+    let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro.stub, &sys, args)?;
 
     // Legacy stubs may have a different enrolled object. The new object replaces both.
@@ -2218,6 +2425,7 @@ where
                 PolicyMode::FullMainAndRecovery => {
                     "Linux SEP Full-Security main (0x4E) + recovery (0x52) commit with pre-commit boot restitch -> 1 Recovery visit"
                 }
+                PolicyMode::Stage1Only => refuse!("Stage 1 only cannot stage firmware"),
                 PolicyMode::OneTrip => "Linux SEP recovery-policy commit (legacy) -> 1 Recovery visit",
                 PolicyMode::TwoTrip => "2-trip Recovery fallback (no SEP commit)",
             }
@@ -2263,41 +2471,12 @@ where
         None
     };
 
-    let source_sha256 = Some(source_digest(&ro)?);
+    let mut state = new_upgrade_state(
+        args, &ro.stub, args.firmware.clone(), original_boot_raw.clone(),
+        source_digest(&ro)?, staged_sha, staged_version,
+    );
     drop(ro);
-
-    // Initialize durable state file.
-    let mut state = UpgradeState {
-        schema_version: STATE_SCHEMA_VERSION,
-        container_uuid: uuid_text(&container_uuid),
-        vgid: vgid_str.clone(),
-        stub_name: stub_name.clone(),
-        target_firmware: args.firmware.clone(),
-        policy_mode: args.policy_mode,
-        policy_kind: None,
-        boot_restitched: false,
-        proposed_lpnh_sha256: None,
-        phase: Phase::Preflight,
-        source_sha256,
-        staged_journal_sha256: None,
-        closed_journal_sha256: None,
-        rollback_prefixes: Vec::new(),
-        staging_before: None,
-        staging_after: None,
-        dev_allow_unqualified: args.dev_allow_unqualified,
-        backup_dir: None,
-        switched_default: false,
-        original_boot_volume_raw: Some(original_boot_raw.clone()),
-        handoff_boot_volume_raw: None,
-        fallback_vgid: None,
-        fallback_name: args.fallback.clone(),
-        retired_policy: false,
-        policy_commit_sent: false,
-        policy_committed: false,
-        policy_commit_ambiguous: false,
-        staged_stage1_sha256: Some(staged_sha),
-        staged_stage1_version: staged_version,
-    };
+    state.input_stage1_sha256 = Some(input_sha);
     state.save(&state_path)?;
 
     // ---- 2. Verified backups (iSCPreboot, stub container, optional GPT) ----
@@ -2373,20 +2552,7 @@ where
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
         firmware::verify_staged_boot(&stage_sess.stub)?;
-        let journal = &stage_sess.journal;
-        let progress = journal.progress.as_ref().expect("tracked staging");
-        progress.verify(journal.path())?;
-        state = progress.state.clone();
-        state.staging_before = None;
-        state.staging_after = None;
-        let full = journal.encode_prefix(journal.steps.len());
-        if journal.is_empty() || fs::read(journal.path())? != full.as_bytes() {
-            refuse!("cannot confirm staging journal before policy retirement");
-        }
-        state.staged_journal_sha256 = Some(hex(&sha256(full.as_bytes())));
-        state.rollback_prefixes = (1..journal.steps.len())
-            .map(|count| hex(&sha256(journal.encode_prefix(count).as_bytes())))
-            .collect();
+        state = seal_staging(&stage_sess.journal)?;
     }
     state.phase = Phase::Staged;
     state.save(&state_path)?;
@@ -2853,7 +3019,7 @@ fn unwind_precommit<S: StartupControl>(
 
 fn print_user_steps(state: &UpgradeState, args: &Args) {
     match state.policy_mode {
-        PolicyMode::FullMainAndRecovery => {
+        PolicyMode::FullMainAndRecovery | PolicyMode::Stage1Only => {
             say!(
                 "\nREADY FOR RECOVERY\n  \
                  1. Shut down and wait for the Mac to power off.\n  \
@@ -2921,21 +3087,43 @@ fn prepare_stage1_replacement(
     stub: &Stub,
     sys: &SystemState,
     args: &Args,
-) -> Result<(StagedBootObject, String, Option<String>)> {
-    let resolved = stage1_release::resolve(&Stage1Spec {
-        spec: args.stage1.clone().unwrap_or_else(|| "latest".into()),
-        format: args.stage1_format,
-        expected_sha256: args.stage1_sha256.clone(),
-        manifest: args.stage1_manifest.clone(),
-        allow_unqualified: args.dev_allow_unqualified,
-    })?;
+) -> Result<(StagedBootObject, String, Option<String>, String)> {
+    let resolved = if args.aura_version.is_some() || (args.stage1.is_none() && args.stage1_manifest.is_none()) {
+        let installed = firmware::installed_release(stub)?;
+        let soc = qualify::soc_from_chip_id(&installed.chip)?;
+        let (host, _) = qualify::detect_soc_board(None, None, Some(&installed.chip), Some(&installed.device_class))?;
+        if host != soc {
+            refuse!("installed stub and running SoC disagree");
+        }
+        match args.aura_version.as_deref() {
+            Some(path) if stage1_release::custom_path(path) => {
+                stage1_release::resolve_custom(path, &soc, args.custom)?
+            }
+            selector => {
+                let target = if args.policy_mode == PolicyMode::Stage1Only {
+                    &installed.version
+                } else {
+                    &args.firmware
+                };
+                crate::stage1_catalog::resolve(selector, &soc, target, args.commit)?
+            }
+        }
+    } else {
+        stage1_release::resolve(&Stage1Spec {
+            spec: args.stage1.clone().unwrap_or_else(|| "latest".into()),
+            format: args.stage1_format,
+            expected_sha256: args.stage1_sha256.clone(),
+            manifest: args.stage1_manifest.clone(),
+            allow_unqualified: args.dev_allow_unqualified,
+        })?
+    };
     let Some(current_boot_bin) = &sys.boot_bin else {
         refuse!("current Finish Installation boot.bin is missing");
     };
     let chosen_ver = boot::chosen(&stub.vgid_text()).and_then(|props| {
         props
             .into_iter()
-            .find(|(k, _)| *k == "m1n1-stage1-version")
+            .find(|(k, _)| matches!(*k, "aura-stage1-version" | "m1n1-stage1-version"))
             .map(|(_, v)| v)
     });
     let current_ver = m1n1::version(current_boot_bin).or(chosen_ver);
@@ -3052,6 +3240,7 @@ fn prepare_stage1_replacement(
         },
         prepared_sha,
         resolved.version,
+        hex(&resolved.sha256),
     ))
 }
 
@@ -4897,7 +5086,7 @@ mod tests {
         let xid = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
             .unwrap().cx.xid();
         let start = xid();
-        for expected in ["--stage1-manifest", "SHA-256 mismatch"] {
+        for expected in ["no packaged signing key pin", "SHA-256 mismatch"] {
             let err = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None)
                 .unwrap_err().to_string();
             assert!(err.contains(expected), "{err}");
@@ -5347,6 +5536,7 @@ mod tests {
             policy_commit_sent: false,
             policy_committed: false,
             policy_commit_ambiguous: false,
+            input_stage1_sha256: None,
             staged_stage1_sha256: None,
             staged_stage1_version: None,
             source_sha256: None,
@@ -6403,7 +6593,7 @@ mod tests {
             commit: false,
         }, false).unwrap();
         let sys = SystemState::read(&s.stub).unwrap();
-        let (incoming, _, _) = prepare_stage1_replacement(&s.stub, &sys, &args).unwrap();
+        let (incoming, _, _, _) = prepare_stage1_replacement(&s.stub, &sys, &args).unwrap();
         let prepare = |version, build| firmware::UpgradeMedia::prepare(
             &s,
             firmware::Args {
@@ -6907,88 +7097,100 @@ mod tests {
         status_args.commit = false;
         run_status(&status_args).unwrap();
 
-        // Simulate 1TR Stage 1 enrollment against the restitched active directory.
-        let mut s = Session::open(
-            Options {
-                device: env.stub_img.clone(),
-                container: Some(env.container_uuid),
-                journal: args.journal.clone(),
-                isc: Some(env.isc_img.clone()),
-                commit: true,
-            },
-            true,
-        )
-        .unwrap();
-        let vgid_s = s.stub.vgid_text();
-        let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
-        let fuos_im4p = im4p(b"fuos", &boot_bin);
-        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
-        let coih_bytes = sha384(&fuos_im4m);
-        let coih_hex = hex_upper(&coih_bytes);
-        let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
-        let kc_dir = format!(
-            "{vgid_s}/boot/{expected_snuf_nsih}/System/Library/Caches/com.apple.kernelcaches"
-        );
-        crate::edit::apply(
-            &mut s.stub,
-            Role::Preboot,
-            &[
-                crate::edit::Op::Mkdir { path: kc_dir.clone() },
-                crate::edit::Op::Write {
-                    path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
-                    content: crate::edit::Content::Bytes(enrolled_img4),
-                    mode: 0o644,
+        let enroll = |repeat: bool| {
+            // Simulate 1TR Stage 1 enrollment against the restitched active directory.
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: args.journal.clone(),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
                 },
-            ],
-            |_| Ok(()),
-        )
-        .unwrap();
-        crate::edit::apply(
-            &mut s.stub,
-            Role::System,
-            &[
-                crate::edit::Op::Rename {
-                    from: crate::system::IAPM.into(),
-                    to: crate::system::IAPM_OFF.into(),
-                },
-                crate::edit::Op::Rename {
-                    from: crate::system::SV_OFF.into(),
-                    to: crate::system::SV.into(),
-                },
-            ],
-            |_| Ok(()),
-        )
-        .unwrap();
-        drop(s);
-
-        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&expected_snuf_nsih).unwrap();
-        let main_pol = img4_wrap(
-            &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
-            &im4m(
+                true,
+            )
+            .unwrap();
+            let vgid_s = s.stub.vgid_text();
+            let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
+            let fuos_im4p = im4p(b"fuos", &boot_bin);
+            let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+            let coih_bytes = sha384(&fuos_im4m);
+            let coih_hex = hex_upper(&coih_bytes);
+            let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+            let kc_dir = format!(
+                "{vgid_s}/boot/{expected_snuf_nsih}/System/Library/Caches/com.apple.kernelcaches"
+            );
+            if !repeat {
+                crate::edit::apply(
+                    &mut s.stub, Role::Preboot,
+                    &[crate::edit::Op::Mkdir { path: kc_dir.clone() }], |_| Ok(()),
+                ).unwrap();
+            }
+            crate::edit::apply(
+                &mut s.stub,
+                Role::Preboot,
                 &[
-                    (b"nsih", der_oct(&nsih_bytes)),
-                    (b"coih", der_oct(&coih_bytes)),
+
+                    crate::edit::Op::Write {
+                        path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                        content: crate::edit::Content::Bytes(enrolled_img4),
+                        mode: 0o644,
+                    },
                 ],
-                &[],
-            ),
-        );
-        let rec_pol = img4_wrap(
-            &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
-            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
-        );
-        let mut isc = Isc::open(&env.isc_img, true).unwrap();
-        isc.remove(&[
-            iscp::path(&env.vgid, &nonce2, Part::Main),
-            iscp::path(&env.vgid, &nonce2, Part::Recovery),
-        ])
-        .unwrap();
-        isc.write_new(&[
-            (iscp::path(&env.vgid, &nonce2, Part::Main), main_pol),
-            (iscp::path(&env.vgid, &nonce2, Part::Recovery), rec_pol),
-            (iscp::path(&env.vgid, &nonce2, Part::Fuos), fuos_im4m),
-        ])
-        .unwrap();
-        drop(isc);
+                |_| Ok(()),
+            )
+            .unwrap();
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[
+                    crate::edit::Op::Rename {
+                        from: crate::system::IAPM.into(),
+                        to: crate::system::IAPM_OFF.into(),
+                    },
+                    crate::edit::Op::Rename {
+                        from: crate::system::SV_OFF.into(),
+                        to: crate::system::SV.into(),
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+            drop(s);
+
+            let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&expected_snuf_nsih).unwrap();
+            let main_pol = img4_wrap(
+                &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
+                &im4m(
+                    &[
+                        (b"nsih", der_oct(&nsih_bytes)),
+                        (b"coih", der_oct(&coih_bytes)),
+                    ],
+                    &[],
+                ),
+            );
+            let rec_pol = img4_wrap(
+                &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
+                &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+            );
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            if repeat {
+                isc.remove(&[iscp::path(&env.vgid, &nonce2, Part::Fuos)]).unwrap();
+            }
+            isc.remove(&[
+                iscp::path(&env.vgid, &nonce2, Part::Main),
+                iscp::path(&env.vgid, &nonce2, Part::Recovery),
+            ])
+            .unwrap();
+            isc.write_new(&[
+                (iscp::path(&env.vgid, &nonce2, Part::Main), main_pol),
+                (iscp::path(&env.vgid, &nonce2, Part::Recovery), rec_pol),
+                (iscp::path(&env.vgid, &nonce2, Part::Fuos), fuos_im4m),
+            ])
+            .unwrap();
+            drop(isc);
+        };
+        enroll(false);
 
         // Both --verify and --finalize --commit MUST PASS against the post-restitch journal!
         let mut verify_args = base_upgrade_args(&env);
@@ -7007,6 +7209,50 @@ mod tests {
         assert_eq!(final_st.phase, Phase::Finalized);
         assert_eq!(final_st.policy_kind, Some(PolicyKind::FullMainAndRecovery));
         assert!(final_st.boot_restitched);
+
+        let mut only = base_upgrade_args(&env);
+        only.policy_mode = PolicyMode::Stage1Only;
+        only.ipsw = None;
+        only.apticket = None;
+        let incoming = env.tmp.0.join("next-aura.bin");
+        let mut local = make_slim_stage1("1.0.0b21.1");
+        local[7] = 0x14;
+        local[640..649].copy_from_slice(b"mcc,t8112");
+        fs::write(&incoming, &local).unwrap();
+        only.aura_version = Some(incoming.to_string_lossy().into_owned());
+        only.custom = true;
+        only.stage1_manifest = None;
+        let before = sha256(&fs::read(&env.isc_img).unwrap());
+        only.commit = false;
+        let mut damaged = local.clone();
+        damaged[512] ^= 1;
+        fs::write(&incoming, damaged).unwrap();
+        assert!(run_aura(&only, &mut startup).unwrap_err().to_string().contains("CRC-32"));
+        fs::write(&incoming, &local).unwrap();
+        run_aura(&only, &mut startup).unwrap();
+        assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
+        only.commit = true;
+        run_aura(&only, &mut startup).unwrap();
+        assert!(run_aura(&only, &mut startup).is_err());
+        assert!(run_verify(&verify_args).is_err());
+        let staged = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        assert_eq!(staged.policy_mode, PolicyMode::Stage1Only);
+        assert_eq!(staged.phase, Phase::ReadyForRecovery);
+        assert_eq!(staged.target_firmware, "27.2");
+        assert_eq!(staged.input_stage1_sha256, Some(hex(&sha256(&local))));
+        assert_eq!(staged.staged_stage1_version.as_deref(), Some("1.0.0b21.1"));
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        run_rollback(&only, &mut startup).unwrap();
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        run_aura(&only, &mut startup).unwrap();
+        enroll(true);
+        run_verify(&verify_args).unwrap();
+        run_finalize(&fin_args).unwrap();
+        let done = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        assert_eq!(done.policy_mode, PolicyMode::Stage1Only);
+        assert_eq!(done.phase, Phase::Finalized);
+        assert_eq!(done.target_firmware, "27.2");
+        assert!(boot::has_retired_policy(&env.isc_img, &done.vgid).unwrap());
     }
 
     fn check_reset_cancellation(args: &Args, startup: &mut MockStartup, env: &Env) {
