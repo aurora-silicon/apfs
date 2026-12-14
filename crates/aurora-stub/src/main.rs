@@ -563,6 +563,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
+        if command == "relocate-grow" && flag == "--journal" {
+            return Err(usage(
+                "relocate-grow takes --journal-file or --journal-lba instead of --journal".into(),
+            ));
+        }
         let common = [
             "--device",
             "--container-uuid",
@@ -1681,6 +1686,14 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Args, Error> {
         parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn relocation_rejects_the_unrelated_journal_option() {
+        assert!(parse_args(&["relocate-grow", "--journal", "state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal=state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal-file", "state"]).is_ok());
+        assert!(parse_args(&["relocate-grow", "--journal-lba=960"]).is_ok());
     }
 
     #[test]

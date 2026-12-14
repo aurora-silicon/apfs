@@ -7,11 +7,21 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export PATH="$tmp:$PATH" AURORA_STUB="$tmp/stub" AURORA_POWER_WAIT_SECS=3
 export ticks="$tmp/ticks" calls="$tmp/calls"
-printf '#!/bin/sh\nexit 0\n' >"$tmp/udevadm"
+export settled="$tmp/settled" observed="$tmp/observed"
+cat >"$tmp/udevadm" <<'UDEV'
+#!/bin/sh
+set -eu
+test "$*" = "settle --timeout=5"
+test ! -e "$observed"
+test "${settle_failure:-0}" = 0 || exit 7
+touch "$settled"
+UDEV
 printf '#!/bin/sh\necho tick >>"$ticks"\n' >"$tmp/sleep"
 cat >"$tmp/stub" <<'STUB'
 #!/bin/sh
 set -eu
+touch "$observed"
+test -f "$settled" || exit 12
 # The same journal and chassis must be selected for every call.
 case "$*" in
     "relocate-grow "*" --journal-file state --chassis-type desktop") ;;
@@ -31,6 +41,7 @@ STUB
 chmod +x "$tmp/stub" "$tmp/sleep" "$tmp/udevadm"
 
 run_hook() {
+    rm -f "$observed" "$settled"
     : >"$ticks"
     : >"$calls"
     rc=0
@@ -39,6 +50,14 @@ run_hook() {
 export status ready
 ready=0
 status='RELOCATE_STATUS active=false disk=disk'
+export settle_failure=1
+run_hook
+test "$rc" = 7
+test ! -e "$observed"
+unset settle_failure
+AURORA_POWER_WAIT_SECS=0 run_hook
+test "$rc" = 0
+test -e "$observed"
 run_hook
 test "$rc" = 0
 test ! -s "$calls"

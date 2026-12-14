@@ -30,6 +30,12 @@ shift
 AURORA_STUB=${AURORA_STUB:-aurora-stub}
 POWER_WAIT_SECS=${AURORA_POWER_WAIT_SECS:-10}
 
+# Persistent device links must settle before the first journal lookup,
+# including when the telemetry wait is disabled. Some images use devtmpfs.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=5
+fi
+
 STATUS_OUT=$("$AURORA_STUB" relocate-grow --status --disk "$DISK" "$@")
 printf '%s\n' "$STATUS_OUT"
 
@@ -48,7 +54,6 @@ esac
 # AC may appear before a laptop battery. The read-only plan checks the live
 # chassis and the journal's battery requirement, even on a different boot.
 if [ "$POWER_WAIT_SECS" -gt 0 ] 2>/dev/null; then
-    command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=5 2>/dev/null || true
     i=0
     while ! "$AURORA_STUB" relocate-grow "$action" --disk "$DISK" --dry-run "$@" >/dev/null 2>&1; do
         i=$((i + 1))
