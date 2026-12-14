@@ -57,6 +57,7 @@ pub struct Enrolled {
     /// SHA-384 of its IM4P, which the manifest's `fuos` digest must equal.
     pub im4p_sha384: [u8; 48],
     pub description: String,
+    /// SHA-256 of the logical boot.bin bytes, after any IM4P decompression.
     pub payload_sha256: [u8; 32],
     pub payload_len: usize,
     /// Uncompressed payload length when the `fuos` IM4P carries compression
@@ -131,10 +132,34 @@ pub fn enrolled_for(stub: &Stub, preferred_coih: Option<&str>) -> Result<Option<
         manifest: img.im4m.to_vec(),
         im4p_sha384: sha384(img.im4p.raw),
         description: String::from_utf8_lossy(img.im4p.description).into_owned(),
-        payload_sha256: sha256(img.im4p.payload),
+        payload_sha256: logical_sha256(img.im4p.payload, img.im4p.compression)?,
         payload_len: img.im4p.payload.len(),
         uncompressed_len: img.im4p.compression.map(|c| c.uncompressed_size),
     }))
+}
+
+// The manifest binds the original, encoded IM4P. Only the comparison
+// against the file on System uses the logical (uncompressed) contents.
+fn logical_sha256(
+    payload: &[u8],
+    compression: Option<crate::image4::Compression>,
+) -> Result<[u8; 32]> {
+    use crate::error::Error;
+    let Some(info) = compression else {
+        return Ok(sha256(payload));
+    };
+    if info.algorithm != 1 || !(1..=OBJECT_LIMIT).contains(&info.uncompressed_size) {
+        refuse!("unsupported fuOS compression or invalid expanded length");
+    }
+    let size = info.uncompressed_size as usize;
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(size)
+        .map_err(|_| Error::Image4("cannot allocate expanded fuOS"))?;
+    decoded.resize(size, 0);
+    apfuse_compress::lzfse::decompress_exact(payload, &mut decoded)
+        .map_err(|_| Error::Image4("invalid compressed fuOS payload or length"))?;
+    Ok(sha256(&decoded))
 }
 
 impl Enrolled {
@@ -532,6 +557,26 @@ pub fn sha8(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compressed_enrollment_matches_only_the_logical_object() {
+        let src = b"bvx-\x03\0\0\0abcbvx$";
+        let meta = |algorithm, uncompressed_size| {
+            Some(crate::image4::Compression {
+                algorithm,
+                uncompressed_size,
+            })
+        };
+        let got = logical_sha256(src, meta(1, 3)).unwrap();
+        assert_eq!(got, logical_sha256(b"abc", None).unwrap());
+        assert_ne!(got, sha256(src));
+        assert_ne!(got, sha256(b"abd"));
+        for size in [0, 2, 4, OBJECT_LIMIT + 1, u64::MAX] {
+            assert!(logical_sha256(src, meta(1, size)).is_err());
+        }
+        assert!(logical_sha256(src, meta(2, 3)).is_err());
+        assert!(logical_sha256(b"bad!", meta(1, 3)).is_err());
+    }
+
     use super::*;
 
     #[test]
