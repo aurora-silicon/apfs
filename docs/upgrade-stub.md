@@ -19,10 +19,26 @@ command asks for confirmation in a terminal before staging and asks again
 before powering off. With an explicit `--device`, writes still require
 `--commit`. A dry run cannot be combined with a write.
 
-This draft still needs the read-only owner Preboot mount and container for
-a Full policy commit, an explicit fallback name when upgrading the startup
-default, and explicit growth options when needed. Production release keys
-and image integration are pending.
+A Full upgrade needs one sealed macOS installation with matching main and
+Recovery policies on the same disk. If there are several, choose one with
+`--owner-volume-group <uuid>`. If several users can unlock it, choose the
+owner with `--owner <uuid>`. The helper mounts only that installation's Preboot
+volume by UUID, read-only in a private Linux mount namespace. It checks the
+mount, reads the selected owner's records and unmounts before asking for
+the password. Missing or stale records on the stub are updated through the
+upgrade journal after backup. An explicit device upgrade still requires
+`--owner-container` and `--owner-mount` for Full policy authorization.
+
+When another volume is already the startup default it must be a verified
+fallback. If the target itself is the default, the command prefers an
+enrolled Linux stub with matching boot directories and paired policies.
+Otherwise it can use a sealed macOS install with paired policies. Choose
+among eligible volumes with `--fallback <name>`. An ambiguous picker name
+or changed startup selection stops the upgrade. Check `--status` and keep
+the records if a change occurs after staging.
+
+Growth still requires explicit options. Production release keys and image
+integration are pending.
 
 ## First Linux boot
 
@@ -135,9 +151,8 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - Retires the entire target `<vgid>/LocalPolicy` directory to
      `<vgid>/LocalPolicy.before-upgrade`, bringing the group into the no-live-policy
      state proven on J616s (`traces/installer/20261207-j616s-p10-group/`).
-   - Prompts the Mac owner's password once in memory (from `--password-fd` or
-     no-echo `/dev/tty`, zeroized on drop, never written to disk/logs/env) and
-     runs `aurora-stub policy` (`Phase::Commit`) through `/dev/sep-pnon` to
+   - Uses the Mac owner password collected before backup (no-echo `/dev/tty`
+     in automatic mode, zeroized on drop) and runs `aurora-stub policy` (`Phase::Commit`) through `/dev/sep-pnon` to
      prepare Full main and Recovery policies for the target. The pre-commit
      hook checks the restitched boot files before committing the pair. Earlier
      recovery-only upgrade records retain their original verification rules.

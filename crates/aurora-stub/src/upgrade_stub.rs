@@ -826,6 +826,7 @@ pub struct Args {
     pub state_path: Option<PathBuf>,
     pub commit: bool,
     pub interactive: bool,
+    pub peers: Option<Vec<PathBuf>>,
     pub automatic_handoff: Option<UpgradeState>,
 
     // Target firmware & qualification
@@ -889,6 +890,7 @@ impl Default for Args {
             state_path: None,
             commit: false,
             interactive: false,
+            peers: None,
             automatic_handoff: None,
             firmware: DEFAULT_TARGET_FIRMWARE.into(),
             ipsw: None,
@@ -2323,7 +2325,7 @@ where
         println!(
             "  owner records: missing {} on stub Preboot{}",
             missing_owner_files.join(", "),
-            if args.owner_container.is_some() && args.owner_mount.is_some() {
+            if args.peers.is_some() || (args.owner_container.is_some() && args.owner_mount.is_some()) {
                 " (will refresh via owner-sync)"
             } else {
                 ""
@@ -2332,10 +2334,10 @@ where
     }
 
     // Verify iSCPreboot has at least one OTHER complete paired fallback group.
-    let other_complete: Vec<[u8; 16]> = {
+    let paired_groups = || -> Result<Vec<[u8; 16]>> {
         let isc_ro = Isc::open(&args.isc, false)?;
         let listing = isc_ro.listing()?;
-        listing
+        Ok(listing
             .iter()
             .filter(|(g, gens)| {
                 **g != vgid
@@ -2344,8 +2346,9 @@ where
                         .any(|parts| parts.contains(&Part::Main) && parts.contains(&Part::Recovery))
             })
             .map(|(g, _)| *g)
-            .collect()
+            .collect())
     };
+    let other_complete = paired_groups()?;
     if other_complete.is_empty() {
         refuse!(
             "iSCPreboot has no other volume group with a complete LocalPolicy (Main + Recovery) \
@@ -2366,7 +2369,21 @@ where
         startup.check_name(&stub_name)?;
     }
     let need_default_swap = current_default == vgid;
-    if need_default_swap && args.fallback.is_none() {
+    let resolve = |paired: &[[u8; 16]]| args.peers.as_ref().map(|peers| {
+        let plan = crate::upgrade_source::resolve(
+            peers, args, paired, vgid, &stub_name, current_default,
+        )?;
+        startup.verify_picker(if need_default_swap { &stub_name } else { &plan.fallback })?;
+        startup.check_name(&plan.fallback)?;
+        let policies = boot::policies_opt(&args.isc, &uuid_text(&plan.group))?;
+        boot::check_retire(&vgid, &plan.group, policies.as_ref(), true, args.from_this_stub)?;
+        println!("  fallback:        {:?} ({})", plan.fallback,
+            if need_default_swap { "temporary startup selection" } else { "current default" });
+        Ok::<_, Error>(plan)
+    }).transpose();
+    let automatic = resolve(&other_complete)?;
+    let fallback = automatic.as_ref().map(|p| p.fallback.as_str()).or(args.fallback.as_deref());
+    if need_default_swap && fallback.is_none() {
         refuse!(
             "stub {stub_name:?} is the current startup default; pass --fallback <volume-name> \
              (for example \"Macintosh HD\") for the temporary NVRAM default swap"
@@ -2409,7 +2426,7 @@ where
                 args.policy_mode.as_str()
             );
         }
-        if injected_owner_secret.is_none()
+        if injected_owner_secret.is_none() && automatic.is_none()
             && (args.owner_container.is_none() || args.owner_mount.is_none())
         {
             refuse!(
@@ -2475,7 +2492,7 @@ where
             if need_default_swap {
                 format!(
                     " with temporary default swap to {:?}",
-                    args.fallback.as_deref().unwrap_or("?")
+                    fallback.unwrap_or("?")
                 )
             } else {
                 String::new()
@@ -2507,15 +2524,25 @@ where
 
     // Collect owner password in memory BEFORE writing to disk if a SEP commit
     // mode is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
+    let mut owner_files = None;
     let owner_auth = if args.policy_mode.uses_sep() {
         match injected_owner_secret {
             Some(pair) => Some(pair),
             None => {
-                let cont = args.owner_container.as_ref().expect("checked above");
-                let mnt = args.owner_mount.as_ref().expect("checked above");
-                let (vol, grp) = owner::macos_data_volume(cont, args.owner_volume_group)?;
-                let user = owner::choose_owner(mnt, &grp, args.owner)?;
-                let (unlock, vkey) = owner::records(mnt, &vol, &grp, &user)?;
+                let (unlock, vkey) = if let Some(plan) = &automatic {
+                    let (files, unlock, key) = plan.owner.read(args.owner)?;
+                    if owner_refresh_needed(&ro.stub, &files.user)? {
+                        println!("  owner records: refreshing the selected owner on stub Preboot");
+                        owner_files = Some(files);
+                    }
+                    (unlock, key)
+                } else {
+                    let cont = args.owner_container.as_ref().expect("checked above");
+                    let mnt = args.owner_mount.as_ref().expect("checked above");
+                    let (vol, grp) = owner::macos_data_volume(cont, args.owner_volume_group)?;
+                    let user = owner::choose_owner(mnt, &grp, args.owner)?;
+                    owner::records(mnt, &vol, &grp, &user)?
+                };
                 let pw = match args.password_fd {
                     Some(fd) => owner::password_from_fd(fd)?,
                     None => prompt_password_no_echo(&format!(
@@ -2535,6 +2562,13 @@ where
         source_digest(&ro)?, staged_sha, staged_version,
     );
     drop(ro);
+    if let Some(plan) = &automatic {
+        if startup.read_boot_volume_raw()? != original_boot_raw {
+            refuse!("startup selection changed during preflight");
+        }
+        state.fallback_name = Some(plan.fallback.clone());
+        state.fallback_vgid = Some(uuid_text(&plan.group));
+    }
     state.input_stage1_sha256 = Some(input_sha);
     state.save(&state_path)?;
 
@@ -2565,10 +2599,15 @@ where
         )?;
     }
 
-    // ---- 4. Optional owner-sync if owner files were missing ----
-    if !missing_owner_files.is_empty()
+    // ---- 4. Journal missing or stale owner records on the stub only. ----
+    if !missing_owner_files.is_empty() && owner_files.is_none()
         && let (Some(cont), Some(mnt)) = (&args.owner_container, &args.owner_mount)
     {
+        owner_files = Some(owner::OwnerFiles::from_macos(
+            cont, mnt, args.owner, args.owner_volume_group,
+        )?);
+    }
+    if let Some(files) = owner_files {
         let mut sync_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
@@ -2581,13 +2620,10 @@ where
             None,
             Some((&state_path, &state)),
         )?;
-        let files = owner::OwnerFiles::from_macos(
-            cont,
-            mnt,
-            args.owner,
-            args.owner_volume_group,
-        )?;
         owner::sync(&mut sync_sess, &files)?;
+        if owner_refresh_needed(&sync_sess.stub, &files.user)? {
+            refuse!("could not verify the selected owner on stub Preboot after synchronization");
+        }
         let progress = sync_sess.journal.progress.as_ref().expect("tracked owner sync");
         progress.verify(sync_sess.journal.path())?;
         state = progress.state.clone();
@@ -2633,8 +2669,23 @@ where
     };
 
     // ---- 6. Temporary NVRAM default swap (if target stub is default) ----
+    if let Some(plan) = &automatic {
+        // Recheck selection, name and policy after the potentially lengthy media writes.
+        let recheck = (|| -> Result<()> {
+            if resolve(&paired_groups()?)?.as_ref() != Some(plan)
+                || startup.read_boot_volume_raw()? != original_boot_raw
+            {
+                refuse!("owner or startup selection changed while staging. Keep the upgrade records");
+            }
+            Ok(())
+        })();
+        if let Err(e) = recheck {
+            unwind_precommit(args, startup, &mut state, &state_path, &e);
+            return Err(e);
+        }
+    }
     if need_default_swap {
-        let fb_name = args.fallback.as_deref().expect("checked in preflight");
+        let fb_name = fallback.expect("checked in preflight");
         say!("Switching NVRAM default temporarily to fallback {fb_name:?} ...");
         // Persist intent before writing NVRAM so interruption knows to restore.
         state.switched_default = true;
@@ -2647,6 +2698,15 @@ where
                 return Err(e);
             }
         };
+        if let Some(plan) = &automatic {
+            if fb_vgid != plan.group {
+                refuse!("the selected fallback group differs from the verified group. Check the startup volume before rebooting and keep all upgrade records");
+            }
+            if let Err(e) = startup.verify_picker(fb_name) {
+                unwind_precommit(args, startup, &mut state, &state_path, &e);
+                return Err(e);
+            }
+        }
         // Persist the resolved fallback group immediately after NVRAM changes so
         // unwind_precommit / run_rollback recognizes the active fallback default
         // if any subsequent check (policies_opt / check_retire) fails.
@@ -2697,6 +2757,13 @@ where
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
+    }
+
+    if let Some(plan) = &automatic {
+        if startup.current_default()? != plan.group {
+            refuse!("startup group changed before policy retirement. Check the startup volume and keep the upgrade records");
+        }
+        startup.verify_picker(&plan.fallback)?;
     }
 
     // ---- 7. Retire entire target LocalPolicy directory ----
@@ -3442,14 +3509,24 @@ fn validate_launcher_bundle(
     Ok(())
 }
 
+fn owner_refresh_needed(stub: &Stub, user: &[u8; 16]) -> Result<bool> {
+    let group = stub.vgid_text();
+    for name in owner::OWNER_FILES {
+        let path = format!("{group}/var/db/{name}");
+        let Some(bytes) = stub.read_optional(Role::Preboot, &path, 1 << 20)? else {
+            return Ok(true);
+        };
+        if owner::check_owner_record(name, &bytes, user).is_err() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
     let vgid = stub.vgid_text();
     let mut missing = Vec::new();
-    for name in [
-        "AdminUserRecoveryInfo.plist",
-        "AllUsersInfo.plist",
-        "CryptoUserInfo.plist",
-    ] {
+    for name in owner::OWNER_FILES {
         if !stub
             .find(Role::Preboot, &format!("{vgid}/var/db/{name}"))?
             .is_some_and(|n| n.kind == stub::Kind::File)
@@ -7045,6 +7122,25 @@ mod tests {
                     " 1) Aurora Test", "*foo) Aurora Test", "*1) Aurora Test Extra",
                     "*1) Aurora Test\ntrailing", "*1) aurora test"] {
             assert!(check_picker(bad, "Aurora Test", true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn owner_refresh_detects_a_stale_complete_set_on_stub_preboot() {
+        let env = build_env("owner-refresh", "27.2", false);
+        let mut session = Session::open(Options {
+            device: env.stub_img.clone(), container: Some(env.container_uuid),
+            journal: Some(env.tmp.0.join("owner.journal")), isc: Some(env.isc_img.clone()),
+            commit: true,
+        }, true).unwrap();
+        for user in [[45;16], [46;16]] {
+            assert!(owner_refresh_needed(&session.stub, &user).unwrap());
+            let files = owner::OWNER_FILES.into_iter().map(|name|
+                (name, owner::test_owner_plist(name, &[&uuid_text(&user)]))
+            ).collect();
+            owner::sync(&mut session, &owner::OwnerFiles::new(user, files).unwrap()).unwrap();
+            assert!(!owner_refresh_needed(&session.stub, &user).unwrap());
+            assert!(check_stub_owner_files(&session.stub).unwrap().is_empty());
         }
     }
 

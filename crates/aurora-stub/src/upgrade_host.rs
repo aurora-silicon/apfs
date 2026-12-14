@@ -23,6 +23,7 @@ struct Target {
     device: PathBuf,
     isc: PathBuf,
     disk: PathBuf,
+    peers: Vec<PathBuf>,
     container: [u8; 16],
     group: [u8; 16],
     name: String,
@@ -100,6 +101,13 @@ fn select(
             device: path.into(),
             isc: PathBuf::from(isc),
             disk: PathBuf::from(disk),
+            peers: partitions
+                .iter()
+                .filter_map(|&(peer, parent, kind)| {
+                    (parent == *disk && kind.eq_ignore_ascii_case(APFS) && peer != path)
+                        .then(|| PathBuf::from(peer))
+                })
+                .collect(),
             container,
             group,
             name,
@@ -170,6 +178,8 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.soc.is_some()
         || args.board.is_some()
         || args.password_fd.is_some()
+        || args.owner_container.is_some()
+        || args.owner_mount.is_some()
         || args.step2.is_some()
         || !args.launcher_files.is_empty()
         || args.poweroff
@@ -198,6 +208,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
         if args.command == "upgrade-stub" {
             args.from_this_stub = true;
             args.disk = Some(target.disk);
+            args.peers = Some(target.peers);
             if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
                 args.ipsw = Some(IPSW.into());
             }
@@ -303,6 +314,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(target.device, PathBuf::from("/dev/d3"));
+        assert_eq!(target.peers, [PathBuf::from("/dev/d2")]);
         assert!(pick(vec![isc.clone(), row("d2", "d")]).is_err());
         assert!(pick(vec![isc.clone(), row("d3", "d"), row("d4", "d")]).is_err());
         assert!(pick(vec![isc.clone(), isc, row("d3", "d")]).is_err());

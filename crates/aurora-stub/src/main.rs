@@ -72,6 +72,7 @@ mod system;
 mod sysfw;
 mod tss;
 mod upgrade_host;
+mod upgrade_source;
 mod upgrade_stub;
 mod zip;
 
@@ -83,6 +84,7 @@ use session::{Options, Session};
 
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
+       aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
        aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
@@ -235,10 +237,10 @@ commands:
       --two-trip               skip Linux SEP commit (two-visit Recovery fallback)
       --full-main-policy       explicitly select the default Full policy pair
       --allow-downgrade        permit an older Aura Stage 1 version
-      --fallback <name>        fallback startup volume name for temporary NVRAM swap
+      --fallback <name>        choose among eligible temporary startup volumes
       --fallback-default       keep the fallback as NVRAM default until 1TR completes
       --from-this-stub         confirm upgrading the stub that booted this Linux
-      --owner-container <path> macOS container (read only) for SEP owner proof
+      --owner-container <path> explicit device mode only, read-only owner source
       --owner-mount <dir>      its Preboot volume, mounted read only
       --owner <uuid>           the owner (default: the only user macOS lists)
       --owner-volume-group <uuid>
@@ -328,6 +330,7 @@ struct Args {
     custom: bool,
     list_releases: bool,
     interactive: bool,
+    peers: Option<Vec<PathBuf>>,
     stage1: Option<String>,
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
@@ -1073,6 +1076,7 @@ fn upgrade_stub_command(
     let owner_volume_group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
     let up_args = upgrade_stub::Args {
         interactive: a.interactive,
+        peers: a.peers,
         automatic_handoff: None,
         action,
         device,
