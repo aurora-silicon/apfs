@@ -130,15 +130,15 @@ pub enum Done {
 pub(crate) fn redact_ecid_in_path(path: &str) -> Cow<'_, str> {
     fn redact_segment(seg: &str) -> Option<String> {
         let lower = seg.to_ascii_lowercase();
-        if seg.len() <= "apticket.".len() + ".im4m".len()
-            || !lower.starts_with("apticket.")
-            || !lower.ends_with(".im4m")
-        {
+        let ticket = lower.strip_prefix("apticket.")?;
+        // Keep the temporary or backup suffix visible in transaction plans.
+        // ASCII case conversion preserves byte offsets in the original path.
+        let (name, tail) = ticket.split_once(".im4m")?;
+        if !tail.is_empty() && !tail.starts_with('.') {
             return None;
         }
-        let prefix = &seg[.."apticket.".len()];
-        let suffix = &seg[seg.len() - ".im4m".len()..];
-        let middle = &seg["apticket.".len()..seg.len() - ".im4m".len()];
+        let (prefix, rest) = seg.split_at("apticket.".len());
+        let (middle, suffix) = rest.split_at(name.len());
         let (class, id) = middle.rsplit_once('.')?;
         if class.is_empty() || id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -659,6 +659,35 @@ pub fn print_plan(role: Role, title: &str, ops: &[Op]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_staged_and_retired_ticket_paths() {
+        let base = "group/Restore/APTicket.sample.1234aBcD.IM4M";
+        let shown = "group/Restore/APTicket.sample.<redacted>.IM4M";
+        for suffix in [".next", ".prev-0011223344556677"] {
+            let from = format!("{base}{suffix}");
+            let to = format!("{base}.next");
+            let op = Op::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            assert_eq!(redact_ecid_in_path(&from), format!("{shown}{suffix}"));
+            let rendered = op.to_string();
+            assert!(rendered.contains(&format!("{shown}{suffix}")));
+            assert!(rendered.ends_with(&format!("{shown}.next")));
+            assert!(!rendered.contains("1234aBcD"));
+            assert!(matches!(op, Op::Rename { from: a, to: b } if a == from && b == to));
+        }
+        for path in [
+            "apticket.sample.im4m.next",
+            "apticket.sample.abcd.im4more",
+            "apticket.sample.xyz.im4m.prev-1234",
+            "apticket.im4m.next",
+            "other.sample.1234.im4m.next",
+        ] {
+            assert_eq!(redact_ecid_in_path(path), path);
+        }
+    }
 
     #[test]
     fn redacts_ecid_in_personalized_apticket_paths_only() {

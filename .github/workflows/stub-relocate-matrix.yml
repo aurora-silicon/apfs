@@ -1,0 +1,74 @@
+name: In-place stub grow and relocation matrix
+
+on:
+  pull_request:
+    paths:
+      - 'crates/aurora-stub/**'
+      - 'crates/apfuse-fs/**'
+      - 'crates/apfuse-cli/**'
+      - 'harness/linux/stub-relocate-matrix.py'
+      - 'harness/linux/aurora-relocate-initramfs.sh'
+      - 'harness/linux/test-relocate-initramfs.sh'
+      - 'harness/linux/aurora-relocate.install'
+      - 'harness/linux/test-relocate-install.sh'
+      - '.github/workflows/stub-relocate-matrix.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: stub-relocate-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stub-relocate-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Exercise initramfs journal and power wait
+        run: |
+          sh harness/linux/test-relocate-initramfs.sh
+          bash harness/linux/test-relocate-install.sh
+
+      - name: Install storage and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            btrfs-progs \
+            cryptsetup \
+            cryptsetup-bin \
+            dmsetup \
+            dosfstools \
+            e2fsprogs \
+            keyutils \
+            python3 \
+            qemu-system-x86 \
+            util-linux
+          if apt-cache show systemd-cryptsetup >/dev/null 2>&1; then
+            sudo apt-get install -y systemd-cryptsetup
+          fi
+
+      - name: Build aurora-stub and apfuse-cli
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+        run: cargo build --release -p aurora-stub -p apfuse-cli
+
+      - name: Run stub_relocate unit tests
+        run: cargo test -p aurora-stub stub_relocate
+
+      - name: Run in-place stub grow and power-cut loop matrix
+        run: |
+          sudo python3 harness/linux/stub-relocate-matrix.py \
+            --backend loop --journal-vm \
+            --bin target/release/aurora-stub \
+            --apfuse-bin target/release/apfuse \
+            --report-md "$RUNNER_TEMP/relocate-matrix.md" \
+            --report-tsv "$RUNNER_TEMP/relocate-matrix.tsv"
+
+      - name: Publish matrix summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/relocate-matrix.md" ]; then
+            cat "$RUNNER_TEMP/relocate-matrix.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

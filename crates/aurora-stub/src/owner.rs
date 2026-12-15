@@ -589,6 +589,26 @@ impl SecretBytes {
     pub fn empty() -> Self {
         Self(Vec::new())
     }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    /// Append a byte only when capacity already suffices, avoiding heap
+    /// reallocation that could leave unzeroized secret prefixes behind.
+    pub fn push_byte(&mut self, byte: u8) -> bool {
+        if self.0.len() < self.0.capacity() {
+            self.0.push(byte);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
 }
 
 impl core::ops::Deref for SecretBytes {
@@ -613,7 +633,7 @@ impl Drop for SecretBytes {
 }
 
 /// Maximum password length accepted by the SEP enclave (`sepdev::PASSWORD_MAX`).
-const PASSWORD_MAX: usize = 256;
+pub const PASSWORD_MAX: usize = 256;
 
 fn extract_password_line(mut raw: SecretBytes) -> Result<SecretBytes> {
     let end = raw.0.iter().position(|&b| b == b'\n').unwrap_or(raw.0.len());

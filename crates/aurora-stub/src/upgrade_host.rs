@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: MIT OR GPL-2.0-only
+//! Resolve the booted group first. An explicit upgrade target must identify
+//! a unique additional stub on that same disk.
+
+use crate::error::{Error, Result, refuse};
+use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
+use crate::upgrade_stub::{self, Action, Phase, PolicyMode, UpgradeState};
+use crate::{Args, firmware, json};
+use std::fs;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::process::Command;
+
+const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+const ISC: &str = "69646961-6700-11aa-aa11-00306543ecac";
+const IPSW: &str = concat!(
+    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/",
+    "UniversalMac_27.2_26B123_Restore.ipsw"
+);
+
+#[derive(Debug)]
+struct Target {
+    device: PathBuf,
+    isc: PathBuf,
+    disk: PathBuf,
+    peers: Vec<PathBuf>,
+    container: [u8; 16],
+    group: [u8; 16],
+    name: String,
+}
+
+fn uuid(name: &str) -> Result<[u8; 16]> {
+    let data = fs::read(format!("/proc/device-tree/chosen/{name}"))?;
+    let parsed = if data.len() == 16 {
+        <[u8; 16]>::try_from(data).ok()
+    } else {
+        std::str::from_utf8(&data)
+            .ok()
+            .and_then(|s| parse_uuid(s.trim_end_matches('\0')))
+    };
+    parsed
+        .filter(|b| *b != [0; 16])
+        .ok_or_else(|| Error::Refused(format!("invalid boot property {name}")))
+}
+
+fn select(
+    listing: &str,
+    group: [u8; 16],
+    mut identify: impl FnMut(&str) -> Option<([u8; 16], [u8; 16], String)>,
+) -> Result<Target> {
+    let doc = json::parse(listing)?;
+    let rows = doc
+        .get("blockdevices")
+        .and_then(json::Value::as_array)
+        .ok_or_else(|| Error::Refused("cannot read the partition list".into()))?;
+    let mut partitions = Vec::new();
+    for row in rows {
+        let Some(kind) = row.str_field("parttype") else {
+            continue;
+        };
+        if ![APFS, ISC].iter().any(|k| kind.eq_ignore_ascii_case(k)) {
+            continue;
+        }
+        let (Some(path), Some(parent)) = (row.str_field("path"), row.str_field("pkname")) else {
+            refuse!("missing partition path or parent disk");
+        };
+        let safe = |p: &str| {
+            p.strip_prefix("/dev/").is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            })
+        };
+        if !safe(path) || !safe(parent) {
+            refuse!("unexpected partition or parent disk path");
+        }
+        partitions.push((path, parent, kind));
+    }
+    let isc: Vec<_> = partitions
+        .iter()
+        .filter(|(_, _, kind)| kind.eq_ignore_ascii_case(ISC))
+        .collect();
+    let [(isc, disk, _)] = isc.as_slice() else {
+        refuse!("expected one iSCPreboot partition");
+    };
+    let mut selected = None;
+    for &(path, parent, kind) in &partitions {
+        if !kind.eq_ignore_ascii_case(APFS) || parent != *disk {
+            continue;
+        }
+        let Some((container, vgid, name)) = identify(path) else {
+            continue;
+        };
+        if group != vgid {
+            continue;
+        }
+        if selected.is_some() {
+            refuse!("more than one stub matches the booted volume group");
+        }
+        selected = Some(Target {
+            device: path.into(),
+            isc: PathBuf::from(isc),
+            disk: PathBuf::from(disk),
+            peers: partitions
+                .iter()
+                .filter_map(|&(peer, parent, kind)| {
+                    (parent == *disk && kind.eq_ignore_ascii_case(APFS) && peer != path)
+                        .then(|| PathBuf::from(peer))
+                })
+                .collect(),
+            container,
+            group,
+            name,
+        });
+    }
+    selected.ok_or_else(|| {
+        Error::Refused(
+            "cannot identify the stub that booted Linux. Keep any upgrade records and backups"
+                .into(),
+        )
+    })
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Identity {
+    container: [u8; 16],
+    group: [u8; 16],
+    name: String,
+}
+
+impl Identity {
+    fn read(path: &std::path::Path) -> Result<Self> {
+        let s = Stub::open(stub::open_device(path, false)?)?;
+        Ok(Self::from_stub(&s))
+    }
+
+    fn from_stub(s: &Stub) -> Self {
+        Self {
+            container: s.uuid,
+            group: s.vgid,
+            name: s.vol(Role::System).name.clone(),
+        }
+    }
+
+    fn matches(&self, selector: &str) -> bool {
+        match parse_uuid(selector) {
+            Some(id) => id == self.group,
+            None => self.name == selector,
+        }
+    }
+
+    fn check_idle(&self) -> Result<()> {
+        let state = UpgradeState::load(
+            &UpgradeState::default_path(&self.container),
+            &self.container,
+            &self.group,
+        )?;
+        let journal = crate::journal::Journal::load(
+            &crate::journal::default_path(&self.container),
+            self.container,
+        )?;
+        if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+            || !journal.is_empty()
+        {
+            refuse!(
+                "the booted stub has an unfinished upgrade. Check its --status before upgrading another stub"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Selection {
+    running: Identity,
+    running_path: PathBuf,
+    selected: Identity,
+}
+
+impl Selection {
+    pub fn recheck(&self, target: &Stub) -> Result<()> {
+        if self.running.group != uuid("apfs-preboot-uuid")?
+            || self.running != Identity::read(&self.running_path)?
+            || self.selected != Identity::from_stub(target)
+        {
+            refuse!("the selected or booted stub changed during preflight");
+        }
+        self.running.check_idle()
+    }
+}
+
+impl Target {
+    fn choose(
+        &mut self,
+        requested: &str,
+        staging: bool,
+        mut read: impl FnMut(&std::path::Path) -> Option<Identity>,
+    ) -> Result<Option<Selection>> {
+        let running = Identity {
+            container: self.container,
+            group: self.group,
+            name: self.name.clone(),
+        };
+        let mut candidates = Vec::new();
+        for (index, path) in self.peers.iter().enumerate() {
+            let Some(id) = read(path) else {
+                continue;
+            };
+            if id.matches(requested) {
+                candidates.push((index, id));
+            }
+        }
+        if running.matches(requested) {
+            if !candidates.is_empty() {
+                refuse!("ambiguous --target matches the running stub and another volume");
+            }
+            if staging {
+                refuse!(
+                    "--target selects the running stub. Check its --status and omit --target to upgrade it"
+                );
+            }
+            return Ok(None);
+        }
+        let [(index, selected)] = candidates.as_slice() else {
+            refuse!(
+                "--target must match exactly one stub on the startup disk by name or volume group UUID"
+            );
+        };
+        if selected.group == running.group
+            || selected.container == running.container
+            || selected.group == [0; 16]
+            || selected.container == [0; 16]
+        {
+            refuse!("the selected stub does not have an independent container and volume group");
+        }
+        let selection = Selection {
+            running,
+            running_path: self.device.clone(),
+            selected: selected.clone(),
+        };
+        std::mem::swap(&mut self.device, &mut self.peers[*index]);
+        self.name = selected.name.clone();
+        self.group = selected.group;
+        self.container = selected.container;
+        Ok(Some(selection))
+    }
+}
+
+fn discover() -> Result<Target> {
+    let group = uuid("apfs-preboot-uuid")?;
+    let out = Command::new("lsblk")
+        .args([
+            "--json",
+            "--list",
+            "--paths",
+            "--output",
+            "PATH,PKNAME,PARTTYPE",
+        ])
+        .output()?;
+    if !out.status.success() {
+        refuse!("cannot list the startup disk partitions");
+    }
+    let data = std::str::from_utf8(&out.stdout)
+        .map_err(|_| Error::Refused("invalid partition listing".into()))?;
+    let target = select(data, group, |path| {
+        let stub = Stub::open(stub::open_device(path.as_ref(), false).ok()?).ok()?;
+        Some((stub.uuid, stub.vgid, stub.vol(Role::System).name.clone()))
+    })?;
+    if std::path::Path::new("/proc/device-tree/chosen/apfs-container-uuid").try_exists()?
+        && uuid("apfs-container-uuid")? != target.container
+    {
+        refuse!("the running container and volume group disagree");
+    }
+    Ok(target)
+}
+
+pub fn confirm(message: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        refuse!("an interactive terminal is required for confirmation");
+    }
+    eprint!("{message} Type yes to proceed: ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(answer.trim() == "yes")
+}
+
+pub fn configure(args: &mut Args) -> Result<()> {
+    if args.device.is_some() || args.list_releases {
+        return Ok(());
+    }
+    if args.isc.is_some()
+        || args.container.is_some()
+        || args.journal.is_some()
+        || args.state.is_some()
+        || args.disk.is_some()
+        || args.skip_power_check
+        || (args.dev_allow_unqualified && args.target.is_none())
+        || args.stage1.is_some()
+        || args.stage1_manifest.is_some()
+        || args.stage1_format.is_some()
+        || args.stage1_sha256.is_some()
+        || args.soc.is_some()
+        || args.board.is_some()
+        || args.password_fd.is_some()
+        || args.owner_container.is_some()
+        || args.owner_mount.is_some()
+        || args.step2.is_some()
+        || !args.launcher_files.is_empty()
+        || args.poweroff
+        || args.fallback_default
+        || args.two_trip
+        || args.qualified_data.is_some()
+        || args.apticket.is_some()
+        || args.tss_url.is_some()
+        || args.tss_cacert.is_some()
+    {
+        refuse!(
+            "automatic target selection cannot use low-level device, policy or media overrides"
+        );
+    }
+    let staging = !args.upgrade_status
+        && !args.upgrade_rollback
+        && !args.upgrade_verify
+        && args.mode != Some(firmware::Mode::Finalize);
+    if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
+        refuse!("development qualification overrides apply only to a new stub upgrade");
+    }
+    let mut target = discover()?;
+    println!(
+        "Booted stub {:?} on {}",
+        target.name,
+        target.device.display()
+    );
+    if let Some(requested) = &args.target {
+        args.selection = target.choose(requested, staging, |path| Identity::read(path).ok())?;
+        println!(
+            "Selected stub {:?} on {} (group {})",
+            target.name,
+            target.device.display(),
+            uuid_text(&target.group)
+        );
+        if staging && let Some(selection) = &args.selection {
+            selection.running.check_idle()?;
+        }
+    }
+    if staging {
+        if args.command == "upgrade-stub" {
+            args.from_this_stub = args.selection.is_none();
+            args.disk = Some(target.disk);
+            args.peers = Some(target.peers);
+            if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
+                args.ipsw = Some(IPSW.into());
+            }
+        }
+        if args.mode != Some(firmware::Mode::DryRun) {
+            args.interactive = true;
+            args.commit = true;
+        }
+    }
+    args.container = Some(uuid_text(&target.container));
+    args.device = Some(target.device);
+    args.isc = Some(target.isc);
+    Ok(())
+}
+
+/// Only a successful handoff to the currently booted group can initiate
+/// automatic cleanup. A failed or incomplete stage is left for inspection.
+pub fn finish() -> Result<()> {
+    let target = discover()?;
+    let path = UpgradeState::default_path(&target.container);
+    let Some(st) = UpgradeState::load(&path, &target.container, &target.group)? else {
+        return Ok(());
+    };
+    if !may_finish(&st, target.group)? {
+        return Ok(());
+    }
+    let mut args = upgrade_stub::Args {
+        action: Action::Verify,
+        automatic_handoff: Some(st),
+        device: target.device,
+        container: Some(target.container),
+        isc: target.isc,
+        ..Default::default()
+    };
+    upgrade_stub::run_verify(&args)?;
+    args.action = Action::Finalize;
+    args.commit = true;
+    upgrade_stub::run_finalize(&args)
+}
+
+pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
+    if !st.auto_finalize || st.phase == Phase::Finalized {
+        return Ok(false);
+    }
+    if !matches!(st.phase, Phase::ReadyForRecovery | Phase::Closing)
+        || !matches!(
+            st.policy_mode,
+            PolicyMode::FullMainAndRecovery | PolicyMode::Stage1Only
+        )
+        || st.policy_commit_ambiguous
+        || st.dev_allow_unqualified
+        || st
+            .original_boot_volume_raw
+            .as_deref()
+            .and_then(crate::boot::startup_group)
+            .is_none()
+        || parse_uuid(&st.vgid) != Some(group)
+        || st
+            .handoff_boot_volume_raw
+            .as_deref()
+            .and_then(crate::boot::startup_group)
+            != Some(group)
+        || match st.policy_mode {
+            PolicyMode::FullMainAndRecovery => {
+                !st.policy_commit_sent || !st.policy_committed || !st.boot_restitched
+            }
+            PolicyMode::Stage1Only => {
+                st.policy_commit_sent || st.policy_committed || st.retired_policy
+            }
+            _ => true,
+        }
+    {
+        refuse!("the saved handoff is incomplete. Keep the upgrade records and backups");
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn running() -> Target {
+        Target {
+            device: "/dev/boot".into(),
+            isc: "/dev/isc".into(),
+            disk: "/dev/d".into(),
+            peers: vec!["/dev/peer".into(), "/dev/other".into()],
+            container: [1; 16],
+            group: [2; 16],
+            name: "Current".into(),
+        }
+    }
+
+    fn peer() -> Identity {
+        Identity {
+            container: [3; 16],
+            group: [4; 16],
+            name: "Other Linux".into(),
+        }
+    }
+
+    #[test]
+    fn selects_exact_name_or_group_and_keeps_booted_peer_as_fallback() {
+        for text in ["Other Linux", &uuid_text(&peer().group).to_lowercase()] {
+            let mut target = running();
+            let selection = target
+                .choose(text, true, |p| p.ends_with("peer").then(peer))
+                .unwrap()
+                .unwrap();
+            assert_eq!(selection.running.group, running().group);
+            assert_eq!(selection.selected, peer());
+            assert_eq!(target.container, peer().container);
+            assert_eq!(target.device, PathBuf::from("/dev/peer"));
+            assert_eq!(target.peers[0], running().device);
+            assert_eq!(target.isc, running().isc);
+            assert_eq!(target.disk, running().disk);
+        }
+    }
+
+    #[test]
+    fn never_falls_back_to_booted_stub_for_unresolved_or_ambiguous_target() {
+        for bad in [
+            "Other",
+            "other linux",
+            "Current",
+            &uuid_text(&running().group),
+            &uuid_text(&peer().container),
+        ] {
+            let mut t = running();
+            assert!(
+                t.choose(bad, true, |p| p.ends_with("peer").then(peer))
+                    .is_err()
+            );
+            assert_eq!(t.device, running().device);
+        }
+        assert!(
+            running()
+                .choose("Other Linux", true, |_| Some(peer()))
+                .is_err()
+        );
+        assert!(
+            running()
+                .choose("Current", false, |_| None)
+                .unwrap()
+                .is_none()
+        );
+        for other in [
+            Identity {
+                container: running().container,
+                ..peer()
+            },
+            Identity {
+                group: running().group,
+                ..peer()
+            },
+        ] {
+            assert!(
+                running()
+                    .choose("Other Linux", true, |p| p
+                        .ends_with("peer")
+                        .then(|| other.clone()))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn uses_the_booted_group_on_the_isc_disk_only() {
+        let isc = format!(r#"{{"path":"/dev/d1","pkname":"/dev/d","parttype":"{ISC}"}}"#);
+        let row = |dev: &str, parent: &str| {
+            format!(r#"{{"path":"/dev/{dev}","pkname":"/dev/{parent}","parttype":"{APFS}"}}"#)
+        };
+        let listing = |rows: Vec<String>| format!(r#"{{"blockdevices":[{}]}}"#, rows.join(","));
+        let pick = |rows| {
+            select(&listing(rows), [2; 16], |p| {
+                assert!(!p.contains("external"));
+                Some((
+                    [3; 16],
+                    if p.ends_with('2') { [1; 16] } else { [2; 16] },
+                    "Same Name".into(),
+                ))
+            })
+        };
+        let target = pick(vec![
+            row("external", "other"),
+            row("d2", "d"),
+            isc.clone(),
+            row("d3", "d"),
+        ])
+        .unwrap();
+        assert_eq!(target.device, PathBuf::from("/dev/d3"));
+        assert_eq!(target.peers, [PathBuf::from("/dev/d2")]);
+        assert!(pick(vec![isc.clone(), row("d2", "d")]).is_err());
+        assert!(pick(vec![isc.clone(), row("d3", "d"), row("d4", "d")]).is_err());
+        assert!(pick(vec![isc.clone(), isc, row("d3", "d")]).is_err());
+        assert!(pick(vec![row("d3", "d")]).is_err());
+    }
+}

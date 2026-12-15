@@ -82,6 +82,23 @@ pub enum Mode {
     Finalize,
 }
 
+/// A companion script or resource placed in `Finish Installation.app/Contents/Resources/`
+/// alongside `boot.bin` and `step2.sh` (for example `aurora-stage1-enrol.sh`).
+pub struct LauncherFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub mode: u16,
+}
+
+/// A replacement Stage 1 object (and optional `step2.sh` + companion launcher
+/// files) staged alongside an OS firmware upgrade in one atomic `arm-finish`
+/// transaction.
+pub struct StagedBootObject {
+    pub boot_bin: Vec<u8>,
+    pub step2: Option<String>,
+    pub companions: Vec<LauncherFile>,
+}
+
 pub struct Args {
     pub ipsw: Option<String>,
     pub basesystem: Option<PathBuf>,
@@ -100,6 +117,7 @@ pub struct Personalize {
 }
 
 /// The release a bundle was built from, read from its reduced manifest.
+#[derive(PartialEq, Eq)]
 pub(crate) struct Release {
     pub version: String,
     pub build: String,
@@ -190,7 +208,13 @@ pub(crate) fn configured_restore_path(stub: &Stub) -> Result<String> {
     }
 }
 
+/// Read the installed stub's Release metadata from its Restore bundle.
+pub(crate) fn installed_release(stub: &Stub) -> Result<Release> {
+    Ok(installed_bundle(stub)?.1)
+}
+
 /// The installed Restore bundle: its spelling in Preboot and its release.
+#[derive(PartialEq, Eq)]
 struct Installed {
     bundle: String,
     release: Release,
@@ -263,10 +287,9 @@ fn check_ticket_layout(stub: &Stub, inst: &Installed) -> Result<()> {
     Ok(())
 }
 
-/// The ticket-layout problems of the stub's installed Restore bundle, for
-/// `inspect` (empty when the layout is right). Unlike [`installed`], this
-/// does not need the global ticket, whose absence it reports.
-pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+/// Inspection must still report a missing global ticket, so do not use
+/// `installed` here. Only inspect the configured bundle, never its backups.
+pub(crate) fn inspect_tickets(stub: &Stub, active: Option<&str>) -> Result<TicketReport> {
     let (bundle, release) = installed_bundle(stub)?;
     let inst = Installed {
         bundle,
@@ -274,23 +297,38 @@ pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
         ticket: Vec::new(),
     };
     let tickets = restore_tickets(stub, &inst)?;
-    Ok(ticket_layout_problems(&inst.release.device_class, &tickets))
+    Ok(ticket_report(&inst.release.device_class, &tickets, active))
+}
+
+#[cfg(test)]
+pub(crate) fn ticket_layout(stub: &Stub) -> Result<Vec<String>> {
+    Ok(inspect_tickets(stub, None)?.problems)
+}
+
+pub(crate) struct TicketReport {
+    pub problems: Vec<String>,
+    pub ticket: Option<Vec<u8>>,
 }
 
 /// What is wrong with a Restore bundle's ticket names: the global name must
 /// hold a ticket without an ECID, and `apticket.<class>.<hex>.im4m` must hold
 /// a ticket personalized to that ECID. Other names are left alone.
 pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)]) -> Vec<String> {
+    ticket_report(class, tickets, None).problems
+}
+
+fn ticket_report(class: &str, tickets: &[(String, Vec<u8>)], active: Option<&str>) -> TicketReport {
     let global = format!("apticket.{class}.im4m");
     let prefix = format!("apticket.{class}.").to_ascii_lowercase();
     let mut problems = Vec::new();
-    let mut have_global = false;
+    let mut global_ticket = None;
+    let mut active_ticket = None;
     for (name, bytes) in tickets {
         // Problems are shown and reported: never with the Mac's ECID.
         let shown = crate::edit::redact_ecid_in_path(name);
         let lower = name.to_ascii_lowercase();
         let ecid_in_name = if lower == global.to_ascii_lowercase() {
-            have_global = true;
+            global_ticket = Some(bytes);
             None
         } else if let Some(mid) = lower
             .strip_prefix(&prefix)
@@ -307,6 +345,9 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
         } else {
             continue;
         };
+        if active.is_some_and(|a| a.eq_ignore_ascii_case(&hex_upper(&sha384(bytes)))) {
+            active_ticket = Some(bytes);
+        }
         let ecid = match Manifest::parse(bytes) {
             Ok(m) => m.property("ECID").and_then(|v| v.int()),
             Err(e) => {
@@ -326,10 +367,18 @@ pub(crate) fn ticket_layout_problems(class: &str, tickets: &[(String, Vec<u8>)])
             _ => {}
         }
     }
-    if !have_global {
+    if global_ticket.is_none() {
         problems.push(format!("{global} (the global ticket) is missing"));
     }
-    problems
+    // A personalized stub can boot the ECID ticket beside the global
+    // ticket. If active names neither, compare against the global ticket
+    // so a staged bundle still reports the mismatch.
+    let ticket = if problems.is_empty() {
+        active_ticket.or(global_ticket).cloned()
+    } else {
+        None
+    };
+    TicketReport { problems, ticket }
 }
 
 /// The ticket the stub's group boots. Preboot's `boot/active` names the
@@ -477,6 +526,7 @@ pub(crate) enum Item {
 
 /// Everything the restore image provides, checked.
 pub(crate) struct Plan {
+    target_iboot: Option<String>,
     pub release: Release,
     pub identity: Value,
     pub bootcaches: Vec<u8>,
@@ -1009,6 +1059,7 @@ pub(crate) fn plan_ipsw(
         })
     };
     Ok(Plan {
+        target_iboot,
         release,
         identity,
         bootcaches,
@@ -1021,7 +1072,79 @@ pub(crate) fn plan_ipsw(
     })
 }
 
-fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
+// A matching product version does not imply a sufficient iBoot point release.
+fn require_live_floor(
+    target: &str,
+    target_iboot: Option<&str>,
+    running: Option<&str>,
+    iboot1: Option<&str>,
+) -> Result<()> {
+    fn numeric(value: Option<&str>, label: &str, boot: bool) -> Result<Vec<u32>> {
+        let parsed = value.and_then(|raw| {
+            if boot {
+                let (name, _) = raw.split_once('-')?;
+                if !matches!(name, "iBoot" | "mBoot") {
+                    return None;
+                }
+                parse_iboot_version(raw)
+            } else {
+                parse_version_parts(raw)
+            }
+        });
+        parsed
+            .filter(|v| v.len() >= if boot { 3 } else { 2 })
+            .ok_or_else(|| crate::Error::Refused(format!("missing or invalid {label}")))
+    }
+    let required = numeric(Some(target), "target firmware", false)?;
+    let system = numeric(running, "running system firmware", false)?;
+    if version_slices_gt(&required, &system) {
+        refuse!("running system firmware is below {target}; update system firmware first");
+    }
+    let minimum = numeric(target_iboot, "target iBoot", true)?;
+    let current = numeric(iboot1, "system iBoot1", true)?;
+    if version_slices_gt(&minimum, &current) {
+        refuse!(
+            "system iBoot1 {} is below target {}; update system firmware first",
+            iboot1.unwrap_or_default(),
+            target_iboot.unwrap_or_default()
+        );
+    }
+    Ok(())
+}
+
+fn check_live_plan(s: &Session, plan: &Plan) -> Result<()> {
+    if !s.is_image {
+        require_live_floor(
+            &plan.release.version,
+            plan.target_iboot.as_deref(),
+            system_firmware_from_chosen().as_deref(),
+            system_iboot_from_chosen().as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn live_floor_checks_both_running_versions() {
+    let target = Some("mBoot-20457.80.1");
+    let current = Some("27.2");
+    let check = |fw, boot| require_live_floor("27.2", target, fw, boot);
+    check(current, target).unwrap();
+    check(Some("27.2.1"), Some("iBoot-20457.100.1")).unwrap();
+    check(Some("27.2.0"), Some("mBoot-20457.80.1.0")).unwrap();
+    for fw in [None, Some("26.6.2"), Some("27"), Some("27.2x")] {
+        assert!(check(fw, target).is_err());
+    }
+    for boot in [None, Some("mBoot-20457.41.3"), Some("mBoot-20458.1"),
+                 Some("mBoot-20457.80.a"), Some("other-20458.80.1")] {
+        assert!(check(current, boot).is_err());
+    }
+    for value in [None, Some(""), Some("unrecognized")] {
+        assert!(require_live_floor("27.2", value, current, target).is_err());
+    }
+}
+
+fn plan(s: &Session, current: &Installed, args: &Args, skip_kernel_gate: bool) -> Result<Plan> {
     let Some(location) = &args.ipsw else {
         refuse!("name the restore image with --ipsw <file or https URL>");
     };
@@ -1045,7 +1168,7 @@ fn plan(s: &Session, current: &Installed, args: &Args) -> Result<Plan> {
             system_firmware: sfr.as_deref(),
             system_iboot: sys_iboot.as_deref(),
             require_system_firmware: true,
-            check_kernel_os_firmware: true,
+            check_kernel_os_firmware: !skip_kernel_gate,
             strict_gates: args.mode == Mode::Stage,
         },
     )
@@ -1172,11 +1295,112 @@ pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
 pub fn run(s: &mut Session, args: &Args) -> Result<()> {
     match args.mode {
         Mode::Finalize => finalize(s),
-        Mode::DryRun | Mode::Stage => stage(s, args),
+        Mode::DryRun | Mode::Stage => stage(s, args, None, None),
     }
 }
 
-fn stage(s: &mut Session, args: &Args) -> Result<()> {
+/// Retain the verified Restore members for this invocation only. BaseSystem
+/// remains a stream and personalization still runs against the live device.
+pub(crate) struct UpgradeMedia {
+    args: Args,
+    plan: Plan,
+    installed: Installed,
+    system_firmware: String,
+}
+
+impl UpgradeMedia {
+    /// Only upgrade-stub uses the data-driven qualification decision in
+    /// place of the standalone kernel support list. Bind the loaded bundle
+    /// to the exact version and build checked in that decision.
+    pub(crate) fn prepare(
+        s: &Session,
+        args: Args,
+        version: &str,
+        build: &str,
+        system_firmware: &str,
+    ) -> Result<Self> {
+        let installed = installed(&s.stub)?;
+        let plan = plan(s, &installed, &args, true)?;
+        check_live_plan(s, &plan)?;
+        if plan.release.version != version || plan.release.build != build {
+            refuse!("restore image changed after qualification. Check the IPSW and plan again");
+        }
+        Ok(Self {
+            args,
+            plan,
+            installed,
+            system_firmware: system_firmware.to_owned(),
+        })
+    }
+
+    pub(crate) fn stage(self, s: &mut Session, incoming: StagedBootObject) -> Result<()> {
+        let Self { args, plan, installed, system_firmware: expected } = self;
+        if args.mode == Mode::Finalize || s.commit != (args.mode == Mode::Stage)
+            || s.isc.as_deref().map(system_firmware_from_isc_only).transpose()?.flatten().as_deref() != Some(expected.as_str())
+        {
+            refuse!("upgrade mode or system firmware changed after preflight");
+        }
+        stage(s, &args, Some((installed, plan)), Some(incoming))
+    }
+}
+
+/// The signed root hash belongs to a particular Recovery generation.
+/// Several generations (including one named only by LocalPolicy) may
+/// reference the same image. Move their links in the image transaction,
+/// so neither a crash nor rollback exposes them to the incoming image.
+pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
+    use crate::stub::{self, Kind};
+    use crate::tss::RECOVERY_BASESYSTEM_LINK;
+
+    let group = stub.vgid_text();
+    let image = format!("{group}/{BASESYSTEM}");
+    let vol = stub.volume(Role::Recovery)?;
+    if !stub::find(&vol, &image)?.is_some_and(|node| node.kind == Kind::File) {
+        refuse!("expected a regular shared Recovery BaseSystem");
+    }
+    let mut ops = vec![
+        Op::Rename {
+            from: image.clone(),
+            to: format!("{image}.prev-{build}"),
+        },
+        Op::Rename {
+            from: format!("{image}{NEXT}"),
+            to: image,
+        },
+    ];
+    for generation in boot::dirs(stub, Role::Recovery)? {
+        let path = format!("{group}/boot/{generation}/{BASESYSTEM}");
+        let Some(node) = stub::find(&vol, &path)? else {
+            continue;
+        };
+        if node.kind == Kind::File {
+            continue;
+        }
+        if node.kind != Kind::Symlink || stub::readlink(&vol, &node)? != RECOVERY_BASESYSTEM_LINK {
+            refuse!("unexpected Recovery BaseSystem link in boot/{}", short(&generation));
+        }
+        let saved = format!("{path}.prev-{build}");
+        if stub::find(&vol, &saved)?.is_some() {
+            refuse!("a saved Recovery BaseSystem link already exists in boot/{}", short(&generation));
+        }
+        ops.push(Op::Rename {
+            from: path.clone(),
+            to: saved,
+        });
+        ops.push(Op::Symlink {
+            path,
+            target: format!("{RECOVERY_BASESYSTEM_LINK}.prev-{build}"),
+        });
+    }
+    Ok(ops)
+}
+
+fn stage(
+    s: &mut Session,
+    args: &Args,
+    prepared: Option<(Installed, Plan)>,
+    stage1_override: Option<StagedBootObject>,
+) -> Result<()> {
     let sys = SystemState::read(&s.stub)?;
     let current = installed(&s.stub)?;
     let vgid = s.stub.vgid_text();
@@ -1223,8 +1447,25 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             }
         }
     }
-    println!("{}", recipe_report(&s.stub, &sys)?);
-    let mut plan = plan(s, &current, args)?;
+    let caller = if prepared.is_some() {
+        StageCaller::UpgradeStub
+    } else {
+        StageCaller::Standalone
+    };
+    println!(
+        "{}",
+        caller.plan_text(&s.stub, &sys, stage1_override.as_ref())?
+    );
+    let mut plan = match prepared {
+        Some((prior, plan)) => {
+            if prior != current {
+                refuse!("installed Restore bundle changed after preflight");
+            }
+            plan
+        }
+        None => plan(s, &current, args, false)?,
+    };
+    check_live_plan(s, &plan)?;
     if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
         refuse!(
             "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
@@ -1233,25 +1474,34 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             plan.restore_path
         );
     }
-    let policy_coih = s
-        .isc
-        .as_deref()
-        .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
-    if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
+    if let Some(s1) = &stage1_override {
         check_fuos_alignment(
-            enrolled.payload_len,
-            enrolled.uncompressed_len,
-            &plan.release.version,
-            &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
-        )?;
-    }
-    if let Some(boot_bin) = &sys.boot_bin {
-        check_fuos_alignment(
-            boot_bin.len(),
+            s1.boot_bin.len(),
             None,
             &plan.release.version,
-            "staged Finish Installation boot.bin",
+            "incoming Stage 1 boot.bin",
         )?;
+    } else {
+        let policy_coih = s
+            .isc
+            .as_deref()
+            .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
+        if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
+            check_fuos_alignment(
+                enrolled.payload_len,
+                enrolled.uncompressed_len,
+                &plan.release.version,
+                &format!("enrolled Stage 1 fuos ({})", short(&enrolled.coih)),
+            )?;
+        }
+        if let Some(boot_bin) = &sys.boot_bin {
+            check_fuos_alignment(
+                boot_bin.len(),
+                None,
+                &plan.release.version,
+                "staged Finish Installation boot.bin",
+            )?;
+        }
     }
 
     let block = s.stub.cx.block_size() as u64;
@@ -1264,9 +1514,23 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
     } else {
         HEADROOM
     };
+    let stage1_bytes = stage1_override.as_ref().map_or(0, |s1| {
+        let blocks = |n: u64| n.div_ceil(block) * block + block;
+        let comp: u64 = s1
+            .companions
+            .iter()
+            .map(|c| blocks(c.bytes.len() as u64))
+            .sum();
+        blocks(s1.boot_bin.len() as u64)
+            + s1.step2
+                .as_ref()
+                .map_or(0, |text| blocks(text.len() as u64))
+            + comp
+    });
     let free = s.stub.free_bytes()?;
-    let need =
-        needed(&plan, block) + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
+    let need = needed(&plan, block)
+        + stage1_bytes
+        + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
     println!(
         "  space: {} MB needed, {} MB free, {} MB must remain",
         need >> 20,
@@ -1306,27 +1570,22 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         },
     ];
     let dmg = format!("{vgid}/{BASESYSTEM}");
-    let recovery = plan.basesystem.as_ref().map(|(source, len)| {
+    let recovery = if let Some((source, len)) = &plan.basesystem {
         let fill = basesystem_fill(source, args.ipsw.clone().unwrap_or_default());
-        (
+        Some((
             vec![Op::Write {
                 path: format!("{dmg}{NEXT}"),
                 content: Content::Stream { len: *len, fill },
                 mode: 0o644,
             }],
-            vec![
-                Op::Rename {
-                    from: dmg.clone(),
-                    to: format!("{dmg}.prev-{old}"),
-                },
-                Op::Rename {
-                    from: format!("{dmg}{NEXT}"),
-                    to: dmg.clone(),
-                },
-            ],
-        )
-    });
-    let b = stage1::arm_ops(&sys, &[SV, PLATFORM, BOOTCACHES], (false, false))?;
+            basesystem_swap(&s.stub, &old)?,
+        ))
+    } else {
+        None
+    };
+    let (stage1_ops, b) = stage1_operations(
+        s, &sys, stage1_override.as_ref(), &[SV, PLATFORM, BOOTCACHES],
+    )?;
 
     if args.mode == Mode::DryRun {
         crate::edit::print_plan(Role::Preboot, "write the new Restore bundle", &c);
@@ -1334,6 +1593,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Recovery, "write the new BaseSystem", r1);
         }
         crate::edit::print_plan(Role::System, "write the new version metadata", &e);
+        if let Some(s1_ops) = &stage1_ops {
+            crate::edit::print_plan(Role::System, "stage-stage1", s1_ops);
+        }
         crate::edit::print_plan(Role::Preboot, "swap the Restore bundle", &d);
         if let Some((_, r2)) = &recovery {
             crate::edit::print_plan(Role::Recovery, "swap the BaseSystem", r2);
@@ -1347,7 +1609,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
             crate::edit::print_plan(Role::Preboot, "make it the active one", &swap);
         }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
-        println!("{}", handoff(personalized.is_some()));
+        if let Some(steps) = caller.finish(personalized.is_some()) {
+            println!("{steps}");
+        }
         return Ok(());
     }
     s.step(Role::Preboot, "firmware-bundle", c)?;
@@ -1359,14 +1623,16 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         None => None,
     };
     s.step(Role::System, "firmware-metadata", e)?;
+    if let Some(s1_ops) = stage1_ops {
+        s.step(Role::System, "stage-stage1", s1_ops)?;
+    }
     s.step(Role::Preboot, "firmware-swap", d)?;
     if let Some(r2) = recovery {
         s.step(Role::Recovery, "basesystem-swap", r2)?;
     }
     if let Some(pb) = &personalized {
-        // The old boot directory, which the LocalPolicy in force names, is
-        // left alone: the stub goes on booting what it booted until 1TR
-        // signs a policy for the new one.
+        // The old policy still has its signed files and matching image.
+        // Only the new generation uses the incoming shared BaseSystem.
         let (write, swap) = boot_swap(pb.preboot_ops(&vgid), &vgid, &old_active);
         let (write_r, swap_r) = boot_swap(pb.recovery_ops(&vgid), &vgid, &old_active);
         s.step(Role::Preboot, BOOT_STEP, write)?;
@@ -1386,7 +1652,9 @@ fn stage(s: &mut Session, args: &Args) -> Result<()> {
         "Staged macOS {} ({}); new nsih {}.",
         plan.release.version, plan.release.build, plan.nsih
     );
-    println!("{}", handoff(personalized.is_some()));
+    if let Some(steps) = caller.finish(personalized.is_some()) {
+        println!("{steps}");
+    }
     Ok(())
 }
 
@@ -1615,6 +1883,91 @@ fn boot_swap(ops: Vec<Op>, vgid: &str, old_active: &str) -> (Vec<Op>, Vec<Op>) {
     (write, swap)
 }
 
+// Only the standalone helper hands control to the operator here. In the
+// integrated flow the policy transaction has not even started yet.
+#[derive(Clone, Copy)]
+enum StageCaller {
+    Standalone,
+    UpgradeStub,
+}
+
+impl StageCaller {
+    fn plan_text(
+        self,
+        stub: &Stub,
+        sys: &SystemState,
+        incoming: Option<&StagedBootObject>,
+    ) -> Result<String> {
+        match self {
+            Self::Standalone => recipe_report(stub, sys),
+            Self::UpgradeStub => Ok(upgrade_payload_plan(incoming)),
+        }
+    }
+
+    fn finish(self, personalized: bool) -> Option<&'static str> {
+        match self {
+            Self::Standalone => Some(handoff(personalized)),
+            Self::UpgradeStub => None,
+        }
+    }
+}
+
+fn upgrade_payload_plan(incoming: Option<&StagedBootObject>) -> String {
+    let Some(payload) = incoming else {
+        return "Keep the installed boot.bin, step2.sh and Stage 2.".into();
+    };
+    let script = if payload.step2.is_some() {
+        "Replace step2.sh."
+    } else {
+        "Keep step2.sh."
+    };
+    format!(
+        "Replace boot.bin with the prepared Stage 1 ({} bytes). {script} Include {} additional launcher file(s). Keep Stage 2.",
+        payload.boot_bin.len(),
+        payload.companions.len()
+    )
+}
+
+#[cfg(test)]
+mod upgrade_message_tests {
+    use super::*;
+
+    #[test]
+    fn integrated_staging_never_gives_early_recovery_instructions() {
+        for personalized in [false, true] {
+            assert!(StageCaller::UpgradeStub.finish(personalized).is_none());
+            assert_eq!(
+                StageCaller::Standalone.finish(personalized),
+                Some(handoff(personalized))
+            );
+        }
+    }
+
+    #[test]
+    fn plan_distinguishes_installed_files_from_the_incoming_payload() {
+        assert!(upgrade_payload_plan(None).contains("Keep the installed boot.bin"));
+        let mut incoming = StagedBootObject {
+            boot_bin: vec![0; 917504],
+            step2: None,
+            companions: Vec::new(),
+        };
+        let object_only = upgrade_payload_plan(Some(&incoming));
+        assert!(object_only.contains("917504 bytes"));
+        assert!(object_only.contains("Keep step2.sh"));
+        incoming.step2 = Some("updated script".into());
+        incoming.companions.push(LauncherFile {
+            name: "helper.sh".into(),
+            bytes: vec![],
+            mode: 0o755,
+        });
+        let bundle = upgrade_payload_plan(Some(&incoming));
+        assert!(bundle.contains("Replace boot.bin"));
+        assert!(bundle.contains("Replace step2.sh"));
+        assert!(bundle.contains("Include 1 additional"));
+        assert!(!bundle.contains("preserved byte-for-byte"));
+    }
+}
+
 fn handoff(personalized: bool) -> &'static str {
     if personalized {
         PERSONALIZED_HANDOFF
@@ -1781,17 +2134,159 @@ pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
     }
 }
 
-/// After the owner's Finish Installation boot: check that the stub now boots
-/// what was staged, then remove what the update set aside.
-fn finalize(s: &mut Session) -> Result<()> {
+pub(crate) fn verify_paired_stage1(
+    s: &Session, sys: &SystemState, active: &str, require_recovery: bool,
+) -> Result<()> {
+    let Some(isc) = &s.isc else { refuse!("paired policy verification needs --isc"); };
+    let vgid = s.stub.vgid_text();
+    let fail = |what: String| -> Result<()> { refuse!("{what}") };
+    let generations = boot::policy_generations(isc, &vgid)?;
+    let has_any_boot = generations.values().any(|g| g.boot.is_some());
+    if !has_any_boot {
+        return fail("no LocalPolicy for this volume group".into());
+    }
+
+    // Require ONE complete policy generation whose main `.img4`, `.fuos.im4m`,
+    // and (when firmware swapped) `.recovery.img4` all belong to the SAME
+    // generation and agree on `active` (`nsih`) and `enrolled` (`coih`).
+    let mut matched: Option<(String, boot::Enrolled)> = None;
+    let mut last_reason = String::from("no complete LocalPolicy generation matches Preboot");
+    for (stem, group) in &generations {
+        let Some((_, policy)) = &group.boot else {
+            continue;
+        };
+        let policy_coih = boot::policy_hash(policy, "coih");
+        let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
+            last_reason = "no Stage 1 is enrolled".into();
+            continue;
+        };
+        if !enrolled.consistent()? {
+            last_reason = "the enrolled object does not match its own manifest".into();
+            continue;
+        }
+        match &sys.boot_bin {
+            Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
+            _ => {
+                last_reason = "the enrolled Stage 1 is not boot.bin".into();
+                continue;
+            }
+        }
+        if boot::policy_hash(policy, "nsih").as_deref() != Some(active) {
+            last_reason = "the LocalPolicy's nsih is not Preboot's active boot directory".into();
+            continue;
+        }
+        if policy_coih.as_deref() != Some(&enrolled.coih) {
+            last_reason = "the LocalPolicy's coih is not the enrolled object".into();
+            continue;
+        }
+        match &group.fuos {
+            Some((_, m)) if hex_upper(&sha384(m)) == enrolled.coih => {}
+            _ => {
+                last_reason = "the policy's fuOS manifest does not hash to its coih".into();
+                continue;
+            }
+        }
+        if require_recovery
+            && group
+                .recovery
+                .as_ref()
+                .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
+                .as_deref()
+                != Some(active)
+        {
+            last_reason = "the recovery LocalPolicy does not name the new firmware".into();
+            continue;
+        }
+        matched = Some((stem.clone(), enrolled));
+        break;
+    }
+    let Some((_gen_stem, enrolled)) = matched else {
+        return fail(last_reason);
+    };
+    println!(
+        "LocalPolicy: nsih {} and coih {} match Preboot",
+        short(&active),
+        short(&enrolled.coih)
+    );
+
+    Ok(())
+}
+
+pub(crate) fn stage1_operations(
+    s: &Session,
+    sys: &SystemState,
+    stage1_override: Option<&StagedBootObject>,
+    staged: &[&str],
+) -> Result<(Option<Vec<Op>>, Vec<Op>)> {
+    let mut companion_swaps = Vec::new();
+    let stage1_ops = match stage1_override {
+        Some(s1) => {
+            let mut ops = vec![Op::Write {
+                path: format!("{}{NEXT}", crate::system::BOOT_BIN),
+                content: Content::Bytes(s1.boot_bin.clone()),
+                mode: 0o644,
+            }];
+            if let Some(text) = &s1.step2 {
+                ops.push(Op::Write {
+                    path: format!("{}{NEXT}", crate::system::STEP2),
+                    content: Content::Bytes(text.as_bytes().to_vec()),
+                    mode: 0o755,
+                });
+            }
+            for comp in &s1.companions {
+                let rel = format!("Finish Installation.app/Contents/Resources/{}", comp.name);
+                if let Some(existing) = s.stub.read_optional(Role::System, &rel, 8 << 20)? {
+                    ops.push(Op::Write {
+                        path: format!("{rel}{NEXT}"),
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: rel.clone(),
+                        to: format!("{rel}.prev-{}", crate::boot::sha8(&existing)),
+                    });
+                    companion_swaps.push(Op::Rename {
+                        from: format!("{rel}{NEXT}"),
+                        to: rel,
+                    });
+                } else {
+                    // New companion file: written directly in stage-stage1 so
+                    // journal rollback removes it cleanly on pre-commit undo.
+                    ops.push(Op::Write {
+                        path: rel,
+                        content: Content::Bytes(comp.bytes.clone()),
+                        mode: comp.mode,
+                    });
+                }
+            }
+            Some(ops)
+        }
+        None => None,
+    };
+    let stage1_flags = match stage1_override {
+        Some(s1) => (true, s1.step2.is_some()),
+        None => (false, false),
+    };
+    let mut b = stage1::arm_ops(sys, staged, stage1_flags)?;
+    if !companion_swaps.is_empty() {
+        companion_swaps.extend(b);
+        b = companion_swaps;
+    }
+
+    Ok((stage1_ops, b))
+}
+
+/// Read-only post-boot verification of a completed firmware / Stage 1 upgrade
+/// (shared by `--finalize` and `upgrade-stub --verify`).
+pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
     if s.journal.is_empty() {
         refuse!(
             "no update in progress ({} is empty)",
             s.journal.path().display()
         );
     }
-    let Some(isc) = s.isc.clone() else {
-        refuse!("--finalize checks the LocalPolicy: pass --isc <iSCPreboot partition>");
+    let Some(_) = &s.isc else {
+        refuse!("verification checks the LocalPolicy: pass --isc <iSCPreboot partition>");
     };
     if s.baseline_unchanged()? {
         refuse!(
@@ -1806,55 +2301,16 @@ fn finalize(s: &mut Session) -> Result<()> {
         );
     }
     let vgid = s.stub.vgid_text();
-    let fail = |what: String| -> Result<()> { refuse!("{what}") };
+    let fail = |what: String| -> Result<String> { refuse!("{what}") };
 
     let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
         return fail("Preboot has no boot/active".into());
     };
-    let policies = boot::policies(&isc, &vgid)?;
-    let Some((_, policy)) = &policies.boot else {
-        return fail("no LocalPolicy for this volume group".into());
-    };
-    let policy_coih = boot::policy_hash(policy, "coih");
-    let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? else {
-        return fail("no Stage 1 is enrolled".into());
-    };
-    if !enrolled.consistent()? {
-        return fail("the enrolled object does not match its own manifest".into());
-    }
-    match &sys.boot_bin {
-        Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
-        _ => return fail("the enrolled Stage 1 is not boot.bin".into()),
-    }
-    if boot::policy_hash(policy, "nsih").as_deref() != Some(&active) {
-        return fail("the LocalPolicy's nsih is not Preboot's active boot directory".into());
-    }
-    if policy_coih.as_deref() != Some(&enrolled.coih) {
-        return fail("the LocalPolicy's coih is not the enrolled object".into());
-    }
-    match &policies.fuos {
-        Some((_, m)) if hex_upper(&sha384(m)) == enrolled.coih => {}
-        _ => return fail("the policy's fuOS manifest does not hash to its coih".into()),
-    }
-    println!(
-        "LocalPolicy: nsih {} and coih {} match Preboot",
-        short(&active),
-        short(&enrolled.coih)
-    );
-
     let firmware = s.journal.steps.iter().any(|st| st.name == "firmware-swap");
+    verify_paired_stage1(s, &sys, &active, firmware)?;
     if firmware {
         let current = installed(&s.stub)?;
         verify_staged_boot(&s.stub)?;
-        if policies
-            .recovery
-            .as_ref()
-            .and_then(|(_, rec)| boot::policy_hash(rec, "nsih"))
-            .as_deref()
-            != Some(&active)
-        {
-            return fail("the recovery LocalPolicy does not name the new firmware".into());
-        }
         if let Some(chosen) = boot::chosen(&vgid) {
             let os = chosen
                 .iter()
@@ -1872,30 +2328,66 @@ fn finalize(s: &mut Session) -> Result<()> {
             current.release.version, current.release.build
         );
     }
+    Ok(active)
+}
 
-    // What the update set aside: every `.prev-` name it renamed something to.
-    let mut by_role: Vec<(Role, Vec<Op>)> = Vec::new();
-    for st in &s.journal.steps {
-        for op in &st.ops {
-            if let Done::Rename { to, .. } = op
-                && to.contains(".prev-")
-                && s.stub.find(st.role, to)?.is_some()
-            {
-                match by_role.iter_mut().find(|(r, _)| *r == st.role) {
-                    Some((_, ops)) => ops.push(Op::Remove { path: to.clone() }),
-                    None => by_role.push((st.role, vec![Op::Remove { path: to.clone() }])),
-                }
-            }
-        }
-    }
-    for (role, ops) in by_role {
+/// After the owner's Finish Installation boot: check that the stub now boots
+/// what was staged, then remove what the update set aside.
+pub(crate) fn finalize_steps(s: &mut Session) -> Result<()> {
+    let active = verify_post_boot(s)?;
+    for (role, ops) in finalize_ops(s, &active)? {
         s.step(role, "finalize", ops)?;
     }
+    Ok(())
+}
+
+fn finalize(s: &mut Session) -> Result<()> {
+    finalize_steps(s)?;
     if s.commit {
         let kept = s.journal.close()?;
         println!("Update complete; its journal is kept as {}", kept.display());
     }
     Ok(())
+}
+
+pub(crate) fn finalize_ops(s: &Session, active: &str) -> Result<Vec<(Role, Vec<Op>)>> {
+    // Drop the old image and its temporary links in one Recovery transaction.
+    // The paired and main policies must both have moved off that generation.
+    let vgid = s.stub.vgid_text();
+    let mut by_role: Vec<(Role, Vec<Op>)> = Vec::new();
+    for st in &s.journal.steps {
+        for op in &st.ops {
+            let path = match op {
+                Done::Rename { to, .. } if to.contains(".prev-") => to,
+                Done::Symlink { path, target }
+                    if st.role == Role::Recovery
+                        && st.name == "basesystem-swap"
+                        && target.strip_prefix(crate::tss::RECOVERY_BASESYSTEM_LINK)
+                            .is_some_and(|suffix| suffix.starts_with(".prev-")) =>
+                {
+                    if let Some(node) = s.stub.find(Role::Recovery, path)? {
+                        let vol = s.stub.volume(Role::Recovery)?;
+                        if node.kind != crate::stub::Kind::Symlink
+                            || crate::stub::readlink(&vol, &node)? != *target
+                            || path.eq_ignore_ascii_case(&format!("{vgid}/boot/{active}/{BASESYSTEM}"))
+                        {
+                            refuse!("the saved Recovery link changed; refusing to remove it");
+                        }
+                    }
+                    path
+                }
+                _ => continue,
+            };
+            if s.stub.find(st.role, path)?.is_some() {
+                let remove = Op::Remove { path: path.clone() };
+                match by_role.iter_mut().find(|(r, _)| *r == st.role) {
+                    Some((_, ops)) => ops.push(remove),
+                    None => by_role.push((st.role, vec![remove])),
+                }
+            }
+        }
+    }
+    Ok(by_role)
 }
 
 /// A macOS-personalized bundle keeps the global ticket at its global name;
@@ -2049,6 +2541,141 @@ pub(crate) fn check_staged_for_retire(s: &Session) -> Result<()> {
     Ok(())
 }
 
+/// Strict pre-commit verification for `upgrade-stub --full-main-policy` after
+/// `restitch_boot_bytes` has updated `boot/<nsih>` and `boot/active` inside
+/// the tracked staging journal. Unlike `check_staged_for_retire`, this runs
+/// *after* policy retirement while `iSCPreboot` is held exclusively by the
+/// open SEP transaction, so it never reopens `iSCPreboot`, while still
+/// requiring strict journal proof for **both** the initial staged firmware
+/// swap (`firmware-swap`/`firmware-boot`/`firmware-active`/`arm-finish`) and
+/// the final `snuf`-bound restitch (`restitch-boot`/`restitch-active` on the
+/// final active generation).
+pub(crate) fn check_restitched_for_commit(s: &Session) -> Result<()> {
+    if s.journal.is_empty() {
+        refuse!(
+            "no firmware update is staged for this stub ({} is empty)",
+            s.journal.path().display()
+        );
+    }
+    for step in &s.journal.steps {
+        if step.xid.is_none() {
+            refuse!(
+                "staged firmware update has an unsettled step ({})",
+                step.name
+            );
+        }
+        if step.name.starts_with(crate::journal::UNDO) {
+            refuse!(
+                "journal contains an incomplete rollback step ({})",
+                step.name
+            );
+        }
+        if s.stub.vol(step.role).uuid != step.volume {
+            refuse!("journal step {} names another volume", step.name);
+        }
+    }
+    let Some(baseline) = &s.journal.baseline else {
+        refuse!("journal has no pre-update baseline; cannot verify restitched update");
+    };
+    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    if baseline.active.is_empty() || active == baseline.active {
+        refuse!(
+            "Preboot boot/active is still the pre-update generation after pre-commit restitch"
+        );
+    }
+    let vgid = s.stub.vgid_text();
+    let group_prefix = format!("{vgid}/");
+    let boot_dir = format!("{vgid}/boot/{active}");
+    let active_path = format!("{vgid}/boot/active");
+
+    let has_swap = s.journal.steps.iter().any(|st| {
+        st.role == Role::Preboot
+            && st.name == "firmware-swap"
+            && st
+                .ops
+                .iter()
+                .any(|op| matches!(op, Done::Rename { to, .. } if to.starts_with(&group_prefix)))
+    });
+    let has_initial_boot = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == BOOT_STEP
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Mkdir { path } if path.starts_with(&format!("{vgid}/boot/"))))
+        })
+    };
+    let has_initial_active = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "firmware-active"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Rename { to, .. } if *to == active_path))
+        })
+    };
+    let has_arm = s
+        .journal
+        .steps
+        .iter()
+        .any(|st| st.role == Role::System && st.name == "arm-finish");
+    let has_restitch_boot = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "restitch-boot"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Mkdir { path } if *path == boot_dir))
+        })
+    };
+    let has_restitch_active = |role| {
+        s.journal.steps.iter().any(|st| {
+            st.role == role
+                && st.name == "restitch-active"
+                && st
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Done::Rename { to, .. } if *to == active_path))
+        })
+    };
+    let final_is_restitch_active = s
+        .journal
+        .steps
+        .last()
+        .is_some_and(|st| st.role == Role::Preboot && st.name == "restitch-active");
+
+    if !(has_swap
+        && has_initial_boot(Role::Preboot)
+        && has_initial_boot(Role::Recovery)
+        && has_initial_active(Role::Preboot)
+        && has_initial_active(Role::Recovery)
+        && has_arm
+        && has_restitch_boot(Role::Preboot)
+        && has_restitch_boot(Role::Recovery)
+        && has_restitch_active(Role::Preboot)
+        && has_restitch_active(Role::Recovery)
+        && final_is_restitch_active)
+    {
+        refuse!(
+            "cannot verify both initial firmware stage and final pre-commit restitch for volume group {vgid}"
+        );
+    }
+    let sys = SystemState::read(&s.stub)?;
+    if sys.markers() != Markers::Armed {
+        refuse!(
+            "the stub is not armed for 1TR ({:?}); cannot commit Full-Security policy pair",
+            sys.markers()
+        );
+    }
+    verify_staged_boot(&s.stub)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod ticket_board_chip_tests {
     use super::*;
@@ -2084,6 +2711,36 @@ mod ticket_board_chip_tests {
             manp.push((b"ECID", int_u64(e)));
         }
         im4m(&manp, &[])
+    }
+
+    #[test]
+    fn inspect_selects_the_active_ticket_only_in_a_valid_bundle() {
+        let global = ticket(None);
+        let personal = ticket(Some(0x1A2B3C));
+        let nsih = hex_upper(&sha384(&personal)).to_ascii_lowercase();
+        let mut files = vec![
+            ("apticket.j616sap.im4m".into(), global.clone()),
+            ("apticket.j616sap.1a2b3c.im4m".into(), personal.clone()),
+        ];
+        let selected = |active| ticket_report("j616sap", &files, active).ticket;
+        assert_eq!(selected(Some(&nsih)), Some(personal.clone()));
+        assert_eq!(selected(None), Some(global.clone()));
+        assert_eq!(selected(Some(&nsih[..16])), Some(global.clone()));
+        assert_eq!(
+            selected(Some(&hex_upper(&sha384(&global)))),
+            Some(global.clone())
+        );
+        // Wrong class and backup names must never satisfy the comparison.
+        files[1].0 = "apticket.j413ap.1a2b3c.im4m".into();
+        files.push(("apticket.j616sap.old.im4m".into(), personal));
+        assert_eq!(
+            ticket_report("j616sap", &files, Some(&nsih)).ticket,
+            Some(global)
+        );
+        files[1].0 = "apticket.j616sap.ffff.im4m".into();
+        let bad = ticket_report("j616sap", &files, Some(&nsih));
+        assert!(!bad.problems.is_empty());
+        assert!(bad.ticket.is_none());
     }
 
     #[test]

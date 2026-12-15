@@ -19,6 +19,7 @@ pub struct Options {
 }
 
 pub struct Session {
+    pub is_image: bool,
     pub stub: Stub,
     pub journal: Journal,
     pub commit: bool,
@@ -29,11 +30,45 @@ impl Session {
     /// Open the stub. A run that writes opens the device exclusively and must
     /// name the container it expects.
     pub fn open(opts: Options, writes: bool) -> Result<Self> {
+        Self::open_matching(opts, writes, None)
+    }
+
+    /// On rollback the read-only plan must still match before settle()
+    /// gets a chance to update an interrupted journal.
+    pub fn open_matching(opts: Options, writes: bool, expected: Option<&Journal>) -> Result<Self> {
+        Self::open_tracked(opts, writes, expected, None)
+    }
+
+    pub fn open_tracked(
+        opts: Options,
+        writes: bool,
+        expected: Option<&Journal>,
+        staging: Option<(&std::path::Path, &crate::upgrade_stub::UpgradeState)>,
+    ) -> Result<Self> {
+        Self::open_tracked_with(opts, writes, expected, staging, |_, _| Ok(()))
+    }
+
+    pub fn open_checked(
+        opts: Options,
+        writes: bool,
+        check: impl FnOnce(&Stub, &Journal) -> Result<()>,
+    ) -> Result<Self> {
+        Self::open_tracked_with(opts, writes, None, None, check)
+    }
+
+    fn open_tracked_with(
+        opts: Options,
+        writes: bool,
+        expected: Option<&Journal>,
+        staging: Option<(&std::path::Path, &crate::upgrade_stub::UpgradeState)>,
+        check: impl FnOnce(&Stub, &Journal) -> Result<()>,
+    ) -> Result<Self> {
         if writes && opts.container.is_none() {
             refuse!("name the container with --container-uuid");
         }
         let commit = writes && opts.commit;
-        let dev = stub::open_device(&opts.device, commit)?;
+        let dev = stub::open_file_device(&opts.device, commit)?;
+        let is_image = dev.metadata()?.is_file();
         let stub = Stub::open(dev)?;
         if let Some(want) = opts.container
             && want != stub.uuid
@@ -49,12 +84,22 @@ impl Session {
             .journal
             .unwrap_or_else(|| journal::default_path(&stub.uuid));
         let mut journal = Journal::load(&path, stub.uuid)?;
+        check(&stub, &journal)?;
+        if expected.is_some_and(|old| old != &journal) {
+            refuse!("rollback journal changed after planning");
+        }
         if commit {
+            if let Some((path, state)) = staging {
+                journal.progress = Some(crate::upgrade_stub::StageProgress::attach(
+                    path, state, &journal, stub.vgid,
+                )?);
+            }
             journal.settle(&stub)?;
         } else if journal.steps.last().is_some_and(|s| s.xid.is_none()) {
-            println!("journal: the last step was interrupted; a run with --commit settles it");
+            println!("journal: the last step was interrupted. Keep the journal for recovery.");
         }
         Ok(Self {
+            is_image,
             stub,
             journal,
             commit,
@@ -87,6 +132,15 @@ impl Session {
     /// that every live LocalPolicy in `iSCPreboot` still matches the journal's
     /// pre-update baseline.
     pub fn baseline_unchanged(&self) -> Result<bool> {
+        let reset = self.journal.progress.as_ref().is_some_and(|p| p.cancelling_reset());
+        self.check_baseline(reset)
+    }
+
+    pub fn baseline_after_reset(&self) -> Result<bool> {
+        self.check_baseline(true)
+    }
+
+    fn check_baseline(&self, reset: bool) -> Result<bool> {
         let Some(b) = &self.journal.baseline else {
             return Ok(true);
         };
@@ -94,7 +148,7 @@ impl Session {
         if *b == now {
             return Ok(true);
         }
-        if !self.is_staged_boot(&now) {
+        if !self.staged_in(&now, reset) {
             return Ok(false);
         }
         let Some(isc) = &self.isc else {
@@ -119,12 +173,17 @@ impl Session {
     /// Whether `now` is the boot directory this update's journal says Linux
     /// personalized, with no Stage 1 enrolled in it yet.
     fn is_staged_boot(&self, now: &Baseline) -> bool {
+        self.staged_in(now, false)
+    }
+
+    fn staged_in(&self, now: &Baseline, reset: bool) -> bool {
         let dir = format!("{}/boot/{}", self.stub.vgid_text(), now.active);
         now.enrolled.is_empty()
             && !now.active.is_empty()
             && self.journal.steps.iter().any(|st| {
                 st.role == Role::Preboot
-                    && st.name == crate::firmware::BOOT_STEP
+                    && (st.name == crate::firmware::BOOT_STEP
+                        || (reset && st.name == "restitch-boot" && st.xid.is_some()))
                     && st
                         .ops
                         .iter()

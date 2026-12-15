@@ -7,12 +7,38 @@
 //! stub's paired-recovery LocalPolicy from Linux and writes it to iSCPreboot;
 //! Permissive Security and Stage 1 (`fuOS`) enrollment remain in One True
 //! recoveryOS (1TR) via `bputil` and `kmutil configure-boot`. Update
-//! commands stage changes beside
-//! what they replace for the owner's single 1TR step. Only `policy` writes
-//! `iSCPreboot`.
+//! commands stage changes beside what they replace for the owner's 1TR step.
+//! Full upgrades also change the paired policies on iSCPreboot.
 //!
-//! Without `--commit` every command prints the operations it would carry out
-//! and writes nothing.
+//! Explicit device writes require `--commit`. Automatic upgrades require
+//! interactive confirmation and can opt in to verified first-boot cleanup.
+
+// This binary runs a single subcommand. During upgrade writes all progress,
+// including nested journal and firmware messages, must tolerate lost pipes.
+// Keep normal stdout/stderr behavior for other subcommands and dry runs.
+static BEST_EFFORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        if crate::BEST_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), $($arg)*);
+        } else {
+            std::println!($($arg)*);
+        }
+    }};
+}
+
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        if crate::BEST_EFFORT.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), $($arg)*);
+        } else {
+            std::eprintln!($($arg)*);
+        }
+    }};
+}
 
 mod boot;
 // The SEP transport that calls these lands with the kernel interface.
@@ -22,25 +48,35 @@ mod create;
 mod edit;
 mod error;
 mod firmware;
+mod growth_power;
 mod hash;
 mod image4;
 mod inspect;
 mod iscp;
 mod journal;
+mod json;
 mod keys;
+mod luks_shrink;
 mod m1n1;
 mod owner;
 mod plist;
 mod policy;
+mod qualify;
 #[cfg_attr(not(test), allow(dead_code))]
 mod sepdev;
 mod session;
 mod source;
 mod stage1;
+mod stage1_release;
+mod stage1_catalog;
 mod stub;
+mod stub_relocate;
 mod system;
 mod sysfw;
 mod tss;
+mod upgrade_host;
+mod upgrade_source;
+mod upgrade_stub;
 mod zip;
 
 use std::path::PathBuf;
@@ -51,6 +87,7 @@ use session::{Options, Session};
 
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
+       aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
        aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
@@ -171,14 +208,88 @@ commands:
       --owner-volume-group <uuid>
                                the macOS install, by volume group UUID (default:
                                the only one in the container)
+  finish-upgrade    verify and close a pending automatic handoff on the booted stub
+  upgrade-aura      replace only Stage 1 and leave firmware and policies in place
+      --list                   list the installed version and signed channel releases
+  upgrade-stub      one-command in-place stub firmware + Stage 1 upgrade
+                    (default Full main and Recovery policy pair from Linux,
+                    single Recovery visit, --two-trip fallback)
+      --target <name|VG UUID>  upgrade-stub only, select a different stub on this disk
+      Without --target both commands use the stub that booted Linux.
+      --dry-run                preview without staging
+      --device <stub>          explicit device mode requires --commit for writes
+      --status | --rollback | --verify | --finalize
+      --firmware <ver>         target OS firmware (default 27.2, checked against
+                               the schema v1 qualification table)
+      --ipsw <file|https URL>  the full IPSW for this Mac
+      --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
+      --qualified-data <path>  override built-in qualified-firmware.json
+      --dev-allow-unqualified  development only, requires --target or --device
+                               manual verification and cleanup required
+      --soc <soc>              override detected SoC (offline image runs)
+      --board <board>          override detected board (offline image runs)
+      --version <selection>    stable, beta, nightly, edge, exact tag or ./build/
+      --i-know-this-is-custom  acknowledge an unsigned local Stage 1 image
+      --stage1 <path|ver>      Stage 1 binary, .zip, or tag (default latest)
+      --stage1-format raw|macho Stage 1 format (auto-detected if omitted)
+      --stage1-sha256 <hex>    expected SHA-256 of the Stage 1 artifact
+      --stage1-manifest <path> release manifest JSON for tag / \"latest\" lookup
+      --step2 <template>       optional updated step2.sh template
+      --launcher-file <path>   companion launcher script/file for Finish Installation.app
+                               (may be repeated)
+      --esp <directory>        the mounted ESP, to check the Stage 2 target
+      --two-trip               skip Linux SEP commit (two-visit Recovery fallback)
+      --full-main-policy       explicitly select the default Full policy pair
+      --allow-downgrade        permit an older Aura Stage 1 version
+      --fallback <name>        choose among eligible temporary startup volumes
+      --fallback-default       keep the fallback as NVRAM default until 1TR completes
+      --from-this-stub         confirm upgrading the stub that booted this Linux
+      --owner-container <path> explicit device mode only, read-only owner source
+      --owner-mount <dir>      its Preboot volume, mounted read only
+      --owner <uuid>           the owner (default: the only user macOS lists)
+      --owner-volume-group <uuid>
+                               the macOS install, by volume group UUID
+      --uid <n>                owner session uid (default 501)
+      --password-fd <n>        read owner password from fd (else no-echo /dev/tty)
+      --backup-dir <dir>       SHA-256 verified backup directory
+      --state <path>           upgrade state file (default /var/lib/aurora-stub/<uuid>.upgrade-state.json)
+      --disk <path>            whole internal disk (GPT backup and in-place grow)
+      --grow-stub              grow stub container in place if free space is short
+      --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
+      --skip-power-check       skip AC adapter check (offline/image rehearsals)
+      --poweroff               power off automatically after ReadyForRecovery
+  shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
+      --disk <path>            whole disk containing the GPT partition table
+      --device <path>          partition to shrink from its tail
+      --target-mb <mb>         new partition size in MiB (must be smaller than current)
+      --mount <path>           mounted filesystem path (auto-detected when omitted)
+      --dry-run                verify layout and print shrink plan without writing
+      --token-only             require non-interactive or enrolled-token cryptsetup resize
+      --non-interactive        never prompt interactively on a terminal
+  relocate-grow     offline crash-safe partition right-shift and in-place stub grow
+      --disk <path>            whole disk containing the GPT partition table
+      --device <path>          stub partition to grow in place
+      --target-mb <mb>         new stub partition size in MiB (must be larger than current)
+      --move-through <n>       optional last partition number in the right-shift chain
+      --chunk-mb <mb>          chunk size in MiB (default 4; clamped to <= shift)
+      --journal-file <path>    external A/B journal file (default: on-disk reserved tail)
+      --journal-lba <lba>      explicit on-disk journal start LBA
+      --no-grow-apfs           skip in-place APFS container resize after GPT update
+      --resume                 resume an interrupted relocation from its A/B journal
+      --rollback               roll back an interrupted relocation and restore original GPT
+      --status                 inspect relocation journal status without writing
+      --dry-run                verify layout, power and offline state without writing
+      --skip-power-check       skip AC/battery check (tests/images only)
+      --power-supply-root <d>  override /sys/class/power_supply path (tests only)
+      --chassis-type <type>    override DT chassis-type (tests only)
 
 options:
   --device <path>              the stub container's partition, or an image of it
   --container-uuid <uuid>      required by mutating commands on existing stubs;
                                optional explicit UUID for `create`
-  --isc <path>                 the iSCPreboot partition or image (read only)
+  --isc <path>                 the iSCPreboot partition or image
   --journal <path>             default /var/lib/aurora-stub/<container>.journal
-  --commit                     write; without it nothing is written
+  --commit                     permit writes in explicit device mode
 ";
 
 #[derive(Default)]
@@ -234,6 +345,50 @@ struct Args {
     route: Option<String>,
     disk: Option<PathBuf>,
     adt: Option<PathBuf>,
+    // upgrade-stub options
+    upgrade_status: bool,
+    upgrade_rollback: bool,
+    upgrade_verify: bool,
+    firmware: Option<String>,
+    qualified_data: Option<PathBuf>,
+    dev_allow_unqualified: bool,
+    soc: Option<String>,
+    board: Option<String>,
+    aura_version: Option<String>,
+    custom: bool,
+    list_releases: bool,
+    interactive: bool,
+    peers: Option<Vec<PathBuf>>,
+    selection: Option<upgrade_host::Selection>,
+    stage1: Option<String>,
+    stage1_format: Option<String>,
+    stage1_sha256: Option<String>,
+    stage1_manifest: Option<PathBuf>,
+    launcher_files: Vec<PathBuf>,
+    two_trip: bool,
+    full_main_policy: bool,
+    allow_downgrade: bool,
+    fallback: Option<String>,
+    fallback_default: bool,
+    backup_dir: Option<PathBuf>,
+    state: Option<PathBuf>,
+    grow_stub: bool,
+    grow_target_mb: Option<String>,
+    skip_power_check: bool,
+    poweroff: bool,
+    // shrink-root & relocate-grow options
+    target_mb: Option<String>,
+    mount: Option<PathBuf>,
+    token_only: bool,
+    non_interactive: bool,
+    move_through: Option<String>,
+    chunk_mb: Option<String>,
+    journal_file: Option<PathBuf>,
+    journal_lba: Option<String>,
+    no_grow_apfs: bool,
+    relocate_resume: bool,
+    power_supply_root: Option<PathBuf>,
+    chassis_type: Option<String>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -250,6 +405,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     }
     let command = a.command.clone();
     let allowed: &[&str] = match command.as_str() {
+        "finish-upgrade" => {
+            if argv.next().is_some() {
+                return Err(usage("finish-upgrade takes no options".into()));
+            }
+            return Ok(a);
+        }
         "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
         "create" => &[
             "--ipsw",
@@ -320,6 +481,81 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-url",
             "--tss-cacert",
         ],
+        "upgrade-aura" => &[
+            "--dry-run",
+            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
+            "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
+        ],
+        "upgrade-stub" => &[
+            "--target",
+            "--dry-run",
+            "--version", "--i-know-this-is-custom",
+            "--status",
+            "--rollback",
+            "--verify",
+            "--finalize",
+            "--firmware",
+            "--ipsw",
+            "--basesystem",
+            "--apticket",
+            "--tss-url",
+            "--tss-cacert",
+            "--qualified-data",
+            "--dev-allow-unqualified",
+            "--allow-missing-fwabi",
+            "--soc",
+            "--board",
+            "--stage1",
+            "--stage1-format",
+            "--stage1-sha256",
+            "--stage1-manifest",
+            "--step2",
+            "--launcher-file",
+            "--esp",
+            "--allow-downgrade",
+            "--two-trip",
+            "--full-main-policy",
+            "--fallback",
+            "--fallback-default",
+            "--from-this-stub",
+            "--owner-container",
+            "--owner-mount",
+            "--owner",
+            "--owner-volume-group",
+            "--uid",
+            "--password-fd",
+            "--backup-dir",
+            "--state",
+            "--disk",
+            "--grow-stub",
+            "--grow-target-mb",
+            "--skip-power-check",
+            "--poweroff",
+        ],
+        "shrink-root" => &[
+            "--disk",
+            "--target-mb",
+            "--mount",
+            "--dry-run",
+            "--token-only",
+            "--non-interactive",
+        ],
+        "relocate-grow" => &[
+            "--disk",
+            "--target-mb",
+            "--move-through",
+            "--chunk-mb",
+            "--journal-file",
+            "--journal-lba",
+            "--no-grow-apfs",
+            "--resume",
+            "--rollback",
+            "--status",
+            "--dry-run",
+            "--skip-power-check",
+            "--power-supply-root",
+            "--chassis-type",
+        ],
         "-h" | "--help" | "help" => return Err(Error::Usage(USAGE.into())),
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
@@ -328,6 +564,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
+        if command == "relocate-grow" && flag == "--journal" {
+            return Err(usage(
+                "relocate-grow takes --journal-file or --journal-lba instead of --journal".into(),
+            ));
+        }
         let common = [
             "--device",
             "--container-uuid",
@@ -340,9 +581,34 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         }
         if matches!(
             flag.as_str(),
-            "--commit" | "--force" | "--no-personalize" | "--dry-run" | "--stage" | "--finalize"
-                | "--personalize" | "--from-this-stub" | "--probe-main-full"
+            "--commit"
+                | "--force"
+                | "--no-personalize"
+                | "--dry-run"
+                | "--stage"
+                | "--finalize"
+                | "--personalize"
+                | "--from-this-stub"
+                | "--probe-main-full"
                 | "--create-main-full"
+                | "--status"
+                | "--rollback"
+                | "--verify"
+                | "--dev-allow-unqualified"
+                | "--allow-missing-fwabi"
+                | "--list"
+                | "--i-know-this-is-custom"
+                | "--allow-downgrade"
+                | "--two-trip"
+                | "--full-main-policy"
+                | "--fallback-default"
+                | "--grow-stub"
+                | "--skip-power-check"
+                | "--poweroff"
+                | "--token-only"
+                | "--non-interactive"
+                | "--no-grow-apfs"
+                | "--resume"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -375,6 +641,103 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--from-this-stub" => {
                     if std::mem::replace(&mut a.from_this_stub, true) {
                         return Err(usage("--from-this-stub given twice".into()));
+                    }
+                    continue;
+                }
+                "--status" => {
+                    if std::mem::replace(&mut a.upgrade_status, true) {
+                        return Err(usage("--status given twice".into()));
+                    }
+                    continue;
+                }
+                "--rollback" => {
+                    if std::mem::replace(&mut a.upgrade_rollback, true) {
+                        return Err(usage("--rollback given twice".into()));
+                    }
+                    continue;
+                }
+                "--verify" => {
+                    if std::mem::replace(&mut a.upgrade_verify, true) {
+                        return Err(usage("--verify given twice".into()));
+                    }
+                    continue;
+                }
+                "--dev-allow-unqualified" | "--allow-missing-fwabi" => {
+                    if std::mem::replace(&mut a.dev_allow_unqualified, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--list" | "--i-know-this-is-custom" => {
+                    let slot = if flag == "--list" { &mut a.list_releases } else { &mut a.custom };
+                    if std::mem::replace(slot, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--allow-downgrade" => {
+                    if std::mem::replace(&mut a.allow_downgrade, true) {
+                        return Err(usage("--allow-downgrade given twice".into()));
+                    }
+                    continue;
+                }
+                "--two-trip" => {
+                    if std::mem::replace(&mut a.two_trip, true) {
+                        return Err(usage("--two-trip given twice".into()));
+                    }
+                    continue;
+                }
+                "--full-main-policy" => {
+                    if std::mem::replace(&mut a.full_main_policy, true) {
+                        return Err(usage("--full-main-policy given twice".into()));
+                    }
+                    continue;
+                }
+                "--fallback-default" => {
+                    if std::mem::replace(&mut a.fallback_default, true) {
+                        return Err(usage("--fallback-default given twice".into()));
+                    }
+                    continue;
+                }
+                "--grow-stub" => {
+                    if std::mem::replace(&mut a.grow_stub, true) {
+                        return Err(usage("--grow-stub given twice".into()));
+                    }
+                    continue;
+                }
+                "--skip-power-check" => {
+                    if std::mem::replace(&mut a.skip_power_check, true) {
+                        return Err(usage("--skip-power-check given twice".into()));
+                    }
+                    continue;
+                }
+                "--poweroff" => {
+                    if std::mem::replace(&mut a.poweroff, true) {
+                        return Err(usage("--poweroff given twice".into()));
+                    }
+                    continue;
+                }
+                "--token-only" => {
+                    if std::mem::replace(&mut a.token_only, true) {
+                        return Err(usage("--token-only given twice".into()));
+                    }
+                    continue;
+                }
+                "--non-interactive" => {
+                    if std::mem::replace(&mut a.non_interactive, true) {
+                        return Err(usage("--non-interactive given twice".into()));
+                    }
+                    continue;
+                }
+                "--no-grow-apfs" => {
+                    if std::mem::replace(&mut a.no_grow_apfs, true) {
+                        return Err(usage("--no-grow-apfs given twice".into()));
+                    }
+                    continue;
+                }
+                "--resume" => {
+                    if std::mem::replace(&mut a.relocate_resume, true) {
+                        return Err(usage("--resume given twice".into()));
                     }
                     continue;
                 }
@@ -449,11 +812,66 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--route" => a.route.replace(value).map(drop),
             "--disk" => a.disk.replace(value.into()).map(drop),
             "--adt" => a.adt.replace(value.into()).map(drop),
+            "--firmware" => a.firmware.replace(value).map(drop),
+            "--qualified-data" => a.qualified_data.replace(value.into()).map(drop),
+            "--soc" => a.soc.replace(value).map(drop),
+            "--board" => a.board.replace(value).map(drop),
+            "--version" => a.aura_version.replace(value).map(drop),
+            "--stage1" => a.stage1.replace(value).map(drop),
+            "--stage1-format" => a.stage1_format.replace(value).map(drop),
+            "--stage1-sha256" => a.stage1_sha256.replace(value).map(drop),
+            "--stage1-manifest" => a.stage1_manifest.replace(value.into()).map(drop),
+            "--launcher-file" => {
+                a.launcher_files.push(value.into());
+                None
+            }
+            "--fallback" => a.fallback.replace(value).map(drop),
+            "--backup-dir" => a.backup_dir.replace(value.into()).map(drop),
+            "--state" => a.state.replace(value.into()).map(drop),
+            "--grow-target-mb" => a.grow_target_mb.replace(value).map(drop),
+            "--target-mb" => a.target_mb.replace(value).map(drop),
+            "--mount" => a.mount.replace(value.into()).map(drop),
+            "--move-through" => a.move_through.replace(value).map(drop),
+            "--chunk-mb" => a.chunk_mb.replace(value).map(drop),
+            "--journal-file" => a.journal_file.replace(value.into()).map(drop),
+            "--journal-lba" => a.journal_lba.replace(value).map(drop),
+            "--power-supply-root" => a.power_supply_root.replace(value.into()).map(drop),
+            "--chassis-type" => a.chassis_type.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
             return Err(usage(format!("{flag} given twice")));
         }
+    }
+    if matches!(a.command.as_str(), "upgrade-aura" | "upgrade-stub")
+        && a.mode == Some(firmware::Mode::DryRun)
+        && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
+    {
+        return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
+    if a.command == "upgrade-stub" && let Some(target) = &a.target {
+        if a.device.is_some() || a.container.is_some() || a.from_this_stub || a.isc.is_some() {
+            return Err(usage("--target cannot be combined with an explicit device or --from-this-stub".into()));
+        }
+        if target.trim().is_empty() || target.trim() != target
+            || target.starts_with('-') || target.contains('/') || target.chars().any(char::is_control) {
+            return Err(usage("--target needs an exact volume name or volume group UUID".into()));
+        }
+    }
+    if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
+        || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
+        || a.aura_version.is_some() || a.allow_downgrade || a.custom || a.upgrade_status
+        || a.upgrade_verify || a.upgrade_rollback || a.mode.is_some())
+    {
+        return Err(usage("use upgrade-aura --list by itself".into()));
+    }
+    if a.aura_version.is_some() && (a.stage1.is_some() || a.stage1_manifest.is_some()
+        || a.stage1_format.is_some() || a.stage1_sha256.is_some())
+    {
+        return Err(usage("--version cannot be combined with --stage1 options".into()));
+    }
+    if a.custom && !a.aura_version.as_deref().is_some_and(stage1_release::custom_path) {
+        return Err(usage("--i-know-this-is-custom requires --version with an explicit local path".into()));
     }
     Ok(a)
 }
@@ -488,8 +906,140 @@ fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
     }
 }
 
-fn run(a: Args) -> Result<(), Error> {
+fn run(mut a: Args) -> Result<(), Error> {
     let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    if a.list_releases { return stage1_catalog::list(); }
+    if a.command == "finish-upgrade" {
+        return upgrade_host::finish();
+    }
+    if a.command == "shrink-root" {
+        let Some(disk) = a.disk.clone() else {
+            return Err(usage("shrink-root needs --disk <whole-disk>"));
+        };
+        let Some(partition) = a.device.clone() else {
+            return Err(usage("shrink-root needs --device <partition>"));
+        };
+        let Some(target_mb_str) = a.target_mb.as_deref() else {
+            return Err(usage("shrink-root needs --target-mb <mib>"));
+        };
+        let target_mb: u64 = target_mb_str
+            .parse()
+            .map_err(|_| usage("--target-mb must be a positive integer MiB value"))?;
+        let target_bytes = target_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| usage("--target-mb overflow"))?;
+        if a.token_only && a.non_interactive {
+            return Err(usage("use at most one of --token-only and --non-interactive"));
+        }
+        let auth_policy = if a.token_only {
+            luks_shrink::ResizeAuthPolicy::TokenOnly
+        } else if a.non_interactive {
+            luks_shrink::ResizeAuthPolicy::NonInteractiveOnly
+        } else {
+            luks_shrink::ResizeAuthPolicy::TryNonInteractiveThenPrompt
+        };
+        let dry_run = a.mode == Some(firmware::Mode::DryRun);
+        if dry_run && a.commit {
+            return Err(usage("shrink-root cannot combine --dry-run and --commit"));
+        }
+        return luks_shrink::run_shrink_root(&luks_shrink::ShrinkOptions {
+            disk,
+            partition,
+            target_bytes,
+            mountpoint: a.mount.clone(),
+            auth_policy,
+            dry_run,
+            commit: a.commit,
+        });
+    }
+    if a.command == "relocate-grow" {
+        let Some(disk) = a.disk.clone() else {
+            return Err(usage("relocate-grow needs --disk <whole-disk>"));
+        };
+        let mode_count = usize::from(a.relocate_resume)
+            + usize::from(a.upgrade_rollback)
+            + usize::from(a.upgrade_status);
+        if mode_count > 1 {
+            return Err(usage(
+                "use at most one of --resume, --rollback, and --status",
+            ));
+        }
+        let action = if a.upgrade_status {
+            stub_relocate::RelocateAction::Status
+        } else if a.relocate_resume {
+            stub_relocate::RelocateAction::Resume
+        } else if a.upgrade_rollback {
+            stub_relocate::RelocateAction::Rollback
+        } else {
+            stub_relocate::RelocateAction::Start
+        };
+        let target_bytes = match a.target_mb.as_deref() {
+            Some(s) => {
+                let mb: u64 = s
+                    .parse()
+                    .map_err(|_| usage("--target-mb must be a positive integer MiB value"))?;
+                Some(
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| usage("--target-mb overflow"))?,
+                )
+            }
+            None => None,
+        };
+        let move_through = match a.move_through.as_deref() {
+            Some(s) => {
+                let n: usize = s
+                    .parse()
+                    .map_err(|_| usage("--move-through must be a positive partition number"))?;
+                if n == 0 {
+                    return Err(usage("--move-through must be >= 1"));
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        let chunk_bytes = match a.chunk_mb.as_deref() {
+            Some(s) => {
+                let mb: u64 = s
+                    .parse()
+                    .map_err(|_| usage("--chunk-mb must be a positive integer MiB value"))?;
+                Some(
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| usage("--chunk-mb overflow"))?,
+                )
+            }
+            None => None,
+        };
+        let journal_lba = match a.journal_lba.as_deref() {
+            Some(s) => Some(
+                s.parse::<u64>()
+                    .map_err(|_| usage("--journal-lba must be an unsigned integer LBA"))?,
+            ),
+            None => None,
+        };
+        let dry_run = a.mode == Some(firmware::Mode::DryRun);
+        if dry_run && a.commit {
+            return Err(usage("relocate-grow cannot combine --dry-run and --commit"));
+        }
+        return stub_relocate::run_relocate_grow(&stub_relocate::RelocateOptions {
+            action,
+            disk,
+            stub_partition: a.device.clone(),
+            target_bytes,
+            move_through,
+            chunk_bytes,
+            journal_file: a.journal_file.clone(),
+            journal_lba,
+            grow_apfs: !a.no_grow_apfs,
+            dry_run,
+            commit: a.commit,
+            skip_power_check: a.skip_power_check,
+            power_supply_root: a.power_supply_root.clone(),
+            chassis_type: a.chassis_type.clone(),
+        });
+    }
+    if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
+        upgrade_host::configure(&mut a)?;
+    }
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
             return Err(usage(
@@ -591,6 +1141,9 @@ fn run(a: Args) -> Result<(), Error> {
     if a.command == "policy" {
         return policy_command(a, device, container);
     }
+    if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
+        return upgrade_stub_command(a, device, container);
+    }
     if matches!(a.command.as_str(), "policy-retire" | "policy-restore") {
         return rename_policies(a, device, container);
     }
@@ -690,6 +1243,137 @@ fn run(a: Args) -> Result<(), Error> {
         }
         _ => unreachable!("command checked by parse"),
     }
+}
+
+fn upgrade_policy_mode(two_trip: bool, full: bool) -> Result<upgrade_stub::PolicyMode, Error> {
+    match (two_trip, full) {
+        (true, true) => Err(Error::Usage(
+            "--two-trip and --full-main-policy cannot be used together".into(),
+        )),
+        (true, false) => Ok(upgrade_stub::PolicyMode::TwoTrip),
+        (false, _) => Ok(upgrade_stub::PolicyMode::FullMainAndRecovery),
+    }
+}
+
+fn upgrade_stub_command(
+    a: Args,
+    device: PathBuf,
+    container: Option<[u8; 16]>,
+) -> Result<(), Error> {
+    let usage = |what: &str| Error::Usage(format!("{what}\n\n{USAGE}"));
+    let Some(isc) = a.isc else {
+        return Err(usage("upgrade-stub needs --isc <iSCPreboot partition>"));
+    };
+    let finalize = a.mode == Some(firmware::Mode::Finalize);
+    let mode_count = usize::from(a.upgrade_status)
+        + usize::from(a.upgrade_rollback)
+        + usize::from(a.upgrade_verify)
+        + usize::from(finalize);
+    if mode_count > 1 {
+        return Err(usage(
+            "give at most one of --status, --rollback, --verify and --finalize",
+        ));
+    }
+    let action = if a.upgrade_status {
+        if a.commit {
+            return Err(usage("upgrade-stub --status never writes; drop --commit"));
+        }
+        upgrade_stub::Action::Status
+    } else if a.upgrade_rollback {
+        upgrade_stub::Action::Rollback
+    } else if a.upgrade_verify {
+        if a.commit {
+            return Err(usage("upgrade-stub --verify never writes; drop --commit"));
+        }
+        upgrade_stub::Action::Verify
+    } else if finalize {
+        upgrade_stub::Action::Finalize
+    } else {
+        upgrade_stub::Action::Upgrade
+    };
+    let stage1_format = match a.stage1_format.as_deref() {
+        None => None,
+        Some(f) => Some(
+            m1n1::Format::parse(f)
+                .ok_or_else(|| usage("--stage1-format is raw or macho"))?,
+        ),
+    };
+    let uid = match &a.uid {
+        Some(u) => u.parse().map_err(|_| usage("--uid is a number"))?,
+        None => 501,
+    };
+    let password_fd = match &a.password_fd {
+        Some(fd) => Some(fd.parse().map_err(|_| usage("--password-fd is a number"))?),
+        None => None,
+    };
+    let grow_target_mb = match &a.grow_target_mb {
+        Some(mb) => mb
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n >= 512)
+            .ok_or_else(|| usage("--grow-target-mb must be an integer >= 512"))?,
+        None => 8192,
+    };
+    let owner = uuid_arg("--owner", a.owner.as_deref())?;
+    let owner_volume_group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
+    let up_args = upgrade_stub::Args {
+        interactive: a.interactive,
+        peers: a.peers,
+        selection: a.selection,
+        automatic_handoff: None,
+        action,
+        device,
+        container,
+        isc,
+        journal: a.journal,
+        state_path: a.state,
+        commit: a.commit,
+        firmware: a
+            .firmware
+            .unwrap_or_else(|| qualify::DEFAULT_TARGET_FIRMWARE.into()),
+        ipsw: a.ipsw,
+        basesystem: a.basesystem,
+        apticket: a.apticket,
+        tss_url: a.tss_url,
+        tss_cacert: a.tss_cacert,
+        qualified_data: a.qualified_data,
+        dev_allow_unqualified: a.dev_allow_unqualified,
+        soc: a.soc,
+        board: a.board,
+        stage1: a.stage1,
+        stage1_format,
+        stage1_sha256: a.stage1_sha256,
+        stage1_manifest: a.stage1_manifest,
+        step2: a.step2,
+        launcher_files: a.launcher_files,
+        esp: a.esp,
+        policy_mode: if a.command == "upgrade-aura" {
+            upgrade_stub::PolicyMode::Stage1Only
+        } else {
+            upgrade_policy_mode(a.two_trip, a.full_main_policy)?
+        },
+        aura_version: a.aura_version,
+        custom: a.custom,
+        allow_downgrade: a.allow_downgrade,
+        owner_container: a.owner_container,
+        owner_mount: a.owner_mount,
+        owner,
+        owner_volume_group,
+        uid,
+        password_fd,
+        fallback: a.fallback,
+        fallback_default: a.fallback_default,
+        from_this_stub: a.from_this_stub,
+        backup_dir: a.backup_dir,
+        disk: a.disk,
+        grow_stub: a.grow_stub,
+        grow_target_mb,
+        skip_power_check: a.skip_power_check,
+        poweroff: a.poweroff,
+        #[cfg(test)]
+        skip_container_backup_for_test: false,
+    };
+    upgrade_stub::run(&up_args)
 }
 
 /// `policy-retire` and `policy-restore`: the stub is only read; its group's
@@ -977,8 +1661,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
 
 fn main() -> ExitCode {
     // A reader that stops reading (`| head`) ends the run at its next print.
-    // Nothing prints inside a transaction, so that is between steps, where the
-    // journal already says what has landed.
+    // Upgrade writes override this before they can owe cleanup.
     // SAFETY: restoring the default disposition of SIGPIPE, which Rust's
     // runtime ignores; the call takes integers only.
     unsafe {
@@ -1004,6 +1687,14 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Args, Error> {
         parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn relocation_rejects_the_unrelated_journal_option() {
+        assert!(parse_args(&["relocate-grow", "--journal", "state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal=state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal-file", "state"]).is_ok());
+        assert!(parse_args(&["relocate-grow", "--journal-lba=960"]).is_ok());
     }
 
     #[test]
@@ -1192,5 +1883,149 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn development_override_never_selects_the_running_stub_automatically() {
+        for flags in [
+            vec!["--dev-allow-unqualified"],
+            vec!["--allow-missing-fwabi", "--dry-run"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--status"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--rollback"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--finalize"],
+            vec!["--target=Other", "--dev-allow-unqualified", "--verify"],
+        ] {
+            let mut command = vec!["upgrade-stub"];
+            command.extend(flags);
+            let mut args = parse_args(&command).unwrap();
+            let e = upgrade_host::configure(&mut args).unwrap_err().to_string();
+            assert!(e.contains("overrides"), "{e}");
+        }
+    }
+
+    #[test]
+    fn target_names_another_stub_without_changing_the_default_command() {
+        assert!(parse_args(&["upgrade-stub"]).unwrap().target.is_none());
+        let a = parse_args(&["upgrade-stub", "--target", "Linux Test", "--dry-run"]).unwrap();
+        assert_eq!(a.target.as_deref(), Some("Linux Test"));
+        assert!(!a.commit && !a.from_this_stub);
+        assert!(parse_args(&["upgrade-stub", "--target=Linux Test", "--status"]).is_ok());
+        assert!(parse_args(&["upgrade-aura", "--target=test"]).is_err());
+        for bad in ["--target=another", "--device=/dev/example", "--from-this-stub", "--isc=x"] {
+            assert!(parse_args(&["upgrade-stub", "--target=test", bad]).is_err());
+        }
+        for bad in ["", " test", "/dev/example", "-v", "a\nb"] {
+            assert!(parse_args(&["upgrade-stub", "--target", bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn automatic_upgrade_modes_do_not_mix_with_manual_writes() {
+        assert!(parse_args(&["finish-upgrade"]).is_ok());
+        assert!(parse_args(&["finish-upgrade", "--device=/dev/other"]).is_err());
+        for cmd in ["upgrade-aura", "upgrade-stub"] {
+            for flag in ["--commit", "--status", "--rollback", "--verify", "--finalize"] {
+                assert!(parse_args(&[cmd, "--dry-run", flag]).is_err());
+            }
+            let mut a = parse_args(&[cmd, "--device=/dev/test", "--dry-run"]).unwrap();
+            upgrade_host::configure(&mut a).unwrap();
+            assert!(!a.commit && !a.interactive);
+            let mut a = parse_args(&[cmd, "--isc=/dev/test"]).unwrap();
+            assert!(upgrade_host::configure(&mut a).is_err());
+        }
+    }
+
+    #[test]
+    fn aura_flags_never_select_a_firmware_or_policy_change() {
+        assert!(parse_args(&["upgrade-aura", "--list"]).unwrap().list_releases);
+        for bad in ["--commit", "--verify", "--rollback", "--status", "--device=x", "--version=edge"] {
+            assert!(parse_args(&["upgrade-aura", "--list", bad]).is_err());
+        }
+        for bad in ["--ipsw=media", "--full-main-policy", "--two-trip", "--firmware=27.2",
+                    "--password-fd=0", "--dev-allow-unqualified", "--skip-power-check"] {
+            assert!(parse_args(&["upgrade-aura", bad]).is_err());
+        }
+        for cmd in ["upgrade-stub", "upgrade-aura"] {
+            let args = parse_args(&[cmd, "--version", "./build/", "--i-know-this-is-custom"]).unwrap();
+            assert!(args.custom && !args.allow_downgrade);
+            assert!(parse_args(&[cmd, "--version=edge", "--i-know-this-is-custom"]).is_err());
+            assert!(parse_args(&[cmd, "--version=edge", "--version=beta"]).is_err());
+            assert!(parse_args(&[cmd, "--version=edge", "--stage1=./build/aura.bin"]).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_upgrade_stub_flags_and_rejects_mode_conflicts() {
+        let a = parse_args(&[
+            "upgrade-stub",
+            "--device=/tmp/stub.img",
+            "--container-uuid=11111111-2222-4333-8444-555555555555",
+            "--isc=/tmp/isc.img",
+            "--firmware=27.2",
+            "--ipsw=/tmp/27.2.ipsw",
+            "--stage1=/tmp/aura.bin",
+            "--stage1-format=raw",
+            "--fallback=Macintosh HD",
+            "--from-this-stub",
+            "--grow-stub",
+            "--grow-target-mb=8192",
+            "--dev-allow-unqualified",
+            "--skip-power-check",
+            "--commit",
+        ])
+        .unwrap();
+        assert!(!a.allow_downgrade);
+        for (flags, expected) in [
+            (vec!["upgrade-stub"], upgrade_stub::PolicyMode::FullMainAndRecovery),
+            (vec!["upgrade-stub", "--full-main-policy"], upgrade_stub::PolicyMode::FullMainAndRecovery),
+            (vec!["upgrade-stub", "--two-trip"], upgrade_stub::PolicyMode::TwoTrip),
+        ] {
+            let opts = parse_args(&flags).unwrap();
+            assert_eq!(upgrade_policy_mode(opts.two_trip, opts.full_main_policy).unwrap(), expected);
+        }
+        assert!(upgrade_policy_mode(true, true).is_err());
+        let downgrade = parse_args(&["upgrade-stub", "--allow-downgrade"]).unwrap();
+        assert!(downgrade.allow_downgrade && !downgrade.dev_allow_unqualified);
+        assert!(parse_args(&["upgrade-stub", "--allow-downgrade", "--allow-downgrade"]).is_err());
+        assert_eq!(a.command, "upgrade-stub");
+        assert_eq!(a.firmware.as_deref(), Some("27.2"));
+        assert!(a.dev_allow_unqualified);
+        assert!(a.grow_stub);
+        assert!(a.from_this_stub);
+        assert!(a.commit);
+
+        // --allow-missing-fwabi is an accepted alias for --dev-allow-unqualified.
+        let alias = parse_args(&[
+            "upgrade-stub",
+            "--device=/tmp/stub.img",
+            "--isc=/tmp/isc.img",
+            "--allow-missing-fwabi",
+        ])
+        .unwrap();
+        assert!(alias.dev_allow_unqualified);
+
+        // Reject --status with --commit, and conflicting modes.
+        let bad_status = parse_args(&[
+            "upgrade-stub",
+            "--device=/tmp/stub.img",
+            "--isc=/tmp/isc.img",
+            "--status",
+            "--commit",
+        ])
+        .unwrap();
+        assert!(run(bad_status).is_err());
+
+        let bad_conflict = parse_args(&[
+            "upgrade-stub",
+            "--device=/tmp/stub.img",
+            "--isc=/tmp/isc.img",
+            "--status",
+            "--rollback",
+        ])
+        .unwrap();
+        assert!(run(bad_conflict).is_err());
+
+        // Reject --firmware on unrelated commands.
+        assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--firmware=27.2"]).is_err());
     }
 }

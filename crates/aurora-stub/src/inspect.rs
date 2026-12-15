@@ -154,17 +154,23 @@ fn report(s: &Session) -> Result<()> {
     }
 
     println!("Preboot:");
-    let bundle_ticket = restore_bundle(s)?;
-    match crate::firmware::ticket_layout(stub) {
-        Ok(p) if p.is_empty() => println!("  ticket layout:   ok (global ticket at the class name)"),
-        Ok(p) => {
-            for line in p {
+    restore_bundle(s)?;
+    let active = boot::active(stub, Role::Preboot)?;
+    let bundle_ticket = match crate::firmware::inspect_tickets(stub, active.as_deref()) {
+        Ok(report) => {
+            if report.problems.is_empty() {
+                println!("  ticket layout:   ok (global ticket at the class name)");
+            }
+            for line in report.problems {
                 println!("  ticket layout:   BAD: {line}");
             }
+            report.ticket
         }
-        Err(e) => println!("  ticket layout:   unknown ({e})"),
-    }
-    let active = boot::active(stub, Role::Preboot)?;
+        Err(e) => {
+            println!("  ticket layout:   unknown ({e})");
+            None
+        }
+    };
     println!(
         "  boot/active:     {}",
         active.as_deref().map_or("none", short)
@@ -320,6 +326,7 @@ fn report(s: &Session) -> Result<()> {
     } else {
         println!("staged update: {}", staged.join("; "));
     }
+    println!("update-firmware capability: preserve-recovery-image");
     if s.journal.is_empty() {
         println!(
             "journal {}: no update in progress",
@@ -343,12 +350,49 @@ fn report(s: &Session) -> Result<()> {
                 "  pass --isc to check whether LocalPolicy still matches the pre-update firmware"
             );
         } else if !s.baseline_unchanged()? {
-            println!(
-                "  Finish Installation has run since: `update-firmware --finalize` completes it"
-            );
+            println!("  {}", changed_baseline_hint(sys.markers(), enrolled.is_some()));
         }
     }
     Ok(())
+}
+
+// A replacement policy can precede enrollment. Even an enrolled object
+// cannot tell us whether Linux has booted from this volume since the update.
+fn changed_baseline_hint(markers: Markers, enrolled: bool) -> &'static str {
+    match (markers, enrolled) {
+        (Markers::Inconsistent, _) => {
+            "Installation markers disagree. Keep the journal and check the stub."
+        }
+        (Markers::Armed, _) => {
+            "Finish Installation is still armed. Keep the journal until enrollment and boot verification are complete."
+        }
+        (Markers::Installed, false) => {
+            "No enrolled Stage 1 was found. Keep the journal and check enrollment."
+        }
+        (Markers::Installed, true) => {
+            "Startup state changed. Keep the journal until you verify Stage 1 and a Linux boot from this volume on the target firmware."
+        }
+    }
+}
+
+#[test]
+fn changed_baseline_does_not_prove_enrollment_or_boot() {
+    for enrolled in [false, true] {
+        let armed = changed_baseline_hint(Markers::Armed, enrolled);
+        assert!(armed.contains("still armed"));
+        let mixed = changed_baseline_hint(Markers::Inconsistent, enrolled);
+        assert!(mixed.contains("markers disagree"));
+        let installed = changed_baseline_hint(Markers::Installed, enrolled);
+        if enrolled {
+            assert!(installed.contains("Linux boot from this volume"));
+        } else {
+            assert!(installed.contains("check enrollment"));
+        }
+        for hint in [armed, mixed, installed] {
+            assert!(hint.contains("Keep the journal"));
+            assert!(!hint.contains("finaliz"));
+        }
+    }
 }
 
 /// Each boot directory, checked against its own ticket.
@@ -405,8 +449,8 @@ fn describe_object(label: &str, b: &[u8]) {
     }
 }
 
-/// Print the installed Restore bundle's release and return its ticket.
-fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
+/// Print the releases and global tickets, including any staged bundles.
+fn restore_bundle(s: &Session) -> Result<()> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     let vol = stub.volume(Role::Preboot)?;
@@ -417,10 +461,9 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
         None => (vgid.clone(), configured.clone(), String::new()),
     };
     let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
-        return Ok(None);
+        return Ok(());
     };
     let leaf_lower = leaf.to_ascii_lowercase();
-    let mut ticket = None;
     for (name, n) in crate::stub::list(&vol, &dir)? {
         if !n.is_dir() || !name.to_ascii_lowercase().starts_with(&leaf_lower) {
             continue;
@@ -463,9 +506,6 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
                 short(&hex_upper(&sha384(t)))
             );
         }
-        if rel.eq_ignore_ascii_case(&configured) {
-            ticket = t;
-        }
     }
-    Ok(ticket)
+    Ok(())
 }
