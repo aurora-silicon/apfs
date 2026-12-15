@@ -137,6 +137,8 @@ commands:
                                the macOS install to take them from, by its volume
                                group UUID (needed when the container holds more
                                than one; default: the only one)
+      --allow-stub-owner       permit reading owner credentials from an owner-enrolled
+                               Aurora stub container (for macOS-free hosts)
   inspect           report the stub's state (reads only)
   stage-stage1      write a new Stage 1 beside the current one
       --object <file>          m1n1.bin, or a built boot object
@@ -333,6 +335,7 @@ struct Args {
     owner_mount: Option<PathBuf>,
     owner: Option<String>,
     owner_volume_group: Option<String>,
+    allow_stub_owner: bool,
     uid: Option<String>,
     personalize: bool,
     from_this_stub: bool,
@@ -444,6 +447,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
             "--owner-volume-group",
+            "--allow-stub-owner",
         ],
         "inspect" | "policy-restore" => &[],
         "policy-retire" => &["--from-this-stub"],
@@ -453,6 +457,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
             "--owner-volume-group",
+            "--allow-stub-owner",
             "--uid",
             "--password-fd",
             "--probe-main-full",
@@ -466,6 +471,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
             "--owner-volume-group",
+            "--allow-stub-owner",
         ],
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
@@ -522,6 +528,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--owner-mount",
             "--owner",
             "--owner-volume-group",
+            "--allow-stub-owner",
             "--uid",
             "--password-fd",
             "--backup-dir",
@@ -591,6 +598,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--from-this-stub"
                 | "--probe-main-full"
                 | "--create-main-full"
+                | "--allow-stub-owner"
                 | "--status"
                 | "--rollback"
                 | "--verify"
@@ -753,6 +761,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--allow-stub-owner" => {
+                    if std::mem::replace(&mut a.allow_stub_owner, true) {
+                        return Err(usage("--allow-stub-owner given twice".into()));
+                    }
+                    continue;
+                }
                 "--dry-run" => firmware::Mode::DryRun,
                 "--stage" => firmware::Mode::Stage,
                 _ => firmware::Mode::Finalize,
@@ -895,10 +909,20 @@ fn create_owner(a: &Args) -> Result<Option<owner::OwnerFiles>, Error> {
         (Some(cont), Some(mount)) => {
             let explicit = uuid_arg("--owner", a.owner.as_deref())?;
             let group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
-            let files = owner::OwnerFiles::from_macos(cont, mount, explicit, group)?;
+            let files = owner::OwnerFiles::from_container(
+                cont,
+                mount,
+                explicit,
+                group,
+                a.allow_stub_owner,
+            )?;
             Ok(Some(files))
         }
-        (None, None) if a.owner.is_none() && a.owner_volume_group.is_none() => Ok(None),
+        (None, None)
+            if a.owner.is_none() && a.owner_volume_group.is_none() && !a.allow_stub_owner =>
+        {
+            Ok(None)
+        }
         _ => Err(usage(
             "create needs --owner-container and --owner-mount together \
              (and --owner and --owner-volume-group only with them)",
@@ -1199,7 +1223,13 @@ fn run(mut a: Args) -> Result<(), Error> {
             };
             owner::sync(
                 &mut s,
-                &owner::OwnerFiles::from_macos(&cont, &mount, explicit, group)?,
+                &owner::OwnerFiles::from_container(
+                    &cont,
+                    &mount,
+                    explicit,
+                    group,
+                    a.allow_stub_owner,
+                )?,
             )
         }
         "arm-finish" => stage1::arm(&mut s),
@@ -1359,6 +1389,7 @@ fn upgrade_stub_command(
         owner_mount: a.owner_mount,
         owner,
         owner_volume_group,
+        allow_stub_owner: a.allow_stub_owner,
         uid,
         password_fd,
         fallback: a.fallback,
@@ -1510,7 +1541,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
                 "past plan, policy needs --owner-container, --owner-mount and --password-fd",
             ));
         };
-        let (volume, group) = owner::macos_data_volume(&cont, group)?;
+        let (volume, group) = owner::owner_data_volume(&cont, group, a.allow_stub_owner)?;
         let user = owner::choose_owner(&mount, &group, explicit)?;
         let (unlock, key) = owner::records(&mount, &volume, &group, &user)?;
         let fd = fd.parse().map_err(|_| usage("--password-fd is a number"))?;
