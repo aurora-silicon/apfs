@@ -305,6 +305,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.password_fd.is_some()
         || args.owner_container.is_some()
         || args.owner_mount.is_some()
+        || args.allow_stub_owner
         || args.step2.is_some()
         || !args.launcher_files.is_empty()
         || args.poweroff
