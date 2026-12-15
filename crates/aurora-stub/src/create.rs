@@ -1125,6 +1125,7 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
                     .is_none_or(|i| i.security_mode),
                 ap_nonce,
                 sep_nonce,
+                snuf: None,
             })
         } else {
             None
@@ -5402,6 +5403,8 @@ mod tests {
             args.commit = true;
             args.force = true;
             args.replace_container = Some(uuid_of(img));
+            // A parallel test's child can retain the UUID reader until exec.
+            refresh_inode(img);
             let out = run(&args);
             refresh_inode(img);
             out

@@ -23,8 +23,11 @@ all: modules mount.apfs
 # The engine's build uses unstable code-generation flags to match the
 # kernel's, hence RUSTC_BOOTSTRAP. The copy is kept only when it changed, so
 # an unchanged engine does not relink the module.
+# Distribution RUSTFLAGS override Cargo's target configuration. Build the
+# freestanding archive with the engine's own kernel flags instead.
 engine:
-	cd $(ENGINE) && RUSTC_BOOTSTRAP=1 $(CARGO) build --release --target-dir $(ENGINE)/target
+	cd $(ENGINE) && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+		RUSTC_BOOTSTRAP=1 $(CARGO) build --release --target-dir $(ENGINE)/target
 	cmp -s $(ENGINE_LIB) libapfs_kmod.a || cp $(ENGINE_LIB) libapfs_kmod.a
 
 modules: engine
