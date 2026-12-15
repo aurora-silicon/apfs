@@ -30,6 +30,8 @@ pub const HEADER_LEN: usize = 0x20;
 
 /// The largest policy a request slot holds.
 pub const POLICY_SLOT: usize = 0x4000;
+/// The largest Owner Identity Certificate payload an OIC reply holds.
+pub const OIC_SLOT: usize = 0x1000;
 /// The largest owner-context handle a request carries.
 pub const HANDLE_MAX: usize = 0x100;
 /// Nonce transactions use one fixed-size frame.
@@ -64,6 +66,10 @@ pub enum Read {
     State,
     /// The mode the Mac booted in (normal, recoveryOS, ...).
     BootMode,
+    /// The enclave's Owner Identity Certificate (OIC) chain.
+    Oic,
+    /// The LocalPolicy image that booted the system.
+    BootedLocalPolicy,
 }
 
 impl Read {
@@ -74,7 +80,9 @@ impl Read {
             Read::BlessedLocal => 0x0E,
             Read::BlessedRemote => 0x0F,
             Read::BlessedRecovery => 0x10,
+            Read::Oic => 0x26,
             Read::State => 0x2D,
+            Read::BootedLocalPolicy => 0x36,
             Read::BootMode => 0x3E,
         }
     }
@@ -385,6 +393,49 @@ pub fn paired(rep: &[u8]) -> Result<bool, Error> {
     }
 }
 
+/// The Owner Identity Certificate bytes in a [`Read::Oic`] reply.
+///
+/// The reply body carries a little-endian `u16` byte count at offset 0
+/// followed immediately by the certificate payload.
+pub fn oic_certificate(rep: &[u8]) -> Result<&[u8], Error> {
+    let body = ok_reply(rep)?;
+    let short = || Error::Verify("OIC reply too short".into());
+    let n = u16::from_le_bytes(body.get(..2).ok_or_else(short)?.try_into().unwrap()) as usize;
+    if n == 0 {
+        return Err(Error::Verify("OIC reply holds no certificate".into()));
+    }
+    if n > OIC_SLOT {
+        return Err(Error::Verify("OIC reply certificate exceeds slot".into()));
+    }
+    body.get(2..2 + n).ok_or_else(short)
+}
+
+/// The signed LocalPolicy image in a [`Read::BootedLocalPolicy`] reply.
+///
+/// The reply body holds a fixed [`POLICY_SLOT`]-byte buffer followed by a
+/// little-endian `u16` byte count at offset [`POLICY_SLOT`].
+pub fn booted_local_policy(rep: &[u8]) -> Result<&[u8], Error> {
+    let body = ok_reply(rep)?;
+    let short = || Error::Verify("booted-local-policy reply too short".into());
+    let n = u16::from_le_bytes(
+        body.get(POLICY_SLOT..POLICY_SLOT + 2)
+            .ok_or_else(short)?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if n == 0 {
+        return Err(Error::Verify(
+            "booted-local-policy reply holds no policy".into(),
+        ));
+    }
+    if n > POLICY_SLOT {
+        return Err(Error::Verify(
+            "booted-local-policy reply length exceeds slot".into(),
+        ));
+    }
+    Ok(&body[..n])
+}
+
 /// Carries one request to the SEP's boot-policy endpoint and returns the
 /// reply.
 pub trait Transport {
@@ -489,7 +540,9 @@ mod tests {
             (Read::BlessedLocal, 0x0E),
             (Read::BlessedRemote, 0x0F),
             (Read::BlessedRecovery, 0x10),
+            (Read::Oic, 0x26),
             (Read::State, 0x2D),
+            (Read::BootedLocalPolicy, 0x36),
             (Read::BootMode, 0x3E),
         ] {
             let r = read(what);
@@ -687,6 +740,43 @@ mod tests {
         assert!(!paired(&reply(0, &[0])).unwrap());
         assert!(paired(&reply(0, &[2])).is_err());
         assert!(parse_reply(b"hcPB").is_err());
+    }
+
+    #[test]
+    fn oic_and_booted_local_policy_replies() {
+        // OIC reply: u16 LE length at body[0..2], payload at body[2..2+n].
+        let mut oic_body = vec![0u8; 2 + OIC_SLOT];
+        oic_body[..2].copy_from_slice(&4u16.to_le_bytes());
+        oic_body[2..6].copy_from_slice(b"\x30\x82\x01\x02");
+        assert_eq!(
+            oic_certificate(&reply(0, &oic_body)).unwrap(),
+            b"\x30\x82\x01\x02"
+        );
+        assert!(oic_certificate(&reply(0, &[0, 0])).is_err());
+        assert!(oic_certificate(&reply(0, &[5, 0, 1, 2])).is_err());
+        let mut oic_oversize = vec![0u8; 2 + OIC_SLOT + 4];
+        oic_oversize[..2].copy_from_slice(&((OIC_SLOT + 1) as u16).to_le_bytes());
+        assert!(oic_certificate(&reply(0, &oic_oversize)).is_err());
+        assert!(matches!(
+            oic_certificate(&reply(9, &oic_body)),
+            Err(Error::Refused(_))
+        ));
+
+        // Booted LocalPolicy reply: fixed POLICY_SLOT buffer + trailing u16 LE length.
+        let mut lp_body = vec![0u8; POLICY_SLOT + 4];
+        lp_body[..5].copy_from_slice(b"IM4M!");
+        lp_body[POLICY_SLOT..POLICY_SLOT + 2].copy_from_slice(&5u16.to_le_bytes());
+        assert_eq!(booted_local_policy(&reply(0, &lp_body)).unwrap(), b"IM4M!");
+        assert!(booted_local_policy(&reply(0, &lp_body[..POLICY_SLOT + 1])).is_err());
+        lp_body[POLICY_SLOT..POLICY_SLOT + 2].copy_from_slice(&0u16.to_le_bytes());
+        assert!(booted_local_policy(&reply(0, &lp_body)).is_err());
+        lp_body[POLICY_SLOT..POLICY_SLOT + 2]
+            .copy_from_slice(&((POLICY_SLOT + 1) as u16).to_le_bytes());
+        assert!(booted_local_policy(&reply(0, &lp_body)).is_err());
+        assert!(matches!(
+            booted_local_policy(&reply(11, &lp_body)),
+            Err(Error::Refused(_))
+        ));
     }
 
     /// A SEP stand-in that records each request's operation.
