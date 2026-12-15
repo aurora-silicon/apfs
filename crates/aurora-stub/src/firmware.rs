@@ -1482,10 +1482,11 @@ fn stage(
             "incoming Stage 1 boot.bin",
         )?;
     } else {
+        let active = boot::active(&s.stub, Role::Preboot)?;
         let policy_coih = s
             .isc
             .as_deref()
-            .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text()));
+            .and_then(|isc| boot::boot_policy_coih(isc, &s.stub.vgid_text(), active.as_deref()));
         if let Some(enrolled) = boot::enrolled_for(&s.stub, policy_coih.as_deref())? {
             check_fuos_alignment(
                 enrolled.payload_len,
