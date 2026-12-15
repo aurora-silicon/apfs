@@ -156,7 +156,8 @@ fn compressed_launcher(template: &str) -> bool {
 }
 
 pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
-    // Aura data/execute-window.json, version 1.
+    // Offline targets expose ApChipID but no live execute-window probe.
+    // Use Aura data/execute-window.json v1 (b8c198bd) for the target.
     let id = crate::tss::parse_u64(chip, "ApChipID")?;
     if matches!(id, 0x8130..=0x8fff | 0x6040..=0x6fff) {
         if !valid_object(bytes) {
@@ -194,13 +195,12 @@ mod tests {
         assert!(!compressed_launcher(&format!("{line}\n{line}")));
     }
 
-    #[test]
-    fn header_requires_exact_executable_range_and_entry() {
+    fn header(kind: u32, exec: usize) -> Vec<u8> {
         let mut h = vec![0u8; HEADER];
         for (at, value) in [
             (0, 0xfeedfacfu32),
             (4, 0x0100000c),
-            (12, 12),
+            (12, kind),
             (16, 2),
             (20, 360),
             (32, 0x19),
@@ -215,13 +215,87 @@ mod tests {
         h[40..51].copy_from_slice(b"__TEXT_EXEC");
         for (at, value) in [
             (56, 0x10000u64),
-            (64, EXEC as u64),
+            (64, exec as u64),
             (72, CODE as u64),
-            (80, EXEC as u64),
+            (80, exec as u64),
             (376, 0x10800),
         ] {
             h[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
+        h
+    }
+
+    // Reproduce the sizes and layout of the J316s and J616s objects built
+    // with Aura b8c198bd. Use synthetic code and an invented ESP identity.
+    const SLIM_SIZE: usize = 802_816;
+
+    fn configured_wrapper(padded: bool) -> Vec<u8> {
+        use crate::m1n1::{self, Format};
+
+        let mut raw = vec![0u8; SLIM_SIZE];
+        raw[0x808..0x810].copy_from_slice(b"AURALOAD");
+        let len = raw.len();
+        raw[0x818..0x820].copy_from_slice(&(len as u64).to_le_bytes());
+        let version = b"chosen.aurora,aura-stage1-version=1.0.0b20-179-gb8c198bd\0";
+        raw[0x900..0x900 + version.len()].copy_from_slice(version);
+        raw[0xa00..0xa14].copy_from_slice(b"mcc,t6040\0mcc,t6000\0");
+        raw[0x1000..0x1010].copy_from_slice(b"AURORA-S1-CFG01\0");
+        raw[0x1010] = 1;
+        raw[len - 8..].copy_from_slice(b"STACKBOT");
+        let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let vars = [
+            format!("chosen.asahi,efi-system-partition={uuid}"),
+            format!("chainload={uuid};aura/stage2.bin"),
+        ];
+        let configured = m1n1::prepare(&raw, Format::Raw, &vars).unwrap();
+        let exec = if padded { EXEC } else { len };
+        let mut bytes = header(12, exec);
+        bytes.extend(header(2, exec));
+        bytes.extend(configured);
+        bytes.resize(CODE + exec + 3 * PAGE, 0);
+        bytes
+    }
+
+    fn select_local(bytes: Vec<u8>, soc: &str) -> Vec<u8> {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("aurora-window-{}", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        // All data after the synthetic code is zero. Leave the padding sparse.
+        file.write_all(&bytes[..CODE + SLIM_SIZE]).unwrap();
+        file.set_len(bytes.len() as u64).unwrap();
+        drop(file);
+        let selected = crate::stage1_release::resolve_custom(path.to_str().unwrap(), soc, true);
+        std::fs::remove_file(path).unwrap();
+        let selected = selected.unwrap();
+        assert_eq!(selected.format, crate::m1n1::Format::MachO);
+        assert!(selected.bytes == bytes);
+        selected.bytes
+    }
+
+    #[test]
+    fn configured_wrappers_follow_the_target_and_launcher() {
+        let line = "kmutil configure-boot --compress -c boot.bin -v /Volumes/System";
+        let plain = "kmutil configure-boot -c boot.bin -v /Volumes/System";
+        let small = select_local(configured_wrapper(false), "t6000");
+        assert_eq!(small.len(), 917_504);
+        check("0x6000", &small, plain).unwrap();
+        assert!(check("0x6040", &small, line).is_err());
+
+        let mut padded = select_local(configured_wrapper(true), "t6040");
+        assert_eq!(padded.len(), 153_190_400);
+        check("0x6040", &padded, line).unwrap();
+        assert!(check("0x6040", &padded, plain).is_err());
+        assert!(check("0x6000", &padded, line).is_err());
+        for offset in [HEADER + 40, CODE + 0x1018, CODE + EXEC - 1] {
+            padded[offset] ^= 1;
+            assert!(check("0x6040", &padded, line).is_err());
+            padded[offset] ^= 1;
+        }
+    }
+
+    #[test]
+    fn header_requires_exact_executable_range_and_entry() {
+        let mut h = header(12, EXEC);
         assert_eq!(code_address(&h, 12), Some(0x10000));
         assert_eq!(code_address(&h, 2), None);
         for at in [
