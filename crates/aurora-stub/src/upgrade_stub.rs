@@ -1086,7 +1086,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     ))? {
         refuse!("Stage 1 upgrade cancelled");
     }
-    let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro.stub, &sys, args)?;
+    let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro, &sys, args)?;
     if &incoming.boot_bin == current {
         refuse!("the requested Stage 1 is already installed");
     }
@@ -2427,7 +2427,7 @@ where
     }
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
-        prepare_stage1_replacement(&ro.stub, &sys, args)?;
+        prepare_stage1_replacement(&ro, &sys, args)?;
 
     // Legacy stubs may have a different enrolled object. The new object replaces both.
     let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str);
@@ -3265,16 +3265,23 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
 /// Prepare optional replacement Stage 1 (verifying digest, 16 KiB alignment,
 /// anti-downgrade, ESP Stage 2 chainload, and `step2.sh` format compatibility).
 fn prepare_stage1_replacement(
-    stub: &Stub,
+    session: &Session,
     sys: &SystemState,
     args: &Args,
 ) -> Result<(StagedBootObject, String, Option<String>, String)> {
+    let stub = &session.stub;
     let resolved = if args.aura_version.is_some() || (args.stage1.is_none() && args.stage1_manifest.is_none()) {
         let installed = firmware::installed_release(stub)?;
         let soc = qualify::soc_from_chip_id(&installed.chip)?;
-        let (host, _) = qualify::detect_soc_board(None, None, Some(&installed.chip), Some(&installed.device_class))?;
-        if host != soc {
-            refuse!("installed stub and running SoC disagree");
+        // An offline image may belong to a different Mac. Use the type
+        // of the open file, even if the path has since changed.
+        if !session.is_image {
+            let (host, _) = qualify::detect_soc_board(
+                None, None, Some(&installed.chip), Some(&installed.device_class),
+            )?;
+            if host != soc {
+                refuse!("installed stub and running SoC disagree");
+            }
         }
         match args.aura_version.as_deref() {
             Some(path) if stage1_release::custom_path(path) => {
@@ -7255,7 +7262,7 @@ mod tests {
             commit: false,
         }, false).unwrap();
         let sys = SystemState::read(&s.stub).unwrap();
-        let (incoming, _, _, _) = prepare_stage1_replacement(&s.stub, &sys, &args).unwrap();
+        let (incoming, _, _, _) = prepare_stage1_replacement(&s, &sys, &args).unwrap();
         let prepare = |version, build| firmware::UpgradeMedia::prepare(
             &s,
             firmware::Args {
@@ -7936,7 +7943,8 @@ mod tests {
         let mut damaged = local.clone();
         damaged[512] ^= 1;
         fs::write(&incoming, damaged).unwrap();
-        assert!(run_aura(&only, &mut startup).unwrap_err().to_string().contains("CRC-32"));
+        let error = run_aura(&only, &mut startup).unwrap_err().to_string();
+        assert!(error.contains("CRC-32"), "{error}");
         fs::write(&incoming, &local).unwrap();
         run_aura(&only, &mut startup).unwrap();
         assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
