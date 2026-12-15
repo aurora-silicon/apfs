@@ -1045,8 +1045,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     {
         refuse!("an upgrade is already in progress. Check --status before staging Stage 1");
     }
-    if !args.skip_power_check || is_block_device(&args.device) {
-        check_ac_power()?;
+    if !args.skip_power_check || !ro.is_image {
+        check_upgrade_power(false)?;
     }
     let source = source_digest(&ro)?;
     let sys = SystemState::read(&ro.stub)?;
@@ -1121,6 +1121,11 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         || !s.journal.is_empty()
     {
         refuse!("the installed stub or upgrade record changed during preflight");
+    }
+    // Confirmation and preparing the replacement can take time. Sample
+    // again under the exclusive open, before saving any recovery state.
+    if !args.skip_power_check || !s.is_image {
+        check_upgrade_power(false)?;
     }
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
@@ -3594,12 +3599,6 @@ fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
         }
     }
     Ok(missing)
-}
-
-/// Check AC power on battery-equipped laptops via `/sys/class/power_supply`.
-/// Desktops without any battery pass automatically.
-fn check_ac_power() -> Result<()> {
-    check_ac_power_in(Path::new("/sys/class/power_supply"), false)
 }
 
 fn check_upgrade_power(growing: bool) -> Result<()> {
@@ -7949,6 +7948,39 @@ mod tests {
         run_aura(&only, &mut startup).unwrap();
         assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
         only.commit = true;
+        // Stage 1 must stop before publishing intent if the laptop has no
+        // battery reading, or loses telemetry or AC during preparation.
+        {
+            let _reset = TestCharger;
+            let root = env.tmp.0.join("stage1-power");
+            fs::create_dir_all(root.join("usb")).unwrap();
+            fs::write(root.join("usb/type"), "USB").unwrap();
+            let history = startup.history.clone();
+            let checkpoint = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+                .unwrap().cx.xid();
+            let initial = checkpoint();
+            only.skip_power_check = false;
+            for (fault, message) in [
+                ("missing", "without a host battery reading"),
+                ("unplug", "AC power adapter is not connected"),
+                ("lost", "without a host battery reading"),
+            ] {
+                fs::write(root.join("usb/online"), "1").unwrap();
+                if fault != "missing" {
+                    fs::create_dir_all(root.join("battery")).unwrap();
+                    fs::write(root.join("battery/type"), "Battery").unwrap();
+                }
+                let after = usize::from(fault != "missing");
+                TEST_CHARGER.with(|slot| slot.replace(Some((root.clone(), after, fault))));
+                let error = run_aura(&only, &mut startup).unwrap_err().to_string();
+                assert!(error.contains(message), "{fault}: {error}");
+                assert_eq!(checkpoint(), initial);
+                assert_eq!(startup.history, history);
+                assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+                assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
+            }
+            only.skip_power_check = true;
+        }
         run_aura(&only, &mut startup).unwrap();
         assert!(run_aura(&only, &mut startup).is_err());
         assert!(run_verify(&verify_args).is_err());
