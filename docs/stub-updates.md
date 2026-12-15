@@ -68,6 +68,21 @@ against its manifest and against `boot.bin`, the LocalPolicy's `nsih` and
 and any update in progress. On this machine it reports an installed stub on
 macOS 13.5 (22G74) firmware with every check passing.
 
+### Reading the boot firmware map
+
+`aurora-stub sysfw status --adt <saved-adt>` reads the supplied Apple Device
+Tree without probing live ANS namespaces. For SPI NOR, the firmware count and
+total bytes describe the regions in the tree. Gaps do not contribute to the
+total. The count cannot identify an active slot or establish how many complete
+boot copies exist.
+
+The report marks each available factory data and NVRAM map as disjoint after
+checking all ranges together. A missing or empty map remains unchecked.
+Overlapping, malformed or conflicting firmware maps make storage discovery
+unreadable. The firmware version verdict remains separate. Linux can expose
+factory data inside a partition named `firmware`. Never use the partition
+label or its size as a firmware update boundary.
+
 ## Staging a new Stage 1
 
 1. Check the plan, then write it:

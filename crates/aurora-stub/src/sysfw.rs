@@ -85,10 +85,18 @@ pub enum BootBackend {
         combined_images: bool,
     },
     /// `/defaults/pcie-nand-boot-supported` is absent and `spinor/firmware`
-    /// defines one or more slot regions.
-    SpiNor { slot_regions: usize },
+    /// defines one or more firmware regions. No active slot is implied.
+    SpiNor(NorFirmware),
     /// ADT did not expose enough properties to classify the backend.
     Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NorFirmware {
+    regions: usize,
+    bytes: u64,
+    has_syscfg: bool,
+    has_anvram: bool,
 }
 
 /// Boot-firmware storage facts parsed from a binary Apple Device Tree.
@@ -97,7 +105,7 @@ pub struct AdtStorage {
     pub pcie_nand_boot: bool,
     pub snap_has_combined_images: bool,
     pub ean_storage_present: bool,
-    pub spinor_firmware_slots: usize,
+    pub nor_firmware: Option<NorFirmware>,
     pub ans_namespaces: Vec<AnsNamespace>,
 }
 
@@ -110,10 +118,8 @@ impl AdtStorage {
                 fw_bytes: fw.map(|n| n.bytes()),
                 combined_images: self.snap_has_combined_images,
             }
-        } else if self.spinor_firmware_slots > 0 {
-            BootBackend::SpiNor {
-                slot_regions: self.spinor_firmware_slots,
-            }
+        } else if let Some(fw) = self.nor_firmware {
+            BootBackend::SpiNor(fw)
         } else {
             BootBackend::Unknown
         }
@@ -381,14 +387,87 @@ fn cstr_prefix(bytes: &[u8]) -> &str {
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
-fn walk_adt_node(
-    data: &[u8],
+// One flash can contain several firmware regions plus unrelated factory data.
+// Preserve the parent node identity until all of its children have been read.
+#[derive(Default)]
+struct NorMap<'a> {
+    parent: Option<usize>,
+    firmware: Option<&'a [u8]>,
+    syscfg: Option<&'a [u8]>,
+    anvram: Option<&'a [u8]>,
+}
+
+impl<'a> NorMap<'a> {
+    fn record(&mut self, parent: usize, name: &str, reg: &'a [u8], repeated: bool) -> Result<()> {
+        let field = match name {
+            "firmware" => &mut self.firmware,
+            "syscfg" => &mut self.syscfg,
+            "anvram" => &mut self.anvram,
+            _ => return Ok(()),
+        };
+        if *self.parent.get_or_insert(parent) != parent {
+            refuse!("multiple SPI NOR devices describe boot storage");
+        }
+        if repeated || field.replace(reg).is_some() {
+            refuse!("duplicate SPI NOR {name} map");
+        }
+        Ok(())
+    }
+
+    fn finish(self, nand: bool) -> Result<Option<NorFirmware>> {
+        let Some(fw) = self.firmware.filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        if nand {
+            refuse!("both PCIe NAND and SPI NOR describe boot firmware");
+        }
+        let mut ranges = Vec::new();
+        let mut bytes = 0u64;
+        for (role, data) in [
+            ("firmware", fw),
+            ("syscfg", self.syscfg.unwrap_or_default()),
+            ("anvram", self.anvram.unwrap_or_default()),
+        ] {
+            if !data.len().is_multiple_of(8) {
+                refuse!("invalid SPI NOR {role} map length");
+            }
+            for pair in data.chunks_exact(8) {
+                let start = u32::from_le_bytes(pair[..4].try_into().unwrap());
+                let size = u32::from_le_bytes(pair[4..].try_into().unwrap());
+                // Inclusive last byte permits a region ending at the address limit.
+                let Some(last) = size.checked_sub(1).and_then(|n| start.checked_add(n)) else {
+                    refuse!("empty or overflowing SPI NOR {role} region");
+                };
+                ranges.push((start, last));
+                if role == "firmware" {
+                    bytes += u64::from(size);
+                }
+            }
+        }
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
+            refuse!("overlapping SPI NOR regions");
+        }
+        Ok(Some(NorFirmware {
+            regions: fw.len() / 8,
+            bytes,
+            has_syscfg: self.syscfg.is_some_and(|v| !v.is_empty()),
+            has_anvram: self.anvram.is_some_and(|v| !v.is_empty()),
+        }))
+    }
+}
+
+fn walk_adt_node<'a>(
+    data: &'a [u8],
     mut off: usize,
-    parent_path: &str,
+    (parent_path, parent_id): (&str, usize),
     depth: usize,
     visited: &mut usize,
     out: &mut AdtStorage,
+    nor: &mut NorMap<'a>,
 ) -> Result<usize> {
+    // A repeated path can still describe two distinct parent nodes.
+    let node_id = off;
     if depth > ADT_MAX_DEPTH {
         refuse!("ADT nesting exceeds {ADT_MAX_DEPTH} levels");
     }
@@ -409,6 +488,7 @@ fn walk_adt_node(
     let mut snap_combined_prop = false;
     let mut ean_present_prop = false;
     let mut reg_val: Option<&[u8]> = None;
+    let mut repeated_reg = false;
     let mut ns_val: Option<&[u8]> = None;
     let mut repeated_ns = false;
 
@@ -433,11 +513,18 @@ fn walk_adt_node(
         off = next;
 
         match prop_name {
-            "name" => node_name = Some(cstr_prefix(val)),
+            "name" => {
+                let name = cstr_prefix(val);
+                // The path comparisons below depend on each name being a
+                // single unambiguous path component.
+                if node_name.replace(name).is_some() || name.contains('/') {
+                    refuse!("ambiguous ADT node name");
+                }
+            }
             "pcie-nand-boot-supported" => pcie_nand_prop = true,
             "snap-has-combined-images" => snap_combined_prop = true,
             "ean-storage-present" => ean_present_prop = true,
-            "reg" => reg_val = Some(val),
+            "reg" => repeated_reg |= reg_val.replace(val).is_some(),
             "namespaces" => repeated_ns |= ns_val.replace(val).is_some(),
             _ => {}
         }
@@ -458,13 +545,13 @@ fn walk_adt_node(
         out.pcie_nand_boot |= pcie_nand_prop;
         out.snap_has_combined_images |= snap_combined_prop;
         out.ean_storage_present |= ean_present_prop;
-    } else if cur_path.ends_with("/spinor/firmware") {
-        if let Some(reg) = reg_val
-            && !reg.is_empty()
-            && reg.len() % 8 == 0
-        {
-            out.spinor_firmware_slots = reg.len() / 8;
-        }
+    } else if parent_path.ends_with("/spinor") {
+        nor.record(
+            parent_id,
+            node_name.unwrap_or_default(),
+            reg_val.unwrap_or_default(),
+            repeated_reg,
+        )?;
     } else if cur_path == "/arm-io/ans"
         && let Some(raw) = ns_val
     {
@@ -497,7 +584,15 @@ fn walk_adt_node(
     }
 
     for _ in 0..nchildren {
-        off = walk_adt_node(data, off, &cur_path, depth + 1, visited, out)?;
+        off = walk_adt_node(
+            data,
+            off,
+            (&cur_path, node_id),
+            depth + 1,
+            visited,
+            out,
+            nor,
+        )?;
     }
     Ok(off)
 }
@@ -509,7 +604,9 @@ pub fn parse_adt_storage(data: &[u8]) -> Result<AdtStorage> {
     }
     let mut out = AdtStorage::default();
     let mut visited = 0usize;
-    walk_adt_node(data, 0, "", 0, &mut visited, &mut out)?;
+    let mut nor = NorMap::default();
+    walk_adt_node(data, 0, ("", 0), 0, &mut visited, &mut out, &mut nor)?;
+    out.nor_firmware = nor.finish(out.pcie_nand_boot)?;
     Ok(out)
 }
 
@@ -853,8 +950,16 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
                 };
                 println!("  boot firmware storage (ADT): pcie-nand ({ns_desc}{comb})");
             }
-            BootBackend::SpiNor { slot_regions } => {
-                println!("  boot firmware storage (ADT): spi-nor ({slot_regions} slot regions)");
+            BootBackend::SpiNor(fw) => {
+                println!(
+                    "  boot firmware storage (ADT): spi-nor ({} firmware regions, {} bytes, active slot unknown)",
+                    fw.regions, fw.bytes
+                );
+                let coverage = |present| if present { "disjoint" } else { "unchecked" };
+                println!(
+                    "  NOR region checks (ADT): syscfg {}, anvram {}. A firmware partition may include factory data.",
+                    coverage(fw.has_syscfg), coverage(fw.has_anvram)
+                );
             }
             BootBackend::Unknown => {
                 println!("  boot firmware storage (ADT): unknown");
@@ -1552,12 +1657,107 @@ mod tests {
         out
     }
 
+    fn nor_regs(ranges: &[(u32, u32)]) -> Vec<u8> {
+        ranges
+            .iter()
+            .flat_map(|&(start, size)| start.to_le_bytes().into_iter().chain(size.to_le_bytes()))
+            .collect()
+    }
+
+    fn nor_tree(parts: &[Vec<u8>]) -> Vec<u8> {
+        build_adt_node("device-tree", &[], &[build_adt_node("arm-io", &[], parts)])
+    }
+
+    fn nor_child(name: &str, reg: &[u8]) -> Vec<u8> {
+        build_adt_node(name, &[("reg", reg)], &[])
+    }
+
+    #[test]
+    fn adt_nor_rejects_bad_extents() {
+        for bad in [
+            vec![0; 7],
+            vec![0; 9],
+            nor_regs(&[(4, 0)]),
+            nor_regs(&[(u32::MAX, 2)]),
+            nor_regs(&[(0, 8), (4, 8)]),
+            nor_regs(&[(8, 2), (0, 12)]),
+            nor_regs(&[(0, 4), (0, 4)]),
+        ] {
+            let chip = build_adt_node("spinor", &[], &[nor_child("firmware", &bad)]);
+            assert!(parse_adt_storage(&nor_tree(&[chip])).is_err());
+        }
+    }
+
+    #[test]
+    fn adt_nor_separates_factory_data() {
+        let firmware = nor_child("firmware", &nor_regs(&[(12, 4), (0, 4)]));
+        let make = |key, reg: &[u8]| {
+            let extra = nor_child(key, reg);
+            let chip = build_adt_node("spinor", &[], &[extra, firmware.clone()]);
+            parse_adt_storage(&nor_tree(&[chip]))
+        };
+        for name in ["syscfg", "anvram"] {
+            assert!(make(name, &nor_regs(&[(4, 9)])).is_err());
+            assert!(make(name, &nor_regs(&[(4, 4), (13, 1)])).is_err());
+            assert!(make(name, &nor_regs(&[(4, 8)])).is_ok());
+        }
+        assert!(make("firmware", &nor_regs(&[(4, 8)])).is_err());
+    }
+
+    #[test]
+    fn adt_nor_rejects_mixed_sources() {
+        let a = nor_regs(&[(0, 4)]);
+        let b = nor_regs(&[(4, 4)]);
+        let repeated = build_adt_node("firmware", &[("reg", &a), ("reg", &b)], &[]);
+        let chip = |node| build_adt_node("spinor", &[], &[node]);
+        assert!(parse_adt_storage(&nor_tree(&[chip(repeated)])).is_err());
+        let first = chip(nor_child("firmware", &a));
+        let second = chip(nor_child("syscfg", &b));
+        assert!(parse_adt_storage(&nor_tree(&[first.clone(), second])).is_err());
+        let nand = build_adt_node("defaults", &[("pcie-nand-boot-supported", &[])], &[]);
+        let tree = build_adt_node("device-tree", &[], &[nand, first]);
+        assert!(parse_adt_storage(&tree).is_err());
+    }
+
+    #[test]
+    fn adt_nor_counts_bytes_without_including_gaps() {
+        let chip = build_adt_node(
+            "spinor",
+            &[],
+            &[
+                nor_child("syscfg", &nor_regs(&[(4, 2), (8, 4)])),
+                nor_child("firmware", &nor_regs(&[(12, 4), (0, 4)])),
+                nor_child("anvram", &nor_regs(&[(16, 4)])),
+            ],
+        );
+        let map = parse_adt_storage(&nor_tree(&[chip])).unwrap();
+        assert_eq!(
+            map.nor_firmware,
+            Some(NorFirmware {
+                regions: 2,
+                bytes: 8,
+                has_syscfg: true,
+                has_anvram: true,
+            })
+        );
+        let top = nor_child("firmware", &nor_regs(&[(u32::MAX, 1)]));
+        let chip = build_adt_node("spinor", &[], &[top]);
+        assert_eq!(
+            parse_adt_storage(&nor_tree(&[chip]))
+                .unwrap()
+                .nor_firmware
+                .unwrap()
+                .bytes,
+            1
+        );
+    }
+
     #[test]
     fn adt_storage_selects_nor_vs_pcie_nand_by_properties() {
         const ANS_NS_MAIN: u32 = 0x01;
         const ANS_NS_PANIC: u32 = 0x08;
-        // SPI NOR Mac (M2/M4/M5 Pro shape): 3 NOR slot pairs, ANS n3=EAN.
-        let nor_reg = vec![0u8; 24];
+        // Three consecutive regions and a separate EAN namespace.
+        let nor_reg = nor_regs(&[(0, 4), (4, 12), (16, 12)]);
         let nor_ns = ns_bytes(&[(1, ANS_NS_MAIN, 0), (2, ANS_NS_PANIC, 0x300), (3, ANS_NS_EAN, 0x8000)]);
         let nor_adt = build_adt_node(
             "device-tree",
@@ -1583,7 +1783,15 @@ mod tests {
             ],
         );
         let parsed = parse_adt_storage(&nor_adt).unwrap();
-        assert_eq!(parsed.boot_backend(), BootBackend::SpiNor { slot_regions: 3 });
+        assert_eq!(
+            parsed.boot_backend(),
+            BootBackend::SpiNor(NorFirmware {
+                regions: 3,
+                bytes: 28,
+                has_syscfg: false,
+                has_anvram: false,
+            })
+        );
         assert_eq!(parsed.namespace_by_kind(ANS_NS_EAN).unwrap().nsid, 3);
         assert_eq!(parsed.namespace_by_kind(ANS_NS_FW_BOOT), None);
 
