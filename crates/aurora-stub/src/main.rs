@@ -264,7 +264,7 @@ commands:
       --target-mb <mb>         new partition size in MiB (must be smaller than current)
       --mount <path>           mounted filesystem path (auto-detected when omitted)
       --dry-run                verify layout and print shrink plan without writing
-      --token-only             require non-interactive or enrolled-token cryptsetup resize
+      --token-only             require an enrolled token for cryptsetup resize, never prompt
       --non-interactive        never prompt interactively on a terminal
   relocate-grow     offline crash-safe partition right-shift and in-place stub grow
       --disk <path>            whole disk containing the GPT partition table
