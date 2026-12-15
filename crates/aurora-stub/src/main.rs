@@ -48,6 +48,7 @@ mod create;
 mod edit;
 mod error;
 mod firmware;
+mod growth_power;
 mod hash;
 mod image4;
 mod inspect;
@@ -69,6 +70,7 @@ mod stage1;
 mod stage1_release;
 mod stage1_catalog;
 mod stub;
+mod stub_relocate;
 mod system;
 mod sysfw;
 mod tss;
@@ -264,6 +266,22 @@ commands:
       --dry-run                verify layout and print shrink plan without writing
       --token-only             require an enrolled token for cryptsetup resize, never prompt
       --non-interactive        never prompt interactively on a terminal
+  relocate-grow     offline crash-safe partition right-shift and in-place stub grow
+      --disk <path>            whole disk containing the GPT partition table
+      --device <path>          stub partition to grow in place
+      --target-mb <mb>         new stub partition size in MiB (must be larger than current)
+      --move-through <n>       optional last partition number in the right-shift chain
+      --chunk-mb <mb>          chunk size in MiB (default 4; clamped to <= shift)
+      --journal-file <path>    external A/B journal file (default: on-disk reserved tail)
+      --journal-lba <lba>      explicit on-disk journal start LBA
+      --no-grow-apfs           skip in-place APFS container resize after GPT update
+      --resume                 resume an interrupted relocation from its A/B journal
+      --rollback               roll back an interrupted relocation and restore original GPT
+      --status                 inspect relocation journal status without writing
+      --dry-run                verify layout, power and offline state without writing
+      --skip-power-check       skip AC/battery check (tests/images only)
+      --power-supply-root <d>  override /sys/class/power_supply path (tests only)
+      --chassis-type <type>    override DT chassis-type (tests only)
 
 options:
   --device <path>              the stub container's partition, or an image of it
@@ -358,11 +376,19 @@ struct Args {
     grow_target_mb: Option<String>,
     skip_power_check: bool,
     poweroff: bool,
-    // shrink-root options
+    // shrink-root & relocate-grow options
     target_mb: Option<String>,
     mount: Option<PathBuf>,
     token_only: bool,
     non_interactive: bool,
+    move_through: Option<String>,
+    chunk_mb: Option<String>,
+    journal_file: Option<PathBuf>,
+    journal_lba: Option<String>,
+    no_grow_apfs: bool,
+    relocate_resume: bool,
+    power_supply_root: Option<PathBuf>,
+    chassis_type: Option<String>,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
@@ -514,6 +540,22 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--token-only",
             "--non-interactive",
         ],
+        "relocate-grow" => &[
+            "--disk",
+            "--target-mb",
+            "--move-through",
+            "--chunk-mb",
+            "--journal-file",
+            "--journal-lba",
+            "--no-grow-apfs",
+            "--resume",
+            "--rollback",
+            "--status",
+            "--dry-run",
+            "--skip-power-check",
+            "--power-supply-root",
+            "--chassis-type",
+        ],
         "-h" | "--help" | "help" => return Err(Error::Usage(USAGE.into())),
         other => return Err(usage(format!("unknown command {other:?}"))),
     };
@@ -522,6 +564,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             Some((f, v)) => (f.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
+        if command == "relocate-grow" && flag == "--journal" {
+            return Err(usage(
+                "relocate-grow takes --journal-file or --journal-lba instead of --journal".into(),
+            ));
+        }
         let common = [
             "--device",
             "--container-uuid",
@@ -560,6 +607,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--poweroff"
                 | "--token-only"
                 | "--non-interactive"
+                | "--no-grow-apfs"
+                | "--resume"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -680,6 +729,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--no-grow-apfs" => {
+                    if std::mem::replace(&mut a.no_grow_apfs, true) {
+                        return Err(usage("--no-grow-apfs given twice".into()));
+                    }
+                    continue;
+                }
+                "--resume" => {
+                    if std::mem::replace(&mut a.relocate_resume, true) {
+                        return Err(usage("--resume given twice".into()));
+                    }
+                    continue;
+                }
                 "--probe-main-full" => {
                     if std::mem::replace(&mut a.probe_main_full, true) {
                         return Err(usage("--probe-main-full given twice".into()));
@@ -770,6 +831,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--grow-target-mb" => a.grow_target_mb.replace(value).map(drop),
             "--target-mb" => a.target_mb.replace(value).map(drop),
             "--mount" => a.mount.replace(value.into()).map(drop),
+            "--move-through" => a.move_through.replace(value).map(drop),
+            "--chunk-mb" => a.chunk_mb.replace(value).map(drop),
+            "--journal-file" => a.journal_file.replace(value.into()).map(drop),
+            "--journal-lba" => a.journal_lba.replace(value).map(drop),
+            "--power-supply-root" => a.power_supply_root.replace(value.into()).map(drop),
+            "--chassis-type" => a.chassis_type.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
         };
         if slot.is_some() {
@@ -883,6 +950,91 @@ fn run(mut a: Args) -> Result<(), Error> {
             auth_policy,
             dry_run,
             commit: a.commit,
+        });
+    }
+    if a.command == "relocate-grow" {
+        let Some(disk) = a.disk.clone() else {
+            return Err(usage("relocate-grow needs --disk <whole-disk>"));
+        };
+        let mode_count = usize::from(a.relocate_resume)
+            + usize::from(a.upgrade_rollback)
+            + usize::from(a.upgrade_status);
+        if mode_count > 1 {
+            return Err(usage(
+                "use at most one of --resume, --rollback, and --status",
+            ));
+        }
+        let action = if a.upgrade_status {
+            stub_relocate::RelocateAction::Status
+        } else if a.relocate_resume {
+            stub_relocate::RelocateAction::Resume
+        } else if a.upgrade_rollback {
+            stub_relocate::RelocateAction::Rollback
+        } else {
+            stub_relocate::RelocateAction::Start
+        };
+        let target_bytes = match a.target_mb.as_deref() {
+            Some(s) => {
+                let mb: u64 = s
+                    .parse()
+                    .map_err(|_| usage("--target-mb must be a positive integer MiB value"))?;
+                Some(
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| usage("--target-mb overflow"))?,
+                )
+            }
+            None => None,
+        };
+        let move_through = match a.move_through.as_deref() {
+            Some(s) => {
+                let n: usize = s
+                    .parse()
+                    .map_err(|_| usage("--move-through must be a positive partition number"))?;
+                if n == 0 {
+                    return Err(usage("--move-through must be >= 1"));
+                }
+                Some(n)
+            }
+            None => None,
+        };
+        let chunk_bytes = match a.chunk_mb.as_deref() {
+            Some(s) => {
+                let mb: u64 = s
+                    .parse()
+                    .map_err(|_| usage("--chunk-mb must be a positive integer MiB value"))?;
+                Some(
+                    mb.checked_mul(1024 * 1024)
+                        .ok_or_else(|| usage("--chunk-mb overflow"))?,
+                )
+            }
+            None => None,
+        };
+        let journal_lba = match a.journal_lba.as_deref() {
+            Some(s) => Some(
+                s.parse::<u64>()
+                    .map_err(|_| usage("--journal-lba must be an unsigned integer LBA"))?,
+            ),
+            None => None,
+        };
+        let dry_run = a.mode == Some(firmware::Mode::DryRun);
+        if dry_run && a.commit {
+            return Err(usage("relocate-grow cannot combine --dry-run and --commit"));
+        }
+        return stub_relocate::run_relocate_grow(&stub_relocate::RelocateOptions {
+            action,
+            disk,
+            stub_partition: a.device.clone(),
+            target_bytes,
+            move_through,
+            chunk_bytes,
+            journal_file: a.journal_file.clone(),
+            journal_lba,
+            grow_apfs: !a.no_grow_apfs,
+            dry_run,
+            commit: a.commit,
+            skip_power_check: a.skip_power_check,
+            power_supply_root: a.power_supply_root.clone(),
+            chassis_type: a.chassis_type.clone(),
         });
     }
     if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
@@ -1535,6 +1687,14 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Args, Error> {
         parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn relocation_rejects_the_unrelated_journal_option() {
+        assert!(parse_args(&["relocate-grow", "--journal", "state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal=state"]).is_err());
+        assert!(parse_args(&["relocate-grow", "--journal-file", "state"]).is_ok());
+        assert!(parse_args(&["relocate-grow", "--journal-lba=960"]).is_ok());
     }
 
     #[test]
