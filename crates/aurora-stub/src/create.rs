@@ -344,6 +344,8 @@ fn build_system_ops(
     });
 
     // Optional recovery app bundle copied from --app.
+    let app_boot_bin = crate::system::boot_bin_path(&args.app_name);
+    let app_step2 = crate::system::step2_path(&args.app_name);
     let override_boot = stage1_bytes.is_some();
     let override_step2 = step2_template.is_some();
     for entry in app_entries {
@@ -355,8 +357,8 @@ fn build_system_ops(
                 }
             }
             AppEntry::File(path, bytes, mode) => {
-                if (override_boot && path.eq_ignore_ascii_case(BOOT_BIN))
-                    || (override_step2 && path.eq_ignore_ascii_case(STEP2))
+                if (override_boot && path.eq_ignore_ascii_case(&app_boot_bin))
+                    || (override_step2 && path.eq_ignore_ascii_case(&app_step2))
                 {
                     continue;
                 }
@@ -377,11 +379,11 @@ fn build_system_ops(
         }
     }
 
-    // Optional Stage 1 boot object and step2.sh under Finish Installation.app.
+    // Optional Stage 1 boot object and step2.sh under the configured app bundle.
     if let Some(bytes) = stage1_bytes {
-        push_parent_dirs(BOOT_BIN, &mut dirs, &mut ops);
+        push_parent_dirs(&app_boot_bin, &mut dirs, &mut ops);
         ops.push(Op::Write {
-            path: BOOT_BIN.into(),
+            path: app_boot_bin,
             content: Content::Bytes(bytes.to_vec()),
             mode: 0o644,
         });
@@ -391,9 +393,9 @@ fn build_system_ops(
             .replace("##DISTRO##", &args.name)
             .replace("##VGID##", vgid_text)
             .replace("##PREBOOT##", preboot_uuid_text);
-        push_parent_dirs(STEP2, &mut dirs, &mut ops);
+        push_parent_dirs(&app_step2, &mut dirs, &mut ops);
         ops.push(Op::Write {
-            path: STEP2.into(),
+            path: app_step2,
             content: Content::Bytes(rendered.into_bytes()),
             mode: 0o755,
         });
