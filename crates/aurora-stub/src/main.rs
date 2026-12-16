@@ -1706,7 +1706,10 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
         Err(e) => {
-            eprintln!("aurora-stub: {e}");
+            // A detached terminal can return EIO after cancellation.
+            // Preserve the failure status even when diagnostics cannot be sent.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "aurora-stub: {e}");
             ExitCode::FAILURE
         }
     }
