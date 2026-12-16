@@ -5135,6 +5135,9 @@ mod tests {
 
         let isc_img = tmp.0.join("isc.img");
         write_test_isc(&isc_img, sfr_ver, None, old_nsih, b"sibling-fuos-im4m", false);
+        // A concurrent test spawning a child can briefly inherit the writer's
+        // file lock. Give create its own inode before it reads the fixture.
+        refresh_inode(&isc_img);
 
         // Create the 13.5 stub using real `create::run`.
         crate::create::run(&crate::create::CreateArgs {
@@ -5180,6 +5183,8 @@ mod tests {
         let vgid = stub_ro.vgid;
         let old_active = boot::active(&stub_ro, Role::Preboot).unwrap().unwrap();
         drop(stub_ro);
+        // Likewise isolate the exclusive disarm from the preceding reader.
+        refresh_inode(&stub_img);
 
         let mut disarm_s = Session::open(
             Options {
