@@ -1,0 +1,13 @@
+[Unit]
+Description=Verify and finish an Aurora boot stub upgrade
+After=local-fs.target
+ConditionPathExistsGlob=/var/lib/aurora-stub/*.upgrade-state.json
+ConditionPathExists=/proc/device-tree/chosen/apfs-preboot-uuid
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/aurora-stub finish-upgrade
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

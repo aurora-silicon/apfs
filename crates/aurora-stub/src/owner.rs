@@ -27,15 +27,18 @@ use crate::stub::{Role, parse_uuid, uuid_text};
 const APFS_IOC_OWNER_RECORDS: u32 = 0xC050_4104;
 const RECORD_MAX: usize = 4096;
 
-/// The macOS Data volume of the container at `path` and its volume group,
+/// The Data volume of the owner container at `path` and its volume group,
 /// read without writing anything (the container may be mounted).
 ///
-/// A container with one macOS install needs no `group`. One with several
-/// (two volume groups with a Data volume each, as with a second macOS
-/// installed beside the first) needs the install named by its volume-group
-/// UUID in `group` (`--owner-volume-group`); without it the installs are
-/// listed and refused, never guessed. A `group` naming no install is refused.
-pub fn macos_data_volume(path: &Path, group: Option<[u8; 16]>) -> Result<([u8; 16], [u8; 16])> {
+/// Unless `allow_stub` is `true`, an Aurora stub container is refused so a
+/// caller cannot accidentally point `--owner-container` at a stub instead of
+/// macOS. Set `allow_stub` only for a macOS-free host whose Aurora stub has
+/// been explicitly enrolled with the owner's keybag records and `OWNER_FILES`.
+pub fn owner_data_volume(
+    path: &Path,
+    group: Option<[u8; 16]>,
+    allow_stub: bool,
+) -> Result<([u8; 16], [u8; 16])> {
     let dev = Arc::new(FileDevice::open(path, true)?);
     let cx = Container::open(dev)?;
     let mut grouped = Vec::new();
@@ -51,8 +54,22 @@ pub fn macos_data_volume(path: &Path, group: Option<[u8; 16]>) -> Result<([u8; 1
         }
     }
     let (volume, group) = pick_install(path, &grouped, group)?;
-    refuse_stub_system(&cx, &group, path)?;
+    if !allow_stub {
+        refuse_stub_system(&cx, &group, path)?;
+    }
     Ok((volume, group))
+}
+
+/// The macOS Data volume of the container at `path` and its volume group,
+/// read without writing anything (the container may be mounted).
+///
+/// A container with one macOS install needs no `group`. One with several
+/// (two volume groups with a Data volume each, as with a second macOS
+/// installed beside the first) needs the install named by its volume-group
+/// UUID in `group` (`--owner-volume-group`); without it the installs are
+/// listed and refused, never guessed. A `group` naming no install is refused.
+pub fn macos_data_volume(path: &Path, group: Option<[u8; 16]>) -> Result<([u8; 16], [u8; 16])> {
+    owner_data_volume(path, group, false)
 }
 
 /// A volume in a volume group, as [`pick_install`] chooses among them.
@@ -244,18 +261,33 @@ impl OwnerFiles {
         Self::new(user, files)
     }
 
+    /// Read and verify [`OWNER_FILES`] from `container` (its Preboot mounted
+    /// read only at `mount`) in volume group `group`, or the only one there,
+    /// for the owner `explicit` or the only one it lists. Set `allow_stub`
+    /// only when reading from an owner-enrolled Aurora stub container.
+    pub fn from_container(
+        container: &Path,
+        mount: &Path,
+        explicit: Option<[u8; 16]>,
+        group: Option<[u8; 16]>,
+        allow_stub: bool,
+    ) -> Result<Self> {
+        let (_, group) = owner_data_volume(container, group, allow_stub)?;
+        let user = choose_owner(mount, &group, explicit)?;
+        Self::read(&mount.join(uuid_text(&group)).join("var/db"), user)
+    }
+
     /// The macOS install on `container` (its Preboot mounted read only at
     /// `mount`) in volume group `group`, or the only one there, for the owner
     /// `explicit` or the only one it lists.
+    #[cfg(test)]
     pub fn from_macos(
         container: &Path,
         mount: &Path,
         explicit: Option<[u8; 16]>,
         group: Option<[u8; 16]>,
     ) -> Result<Self> {
-        let (_, group) = macos_data_volume(container, group)?;
-        let user = choose_owner(mount, &group, explicit)?;
-        Self::read(&mount.join(uuid_text(&group)).join("var/db"), user)
+        Self::from_container(container, mount, explicit, group, false)
     }
 
     fn get(&self, name: &str) -> &[u8] {
@@ -589,6 +621,26 @@ impl SecretBytes {
     pub fn empty() -> Self {
         Self(Vec::new())
     }
+
+    pub fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    /// Append a byte only when capacity already suffices, avoiding heap
+    /// reallocation that could leave unzeroized secret prefixes behind.
+    pub fn push_byte(&mut self, byte: u8) -> bool {
+        if self.0.len() < self.0.capacity() {
+            self.0.push(byte);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
 }
 
 impl core::ops::Deref for SecretBytes {
@@ -613,7 +665,7 @@ impl Drop for SecretBytes {
 }
 
 /// Maximum password length accepted by the SEP enclave (`sepdev::PASSWORD_MAX`).
-const PASSWORD_MAX: usize = 256;
+pub const PASSWORD_MAX: usize = 256;
 
 fn extract_password_line(mut raw: SecretBytes) -> Result<SecretBytes> {
     let end = raw.0.iter().position(|&b| b == b'\n').unwrap_or(raw.0.len());
@@ -992,5 +1044,73 @@ mod tests {
         assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX])).is_ok());
         assert!(extract_password_line(SecretBytes(vec![b'a'; PASSWORD_MAX + 1])).is_err());
         assert!(extract_password_line(SecretBytes(b"\nsecret".to_vec())).is_err());
+    }
+
+    #[test]
+    fn stub_owner_requires_opt_in_and_verified_owner_files() {
+        use apfuse_core::jrec::ino;
+        use apfuse_fs::{Device, ops::NewFile, write::VolumeWriter};
+
+        let dir = TestDir::new("stub-owner");
+        let img = dir.0.join("stub.img");
+        let u = |s: &str| parse_uuid(s).unwrap();
+        test_macos_container(&img, &[("Aurora Linux", u(HD_DATA), u(HD_GROUP))]);
+
+        // Place an Aurora stub marker on the System volume so default macOS checks refuse it.
+        {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, false).unwrap());
+            let cx = Arc::new(Container::open(dev).unwrap());
+            let sys_oid = cx
+                .volume_slots()
+                .into_iter()
+                .map(|(_, oid)| oid)
+                .find(|&oid| {
+                    Volume::superblock_of(&cx, oid, cx.xid())
+                        .unwrap()
+                        .role()
+                        == VolumeRole::SYSTEM
+                })
+                .unwrap();
+            let (mut w, mut txn) = VolumeWriter::begin(&cx, sys_oid).unwrap();
+            let id = w
+                .create(
+                    &mut txn,
+                    ino::ROOT_DIR,
+                    b".IAPhysicalMedia",
+                    NewFile {
+                        mode: 0o100644,
+                        uid: 0,
+                        gid: 0,
+                        rdev: 0,
+                    },
+                )
+                .unwrap();
+            w.write_at(&mut txn, id, 0, b"stub").unwrap();
+            let (oid, paddr) = w.finish(&mut txn).unwrap();
+            txn.container_omap_put(oid, paddr).unwrap();
+            txn.commit().unwrap();
+        }
+
+        let mnt = dir.0.join("preboot");
+        test_preboot_owner_files(&mnt, &u(HD_GROUP), &[OWNER]);
+
+        // Default path still refuses an Aurora stub container.
+        let err = macos_data_volume(&img, None).unwrap_err().to_string();
+        assert!(err.contains("is an Aurora stub"), "{err}");
+        assert!(OwnerFiles::from_macos(&img, &mnt, None, None).is_err());
+
+        // Explicit opt-in accepts an owner-enrolled stub container and validates OWNER_FILES.
+        assert_eq!(
+            owner_data_volume(&img, None, true).unwrap(),
+            (u(HD_DATA), u(HD_GROUP))
+        );
+        let files = OwnerFiles::from_container(&img, &mnt, None, None, true).unwrap();
+        assert_eq!(files.user, u(OWNER));
+
+        // Missing owner record or missing file still fails closed even with allow_stub=true.
+        assert!(OwnerFiles::from_container(&img, &mnt, Some(u(OLD)), None, true).is_err());
+        std::fs::remove_file(mnt.join(HD_GROUP).join("var/db/AdminUserRecoveryInfo.plist"))
+            .unwrap();
+        assert!(OwnerFiles::from_container(&img, &mnt, None, None, true).is_err());
     }
 }

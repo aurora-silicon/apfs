@@ -77,12 +77,12 @@ fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<(
         );
     }
 
+    let preboot_active = boot::active(stub, Role::Preboot)?;
     let policy_coih = s
         .isc
         .as_deref()
-        .and_then(|isc| boot::boot_policy_coih(isc, &vgid));
+        .and_then(|isc| boot::boot_policy_coih(isc, &vgid, preboot_active.as_deref()));
     let enrolled = boot::enrolled_for(stub, policy_coih.as_deref())?;
-    let preboot_active = boot::active(stub, Role::Preboot)?;
     let state = match (sys.markers(), &enrolled, &preboot_active) {
         (Markers::Inconsistent, _, _) => {
             "INCONSISTENT (marker pairs disagree; nothing will write)"
@@ -167,17 +167,23 @@ fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<(
     }
 
     println!("Preboot:");
-    let bundle_ticket = restore_bundle(s)?;
-    match crate::firmware::ticket_layout(stub) {
-        Ok(p) if p.is_empty() => println!("  ticket layout:   ok (global ticket at the class name)"),
-        Ok(p) => {
-            for line in p {
+    restore_bundle(s)?;
+    let active = boot::active(stub, Role::Preboot)?;
+    let bundle_ticket = match crate::firmware::inspect_tickets(stub, active.as_deref()) {
+        Ok(report) => {
+            if report.problems.is_empty() {
+                println!("  ticket layout:   ok (global ticket at the class name)");
+            }
+            for line in report.problems {
                 println!("  ticket layout:   BAD: {line}");
             }
+            report.ticket
         }
-        Err(e) => println!("  ticket layout:   unknown ({e})"),
-    }
-    let active = boot::active(stub, Role::Preboot)?;
+        Err(e) => {
+            println!("  ticket layout:   unknown ({e})");
+            None
+        }
+    };
     println!(
         "  boot/active:     {}",
         active.as_deref().map_or("none", short)
@@ -244,55 +250,63 @@ fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<(
     match &s.isc {
         Some(isc) => {
             println!("LocalPolicy ({}, read only):", isc.display());
-            let Some(p) = boot::policies_opt(isc, &vgid)? else {
+            let Some(gens) = boot::policy_generations_opt(isc, &vgid)? else {
                 println!("  none (no {vgid}/LocalPolicy yet; awaiting 1TR)");
                 return Ok(());
             };
-            for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
-                let Some((name, m)) = policy else {
-                    println!("  {label}: none");
-                    continue;
-                };
-                println!("  {label} policy {}…", short(name));
-                for (k, v) in &m.properties {
-                    if [
-                        "nsih", "coih", "smb0", "smb1", "smb2", "sip0", "sip1", "sip2", "love",
-                        "vuid",
-                    ]
-                    .contains(&k.as_str())
-                    {
-                        println!("    {k} {v}");
-                    }
+            if gens.is_empty() {
+                println!("  none");
+            }
+            for (lpnh, p) in &gens {
+                if gens.len() > 1 {
+                    println!("  generation {}…:", short(lpnh));
                 }
-                let nsih = boot::policy_hash(m, "nsih");
-                println!("    nsih is Preboot's boot/active: {}", yes(nsih == active));
-                if let Some(t) = &bundle_ticket {
-                    println!(
-                        "    nsih is the Restore bundle's ticket: {}{}",
-                        yes(nsih.as_deref() == Some(hex_upper(&sha384(t)).as_str())),
-                        if nsih.as_deref() != Some(hex_upper(&sha384(t)).as_str()) {
-                            " (staged firmware not yet authorized)"
-                        } else {
-                            ""
+                for (label, policy) in [("boot", &p.boot), ("recovery", &p.recovery)] {
+                    let Some((name, m)) = policy else {
+                        println!("  {label}: none");
+                        continue;
+                    };
+                    println!("  {label} policy {}…", short(name));
+                    for (k, v) in &m.properties {
+                        if [
+                            "nsih", "coih", "smb0", "smb1", "smb2", "sip0", "sip1", "sip2", "love",
+                            "vuid",
+                        ]
+                        .contains(&k.as_str())
+                        {
+                            println!("    {k} {v}");
                         }
-                    );
-                }
-                if let Some(coih) = boot::policy_hash(m, "coih") {
-                    let fuos = p
-                        .fuos
-                        .as_ref()
-                        .is_some_and(|(_, f)| hex_upper(&sha384(f)) == coih);
-                    println!("    coih is SHA-384 of the fuOS manifest: {}", yes(fuos));
-                    if let Some(e) = &enrolled {
+                    }
+                    let nsih = boot::policy_hash(m, "nsih");
+                    println!("    nsih is Preboot's boot/active: {}", yes(nsih == active));
+                    if let Some(t) = &bundle_ticket {
                         println!(
-                            "    coih names the enrolled object: {}",
-                            yes(e.coih == coih)
+                            "    nsih is the Restore bundle's ticket: {}{}",
+                            yes(nsih.as_deref() == Some(hex_upper(&sha384(t)).as_str())),
+                            if nsih.as_deref() != Some(hex_upper(&sha384(t)).as_str()) {
+                                " (staged firmware not yet authorized)"
+                            } else {
+                                ""
+                            }
                         );
-                        let same = p.fuos.as_ref().is_some_and(|(_, f)| *f == e.manifest);
-                        println!(
-                            "    the enrolled object carries that manifest: {}",
-                            yes(same)
-                        );
+                    }
+                    if let Some(coih) = boot::policy_hash(m, "coih") {
+                        let fuos = p
+                            .fuos
+                            .as_ref()
+                            .is_some_and(|(_, f)| hex_upper(&sha384(f)) == coih);
+                        println!("    coih is SHA-384 of the fuOS manifest: {}", yes(fuos));
+                        if let Some(e) = &enrolled {
+                            println!(
+                                "    coih names the enrolled object: {}",
+                                yes(e.coih == coih)
+                            );
+                            let same = p.fuos.as_ref().is_some_and(|(_, f)| *f == e.manifest);
+                            println!(
+                                "    the enrolled object carries that manifest: {}",
+                                yes(same)
+                            );
+                        }
                     }
                 }
             }
@@ -333,6 +347,7 @@ fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<(
     } else {
         println!("staged update: {}", staged.join("; "));
     }
+    println!("update-firmware capability: preserve-recovery-image");
     if s.journal.is_empty() {
         println!(
             "journal {}: no update in progress",
@@ -356,12 +371,49 @@ fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<(
                 "  pass --isc to check whether LocalPolicy still matches the pre-update firmware"
             );
         } else if !s.baseline_unchanged()? {
-            println!(
-                "  Finish Installation has run since: `update-firmware --finalize` completes it"
-            );
+            println!("  {}", changed_baseline_hint(sys.markers(), enrolled.is_some()));
         }
     }
     Ok(())
+}
+
+// A replacement policy can precede enrollment. Even an enrolled object
+// cannot tell us whether Linux has booted from this volume since the update.
+fn changed_baseline_hint(markers: Markers, enrolled: bool) -> &'static str {
+    match (markers, enrolled) {
+        (Markers::Inconsistent, _) => {
+            "Installation markers disagree. Keep the journal and check the stub."
+        }
+        (Markers::Armed, _) => {
+            "Finish Installation is still armed. Keep the journal until enrollment and boot verification are complete."
+        }
+        (Markers::Installed, false) => {
+            "No enrolled Stage 1 was found. Keep the journal and check enrollment."
+        }
+        (Markers::Installed, true) => {
+            "Startup state changed. Keep the journal until you verify Stage 1 and a Linux boot from this volume on the target firmware."
+        }
+    }
+}
+
+#[test]
+fn changed_baseline_does_not_prove_enrollment_or_boot() {
+    for enrolled in [false, true] {
+        let armed = changed_baseline_hint(Markers::Armed, enrolled);
+        assert!(armed.contains("still armed"));
+        let mixed = changed_baseline_hint(Markers::Inconsistent, enrolled);
+        assert!(mixed.contains("markers disagree"));
+        let installed = changed_baseline_hint(Markers::Installed, enrolled);
+        if enrolled {
+            assert!(installed.contains("Linux boot from this volume"));
+        } else {
+            assert!(installed.contains("check enrollment"));
+        }
+        for hint in [armed, mixed, installed] {
+            assert!(hint.contains("Keep the journal"));
+            assert!(!hint.contains("finaliz"));
+        }
+    }
 }
 
 /// Each boot directory, checked against its own ticket.
@@ -418,8 +470,8 @@ fn describe_object(label: &str, b: &[u8]) {
     }
 }
 
-/// Print the installed Restore bundle's release and return its ticket.
-fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
+/// Print the releases and global tickets, including any staged bundles.
+fn restore_bundle(s: &Session) -> Result<()> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     let vol = stub.volume(Role::Preboot)?;
@@ -430,10 +482,9 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
         None => (vgid.clone(), configured.clone(), String::new()),
     };
     let Some(dir) = crate::stub::find(&vol, &parent_rel)? else {
-        return Ok(None);
+        return Ok(());
     };
     let leaf_lower = leaf.to_ascii_lowercase();
-    let mut ticket = None;
     for (name, n) in crate::stub::list(&vol, &dir)? {
         if !n.is_dir() || !name.to_ascii_lowercase().starts_with(&leaf_lower) {
             continue;
@@ -476,9 +527,6 @@ fn restore_bundle(s: &Session) -> Result<Option<Vec<u8>>> {
                 short(&hex_upper(&sha384(t)))
             );
         }
-        if rel.eq_ignore_ascii_case(&configured) {
-            ticket = t;
-        }
     }
-    Ok(ticket)
+    Ok(())
 }
