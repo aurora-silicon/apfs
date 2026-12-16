@@ -44,7 +44,7 @@ use crate::m1n1::{self, Format};
 use crate::plist::{self, Value};
 use crate::stage1;
 use crate::stub::{self, Kind, Role, Stub, uuid_text};
-use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, STEP2, SV, SV_OFF, SystemState};
+use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, SV, SV_OFF, SystemState};
 use crate::tss::{self, PersonalizedBoot, TargetIdentity};
 
 /// Minimum volume slots required by an Aurora stub (Data, System, Preboot, Recovery).
@@ -2653,7 +2653,7 @@ mod tests {
                 "chainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin",
             ]
         );
-        let step2 = String::from_utf8(stub.read(Role::System, STEP2, 1 << 20).unwrap()).unwrap();
+        let step2 = String::from_utf8(stub.read(Role::System, crate::system::STEP2, 1 << 20).unwrap()).unwrap();
         assert!(step2.contains("VGID=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
         assert!(step2.contains(&format!("PREBOOT={}", uuid_text(&pre_sb.vol_uuid))));
         assert!(step2.contains("DISTRO=\"Aurora Linux\""));

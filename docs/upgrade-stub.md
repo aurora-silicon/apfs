@@ -14,6 +14,16 @@ Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
 
+Both commands read the recovery app name from the active or disabled
+`.IAPhysicalMedia` marker. They support `Finish Installation.app`,
+`Aurora Installer.app` and `Omarchy Installer.app`. The marker selects the
+bundle for Stage 1, the enrollment script and its companion files.
+
+To check the name explicitly, run
+`sudo aurora-stub upgrade-stub --dry-run --app-name "Omarchy Installer.app"`.
+A different or unknown name stops the upgrade. The option leaves the marker
+and the Startup Options volume name unchanged.
+
 To preview a different stub on the same disk, run
 `sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
 Use its exact volume name or volume group UUID. An explicit target never

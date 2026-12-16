@@ -18,7 +18,7 @@ use crate::m1n1::{self, Format};
 use crate::session::Session;
 use crate::stub::{Role, uuid_text};
 use crate::system::{
-    BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, SV, SV_OFF, SystemState,
+    BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, SV, SV_OFF, SystemState,
 };
 
 /// Ordinary Stage 1 file and download limit. See window for local padded files.
@@ -44,8 +44,8 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
     if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
         refuse!("a Stage 1 is already staged; run `disarm` or `rollback` first");
     }
-    let boot_bin_path = sys.boot_bin_path();
-    let step2_path = sys.step2_path();
+    let boot_bin_path = crate::system::boot_bin_path(sys.app_name()?);
+    let step2_path = crate::system::step2_path(sys.app_name()?);
     let Some(current) = &sys.boot_bin else {
         refuse!("{boot_bin_path} is missing");
     };
@@ -162,8 +162,8 @@ pub fn arm_ops(sys: &SystemState, staged: &[&str], stage1: (bool, bool)) -> Resu
             to: into.into(),
         });
     };
-    let boot_bin_path = sys.boot_bin_path();
-    let step2_path = sys.step2_path();
+    let boot_bin_path = crate::system::boot_bin_path(sys.app_name()?);
+    let step2_path = crate::system::step2_path(sys.app_name()?);
     if stage1.0 {
         let Some(current) = &sys.boot_bin else {
             refuse!("{boot_bin_path} is missing");
@@ -255,9 +255,9 @@ pub fn disarm(s: &mut Session) -> Result<()> {
     // After disarming, boot.bin must again be what the policy enrolled. If
     // the 1TR step already enrolled the staged object, disarming would undo
     // half of a finished enrollment.
-    let boot_bin_path = sys.boot_bin_path();
+    let boot_bin_path = crate::system::boot_bin_path(sys.app_name()?);
     let restored = step.ops.iter().find_map(|op| match op {
-        Done::Rename { from, to } if from == &boot_bin_path || from == BOOT_BIN => Some(to.clone()),
+        Done::Rename { from, to } if from == &boot_bin_path => Some(to.clone()),
         _ => None,
     });
     if let (Some(prev), Some(enrolled)) = (restored, boot::enrolled(&s.stub)?) {
