@@ -21,7 +21,7 @@ use crate::system::{
     BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, STEP2, SV, SV_OFF, SystemState,
 };
 
-/// Largest Stage 1 object accepted, as the Aurora installer does.
+/// Ordinary Stage 1 file and download limit. See window for local padded files.
 pub const OBJECT_LIMIT: usize = 64 << 20;
 
 pub struct Stage1Args {
@@ -50,14 +50,7 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
     let Some(vars) = m1n1::variables(current).filter(|v| !v.is_empty()) else {
         refuse!("the current boot.bin carries no variables to carry over");
     };
-    let object = std::fs::read(&args.object)?;
-    if object.len() > OBJECT_LIMIT {
-        refuse!(
-            "{} is {} bytes; a Stage 1 object is at most {OBJECT_LIMIT}",
-            args.object.display(),
-            object.len()
-        );
-    }
+    let object = crate::window::read_local(&args.object)?;
     let new = m1n1::prepare(&object, args.format, &vars)?;
     if let Some((ver, _)) = &sys.version {
         crate::firmware::check_fuos_alignment(new.len(), None, ver, "Stage 1 object")?;
@@ -81,6 +74,8 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         .as_deref()
         .or(sys.step2.as_deref())
         .unwrap_or_default();
+    let installed = crate::firmware::installed_release(&s.stub)?;
+    crate::window::check(&installed.chip, &new, enrolling)?;
     if !m1n1::step2_enrolls(enrolling, args.format) {
         refuse!(
             "step2.sh does not enroll a {:?} object (its kmutil flags differ); pass --step2 with one that does",
@@ -261,7 +256,7 @@ pub fn disarm(s: &mut Session) -> Result<()> {
         _ => None,
     });
     if let (Some(prev), Some(enrolled)) = (restored, boot::enrolled(&s.stub)?) {
-        let bytes = s.stub.read(Role::System, &prev, 64 << 20)?;
+        let bytes = s.stub.read(Role::System, &prev, boot::OBJECT_LIMIT)?;
         if crate::hash::sha256(&bytes) != enrolled.payload_sha256 {
             refuse!(
                 "the enrolled Stage 1 is not the one disarming would restore: Finish \

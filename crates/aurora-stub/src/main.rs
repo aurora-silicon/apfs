@@ -67,6 +67,7 @@ mod sepdev;
 mod session;
 mod source;
 mod stage1;
+mod window;
 mod stage1_release;
 mod stage1_catalog;
 mod stub;
