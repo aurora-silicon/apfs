@@ -1693,6 +1693,7 @@ mod tests {
         bad_basesystem: bool,
         ota_marker: bool,
         restore_bundle_path: Option<Value>,
+        system_version: Option<Value>,
         /// Optional extra `iBSS` BootObjects entry `(DestinationPath, ManifestRule)`.
         ibss_boot_object: Option<(&'static str, i128)>,
         /// Optional extra absent-component BootObjects entries `(key, DestinationPath, ManifestRule)`.
@@ -1953,6 +1954,11 @@ mod tests {
             ("ProductUserVisibleVersion".into(), Value::String(prod_ver.into())),
             ("ProductVersion".into(), Value::String(prod_ver.into())),
         ]));
+        let sys_ver = opts
+            .system_version
+            .as_ref()
+            .map(plist::to_xml)
+            .unwrap_or(sys_ver);
         let restore_ver = plist::to_xml(&Value::Dict(vec![(
             "ProductBuildVersion".into(),
             Value::String(build_ver.into()),
@@ -3849,6 +3855,47 @@ mod tests {
         edit::apply(&mut stub, Role::Preboot, &drop_global, |_| Ok(())).unwrap();
         let p = crate::firmware::ticket_layout(&stub).unwrap();
         assert_eq!(p, vec!["apticket.j413ap.im4m (the global ticket) is missing".to_string()]);
+    }
+
+    #[test]
+    fn restore_rejects_inconsistent_system_version_before_writing() {
+        let tmp = TempDir::new("restore-version");
+        let ipsw = tmp.path().join("incoming.ipsw");
+        let img = tmp.path().join("stub.img");
+        blank_image(&img, 32 << 20);
+        let before = snapshot_image(&img);
+        let mut args = base_args(img.clone(), &ipsw);
+        args.no_personalize = true;
+        args.commit = true;
+        let version = ("ProductVersion".into(), Value::String("13.5".into()));
+        let build = ("ProductBuildVersion".into(), Value::String("22G74".into()));
+        let old_version = ("ProductVersion".into(), Value::String("13.4".into()));
+        let old_build = ("ProductBuildVersion".into(), Value::String("22G70".into()));
+        for fields in [
+            vec![old_version, build.clone()],
+            vec![version.clone(), old_build.clone()],
+            vec![version.clone()],
+            vec![build.clone()],
+            vec![
+                version.clone(),
+                ("ProductBuildVersion".into(), Value::Integer(1)),
+            ],
+            vec![version, build, old_build],
+        ] {
+            write_synthetic_ipsw(
+                &ipsw,
+                &FixtureOpts {
+                    system_version: Some(Value::Dict(fields)),
+                    ..Default::default()
+                },
+            );
+            let msg = run(&args).unwrap_err().to_string();
+            assert!(msg.contains("SystemVersion.plist"), "{msg}");
+            assert_image_unchanged(&img, &before);
+            refresh_inode(&img);
+        }
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        run(&args).unwrap();
     }
 
     #[test]

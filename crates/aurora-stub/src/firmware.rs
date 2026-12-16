@@ -698,6 +698,34 @@ fn verify_ticket_board_chip(
     Ok(())
 }
 
+/// Both files describe the same release. Check for a single string per
+/// field so the System volume and Preboot cannot report different builds.
+fn check_release_metadata(manifest: &Value, system: &Value, release: &Release) -> Result<()> {
+    for (key, expected) in [
+        ("ProductVersion", release.version.as_str()),
+        ("ProductBuildVersion", release.build.as_str()),
+    ] {
+        for (file, doc) in [
+            ("BuildManifest.plist", manifest),
+            ("SystemVersion.plist", system),
+        ] {
+            let mut fields = doc
+                .as_dict()
+                .unwrap_or_default()
+                .iter()
+                .filter(|(k, _)| k == key);
+            let value = fields.next().and_then(|(_, v)| v.as_str());
+            if value.is_none_or(|v| v.trim().is_empty()) || fields.next().is_some() {
+                refuse!("{file} must have exactly one nonempty {key} string");
+            }
+            if value != Some(expected) {
+                refuse!("SystemVersion.plist {key} does not match BuildManifest.plist ({expected})");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Read, select and cryptographically verify a Restore bundle (and optional
 /// BaseSystem) from `location` for `target`.
 pub(crate) fn plan_ipsw(
@@ -987,9 +1015,16 @@ pub(crate) fn plan_ipsw(
         "BuildManifest.plist".into(),
         plist::to_xml(&manifest),
     ));
-    for name in ["SystemVersion.plist", "RestoreVersion.plist"] {
-        bundle.push(Item::File(name.into(), member(name)?));
-    }
+    // Keep the original in Restore and derive the stub copy from the
+    // same bytes, including when the archive is read by HTTP ranges.
+    let system_version = member("SystemVersion.plist")?;
+    let mut version = plist::parse(&system_version)?;
+    check_release_metadata(&manifest, &version, &release)?;
+    bundle.push(Item::File("SystemVersion.plist".into(), system_version));
+    bundle.push(Item::File(
+        "RestoreVersion.plist".into(),
+        member("RestoreVersion.plist")?,
+    ));
     bundle.push(Item::File(BOOTCACHES.into(), bootcaches.clone()));
     let boot_root = "BootabilityBundle/Restore/Bootability/";
     for e in zip.under(boot_root) {
@@ -1017,7 +1052,6 @@ pub(crate) fn plan_ipsw(
         }
     }
 
-    let mut version = plist::parse(&member("SystemVersion.plist")?)?;
     if let Some(Value::String(v)) = version.get_mut("ProductUserVisibleVersion") {
         v.push_str(" (stub)");
     }
