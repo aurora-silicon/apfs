@@ -18,11 +18,12 @@
 //! - Mounted ext4 filesystems (ext4 cannot shrink online)
 //! - Locked/closed LUKS partitions or unrecognized filesystems
 //!
-//! Authentication policy for `cryptsetup resize`:
+//! With `--token-only`, require an enrolled token and try only that method.
+//! Otherwise, use this order for `cryptsetup resize`.
 //! 1. Try non-interactively (`cryptsetup resize --batch-mode` with stdin closed).
-//! 2. On refusal, if `--token-only` was requested or LUKS2 metadata reports an
-//!    enrolled token, try `cryptsetup resize --token-only --batch-mode`.
-//! 3. On refusal (unless `--token-only` or `--non-interactive`), fall back to
+//! 2. On refusal, if LUKS2 metadata reports an enrolled token, try
+//!    `cryptsetup resize --token-only --batch-mode`.
+//! 3. On refusal, unless `--non-interactive` was specified, fall back to
 //!    ONE local passphrase prompt via `cryptsetup`'s own prompt (`--tries 1`)
 //!    attached directly to the local controlling terminal. This helper never
 //!    reads, stores, or logs passphrases and never invokes `dmsetup --showkeys`
@@ -82,7 +83,7 @@ pub enum ResizeAuthPolicy {
     TryNonInteractiveThenPrompt,
     /// Try non-interactive, then enrolled token if present; never prompt.
     NonInteractiveOnly,
-    /// Try non-interactive, then `--token-only` only; never prompt for a passphrase.
+    /// Require an enrolled token. Never fall back to other methods or a prompt.
     TokenOnly,
 }
 
@@ -119,7 +120,7 @@ pub struct ShrinkOptions {
 }
 
 /// Verified pre-flight plan produced before any write occurs.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShrinkPlan {
     pub disk: PathBuf,
     pub partition: PathBuf,
@@ -305,7 +306,7 @@ pub fn plan_root_shrink(opts: &ShrinkOptions) -> Result<ShrinkPlan> {
     }
 
     // Verify both primary and backup GPT copies are valid before touching anything.
-    verify_gpt_dual_copies(&opts.disk, table.sector_size, None)?;
+    verify_gpt_dual_copies(&opts.disk, table.sector_size, None).map_err(preflight_gpt_error)?;
 
     let part_rdev = device_rdev(&opts.partition)?;
     let entry = locate_partition_in_gpt(&table, &opts.partition, part_rdev)?;
@@ -487,6 +488,9 @@ pub fn plan_root_shrink(opts: &ShrinkOptions) -> Result<ShrinkPlan> {
             ],
         )?;
         let meta = parse_luks2_metadata_json(&luks_json)?;
+        if opts.auth_policy == ResizeAuthPolicy::TokenOnly && !meta.has_tokens {
+            refuse!("--token-only requires an enrolled token. No resize was performed.");
+        }
         if meta.reencrypt_active {
             refuse!(
                 "ongoing LUKS2 reencryption detected on {}; wait for it to complete",
@@ -548,7 +552,7 @@ pub fn plan_root_shrink(opts: &ShrinkOptions) -> Result<ShrinkPlan> {
                     opts.mountpoint.as_deref(),
                     "btrfs",
                 )?;
-                let btrfs_devid = verify_single_device_btrfs(&mountpoint, &mapper_dev)?;
+                let (btrfs_devid, _) = verify_single_device_btrfs(&mountpoint, &mapper_dev)?;
                 let current_mapping_bytes = dm_seg
                     .length_512
                     .checked_mul(512)
@@ -641,7 +645,7 @@ pub fn plan_root_shrink(opts: &ShrinkOptions) -> Result<ShrinkPlan> {
                 opts.mountpoint.as_deref(),
                 "btrfs",
             )?;
-            let btrfs_devid = verify_single_device_btrfs(&mountpoint, &opts.partition)?;
+            let (btrfs_devid, _) = verify_single_device_btrfs(&mountpoint, &opts.partition)?;
             Ok(ShrinkPlan {
                 disk: opts.disk.clone(),
                 partition: opts.partition.clone(),
@@ -724,25 +728,47 @@ pub fn execute_root_shrink(opts: &ShrinkOptions, plan: &ShrinkPlan) -> Result<Sh
             has_tokens,
             mountpoint,
             btrfs_devid,
+            current_mapping_bytes,
             ..
         } => {
-            // Step 1: shrink and sync Btrfs inside the LUKS2 mapping, then verify device size.
-            shrink_and_verify_btrfs(
-                mountpoint,
-                mapper_dev,
-                *btrfs_devid,
-                plan.target_inner_bytes,
-            )?;
+            // Keep the original filesystem length. It can be smaller than the
+            // mapping, especially after an earlier interrupted shrink.
+            let (id, original) = verify_single_device_btrfs(mountpoint, mapper_dev)?;
+            if id != *btrfs_devid || original > *current_mapping_bytes {
+                refuse!("Btrfs geometry changed before shrink");
+            }
+            let smaller = original > plan.target_inner_bytes;
+            if smaller {
+                resize_and_verify_btrfs(mountpoint, mapper_dev, *btrfs_devid, plan.target_inner_bytes)?;
+            }
             maybe_inject_fault("after-fs-shrink");
 
             // Step 2: shrink the active dm-crypt mapping (behaviour-driven auth, never key extraction).
             let target_crypt_sectors_512 = plan.target_inner_bytes / 512;
-            auth_used = resize_crypt_mapping_with_policy(
+            auth_used = match resize_crypt_mapping_with_policy(
                 mapper_name,
                 target_crypt_sectors_512,
                 *has_tokens,
                 opts.auth_policy,
-            )?;
+            ) {
+                Ok(method) => method,
+                Err(error) if !smaller => return Err(error),
+                Err(error) => {
+                    // A failed subprocess may still have changed the mapping.
+                    // Only undo our own filesystem change after a fresh audit.
+                    if let Err(undo) = restore_btrfs_after_refusal(opts, plan, original) {
+                        return Err(Error::Verify(format!(
+                            "{error}. Could not confirm Btrfs restoration to {original} bytes: {undo}. \
+                             GPT untouched. Check the mapping and filesystem before retrying."
+                        )));
+                    }
+                    let reason = match error {
+                        Error::Refused(reason) => reason,
+                        other => other.to_string(),
+                    };
+                    refuse!("{reason}. Restored Btrfs to {original} bytes.");
+                }
+            };
 
             // Verify active mapping size from both dmsetup table (no --showkeys) and sysfs.
             let post_table = run_stdout("dmsetup", &["table", mapper_name])?;
@@ -760,9 +786,16 @@ pub fn execute_root_shrink(opts: &ShrinkOptions, plan: &ShrinkPlan) -> Result<Sh
                     "dm-crypt size mismatch after resize: dmsetup={active_bytes} sysfs={sysfs_bytes}"
                 )));
             }
-            if active_bytes > plan.target_inner_bytes {
+            if post_seg.data_offset_512.checked_mul(512) != Some(*payload_offset_bytes)
+                || (post_seg.backing_major, post_seg.backing_minor) != device_rdev(&plan.partition)?
+            {
+                return Err(Error::Verify(
+                    "mapping offset or backing partition changed. GPT untouched".into(),
+                ));
+            }
+            if active_bytes != plan.target_inner_bytes {
                 return Err(Error::Verify(format!(
-                    "dm-crypt mapping {} still {} bytes (> target {} bytes); refusing to touch GPT",
+                    "dm-crypt mapping {} is {} bytes (expected {} bytes). GPT untouched",
                     mapper_name, active_bytes, plan.target_inner_bytes
                 )));
             }
@@ -782,7 +815,7 @@ pub fn execute_root_shrink(opts: &ShrinkOptions, plan: &ShrinkPlan) -> Result<Sh
             mountpoint,
             btrfs_devid,
         } => {
-            shrink_and_verify_btrfs(
+            resize_and_verify_btrfs(
                 mountpoint,
                 &plan.partition,
                 *btrfs_devid,
@@ -879,7 +912,30 @@ pub fn execute_root_shrink(opts: &ShrinkOptions, plan: &ShrinkPlan) -> Result<Sh
     })
 }
 
-fn shrink_and_verify_btrfs(
+fn restore_btrfs_after_refusal(opts: &ShrinkOptions, plan: &ShrinkPlan, original: u64) -> Result<()> {
+    let ShrinkLayout::Luks2Btrfs {
+        mountpoint, mapper_dev, btrfs_devid, current_mapping_bytes, ..
+    } = &plan.layout else {
+        refuse!("expected a LUKS2 Btrfs mapping");
+    };
+    if &plan_root_shrink(opts)? != plan
+        || read_blockdev_u64(mapper_dev, "--getsize64")? != *current_mapping_bytes
+        || original > *current_mapping_bytes
+    {
+        refuse!("mapping or partition changed during resize");
+    }
+    let (id, size) = verify_single_device_btrfs(mountpoint, mapper_dev)?;
+    if id != *btrfs_devid || size > plan.target_inner_bytes {
+        refuse!("unexpected Btrfs device or length during restoration");
+    }
+    resize_and_verify_btrfs(mountpoint, mapper_dev, id, original)?;
+    if verify_single_device_btrfs(mountpoint, mapper_dev)? != (id, original) {
+        refuse!("Btrfs did not return to its original length");
+    }
+    Ok(())
+}
+
+fn resize_and_verify_btrfs(
     mountpoint: &Path,
     expected_dev: &Path,
     devid: u64,
@@ -922,9 +978,9 @@ fn shrink_and_verify_btrfs(
             expected_dev.display()
         )));
     }
-    if *got_size > target_bytes {
+    if *got_size == 0 || *got_size > target_bytes {
         return Err(Error::Verify(format!(
-            "btrfs device size {} bytes still exceeds target {} bytes after resize",
+            "invalid Btrfs device size {} bytes after resize to {} bytes",
             got_size, target_bytes
         )));
     }
@@ -1089,6 +1145,9 @@ fn shrink_gpt_partition_entry(disk: &Path, part_num: usize, target_sectors: u64)
     let mut child = Command::new("sfdisk")
         .args([
             "--no-reread",
+            "--no-tell-kernel",
+            "--wipe", "never",
+            "--wipe-partitions", "never",
             "-N",
             &part_num.to_string(),
             &disk.to_string_lossy(),
@@ -1135,6 +1194,17 @@ fn maybe_inject_fault(checkpoint: &str) {
     // SAFETY: raising SIGKILL terminates this process immediately without running destructors.
     unsafe {
         libc::raise(libc::SIGKILL);
+    }
+}
+
+// The same reader also verifies writes. Only the initial check can say
+// that no resize took place, including when the caller requested a commit.
+fn preflight_gpt_error(error: Error) -> Error {
+    match error {
+        Error::Verify(reason) => Error::Refused(format!(
+            "GPT preflight failed. No resize was performed. {reason}"
+        )),
+        other => other,
     }
 }
 
@@ -1209,8 +1279,13 @@ fn verify_gpt_reader<R: Read + Seek>(
         )));
     }
 
-    let pri_array = read_exact_at(reader, pri_entries_lba * sector_size, array_len)?;
-    let bak_array = read_exact_at(reader, bak_entries_lba * sector_size, array_len)?;
+    let array_offset = |lba: u64| {
+        lba.checked_mul(sector_size)
+            .filter(|offset| disk_size.checked_sub(*offset).is_some_and(|n| n >= array_len as u64))
+            .ok_or_else(|| Error::Verify("GPT partition array outside disk".into()))
+    };
+    let pri_array = read_exact_at(reader, array_offset(pri_entries_lba)?, array_len)?;
+    let bak_array = read_exact_at(reader, array_offset(bak_entries_lba)?, array_len)?;
 
     let calc_pri_crc = crc32_ieee(&pri_array);
     let calc_bak_crc = crc32_ieee(&bak_array);
@@ -1460,6 +1535,11 @@ pub fn parse_luks2_metadata_json(text: &str) -> Result<Luks2Metadata> {
             seg.str_field("type")
         );
     }
+    // Resizing a live mapping does not rewrite a fixed extent in the header.
+    // A later cold open must derive the payload size from the new partition.
+    if seg.str_field("size") != Some("dynamic") {
+        refuse!("LUKS2 shrink requires a dynamic segment size");
+    }
     let offset_str = seg
         .str_field("offset")
         .ok_or_else(|| Error::Refused("LUKS2 segment missing offset".into()))?;
@@ -1646,7 +1726,7 @@ fn locate_partition_in_gpt(
     )
 }
 
-fn verify_single_device_btrfs(mountpoint: &Path, expected_dev: &Path) -> Result<u64> {
+fn verify_single_device_btrfs(mountpoint: &Path, expected_dev: &Path) -> Result<(u64, u64)> {
     let show = run_stdout(
         "btrfs",
         &["filesystem", "show", "--raw", &mountpoint.to_string_lossy()],
@@ -1658,7 +1738,7 @@ fn verify_single_device_btrfs(mountpoint: &Path, expected_dev: &Path) -> Result<
             mountpoint.display()
         );
     }
-    let (devid, _, path) = &devs[0];
+    let (devid, size, path) = &devs[0];
     if device_rdev(Path::new(path))? != device_rdev(expected_dev)? {
         refuse!(
             "btrfs at {} is backed by {path}, not {}",
@@ -1666,7 +1746,7 @@ fn verify_single_device_btrfs(mountpoint: &Path, expected_dev: &Path) -> Result<
             expected_dev.display()
         );
     }
-    Ok(*devid)
+    Ok((*devid, *size))
 }
 
 fn resolve_mounted_rw_target(
@@ -1689,6 +1769,7 @@ fn resolve_mounted_rw_target(
             "-n",
             "-o",
             "SOURCE,FSTYPE,OPTIONS",
+            "--nofsroot",
             "--target",
             &target.to_string_lossy(),
         ],
@@ -1731,7 +1812,7 @@ fn resolve_mounted_rw_target(
 
 fn find_mounts_for_device(dev: &Path) -> Result<Option<PathBuf>> {
     let out = Command::new("findmnt")
-        .args(["-n", "-o", "TARGET", "-S", &dev.to_string_lossy()])
+        .args(["-n", "--nofsroot", "-o", "TARGET", "-S", &dev.to_string_lossy()])
         .output()?;
     if !out.status.success() {
         return Ok(None);
@@ -1947,6 +2028,47 @@ mod tests {
     }
 
     #[test]
+    fn gpt_array_offsets_must_fit_on_disk() {
+        for header in [4096, 511 * 4096] {
+            for lba in [511_u64, u64::MAX] {
+                let mut img = build_synthetic_gpt(4096, 512, 256, 383);
+                let h = &mut img[header..header + 92];
+                h[72..80].copy_from_slice(&lba.to_le_bytes());
+                h[16..20].fill(0);
+                let crc = crc32_ieee(h);
+                h[16..20].copy_from_slice(&crc.to_le_bytes());
+                let err = verify_gpt_reader(&mut Cursor::new(&img), img.len() as u64, 4096, None)
+                    .unwrap_err();
+                assert!(err.to_string().contains("outside disk"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn split_gpt_distinguishes_preflight_from_post_write_failure() {
+        for (ss, total, start, end) in [(512u64, 4096u64, 2048u64, 3071u64), (4096, 512, 256, 383)] {
+            let mut img = build_synthetic_gpt(ss, total, start, end);
+            let shorter = build_synthetic_gpt(ss, total, start, end - 1);
+            // Each copy has valid checksums, but they describe different extents.
+            let backup = img.len() - ss as usize - 128 * 128;
+            img[backup..].copy_from_slice(&shorter[backup..]);
+            let check = |expected| {
+                verify_gpt_reader(&mut Cursor::new(&img), img.len() as u64, ss, expected)
+            };
+            let before = check(None).map_err(preflight_gpt_error).unwrap_err();
+            assert!(matches!(before, Error::Refused(_)));
+            assert!(before.to_string().contains("No resize was performed"));
+            assert!(before.to_string().contains("disagree"));
+            assert!(!before.to_string().contains("after commit"));
+
+            let after = check(Some((1, start, end))).unwrap_err();
+            assert!(matches!(after, Error::Verify(_)));
+            assert!(after.to_string().contains("after commit"));
+            assert!(!after.to_string().contains("No resize was performed"));
+        }
+    }
+
+    #[test]
     fn gpt_dual_verify_rejects_corrupt_backup_and_wrong_lba() {
         let mut img = build_synthetic_gpt(4096, 512, 256, 383);
         // Wrong expected end LBA fails.
@@ -2023,6 +2145,17 @@ mod tests {
         let m2 = parse_luks2_metadata_json(with_token_and_reenc).expect("reencrypt json");
         assert!(m2.has_tokens);
         assert!(m2.reencrypt_active);
+    }
+
+    #[test]
+    fn luks2_requires_an_explicit_dynamic_size() {
+        let prefix = r#"{"segments":{"0":{"type":"crypt","offset":"16777216""#;
+        for field in ["", r#","size":"536870912""#, r#","size":536870912"#,
+                      r#","size":null"#, r#","size":"auto""#] {
+            let doc = [prefix, field, "}}}"].concat();
+            let err = parse_luks2_metadata_json(&doc).unwrap_err();
+            assert!(err.to_string().contains("dynamic segment size"));
+        }
     }
 
     #[test]

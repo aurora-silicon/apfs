@@ -860,6 +860,7 @@ pub struct Args {
     pub owner_mount: Option<PathBuf>,
     pub owner: Option<[u8; 16]>,
     pub owner_volume_group: Option<[u8; 16]>,
+    pub allow_stub_owner: bool,
     pub uid: u32,
     pub password_fd: Option<i32>,
     pub fallback: Option<String>,
@@ -919,6 +920,7 @@ impl Default for Args {
             owner_mount: None,
             owner: None,
             owner_volume_group: None,
+            allow_stub_owner: false,
             uid: 501,
             password_fd: None,
             fallback: None,
@@ -2400,7 +2402,7 @@ where
         )?;
         startup.verify_picker(if need_default_swap { &stub_name } else { &plan.fallback })?;
         startup.check_name(&plan.fallback)?;
-        let policies = boot::policies_opt(&args.isc, &uuid_text(&plan.group))?;
+        let policies = boot::policy_generations_opt(&args.isc, &uuid_text(&plan.group))?;
         boot::check_retire(&vgid, &plan.group, policies.as_ref(), boot::chosen(&vgid_str).is_some(), args.from_this_stub)?;
         println!("  fallback:        {:?} ({})", plan.fallback,
             if need_default_swap { "temporary startup selection" } else { "current default" });
@@ -2435,7 +2437,8 @@ where
         prepare_stage1_replacement(&ro, &sys, args)?;
 
     // Legacy stubs may have a different enrolled object. The new object replaces both.
-    let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str);
+    let preboot_active = boot::active(&ro.stub, Role::Preboot)?;
+    let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str, preboot_active.as_deref());
     if let Some(enrolled) = boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
         && let Some(b) = &sys.boot_bin
         && sha256(b) != enrolled.payload_sha256
@@ -2567,7 +2570,8 @@ where
                 } else {
                     let cont = args.owner_container.as_ref().expect("checked above");
                     let mnt = args.owner_mount.as_ref().expect("checked above");
-                    let (vol, grp) = owner::macos_data_volume(cont, args.owner_volume_group)?;
+                    let (vol, grp) =
+                        owner::owner_data_volume(cont, args.owner_volume_group, args.allow_stub_owner)?;
                     let user = owner::choose_owner(mnt, &grp, args.owner)?;
                     owner::records(mnt, &vol, &grp, &user)?
                 };
@@ -2655,8 +2659,8 @@ where
     if !missing_owner_files.is_empty() && owner_files.is_none()
         && let (Some(cont), Some(mnt)) = (&args.owner_container, &args.owner_mount)
     {
-        owner_files = Some(owner::OwnerFiles::from_macos(
-            cont, mnt, args.owner, args.owner_volume_group,
+        owner_files = Some(owner::OwnerFiles::from_container(
+            cont, mnt, args.owner, args.owner_volume_group, args.allow_stub_owner,
         )?);
     }
     if let Some(files) = owner_files {
@@ -2771,7 +2775,7 @@ where
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
-        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&fb_vgid)) {
+        let fb_policies = match boot::policy_generations_opt(&args.isc, &uuid_text(&fb_vgid)) {
             Ok(p) => p,
             Err(e) => {
                 unwind_precommit(args, startup, &mut state, &state_path, &e);
@@ -2792,7 +2796,7 @@ where
         // Record and verify the current non-target default as complete fallback.
         state.fallback_vgid = Some(uuid_text(&current_default));
         state.save(&state_path)?;
-        let fb_policies = match boot::policies_opt(&args.isc, &uuid_text(&current_default)) {
+        let fb_policies = match boot::policy_generations_opt(&args.isc, &uuid_text(&current_default)) {
             Ok(p) => p,
             Err(e) => {
                 unwind_precommit(args, startup, &mut state, &state_path, &e);
