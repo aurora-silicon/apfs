@@ -2473,6 +2473,9 @@ where
     // never touch LocalPolicy or SEP).
     let fw_already_current =
         installed_rel.version == args.firmware && installed_rel.build == ipsw_build;
+    if fw_already_current && needs_grow && !ro.is_image {
+        firmware::check_growth_floor(&ro.stub, &installed_rel.version, Path::new("/proc/device-tree/chosen"))?;
+    }
     let stage1_already_current = sys
         .boot_bin
         .as_deref()
@@ -4471,6 +4474,30 @@ mod tests {
     }
 
     #[test]
+    fn current_growth_needs_running_firmware_and_ticket_bound_iboot() {
+        let env = build_env("growth-floor", "27.2", false);
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        let chosen = env.tmp.0.join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        let check = || firmware::check_growth_floor(&stub, "13.5", &chosen);
+        let system = chosen.join("asahi,system-fw-version");
+        let iboot = chosen.join("asahi,iboot1-version");
+        assert!(check().is_err());
+        fs::write(&system, "13.5").unwrap();
+        assert!(check().is_err());
+        for boot in ["iBoot-12345.67.7", "bad", "iBoot-12345.67"] {
+            fs::write(&iboot, boot).unwrap();
+            assert!(check().is_err(), "{boot}");
+        }
+        fs::write(&iboot, "mBoot-12345.67.8").unwrap();
+        check().unwrap();
+        fs::write(&system, "13.4").unwrap();
+        assert!(check().is_err());
+        fs::write(&system, "27.2").unwrap();
+        check().unwrap();
+    }
+
+    #[test]
     fn upgrade_stub_skips_when_already_sized_and_current_or_grows_only_without_recovery() {
         let env = build_env("already-current", "27.2", false);
         let ipsw_same = env.tmp.0.join("same-13.5.ipsw");
@@ -4801,7 +4828,7 @@ mod tests {
         der_seq(&[
             der_ia5(b"IM4P"),
             der_ia5(kind),
-            der_ia5(b"synthetic-desc"),
+            der_ia5(if kind == b"ibot" { b"iBoot-12345.67.8" } else { b"synthetic-desc" }),
             der_oct(payload),
         ])
     }
