@@ -1375,7 +1375,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         uuid_text(&s.stub.uuid)
     );
     println!(
-        "  container space: {} MB total, {} MB free",
+        "  container space: {} MiB total, {} MiB free",
         s.stub.size_bytes() >> 20,
         s.stub.free_bytes()? >> 20
     );
@@ -2597,13 +2597,13 @@ where
     let free_bytes = ro.stub.free_bytes()?;
     let size_bytes = ro.stub.size_bytes();
     println!(
-        "  container:       {} MB total, {} MB free{}",
+        "  container:       {} MiB total, {} MiB free{}",
         size_bytes >> 20,
         free_bytes >> 20,
         if needs_grow {
-            format!(" (will grow in place to {} MB after backup)", args.grow_target_mb)
+            format!(" (will grow in place to {} MiB after backup)", args.grow_target_mb)
         } else if args.grow_stub {
-            format!(" (>= {} MB target; skipping growth)", args.grow_target_mb)
+            format!(" (>= {} MiB target, skipping growth)", args.grow_target_mb)
         } else {
             String::new()
         }
@@ -2685,9 +2685,8 @@ where
     };
     if fw_already_current && !needs_grow && stage1_already_current {
         println!(
-            "  up-to-date:      stub {stub_name:?} already has size {} MB (>= {} MB), firmware {} ({ipsw_build}), and matching Stage 1; nothing to do",
+            "  up-to-date:      stub {stub_name:?} is {} MiB and has firmware {} ({ipsw_build}) and matching Stage 1. There is nothing to do.",
             size_bytes >> 20,
-            args.grow_target_mb,
             installed_rel.version
         );
         return Ok(());
