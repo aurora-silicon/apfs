@@ -3342,7 +3342,18 @@ fn prepare_stage1_replacement(
     let Some(vars) = m1n1::variables(current_boot_bin).filter(|v| !v.is_empty()) else {
         refuse!("current boot.bin carries no chainload variables to preserve");
     };
-    let prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
+    let mut format = resolved.format;
+    let mut prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
+    if format == Format::Raw && crate::window::pads(&installed.chip)? {
+        // Releases ship the raw image; this chip needs the padded boot object.
+        prepared = crate::window::wrap_execute_window(&prepared)?;
+        format = Format::MachO;
+        println!(
+            "  Stage 1 wrapped and padded for the {} execute window ({} bytes)",
+            installed.chip,
+            prepared.len()
+        );
+    }
     firmware::check_fuos_alignment(
         prepared.len(),
         None,
@@ -3415,12 +3426,12 @@ fn prepare_stage1_replacement(
         .or(sys.step2.as_deref())
         .unwrap_or_default();
     crate::window::check(&installed.chip, &prepared, enrolling)?;
-    validate_launcher_bundle(stub, enrolling, &companions, resolved.format, &prepared)?;
+    validate_launcher_bundle(stub, enrolling, &companions, format, &prepared)?;
     let prepared_sha = hex(&sha256(&prepared));
     println!(
         "  Stage 1:         {} ({:?}, {} bytes, version {}, digest verified={}{})",
         resolved.source_label,
-        resolved.format,
+        format,
         prepared.len(),
         resolved.version.as_deref().unwrap_or("unknown"),
         yes(resolved.verified_digest),
