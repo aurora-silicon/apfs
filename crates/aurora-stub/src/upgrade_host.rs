@@ -275,13 +275,23 @@ fn discover() -> Result<Target> {
 }
 
 pub fn confirm(message: &str) -> Result<bool> {
-    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+    use std::io::{self, BufRead};
+
+    // Logging with 2>&1 | tee must never make a piped "yes" sufficient.
+    if !io::stdin().is_terminal() {
         refuse!("an interactive terminal is required for confirmation");
     }
-    eprint!("{message} Type yes to proceed: ");
-    std::io::stderr().flush()?;
     let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    if io::stderr().is_terminal() {
+        eprint!("{message} Type yes to proceed: ");
+        io::stderr().flush()?;
+        io::stdin().read_line(&mut answer)?;
+    } else {
+        let mut tty = fs::OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        write!(tty, "{message} Type yes to proceed: ")?;
+        tty.flush()?;
+        io::BufReader::new(tty).read_line(&mut answer)?;
+    }
     Ok(answer.trim() == "yes")
 }
 
@@ -308,7 +318,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.allow_stub_owner
         || args.step2.is_some()
         || !args.launcher_files.is_empty()
-        || args.poweroff
+        || args.poweroff == Some(true)
         || args.fallback_default
         || args.two_trip
         || args.qualified_data.is_some()
