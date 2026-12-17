@@ -1031,9 +1031,47 @@ fn seal_staging(journal: &crate::journal::Journal) -> Result<UpgradeState> {
     Ok(state)
 }
 
+fn upgrade_question(
+    name: &str,
+    firmware: Option<&str>,
+    replace_stage1: bool,
+    grow_to_mib: Option<u64>,
+    uses_sep: bool,
+) -> Option<String> {
+    let mut changes = Vec::new();
+    if let Some(size) = grow_to_mib {
+        changes.push(format!(
+            "Grow the stub to {size} MiB. This can shrink Linux storage and move partitions. Cancellation keeps completed growth."
+        ));
+    }
+    if let Some(version) = firmware {
+        changes.push(format!("Upgrade firmware to {version} and replace Stage 1."));
+        if uses_sep {
+            changes.push("This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.".into());
+        } else {
+            changes.push("Finish enrollment in two Recovery visits.".into());
+        }
+    } else if replace_stage1 {
+        changes.push("Replace Stage 1 and select this stub for Recovery.".into());
+    }
+    (!changes.is_empty()).then(|| format!(
+        "BREAKING CHANGE. Apply these changes to {name:?}? {}", changes.join(" ")
+    ))
+}
+
 // A Stage 1-only update owns the same journal and startup handoff, but never
 // opens a policy transport or writes Preboot, Recovery or iSCPreboot.
 fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
+    run_aura_with_plan(args, startup, None)
+}
+
+// Delegated upgrades already asked about Stage 1. Keep interactive handoff
+// behavior and reject a channel change between the plan and the second lookup.
+fn run_aura_with_plan<S: StartupControl>(
+    args: &Args,
+    startup: &mut S,
+    planned_digest: Option<&str>,
+) -> Result<()> {
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
     }
@@ -1095,12 +1133,15 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if boot::startup_group(&original).is_none() {
         refuse!("cannot identify the original startup volume");
     }
-    if args.interactive && !crate::upgrade_host::confirm(&format!(
+    if planned_digest.is_none() && args.interactive && !crate::upgrade_host::confirm(&format!(
         "Replace Stage 1 on {name:?} and select it for Finish Installation?"
     ))? {
         refuse!("Stage 1 upgrade cancelled");
     }
     let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro, &sys, args)?;
+    if planned_digest.is_some_and(|expected| expected != digest) {
+        refuse!("Stage 1 changed after planning. Check the release and retry. Any completed growth remains in place.");
+    }
     if &incoming.boot_bin == current {
         refuse!("the requested Stage 1 is already installed");
     }
@@ -2442,15 +2483,6 @@ where
         );
     }
 
-    if args.interactive && args.dev_allow_unqualified {
-        println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
-    }
-    if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.",
-        args.firmware
-    ))? {
-        refuse!("stub upgrade cancelled");
-    }
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro, &sys, args)?;
@@ -2560,7 +2592,7 @@ where
         journal: args.journal.clone(),
         state_path: args.state_path.clone(),
         commit: args.commit,
-        interactive: false,
+        interactive: args.interactive,
         peers: args.peers.clone(),
         firmware: args.firmware.clone(),
         dev_allow_unqualified: args.dev_allow_unqualified,
@@ -2601,13 +2633,28 @@ where
         );
         return Ok(());
     }
+    if args.interactive && args.commit {
+        if args.dev_allow_unqualified && (!fw_already_current || !stage1_already_current) {
+            println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
+        }
+        let question = upgrade_question(
+            &stub_name,
+            (!fw_already_current).then_some(args.firmware.as_str()),
+            !stage1_already_current,
+            needs_grow.then_some(args.grow_target_mb),
+            args.policy_mode.uses_sep(),
+        ).ok_or_else(|| Error::Refused("missing upgrade confirmation plan".into()))?;
+        if !crate::upgrade_host::confirm(&question)? {
+            refuse!("stub upgrade cancelled");
+        }
+    }
     if fw_already_current && !needs_grow && !stage1_already_current {
         println!(
             "  firmware:        already {} ({ipsw_build}); skipping firmware upgrade and updating Stage 1 only",
             installed_rel.version
         );
         drop(ro);
-        return run_aura(&build_stage1_only_args(), startup);
+        return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
     }
     if fw_already_current && needs_grow && !args.commit {
         if stage1_already_current {
@@ -2625,7 +2672,7 @@ where
             args.grow_target_mb
         );
         drop(ro);
-        return run_aura(&build_stage1_only_args(), startup);
+        return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
     }
 
     let backup_dir = args.backup_dir.clone().unwrap_or_else(|| {
@@ -2748,7 +2795,7 @@ where
 
     let mut state = new_upgrade_state(
         args, &ro.stub, args.firmware.clone(), original_boot_raw.clone(),
-        source_digest(&ro)?, staged_sha, staged_version,
+        source_digest(&ro)?, staged_sha.clone(), staged_version,
     );
     if let Some(selection) = &args.selection {
         selection.recheck(&ro.stub)?;
@@ -2829,7 +2876,7 @@ where
                 installed_rel.version,
                 args.grow_target_mb
             );
-            return run_aura(&build_stage1_only_args(), startup);
+            return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
         }
     }
 
@@ -4474,6 +4521,29 @@ mod tests {
     }
 
     #[test]
+    fn automatic_confirmation_matches_the_planned_changes() {
+        assert!(upgrade_question("Aurora", None, false, None, true).is_none());
+        for growth in [None, Some(8192)] {
+            for (fw, stage1, sep) in [
+                (None, false, true), (None, true, true),
+                (Some("27.2"), true, true), (Some("27.2"), false, false),
+            ] {
+                let Some(text) = upgrade_question("Aurora", fw, stage1, growth, sep) else {
+                    assert!(!stage1 && fw.is_none() && growth.is_none());
+                    continue;
+                };
+                assert!(text.contains("Aurora"));
+                assert_eq!(text.contains("8192 MiB"), growth.is_some());
+                assert_eq!(text.contains("Cancellation keeps"), growth.is_some());
+                assert_eq!(text.contains("Stage 1"), stage1 || fw.is_some());
+                assert_eq!(text.contains("27.2"), fw.is_some());
+                assert_eq!(text.contains("commits new boot policies"), fw.is_some() && sep);
+                assert_eq!(text.contains("two Recovery visits"), fw.is_some() && !sep);
+            }
+        }
+    }
+
+    #[test]
     fn current_growth_needs_running_firmware_and_ticket_bound_iboot() {
         let env = build_env("growth-floor", "27.2", false);
         let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
@@ -4617,6 +4687,7 @@ mod tests {
         args.dev_allow_unqualified = true;
         args.grow_stub = true;
         args.grow_target_mb = 256;
+        args.interactive = true; // A no-op must not require a terminal.
         args.commit = true;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
@@ -4632,6 +4703,7 @@ mod tests {
 
         // 2. Stub smaller than target (272 MiB < 304 MiB), fw & Stage 1 current -> grows in place, no Recovery trip!
         args.grow_target_mb = 304;
+        args.interactive = false;
         args.commit = false;
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
         assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), before_size, "dry-run must not grow");
@@ -8372,6 +8444,9 @@ mod tests {
         let error = run_aura(&only, &mut startup).unwrap_err().to_string();
         assert!(error.contains("CRC-32"), "{error}");
         fs::write(&incoming, &local).unwrap();
+        let error = run_aura_with_plan(&only, &mut startup, Some(&"0".repeat(64)))
+            .unwrap_err().to_string();
+        assert!(error.contains("Stage 1 changed after planning"), "{error}");
         run_aura(&only, &mut startup).unwrap();
         assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
         only.commit = true;
