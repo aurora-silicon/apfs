@@ -18,5 +18,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test
         run: cargo test --workspace --locked
+      - name: Exercise Recovery launcher with simulated commands
+        run: python3 harness/linux/execute-window-launcher.py
       - name: no_std check of the shared crates
         run: cargo check --locked -p apfuse-core -p apfuse-compress --no-default-features

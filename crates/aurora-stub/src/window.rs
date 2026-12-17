@@ -150,7 +150,19 @@ fn compressed_launcher(template: &str) -> bool {
     let mut restored = [false; 2];
     for line in template.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        if found && let Some(i) = RESTORE_MARKERS.iter().position(|m| *m == line) {
+        // Checks before and after a retry use the exact same pair, but
+        // neither counts as the rename required after enrollment.
+        if let Some(paths) = line.strip_prefix("check_marker ")
+            .or_else(|| line.strip_prefix("check_restored "))
+            && RESTORE_MARKERS.iter().any(|m| m.strip_prefix("mv -f ") == Some(paths))
+        {
+            continue;
+        }
+        // The built-in launcher retries only the failed rename. Previously
+        // staged direct launchers use the same two commands without a loop.
+        let marker = line.strip_prefix("while ! ")
+            .and_then(|cmd| cmd.strip_suffix("; do")).unwrap_or(line);
+        if found && let Some(i) = RESTORE_MARKERS.iter().position(|m| *m == marker) {
             if restored[i] {
                 return false;
             }
@@ -438,6 +450,10 @@ mod tests {
         )));
         // The shipped launcher passes and is what users get by default.
         assert!(compressed_launcher(EXECUTE_WINDOW_STEP2));
+        for command in RESTORE_MARKERS {
+            let missing = EXECUTE_WINDOW_STEP2.replace(command, "true");
+            assert!(!compressed_launcher(&missing));
+        }
         assert!(EXECUTE_WINDOW_STEP2.contains("bputil -nc -v \"$VGID\""));
         // Pairing is read like the installer's enrolment gate, never by substring.
         assert!(EXECUTE_WINDOW_STEP2.contains(r#"if (pairing == "Paired" && env == "one true recoveryos") print "paired""#));
