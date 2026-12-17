@@ -1,0 +1,37 @@
+#!/bin/sh
+# Finish Installation launcher for an execute-window (padded) Aura Stage 1.
+# Runs in this stub's own paired recoveryOS (1TR). aurora-stub fills in
+# ##VGID##, ##PREBOOT## and ##DISTRO##.
+VGID="##VGID##"
+PREBOOT="##PREBOOT##"
+DISTRO="##DISTRO##"
+cd "$(dirname "$0")" || exit 1
+SYS_VOL="$(cd ../../.. && pwd)"
+printf '\033[2J\033[H'
+echo "$DISTRO: finishing the upgrade of this startup disk ($SYS_VOL)"
+echo
+if [ -z "$(bputil -d -v "$VGID" 2>/dev/null | sed -n '/: Paired/p')" ]; then
+    echo "This is not this disk's own recoveryOS."
+    echo "Shut down, hold the power button until Startup Options appears,"
+    echo "select this disk again and press Continue."
+    echo "Press enter to shut down."
+    read x
+    shutdown -h now
+    exit 1
+fi
+echo "Enter the Mac owner's password when asked."
+while ! bputil -nc -v "$VGID"; do
+    echo "Security policy change failed. Press enter to try again."
+    read x
+done
+while ! kmutil configure-boot --compress -v "$SYS_VOL" -c boot.bin; do
+    echo "Boot object enrollment failed. Press enter to try again."
+    read x
+done
+# Leave the installing state, as the Finish Installation app does.
+mv -f "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
+mv -f "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+echo
+echo "Done. Restarting into $DISTRO."
+sleep 3
+reboot

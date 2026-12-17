@@ -3366,17 +3366,17 @@ fn prepare_stage1_replacement(
     let preboot_uuid = uuid_text(&stub.vol(Role::Preboot).uuid);
     let current_step2 = sys.step2.as_deref().unwrap_or_default();
     let distro = crate::system::step2_value(current_step2, "DISTRO").unwrap_or("Aurora Linux");
-    let step2 = match &args.step2 {
-        Some(template) => {
-            let text = fs::read_to_string(template)?;
-            Some(
-                text.replace("##DISTRO##", distro)
-                    .replace("##VGID##", &vgid_text)
-                    .replace("##PREBOOT##", &preboot_uuid),
-            )
-        }
-        None => None,
+    let template = match &args.step2 {
+        Some(template) => Some(fs::read_to_string(template)?),
+        // Execute-window chips need the direct compress launcher that also
+        // leaves the installing state; ship it rather than ask for one.
+        None => crate::window::default_step2(&installed.chip, format)?.map(str::to_string),
     };
+    let step2 = template.map(|text| {
+        text.replace("##DISTRO##", distro)
+            .replace("##VGID##", &vgid_text)
+            .replace("##PREBOOT##", &preboot_uuid)
+    });
 
     // Load optional companion launcher files (e.g. aurora-stage1-enrol.sh,
     // aurora-auth-pty.sh) placed beside step2.sh in Finish Installation.app.

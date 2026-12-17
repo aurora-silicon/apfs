@@ -127,10 +127,42 @@ fn valid_object(bytes: &[u8]) -> bool {
 
 // Deliberately support only the direct, single-line launcher here.
 // Reject ambiguous scripts instead of inferring flags from prose or comments.
+// After enrolling, the launcher must leave the installing state exactly as
+// the Finish Installation app does; otherwise the stub stays armed, its 1TR
+// keeps offering Finish Installation and the upgrade can't be finalized.
+const RESTORE_MARKERS: [&str; 2] = [
+    "mv -f \"$SYS_VOL/.IAPhysicalMedia\" \"$SYS_VOL/IAPhysicalMedia-disabled.plist\"",
+    "mv -f \"$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist\" \"$SYS_VOL/System/Library/CoreServices/SystemVersion.plist\"",
+];
+
+/// The direct launcher used when the target pads and no `--step2` is given.
+pub const EXECUTE_WINDOW_STEP2: &str = include_str!("../data/step2-execute-window.sh.in");
+
+/// The launcher to stage when the user gives no `--step2`: the shipped
+/// direct launcher for a padded Mach-O on an execute-window chip, else none
+/// (the stub keeps its current step2.sh).
+pub fn default_step2(chip: &str, format: crate::m1n1::Format) -> Result<Option<&'static str>> {
+    Ok((format == crate::m1n1::Format::MachO && pads(chip)?).then_some(EXECUTE_WINDOW_STEP2))
+}
+
 fn compressed_launcher(template: &str) -> bool {
     let mut found = false;
+    let mut restored = [false; 2];
     for line in template.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
+        if found && let Some(i) = RESTORE_MARKERS.iter().position(|m| *m == line) {
+            if restored[i] {
+                return false;
+            }
+            restored[i] = true;
+            continue;
+        }
+        if line.contains("IAPhysicalMedia") || line.contains("SystemVersion") {
+            // Marker edits only in the exact form, after enrollment.
+            if !line.starts_with("echo ") {
+                return false;
+            }
+        }
         if !line.contains("kmutil configure-boot") || line.starts_with("echo ") {
             continue;
         }
@@ -152,7 +184,7 @@ fn compressed_launcher(template: &str) -> bool {
         }
         found = true;
     }
-    found
+    found && restored == [true; 2]
 }
 
 /// Whether Aura pads the boot object on this ApChipID
@@ -357,7 +389,7 @@ pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
         }
         if !compressed_launcher(launcher) {
             refuse!(
-                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher"
+                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher that then restores the installation markers"
             );
         }
     } else if bytes.len() > OBJECT_LIMIT {
@@ -385,10 +417,39 @@ mod tests {
         assert!(got == want, "first difference at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
     }
 
+    fn with_markers(line: &str) -> String {
+        format!("{line}\n{}\n{}\n", RESTORE_MARKERS[0], RESTORE_MARKERS[1])
+    }
+
+    #[test]
+    fn launcher_must_leave_the_installing_state_after_enrolling() {
+        let line = "while ! kmutil configure-boot --compress -v \"$SYS_VOL\" -c boot.bin; do";
+        assert!(compressed_launcher(&with_markers(line)));
+        // Enrolling alone leaves the stub armed (J616s, 17 December).
+        assert!(!compressed_launcher(line));
+        assert!(!compressed_launcher(&format!("{line}\n{}\n", RESTORE_MARKERS[0])));
+        assert!(!compressed_launcher(&format!("{line}\n{}\n", RESTORE_MARKERS[1])));
+        // Marker edits before enrollment, twice, or in another form are refused.
+        assert!(!compressed_launcher(&format!("{}\n{}\n{line}\n", RESTORE_MARKERS[0], RESTORE_MARKERS[1])));
+        assert!(!compressed_launcher(&format!("{}{}\n", with_markers(line), RESTORE_MARKERS[0])));
+        assert!(!compressed_launcher(&format!(
+            "{}rm -f \"$SYS_VOL/.IAPhysicalMedia\"\n",
+            with_markers(line)
+        )));
+        // The shipped launcher passes and is what users get by default.
+        assert!(compressed_launcher(EXECUTE_WINDOW_STEP2));
+        assert!(EXECUTE_WINDOW_STEP2.contains("bputil -nc -v \"$VGID\""));
+        use crate::m1n1::Format;
+        assert_eq!(default_step2("0x6040", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
+        assert_eq!(default_step2("0x8132", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
+        assert_eq!(default_step2("0x6000", Format::MachO).unwrap(), None);
+        assert_eq!(default_step2("0x6040", Format::Raw).unwrap(), None);
+    }
+
     #[test]
     fn direct_launcher_requires_compression() {
         let line = "while ! kmutil configure-boot --compress -v \"$SYS_VOL\" -c \"$BOOT_BIN\"; do";
-        assert!(compressed_launcher(line));
+        assert!(compressed_launcher(&with_markers(line)));
         for bad in [
             "# kmutil configure-boot --compress",
             "echo kmutil configure-boot --compress",
@@ -397,9 +458,9 @@ mod tests {
             "kmutil configure-boot --compress -v /Volumes/System -c other.bin",
             "kmutil configure-boot -c boot.bin; echo --compress",
         ] {
-            assert!(!compressed_launcher(bad));
+            assert!(!compressed_launcher(&with_markers(bad)));
         }
-        assert!(!compressed_launcher(&format!("{line}\n{line}")));
+        assert!(!compressed_launcher(&with_markers(&format!("{line}\n{line}"))));
     }
 
     fn header(kind: u32, exec: usize) -> Vec<u8> {
@@ -470,7 +531,7 @@ mod tests {
         let padded = wrap_execute_window(filled).unwrap();
         assert_eq!(padded.len(), 153_190_400);
         assert!(valid_object(&padded));
-        let line = "kmutil configure-boot --compress -c boot.bin -v /Volumes/System";
+        let line = &with_markers("kmutil configure-boot --compress -c boot.bin -v /Volumes/System");
         check("0x6040", &padded, line).unwrap();
         assert_eq!(&padded[CODE..CODE + SLIM_SIZE], filled);
         assert!(padded[CODE + SLIM_SIZE..CODE + EXEC].iter().all(|&b| b == 0));
@@ -504,7 +565,7 @@ mod tests {
 
     #[test]
     fn configured_wrappers_follow_the_target_and_launcher() {
-        let line = "kmutil configure-boot --compress -c boot.bin -v /Volumes/System";
+        let line = &with_markers("kmutil configure-boot --compress -c boot.bin -v /Volumes/System");
         let plain = "kmutil configure-boot -c boot.bin -v /Volumes/System";
         let small = select_local(configured_wrapper(false), "t6000");
         assert_eq!(small.len(), 917_504);
