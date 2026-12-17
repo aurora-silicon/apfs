@@ -260,7 +260,8 @@ commands:
       --grow-stub              grow stub container in place if free space is short
       --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
-      --poweroff               power off automatically after ReadyForRecovery
+      --poweroff               power off after ReadyForRecovery (explicit device only)
+      --no-poweroff            skip the shutdown prompt and leave Linux running
   shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
       --disk <path>            whole disk containing the GPT partition table
       --device <path>          partition to shrink from its tail
@@ -379,7 +380,7 @@ struct Args {
     grow_stub: bool,
     grow_target_mb: Option<String>,
     skip_power_check: bool,
-    poweroff: bool,
+    poweroff: Option<bool>,
     // shrink-root & relocate-grow options
     target_mb: Option<String>,
     mount: Option<PathBuf>,
@@ -489,6 +490,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-cacert",
         ],
         "upgrade-aura" => &[
+            "--no-poweroff",
             "--dry-run",
             "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
@@ -538,7 +540,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--grow-stub",
             "--grow-target-mb",
             "--skip-power-check",
-            "--poweroff",
+            "--poweroff", "--no-poweroff",
         ],
         "shrink-root" => &[
             "--disk",
@@ -614,6 +616,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--grow-stub"
                 | "--skip-power-check"
                 | "--poweroff"
+                | "--no-poweroff"
                 | "--token-only"
                 | "--non-interactive"
                 | "--no-grow-apfs"
@@ -720,9 +723,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
-                "--poweroff" => {
-                    if std::mem::replace(&mut a.poweroff, true) {
-                        return Err(usage("--poweroff given twice".into()));
+                "--poweroff" | "--no-poweroff" => {
+                    if a.poweroff.replace(flag == "--poweroff").is_some() {
+                        return Err(usage("specify only one of --poweroff and --no-poweroff, once".into()));
                     }
                     continue;
                 }
@@ -860,9 +863,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     }
     if matches!(a.command.as_str(), "upgrade-aura" | "upgrade-stub")
         && a.mode == Some(firmware::Mode::DryRun)
-        && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
+        && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff.is_some())
     {
         return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
+    if a.poweroff.is_some() && (a.list_releases || a.upgrade_status || a.upgrade_verify
+        || a.upgrade_rollback || a.mode == Some(firmware::Mode::Finalize))
+    {
+        return Err(usage("power options only apply when staging an upgrade".into()));
     }
     if a.command == "upgrade-stub" && let Some(target) = &a.target {
         if a.device.is_some() || a.container.is_some() || a.from_this_stub || a.isc.is_some() {
@@ -1949,6 +1957,21 @@ mod tests {
         for bad in ["", " test", "/dev/example", "-v", "a\nb"] {
             assert!(parse_args(&["upgrade-stub", "--target", bad]).is_err());
         }
+    }
+
+    #[test]
+    fn upgrade_shutdown_options_are_exclusive_and_only_for_staging() {
+        for command in ["upgrade-aura", "upgrade-stub"] {
+            assert_eq!(parse_args(&[command]).unwrap().poweroff, None);
+            assert_eq!(parse_args(&[command, "--no-poweroff"]).unwrap().poweroff, Some(false));
+            for flag in ["--dry-run", "--status", "--verify", "--rollback", "--finalize",
+                         "--no-poweroff", "--poweroff"] {
+                assert!(parse_args(&[command, "--no-poweroff", flag]).is_err(), "{command} {flag}");
+            }
+        }
+        assert!(parse_args(&["upgrade-aura", "--list", "--no-poweroff"]).is_err());
+        assert!(parse_args(&["upgrade-stub", "--poweroff", "--no-poweroff"]).is_err());
+        assert_eq!(parse_args(&["upgrade-stub", "--poweroff"]).unwrap().poweroff, Some(true));
     }
 
     #[test]

@@ -34,7 +34,14 @@ verification succeeds. Omit the override from both commands.
 
 **Omitting `--dry-run` in automatic mode requests a real upgrade.** The
 command asks for confirmation in a terminal before staging and asks again
-before powering off. With an explicit `--device`, writes still require
+before powering off. Pass `--no-poweroff` to skip only the shutdown question
+and keep Linux running for checks. Shut down manually before entering Recovery.
+
+To log a signed upgrade, run `sudo aurora-stub upgrade-stub 2>&1 | tee upgrade.log`
+in a terminal. Keep standard input attached to the terminal. Confirmation
+prompts and answers stay on the controlling terminal and out of the pipe.
+
+With an explicit `--device`, writes still require
 `--commit`. A dry run cannot be combined with a write.
 
 A Full upgrade needs one sealed macOS installation with matching main and

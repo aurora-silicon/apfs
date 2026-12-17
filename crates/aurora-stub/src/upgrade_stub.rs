@@ -873,7 +873,7 @@ pub struct Args {
     pub grow_stub: bool,
     pub grow_target_mb: u64,
     pub skip_power_check: bool,
-    pub poweroff: bool,
+    pub poweroff: Option<bool>,
     /// Test-only knob to avoid repeatedly hashing 272 MiB synthetic stub images
     /// in unoptimized debug builds for tests that focus on SEP/rollback/verify
     /// transitions (backup copy + read-back SHA-256 is tested directly).
@@ -931,7 +931,7 @@ impl Default for Args {
             grow_stub: false,
             grow_target_mb: DEFAULT_GROW_TARGET_MB,
             skip_power_check: false,
-            poweroff: false,
+            poweroff: None,
             #[cfg(test)]
             skip_container_backup_for_test: false,
         }
@@ -3150,9 +3150,21 @@ where
     finish_handoff(&state, args)
 }
 
+fn should_poweroff(
+    choice: Option<bool>,
+    interactive: bool,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    match choice {
+        Some(value) => Ok(value),
+        None if interactive => confirm("Power off now?"),
+        None => Ok(false),
+    }
+}
+
 fn finish_handoff(state: &UpgradeState, args: &Args) -> Result<()> {
     print_user_steps(state, args);
-    if args.poweroff || (args.interactive && crate::upgrade_host::confirm("Power off now?")?) {
+    if should_poweroff(args.poweroff, args.interactive, crate::upgrade_host::confirm)? {
         say!("Powering off now ...");
         let status = Command::new("systemctl").arg("poweroff").status()?;
         if !status.success() {
@@ -5411,6 +5423,17 @@ mod tests {
             assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
             args.stage1_manifest = manifest.clone();
             fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_prompt_only_runs_for_an_undecided_interactive_upgrade() {
+        let unexpected = |_: &str| panic!("unexpected shutdown prompt");
+        assert!(!should_poweroff(Some(false), true, unexpected).unwrap());
+        assert!(!should_poweroff(None, false, unexpected).unwrap());
+        assert!(should_poweroff(Some(true), false, unexpected).unwrap());
+        for answer in [true, false] {
+            assert_eq!(should_poweroff(None, true, |_| Ok(answer)).unwrap(), answer);
         }
     }
 
