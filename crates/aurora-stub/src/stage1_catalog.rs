@@ -233,10 +233,22 @@ impl Catalog {
         {
             return Err(invalid());
         }
-        if timestamp(field(&doc, "issued_at")?)? > now
-            || timestamp(field(&doc, "expires_at")?)? <= now
-        {
+        let issued = timestamp(field(&doc, "issued_at")?)?;
+        let expires = timestamp(field(&doc, "expires_at")?)?;
+        if issued > now || expires <= now {
             refuse!("Stage 1 release metadata is expired or not yet valid");
+        }
+        if !pair.validity.contains(&issued) || !pair.validity.contains(&now) {
+            refuse!("Stage 1 release metadata outside signing certificate validity");
+        }
+        let days = match channel {
+            "stable" => 90,
+            "beta" => 30,
+            "edge" | "nightly" => 14,
+            _ => return Err(invalid()),
+        };
+        if expires - issued > days * 86400 {
+            refuse!("Stage 1 release metadata exceeds channel lifetime");
         }
         let entries = doc
             .get("releases")
@@ -552,7 +564,7 @@ mod tests {
         let payload = format!(
             r#"{{
             "schema_version":1,"channel":"beta","sequence":7,
-            "issued_at":"2026-01-01T00:00:00Z","expires_at":"2027-01-01T00:00:00Z",
+            "issued_at":"2026-06-01T00:00:00Z","expires_at":"2026-06-15T00:00:00Z",
             "default_tag":"v{version}","releases":[{{
                 "tag":"v{version}","version":"{version}","commit":"{}","prerelease":true,
                 "release_url":"https://github.com/aurora-silicon/aura/releases/tag/v{version}",
@@ -624,6 +636,31 @@ mod tests {
             let mut other = archive.clone();
             other[0] ^= 1;
             assert!(unpack(&catalog.entries[0], other).is_err());
+        }
+    }
+
+    #[test]
+    fn beta_delegation_at_issue_and_lifetime() {
+        let (_, doc) = fixture("1.0.0b21.1");
+        let (signer, mut pair) = test_keys();
+        pair.validity = timestamp("2026-12-10T00:00:00Z").unwrap()
+            ..timestamp("2027-02-01T00:00:00Z").unwrap();
+        let now = timestamp("2026-12-18T00:00:00Z").unwrap();
+        for (issued, expires, accepted) in [
+            ("2026-12-09", "2027-01-05T00:00:00Z", false),
+            ("2026-12-10", "2027-01-10T00:00:00Z", false),
+            ("2026-12-10", "2027-01-09T00:00:01Z", false),
+            ("2026-12-10", "2027-01-09T00:00:00Z", true),
+        ] {
+            let body = doc
+                .replace("2026-06-01", issued)
+                .replace("2026-06-15T00:00:00Z", expires);
+            let raw = signed("beta", &body, &signer);
+            assert_eq!(
+                Catalog::verify(&raw, "beta", &pair, now).is_ok(),
+                accepted,
+                "{issued} to {expires}"
+            );
         }
     }
 

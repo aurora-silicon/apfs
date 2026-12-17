@@ -65,6 +65,7 @@ pub(super) struct Pair {
     pub(super) ed: [u8; 32],
     pub(super) ml: Vec<u8>,
     signature_len: usize,
+    pub(super) validity: std::ops::Range<i64>,
 }
 
 impl Pair {
@@ -81,6 +82,7 @@ impl Pair {
             ed: ed.try_into().map_err(|_| invalid())?,
             ml,
             signature_len,
+            validity: i64::MIN..i64::MAX,
         })
     }
 
@@ -168,7 +170,7 @@ fn authenticate(
     };
     let cert = signed("beta-subkey-cert")?;
     let revoked = signed("revoked-subkeys")?;
-    let pair = Pair::new(&read("beta.pub")?, read("beta-mldsa65.der")?, false)?;
+    let mut pair = Pair::new(&read("beta.pub")?, read("beta-mldsa65.der")?, false)?;
     let ed_hash = hex(&sha256(&pair.ed));
     let ml_hash = hex(&sha256(&pair.ml));
     let text = std::str::from_utf8(&cert).map_err(|_| invalid())?;
@@ -216,6 +218,7 @@ fn authenticate(
             refuse!("Stage 1 signing key revoked");
         }
     }
+    pair.validity = start..end;
     Ok(pair)
 }
 
@@ -328,7 +331,15 @@ fn both_roots_must_authorize_current_unrevoked_beta_keys() {
     };
     let now = timestamp("2026-06-01T00:00:00Z").unwrap();
     let valid = build(&cert, "");
-    check(&valid, now).unwrap();
+    let certified = check(&valid, now).unwrap();
+    assert_eq!(
+        certified.validity.start,
+        timestamp("2026-01-01T00:00:00Z").unwrap()
+    );
+    assert_eq!(
+        certified.validity.end,
+        timestamp("2027-01-01T00:00:00Z").unwrap()
+    );
     for name in valid.keys() {
         let mut changed = valid.clone();
         changed.get_mut(name).unwrap()[0] ^= 1;
