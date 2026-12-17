@@ -38,12 +38,23 @@ fi
 # mv would silently move a source into an existing destination directory.
 check_marker() {
     if [ ! -f "$1" ] || [ -L "$1" ] || [ -e "$2" ] || [ -L "$2" ]; then
-        echo "Unexpected installation markers. Check the startup disk before enrolling."
+        echo "Installation is incomplete. Unexpected marker state at $1 or $2."
+        echo "Keep Recovery open and check the startup disk."
         exit 1
     fi
 }
-check_marker "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
-check_marker "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+check_restored() {
+    check_marker "$2" "$1"
+}
+check_armed() {
+    check_marker "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
+    check_marker "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+}
+check_second_pending() {
+    check_restored "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
+    check_marker "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+}
+check_armed
 echo "Enter the Mac owner's password when asked."
 while ! bputil -nc -v "$VGID"; do
     echo "Security policy change failed. Press enter to try again."
@@ -59,12 +70,18 @@ retry_marker() {
     echo "Keep Recovery open. Correct the volume error and press Return to retry this step."
     read x || exit 1
 }
+check_armed
 while ! mv -f "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"; do
     retry_marker "the installation marker"
+    check_armed
 done
+check_second_pending
 while ! mv -f "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"; do
     retry_marker "the system version"
+    check_second_pending
 done
+check_restored "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
+check_restored "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
 echo
 echo "Done. Restarting into $DISTRO."
 sleep 3

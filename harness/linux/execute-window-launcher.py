@@ -8,7 +8,7 @@ import tempfile
 SOURCE = Path(__file__).resolve().parents[2] / "crates/aurora-stub/data/step2-execute-window.sh.in"
 
 
-def exercise(failure, answers, expected):
+def exercise(failure, answers, expected, fault="retry"):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         volume = root / "Aurora Alarm"
@@ -38,7 +38,17 @@ case "$name" in
 OS Pairing Status: Paired' ;;
     mv)
         case "$2" in
-            *"$FAIL") if [ ! -f "$LOG.once" ]; then : > "$LOG.once"; exit 1; fi ;;
+            *"$FAIL")
+                if [ ! -f "$LOG.once" ]; then
+                    : > "$LOG.once"
+                    case "$FAULT" in
+                        directory) /bin/mkdir "$3" ;;
+                        symlink) /bin/ln -s "$OTHER" "$3" ;;
+                        noop) exit 0 ;;
+                        changed) /bin/mv "$MEDIA" "$OTHER/" ;;
+                    esac
+                    exit 1
+                fi ;;
         esac
         exec /bin/mv "$@" ;;
 esac
@@ -47,9 +57,14 @@ esac
         if expected == "refused":
             (core / "SystemVersion.plist").mkdir()
         log = root / "log"
+        other = root / "other"
+        other.mkdir()
+        media = volume / "IAPhysicalMedia-disabled.plist"
+        version = core / "SystemVersion.plist"
         result = subprocess.run(["/bin/sh", str(script)], text=True, capture_output=True,
                                 input=answers, timeout=5,
-                                env=dict(PATH=str(commands), LOG=str(log), FAIL=failure))
+                                env=dict(PATH=str(commands), LOG=str(log), FAIL=failure,
+                                         FAULT=fault, OTHER=str(other), MEDIA=str(media)))
         calls = log.read_text().splitlines()
         if expected == "refused":
             assert result.returncode != 0 and len(calls) == 1 and calls[0].startswith("bputil -d ")
@@ -61,10 +76,19 @@ esac
         assert (result.returncode == 0) == success, (failure, result.stdout)
         assert any(c.startswith("reboot ") for c in calls) == success
         assert ("Done. Restarting" in result.stdout) == success
+        if fault != "retry":
+            assert "Installation is incomplete" in result.stdout
+            assert sum(c.startswith("mv ") for c in calls) == (1 if failure == ia.name else 2)
+            src, dest = (ia, media) if failure == ia.name else (sv, version)
+            assert src.is_file()
+            if fault in ("directory", "symlink"):
+                assert dest.is_dir() and not any(dest.iterdir())
+                assert dest.is_symlink() == (fault == "symlink")
+            if fault == "changed":
+                assert (other / media.name).is_file()
+            return
         assert ia.exists() == (expected == "armed")
         assert sv.exists() == (not success)
-        media = volume / "IAPhysicalMedia-disabled.plist"
-        version = core / "SystemVersion.plist"
         assert media.exists() != ia.exists() and version.exists() != sv.exists()
         assert (ia if ia.exists() else media).read_text() == "media"
         assert (sv if sv.exists() else version).read_text() == "version"
@@ -77,4 +101,7 @@ exercise("kmutil", "", "armed")
 for suffix, state in ((".IAPhysicalMedia", "armed"), ("SystemVersion-disabled.plist", "partial")):
     exercise(suffix, "", state)
     exercise(suffix, "\n", "installed")
-print("All eight Recovery launcher cases passed")
+    for fault in ("directory", "symlink", "noop"):
+        exercise(suffix, "\n", state, fault)
+exercise("SystemVersion-disabled.plist", "\n", "partial", "changed")
+print("All 15 Recovery launcher cases passed")

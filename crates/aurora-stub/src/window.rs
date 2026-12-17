@@ -150,8 +150,10 @@ fn compressed_launcher(template: &str) -> bool {
     let mut restored = [false; 2];
     for line in template.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        // A preflight checks the same paths but never counts as a rename.
-        if !found && let Some(paths) = line.strip_prefix("check_marker ")
+        // Checks before and after a retry use the exact same pair, but
+        // neither counts as the rename required after enrollment.
+        if let Some(paths) = line.strip_prefix("check_marker ")
+            .or_else(|| line.strip_prefix("check_restored "))
             && RESTORE_MARKERS.iter().any(|m| m.strip_prefix("mv -f ") == Some(paths))
         {
             continue;
