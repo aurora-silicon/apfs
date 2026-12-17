@@ -106,7 +106,20 @@ impl Remote {
             sleep_backoff,
             |off, n| {
                 let range = format!("{off}-{}", off + n - 1);
-                curl_once(&["--range", &range], &self.url)
+                let limit = n.to_string();
+                let args = [
+                    "--range",
+                    &range,
+                    "--max-filesize",
+                    &limit,
+                    "--write-out",
+                    "\n%{http_code} %header{content-range}",
+                ];
+                // Include room for curl's final-response metadata in the pipe cap.
+                match curl_once(&args, &self.url, n + 512) {
+                    CurlOutcome::Ok(bytes) => validate_range(bytes, &range, n, self.len),
+                    other => other,
+                }
             },
         )
     }
@@ -262,11 +275,34 @@ where
     Ok(())
 }
 
-fn curl_once(args: &[&str], url: &str) -> CurlOutcome {
+// --write-out appends a single line after the binary payload, including
+// after redirects. Never search the payload for an HTTP header block.
+fn validate_range(mut bytes: Vec<u8>, range: &str, size: u64, total: u64) -> CurlOutcome {
+    let Some(split) = bytes.iter().rposition(|b| *b == b'\n') else {
+        return CurlOutcome::Fatal(io::Error::other("missing HTTP range metadata"));
+    };
+    let wanted = format!("206 bytes {range}/{total}");
+    if !bytes[split + 1..].eq_ignore_ascii_case(wanted.as_bytes()) {
+        return CurlOutcome::Fatal(io::Error::other(
+            "server did not return the requested IPSW byte range and total size. Check curl support or use a local IPSW",
+        ));
+    }
+    if split as u64 > size {
+        return CurlOutcome::Fatal(io::Error::other("oversized IPSW byte range"));
+    }
+    // fetch_chunks retries short transfers without publishing a partial window.
+    bytes.truncate(split);
+    CurlOutcome::Ok(bytes)
+}
+
+fn curl_once(args: &[&str], url: &str, cap: u64) -> CurlOutcome {
+    use std::io::Read;
+    use std::process::Stdio;
     // `-q` must be the very first argument so `curl` ignores any ambient
     // `~/.curlrc` (which could set `insecure` or alter TLS behavior).
-    let out = match Command::new("curl")
+    let mut child = match Command::new("curl")
         .arg("-q")
+        .args(["--max-time", "65", "--globoff"])
         .args(["--silent", "--show-error", "--fail", "--location"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
         .args([
@@ -280,18 +316,55 @@ fn curl_once(args: &[&str], url: &str) -> CurlOutcome {
         .args(args)
         .arg("--")
         .arg(url)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(out) => out,
+        Ok(child) => child,
         Err(e) => return CurlOutcome::Fatal(e),
     };
-    if out.status.success() {
-        return CurlOutcome::Ok(out.stdout);
+    // A server may ignore Range and send the complete image without a
+    // Content-Length. Bound the pipe even if curl cannot enforce its cap.
+    // Drain stderr concurrently so a full diagnostics pipe cannot stall us.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let status = thread::scope(|scope| -> io::Result<_> {
+        let diagnostics = scope.spawn(|| {
+            err.by_ref().take(8192).read_to_end(&mut stderr)?;
+            io::copy(&mut err, &mut io::sink())
+        });
+        let read = out.by_ref().take(cap + 1).read_to_end(&mut stdout);
+        if read.is_err() || stdout.len() as u64 > cap {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        diagnostics
+            .join()
+            .map_err(|_| io::Error::other("failed to read curl diagnostics"))??;
+        read?;
+        Ok(status)
+    });
+    let status = match status {
+        Ok(s) => s,
+        Err(e) => return CurlOutcome::Fatal(e),
+    };
+    if stdout.len() as u64 > cap || status.code() == Some(63) {
+        return CurlOutcome::Fatal(io::Error::other(
+            "restore response exceeded the requested size",
+        ));
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    if status.success() {
+        return CurlOutcome::Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
     let trimmed = stderr.trim();
-    let err = io::Error::other(format!("curl: {trimmed}"));
-    if is_transient_curl(out.status.code(), trimmed) {
+    let err = io::Error::other(format!(
+        "curl: {}",
+        trimmed.strip_prefix("curl: ").unwrap_or(trimmed)
+    ));
+    if is_transient_curl(status.code(), trimmed) {
         CurlOutcome::Transient(err)
     } else {
         CurlOutcome::Fatal(err)
@@ -299,7 +372,9 @@ fn curl_once(args: &[&str], url: &str) -> CurlOutcome {
 }
 
 fn curl(args: &[&str], url: &str) -> io::Result<Vec<u8>> {
-    retry_transient(MAX_ATTEMPTS, sleep_backoff, || curl_once(args, url))
+    retry_transient(MAX_ATTEMPTS, sleep_backoff, || {
+        curl_once(args, url, 256 << 10)
+    })
 }
 
 #[cfg(test)]
@@ -445,5 +520,66 @@ Via: 1.1 cdn-proxy (HTTP/1.1)\r\n\
         .unwrap_err();
         assert_eq!(attempts, 3);
         assert!(err.to_string().contains("(56)"));
+    }
+
+    #[test]
+    fn range_requires_the_requested_window_and_original_total() {
+        for invalid in [
+            "200 bytes 8-11/32",
+            "206 bytes 0-3/32",
+            "206 bytes 8-12/32",
+            "206 bytes 8-11/33",
+            "206 bytes 8-11/*",
+            "206 ",
+        ] {
+            let data = format!("abcd\n{invalid}").into_bytes();
+            assert!(matches!(
+                validate_range(data, "8-11", 4, 32),
+                CurlOutcome::Fatal(_)
+            ));
+        }
+        for data in ["abcd", "abcde\n206 bytes 8-11/32"] {
+            assert!(matches!(
+                validate_range(data.as_bytes().to_vec(), "8-11", 4, 32),
+                CurlOutcome::Fatal(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn range_preserves_binary_body_and_retries_only_short_transfers() {
+        let mut output = [0x55; 4];
+        let mut attempts = 0;
+        fetch_chunks(
+            8,
+            &mut output,
+            4,
+            2,
+            |_| {},
+            |_, n| {
+                attempts += 1;
+                let data = if attempts == 1 {
+                    &b"x\n206 bytes 8-11/32"[..]
+                } else {
+                    &b"\0\n\xff\n\n206 BYTES 8-11/32"[..]
+                };
+                validate_range(data.to_vec(), "8-11", n, 32)
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(&output, b"\0\n\xff\n");
+
+        let before = output;
+        let result = fetch_chunks(
+            8,
+            &mut output,
+            4,
+            2,
+            |_| panic!("invalid range retried"),
+            |_, n| validate_range(b"abcd\n206 bytes 4-7/32".to_vec(), "8-11", n, 32),
+        );
+        assert!(result.is_err());
+        assert_eq!(output, before);
     }
 }
