@@ -748,18 +748,28 @@ fn select_for_recovery<S: StartupControl>(
     startup: &mut S,
     st: &mut UpgradeState,
 ) -> Result<()> {
+    select_and_report(startup, st, std::io::stdout())
+}
+
+fn select_and_report<S: StartupControl>(
+    startup: &mut S,
+    st: &mut UpgradeState,
+    out: impl Write,
+) -> Result<()> {
     let target = parse_uuid(&st.vgid).ok_or_else(|| Error::Refused("invalid target group".into()))?;
     require_selection(st, startup)?;
     let Some(saved) = st.original_boot_volume_raw.as_deref() else {
         refuse!("missing original startup selection");
     };
-    let raw = if boot::startup_group(saved) == Some(target) {
+    let (raw, action) = if boot::startup_group(saved) == Some(target) {
         if st.switched_default {
             startup.restore_boot_volume_raw(saved)?;
+            (saved.to_owned(), "Restored")
+        } else {
+            (saved.to_owned(), "Kept")
         }
-        saved.to_owned()
     } else {
-        startup.set_default_by_name(&st.stub_name)?
+        (startup.set_default_by_name(&st.stub_name)?, "Selected")
     };
     if boot::startup_group(&raw) != Some(target) {
         refuse!("startup readback does not name the upgrade target");
@@ -767,7 +777,12 @@ fn select_for_recovery<S: StartupControl>(
     startup.verify_picker(&st.stub_name)?;
     st.switched_default = !same_selection(saved, &raw);
     st.handoff_boot_volume_raw = Some(raw);
-    require_selection(st, startup)
+    require_selection(st, startup)?;
+    emit_line(out, format_args!(
+        "{action} {:?} as the startup default. Verified the name with aurora-bless and read back volume group {} from NVRAM.",
+        st.stub_name, uuid_text(&target)
+    ));
+    Ok(())
 }
 
 // Idempotent across a stop after restoration but before journal cleanup.
@@ -5120,7 +5135,9 @@ mod tests {
 
         fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()> {
             if self.cut == Some("before") { refuse!("lost restore before"); }
-            self.current_raw = raw.to_string();
+            if self.cut != Some("ignored-restore") {
+                self.current_raw = raw.to_string();
+            }
             self.history.push("restore".into());
             if self.cut == Some("after") { refuse!("lost restore after"); }
             Ok(())
@@ -7952,6 +7969,26 @@ mod tests {
         props[1].1.push_str(".1");
         assert!(check_running_boot(&st, Some(&props)).is_err());
 
+        let mut disk = MockStartup::new(env.vgid, "Fallback", SIBLING_VGID);
+        let mut record = st.clone();
+        record.original_boot_volume_raw = Some(disk.current_raw.clone());
+        record.handoff_boot_volume_raw = None;
+        record.fallback_boot_volume_raw = Some(disk.set_default_by_name("Fallback").unwrap());
+        record.switched_default = true;
+        // Even a successful restore reply and picker check need NVRAM readback.
+        disk.cut = Some("ignored-restore");
+        let mut output = Vec::new();
+        assert!(select_and_report(&mut disk, &mut record.clone(), &mut output).is_err());
+        assert!(output.is_empty());
+        disk.cut = None;
+        for action in ["Restored", "Kept"] {
+            let mut output = Vec::new();
+            select_and_report(&mut disk, &mut record, &mut output).unwrap();
+            let line = String::from_utf8(output).unwrap();
+            assert!(line.starts_with(&format!("{action} {:?} as the startup default.", st.stub_name)));
+            assert!(line.contains(&uuid_text(&env.vgid)));
+        }
+
         // If another group started out as default, select the target for
         // Recovery, then restore exactly once after a successful return.
         let mut other = MockStartup::new(SIBLING_VGID, &st.stub_name, env.vgid);
@@ -7960,11 +7997,14 @@ mod tests {
         handoff.original_boot_volume_raw = Some(before.clone());
         handoff.handoff_boot_volume_raw = None;
         other.cut = Some("picker");
-        assert!(select_for_recovery(&mut other, &mut handoff).is_err());
+        let mut output = Vec::new();
+        assert!(select_and_report(&mut other, &mut handoff, &mut output).is_err());
+        assert!(output.is_empty());
         assert!(handoff.handoff_boot_volume_raw.is_none());
         other.cut = None;
         other.current_raw = before.clone();
-        select_for_recovery(&mut other, &mut handoff).unwrap();
+        select_and_report(&mut other, &mut handoff, &mut output).unwrap();
+        assert!(output.starts_with(b"Selected "));
         let selected = other.current_raw.clone();
         assert_eq!(other.current_default().unwrap(), env.vgid);
         other.current_raw = format!("changed:partition:{}", st.vgid);
