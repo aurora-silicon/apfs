@@ -30,7 +30,12 @@ fn packaged(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(dir.join(name))?;
+        .open(dir.join(name))
+        .map_err(|e| {
+            Error::Refused(format!(
+                "cannot open packaged Stage 1 trust file {name}: {e}"
+            ))
+        })?;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.uid() != 0 || meta.gid() != 0 || meta.mode() & 0o7777 != 0o644 {
         refuse!("invalid packaged Stage 1 trust file {name}");
