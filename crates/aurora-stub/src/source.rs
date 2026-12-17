@@ -284,11 +284,11 @@ fn validate_range(mut bytes: Vec<u8>, range: &str, size: u64, total: u64) -> Cur
     let wanted = format!("206 bytes {range}/{total}");
     if !bytes[split + 1..].eq_ignore_ascii_case(wanted.as_bytes()) {
         return CurlOutcome::Fatal(io::Error::other(
-            "server did not return the requested IPSW byte range and total size. Check curl support or use a local IPSW",
+            "could not verify the requested byte range and total size. Check that the server supports HTTP 206 and curl can report Content-Range",
         ));
     }
     if split as u64 > size {
-        return CurlOutcome::Fatal(io::Error::other("oversized IPSW byte range"));
+        return CurlOutcome::Fatal(io::Error::other("HTTP response exceeds the requested byte range"));
     }
     // fetch_chunks retries short transfers without publishing a partial window.
     bytes.truncate(split);
