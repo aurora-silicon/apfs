@@ -1950,6 +1950,46 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
     refuse!("startup selection has changed, keeping the current selection and upgrade records");
 }
 
+fn rollback_plan(
+    st: &UpgradeState,
+    state_path: &Path,
+    journal_empty: bool,
+    has_retired: bool,
+    restore_default: bool,
+) -> String {
+    let mut lines = vec![
+        "upgrade-stub rollback plan:".to_owned(),
+        format!("  container:     {}", st.container_uuid),
+        format!("  volume group:  {}", st.vgid),
+        format!("  phase:         {}", st.phase.as_str()),
+        format!("  record:        {}", state_path.display()),
+    ];
+    if journal_empty {
+        lines.push("  No journaled stub transactions to undo.".into());
+    }
+    if st.phase == Phase::Preflight {
+        lines.push("  Any partial backup files will be kept.".into());
+    }
+    let mut steps = Vec::new();
+    if has_retired {
+        steps.push(format!(
+            "restore iSCPreboot {}/LocalPolicy.before-upgrade -> LocalPolicy",
+            st.vgid
+        ));
+    }
+    if !journal_empty {
+        steps.push("roll back staged stub container transactions via journal".into());
+    }
+    if restore_default {
+        steps.push("restore original NVRAM startup default".into());
+    }
+    steps.push("clear the upgrade record after verification".into());
+    for (index, step) in steps.iter().enumerate() {
+        lines.push(format!("  {}. {step}", index + 1));
+    }
+    lines.join("\n")
+}
+
 /// `--rollback`: strictly pre-commit rollback. Permanently refuses if a SEP
 /// nonce commit was sent, completed, or left ambiguous.
 pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
@@ -2017,19 +2057,8 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     let planned = ro.journal;
     drop(ro.stub);
 
-    say!("upgrade-stub rollback plan:");
-    let mut step_no = 1usize;
-    if has_retired {
-        say!(
-            "  {step_no}. restore iSCPreboot {vgid_str}/LocalPolicy.before-upgrade -> LocalPolicy"
-        );
-        step_no += 1;
-    }
-    say!("  {step_no}. roll back staged stub container transactions via journal");
-    step_no += 1;
-    if restore_default {
-        say!("  {step_no}. restore original NVRAM startup default");
-    }
+    let plan = rollback_plan(st, &state_path, planned.is_empty(), has_retired, restore_default);
+    say!("{plan}");
 
     if !args.commit {
         say!("plan only: nothing is written without --commit");
@@ -6949,6 +6978,28 @@ mod tests {
         assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
         args.action = Action::Rollback;
         (env, args, startup)
+    }
+
+    #[test]
+    fn rollback_preview_identifies_the_record_and_pending_work() {
+        let (env, args, _) = staged_pair("rollback-plan", true);
+        let path = args.state_path.as_ref().unwrap();
+        let mut st = UpgradeState::load(path, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        let staged = rollback_plan(&st, path, false, true, true);
+        assert!(staged.contains("1. restore iSCPreboot"));
+        assert!(staged.contains("2. roll back staged stub"));
+        assert!(staged.contains("3. restore original NVRAM"));
+        assert!(staged.contains("4. clear the upgrade record"));
+        assert!(!staged.contains("partial backup"));
+
+        st.phase = Phase::Preflight;
+        let early = rollback_plan(&st, path, true, false, false);
+        assert!(early.contains(&uuid_text(&env.container_uuid)));
+        assert!(early.contains(&uuid_text(&env.vgid)));
+        assert!(early.contains(&path.display().to_string()));
+        assert!(early.contains("preflight") && early.contains("partial backup"));
+        assert!(early.contains("1. clear the upgrade record"));
+        assert!(!early.contains("roll back staged") && !early.contains("restore"));
     }
 
     #[test]

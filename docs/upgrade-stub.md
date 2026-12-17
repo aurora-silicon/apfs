@@ -265,6 +265,13 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 
 ## Companion submodes
 
+Before cancelling, run `--rollback` without `--commit`. Compare the container
+UUID, volume group UUID and record path in the plan with `--status` for the
+intended stub. Repeat the preview after a reboot or a change in device paths.
+Two stubs can share a name. If backup creation stopped in preflight with an
+empty journal, cancellation verifies the original installation and clears
+the pending record. Any partial backup files remain in place.
+
 ```sh
 # Inspect stub, qualification, policies, upgrade state, and rollback safety
 sudo aurora-stub upgrade-stub --status --device /dev/nvme0n1p3 --isc /dev/nvme0n1p1
