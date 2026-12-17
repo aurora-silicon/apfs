@@ -225,6 +225,9 @@ commands:
       --restage                before the Recovery visit, replace the staged Stage 1
                                (and step2.sh/launcher files) with a newer one; the
                                firmware target and policies stay; --dry-run plans it
+                               If interrupted after the swap and already enrolled,
+                               boot that stub and repeat with the same inputs to
+                               verify enrollment and update only the record.
       --firmware <ver>         target OS firmware (default 27.2, checked against
                                the schema v1 qualification table)
       --ipsw <file|https URL>  the full IPSW for this Mac
