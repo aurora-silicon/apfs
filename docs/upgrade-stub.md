@@ -3,8 +3,8 @@
 `aurora-stub upgrade-stub` upgrades an existing Aurora macOS boot stub in place
 from Linux in a single command: it updates the stub's OS firmware (default
 `27.2`, gated by data-driven qualification) and stages a verified replacement
-Stage 1 Aura bootloader, leaving macOS volumes and the Linux root filesystem
-untouched.
+Stage 1 Aura bootloader. Automatic growth can shrink Linux storage and move
+partitions. Back up your data and preview the disk plan before proceeding.
 
 ## Interactive preview and staging
 
@@ -55,8 +55,11 @@ among eligible volumes with `--fallback <name>`. An ambiguous picker name
 or changed startup selection stops the upgrade. Check `--status` and keep
 the records if a change occurs after staging.
 
-Growth still requires explicit options. Production release keys and image
-integration are pending.
+Automatic firmware upgrades request an 8192 MiB stub by default. Use
+`--no-grow-stub` to skip growth, or `--grow-target-mb` to change the target.
+Review the growth plan even when firmware and Stage 1 are already current.
+Completed growth persists after cancellation. Growth alone needs no Recovery
+visit. Production release keys and image integration are pending.
 
 ## First Linux boot
 
@@ -161,12 +164,11 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      GPT region to `--backup-dir`, writes `.sha256` sidecars and `manifest.json`,
      and verifies every backup file by read-back SHA-256 before modifying any
      container.
-3. **Optional in-place container growth (`--grow-stub`)**:
-   - If the stub container is smaller than `--grow-target-mb` (default
-     `8192` MiB), extends the partition into contiguous unallocated GPT space
-     (preserving partition number and PARTUUID, never shrinking Linux or
-     creating a sibling stub) and grows the APFS container in place via
-     `apfuse_fs::manage::resize_container`.
+3. **In-place container growth**
+   - In explicit device mode, request growth with `--grow-stub`. If the
+     container is smaller than the requested size, the helper checks for
+     adjacent free space. When relocation is needed, review the listed
+     partitions and any Linux storage reduction before confirming.
 4. **Unified staging without Recovery cross-wiring**:
    - Stages the personalized firmware (`Restore`, `arm64eBaseSystem.dmg`,
      `SystemVersion.plist`, `PlatformSupport.plist`, `bootcaches.plist`, and
