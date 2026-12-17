@@ -2906,9 +2906,13 @@ where
     };
     let verify_before_staging = |grown: bool| {
         if let Err(error) = recheck_retained_pair() {
+            let reason = match error {
+                Error::Refused(message) => message,
+                other => other.to_string(),
+            };
             let size_note = if grown { " The container has already grown." } else { "" };
             refuse!(
-                "Could not verify the retained boot policy. {error}.{size_note} Do not reboot. Keep the verified backups and upgrade record. Check --status and resolve the mismatch before cancellation."
+                "Could not verify the retained boot policy because {reason}.{size_note} Do not reboot. Keep the verified backups and upgrade record. Check --status and resolve the mismatch before cancellation."
             );
         }
         require_power().map_err(|e| {
