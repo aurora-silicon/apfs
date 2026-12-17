@@ -350,6 +350,9 @@ pub fn configure(args: &mut Args) -> Result<()> {
             args.from_this_stub = args.selection.is_none();
             args.disk = Some(target.disk);
             args.peers = Some(target.peers);
+            if !args.no_grow_stub {
+                args.grow_stub = true;
+            }
             if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
                 args.ipsw = Some(IPSW.into());
             }

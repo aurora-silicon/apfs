@@ -58,8 +58,9 @@ use crate::stub;
 
 /// Journal slot magic header.
 const JOURNAL_MAGIC: &[u8; 8] = b"AURRELOC";
-/// Binary journal format version.
+/// Binary journal format version (v1: offline relocation; v2: carries live_mode flag).
 const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION_V2: u32 = 2;
 /// Size of one A/B journal slot (128 KiB, aligned to 512B and 4096B sectors).
 pub const JOURNAL_SLOT_BYTES: u64 = 128 * 1024;
 /// Total on-disk journal reservation (Slot A + Slot B = 256 KiB).
@@ -107,7 +108,7 @@ const GPT_TYPE_LINUX_LUKS: [u8; 16] = [
     0xCB, 0x7C, 0x7D, 0xCA, 0xED, 0x63, 0x53, 0x4C, 0x86, 0x1C, 0x17, 0x42, 0x53, 0x60, 0x59, 0xCC,
 ];
 
-fn is_movable_partition_type(type_guid: &[u8; 16]) -> bool {
+pub(crate) fn is_movable_partition_type(type_guid: &[u8; 16]) -> bool {
     *type_guid == GPT_TYPE_ESP
         || *type_guid == GPT_TYPE_LINUX_FS
         || *type_guid == GPT_TYPE_XBOOTLDR
@@ -213,6 +214,10 @@ pub struct RelocateJournal {
     /// True when the machine chassis requires a recognized host battery (fail-closed
     /// for laptops and unknown chassis; false only for explicit desktop/all-in-one/server).
     pub require_battery: bool,
+    /// True when started as a live `dm-mirror` move of a mounted encrypted root;
+    /// live-moved payload chunks may receive concurrent writes after switching to
+    /// destination, so cold-boot resume/rollback skips stale pre-write chunk hashes.
+    pub live_mode: bool,
     pub disk_guid: [u8; 16],
     pub disk_bytes: u64,
     pub sector_size: u64,
@@ -243,33 +248,33 @@ pub struct RelocateJournal {
 
 /// Parsed GPT copy (primary or backup) read directly from raw disk bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RawGptCopy {
-    sector_size: u64,
-    my_lba: u64,
-    alt_lba: u64,
-    first_usable_lba: u64,
-    last_usable_lba: u64,
-    disk_guid: [u8; 16],
-    entries_lba: u64,
-    num_entries: u32,
-    entry_size: u32,
-    entries_crc: u32,
-    header_sector: Vec<u8>,
-    entry_array: Vec<u8>,
+pub(crate) struct RawGptCopy {
+    pub(crate) sector_size: u64,
+    pub(crate) my_lba: u64,
+    pub(crate) alt_lba: u64,
+    pub(crate) first_usable_lba: u64,
+    pub(crate) last_usable_lba: u64,
+    pub(crate) disk_guid: [u8; 16],
+    pub(crate) entries_lba: u64,
+    pub(crate) num_entries: u32,
+    pub(crate) entry_size: u32,
+    pub(crate) entries_crc: u32,
+    pub(crate) header_sector: Vec<u8>,
+    pub(crate) entry_array: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RawGptPart {
-    part_num: u32,
-    type_guid: [u8; 16],
-    part_guid: [u8; 16],
-    start_lba: u64,
-    end_lba: u64,
-    attrs: u64,
+pub(crate) struct RawGptPart {
+    pub(crate) part_num: u32,
+    pub(crate) type_guid: [u8; 16],
+    pub(crate) part_guid: [u8; 16],
+    pub(crate) start_lba: u64,
+    pub(crate) end_lba: u64,
+    pub(crate) attrs: u64,
 }
 
 impl RawGptPart {
-    fn size_sectors(&self) -> u64 {
+    pub(crate) fn size_sectors(&self) -> u64 {
         self.end_lba - self.start_lba + 1
     }
 }
@@ -285,7 +290,7 @@ pub struct ChunkSpec {
 }
 
 /// Storage backend for A/B journal slots (either reserved on-disk LBA range or external file).
-enum JournalStore<'a> {
+pub(crate) enum JournalStore<'a> {
     OnDisk { disk: &'a File, base_offset: u64 },
     External { file: File },
 }
@@ -684,7 +689,7 @@ fn run_rollback(opts: &RelocateOptions) -> Result<()> {
     execute_rollback_from_journal(&disk_file, &store, &mut journal, opts, claims)
 }
 
-fn clear_inactive_slots(store: &JournalStore<'_>) -> Result<()> {
+pub(crate) fn clear_inactive_slots(store: &JournalStore<'_>) -> Result<()> {
     // Clear the older checkpoint first. Losing power between these
     // writes must not resurrect a superseded active checkpoint.
     let latest = match store.read_best()? {
@@ -734,16 +739,22 @@ fn execute_forward_from_journal(
         RelocatePhase::Planned | RelocatePhase::Shifting
     ) {
         if let Some(last_idx) = journal.last_verified_chunk {
-            // Verify boundary chunk persisted on disk before resuming writes.
-            let spec = chunk_spec(journal, last_idx)?;
-            let mut verify_buf = vec![0u8; spec.len];
-            drop_page_cache(disk, spec.dst_offset, spec.len as u64);
-            disk.read_exact_at(&mut verify_buf, spec.dst_offset)?;
-            if sha256(&verify_buf) != journal.last_verified_sha256 {
-                return Err(Error::Verify(format!(
-                    "resumed boundary chunk {last_idx} at offset {} failed SHA-256 verification",
-                    spec.dst_offset
-                )));
+            // Live-moved payload chunks may receive concurrent filesystem writes
+            // after switching to destination (recorded hash is zeroed). Static
+            // chunks and offline journals always verify exact SHA-256.
+            let verify_boundary = !journal.live_mode || journal.last_verified_sha256 != [0u8; 32];
+            if verify_boundary {
+                // Verify boundary chunk persisted on disk before resuming writes.
+                let spec = chunk_spec(journal, last_idx)?;
+                let mut verify_buf = vec![0u8; spec.len];
+                drop_page_cache(disk, spec.dst_offset, spec.len as u64);
+                disk.read_exact_at(&mut verify_buf, spec.dst_offset)?;
+                if sha256(&verify_buf) != journal.last_verified_sha256 {
+                    return Err(Error::Verify(format!(
+                        "resumed boundary chunk {last_idx} at offset {} failed SHA-256 verification",
+                        spec.dst_offset
+                    )));
+                }
             }
         }
 
@@ -968,7 +979,8 @@ fn execute_rollback_from_journal(
         drop_page_cache(disk, spec.dst_offset, spec.len as u64);
         disk.read_exact_at(data, spec.dst_offset)?;
         let digest = sha256(data);
-        if journal.last_verified_chunk == Some(chunk_idx) && digest != journal.last_verified_sha256
+        let check_boundary = !journal.live_mode || journal.last_verified_sha256 != [0u8; 32];
+        if check_boundary && journal.last_verified_chunk == Some(chunk_idx) && digest != journal.last_verified_sha256
         {
             return Err(Error::Verify(format!(
                 "rollback boundary chunk {chunk_idx} failed SHA-256 verification"
@@ -1031,7 +1043,7 @@ fn execute_rollback_from_journal(
     Ok(())
 }
 
-fn grow_apfs_container_in_place(
+pub(crate) fn grow_apfs_container_in_place(
     stub_part: &Path,
     expected_container: [u8; 16],
     target_bytes: u64,
@@ -1314,6 +1326,7 @@ fn build_relocation_plan(
         phase: RelocatePhase::Planned,
         grow_apfs: opts.grow_apfs && stub_container_uuid != [0u8; 16],
         require_battery: detect_chassis_requires_battery(opts.chassis_type.as_deref()),
+        live_mode: false,
         disk_guid: pri.disk_guid,
         disk_bytes,
         sector_size,
@@ -1340,7 +1353,7 @@ fn build_relocation_plan(
     })
 }
 
-fn select_moving_chain(
+pub(crate) fn select_moving_chain(
     ordered: &[RawGptPart],
     ord_stub_pos: usize,
     last_usable_excl: u64,
@@ -1519,7 +1532,7 @@ pub fn chunk_spec(journal: &RelocateJournal, chunk_idx: u64) -> Result<ChunkSpec
 // Count only the copied tail when reversing an interrupted move. A partial
 // chunk can occur at the end of each partition, so chunk count * chunk size
 // is not a reliable byte offset. Compute the baseline once per session.
-fn tail_bytes(journal: &RelocateJournal, first: u64) -> Result<u64> {
+pub(crate) fn tail_bytes(journal: &RelocateJournal, first: u64) -> Result<u64> {
     if first > journal.total_chunks || journal.chunk_bytes == 0 {
         refuse!("invalid relocation progress boundary");
     }
@@ -1585,7 +1598,7 @@ impl CopyProgress {
     }
 }
 
-fn verify_moving_headers(disk: &File, journal: &RelocateJournal, at_destination: bool) -> Result<()> {
+pub(crate) fn verify_moving_headers(disk: &File, journal: &RelocateJournal, at_destination: bool) -> Result<()> {
     for p in &journal.moving {
         let lba = if at_destination {
             p.new_start_lba
@@ -1609,14 +1622,14 @@ fn verify_moving_headers(disk: &File, journal: &RelocateJournal, at_destination:
     Ok(())
 }
 
-fn persist_journal(store: &JournalStore<'_>, journal: &RelocateJournal) -> Result<()> {
+pub(crate) fn persist_journal(store: &JournalStore<'_>, journal: &RelocateJournal) -> Result<()> {
     let slot_bytes = encode_journal_slot(journal)?;
     let slot_idx = (journal.generation % 2) as usize;
     store.write_slot(slot_idx, &slot_bytes)
 }
 
 #[derive(Clone, Debug)]
-enum JournalLocation {
+pub(crate) enum JournalLocation {
     OnDisk(u64),
     External(PathBuf),
 }
@@ -1638,7 +1651,7 @@ fn open_journal_store<'a>(
     }
 }
 
-fn open_journal_store_from_loc<'a>(
+pub(crate) fn open_journal_store_from_loc<'a>(
     disk: &'a File,
     loc: JournalLocation,
     writable: bool,
@@ -1821,7 +1834,7 @@ fn load_selected_journal(
     Ok(None)
 }
 
-fn is_active(j: &RelocateJournal) -> bool {
+pub(crate) fn is_active(j: &RelocateJournal) -> bool {
     !matches!(j.phase, RelocatePhase::Completed | RelocatePhase::RolledBack)
 }
 
@@ -1845,7 +1858,7 @@ fn discover_on_disk_journal(
     Ok(best)
 }
 
-fn scan_disk_journals(
+pub(crate) fn scan_disk_journals(
     disk: &File,
     disk_bytes: u64,
     sector_size: u64,
@@ -1910,11 +1923,19 @@ fn scan_disk_journals(
 
 /// Encode a [`RelocateJournal`] into a fixed 128 KiB checksummed binary slot.
 pub fn encode_journal_slot(j: &RelocateJournal) -> Result<Vec<u8>> {
+    let version = if j.live_mode {
+        JOURNAL_VERSION_V2
+    } else {
+        JOURNAL_VERSION
+    };
     let mut payload = Vec::with_capacity(48 * 1024);
     payload.extend_from_slice(&j.generation.to_le_bytes());
     payload.push(j.phase as u8);
     payload.push(u8::from(j.grow_apfs));
     payload.push(u8::from(j.require_battery));
+    if j.live_mode {
+        payload.push(1u8);
+    }
     payload.extend_from_slice(&j.disk_guid);
     payload.extend_from_slice(&j.disk_bytes.to_le_bytes());
     payload.extend_from_slice(&j.sector_size.to_le_bytes());
@@ -1971,7 +1992,7 @@ pub fn encode_journal_slot(j: &RelocateJournal) -> Result<Vec<u8>> {
 
     let mut slot = vec![0u8; JOURNAL_SLOT_BYTES as usize];
     slot[0..8].copy_from_slice(JOURNAL_MAGIC);
-    slot[8..12].copy_from_slice(&JOURNAL_VERSION.to_le_bytes());
+    slot[8..12].copy_from_slice(&version.to_le_bytes());
     slot[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     slot[48..48 + payload.len()].copy_from_slice(&payload);
 
@@ -1992,7 +2013,7 @@ pub fn decode_journal_slot(slot: &[u8]) -> Result<RelocateJournal> {
         refuse!("journal slot missing AURRELOC magic");
     }
     let version = u32::from_le_bytes(slot[8..12].try_into().unwrap());
-    if version != JOURNAL_VERSION {
+    if version != JOURNAL_VERSION && version != JOURNAL_VERSION_V2 {
         refuse!("unsupported relocation journal version {version}");
     }
     let payload_len = u32::from_le_bytes(slot[12..16].try_into().unwrap()) as usize;
@@ -2038,6 +2059,11 @@ pub fn decode_journal_slot(slot: &[u8]) -> Result<RelocateJournal> {
     let phase = RelocatePhase::from_u8(read_u8(&mut cur)?)?;
     let grow_apfs = read_u8(&mut cur)? != 0;
     let require_battery = read_u8(&mut cur)? != 0;
+    let live_mode = if version >= JOURNAL_VERSION_V2 {
+        read_u8(&mut cur)? != 0
+    } else {
+        false
+    };
     let disk_guid = read_16(&mut cur)?;
     let disk_bytes = read_u64(&mut cur)?;
     let sector_size = read_u64(&mut cur)?;
@@ -2095,6 +2121,7 @@ pub fn decode_journal_slot(slot: &[u8]) -> Result<RelocateJournal> {
         phase,
         grow_apfs,
         require_battery,
+        live_mode,
         disk_guid,
         disk_bytes,
         sector_size,
@@ -2121,7 +2148,7 @@ pub fn decode_journal_slot(slot: &[u8]) -> Result<RelocateJournal> {
     })
 }
 
-fn open_disk(disk: &Path, writable: bool) -> Result<(File, u64, u64)> {
+pub(crate) fn open_disk(disk: &Path, writable: bool) -> Result<(File, u64, u64)> {
     let meta = fs::metadata(disk)?;
     let is_blk = meta.file_type().is_block_device();
     let file = OpenOptions::new().read(true).write(writable).open(disk)?;
@@ -2160,7 +2187,7 @@ fn detect_image_gpt_sector_size(file: &File, disk_bytes: u64) -> Result<u64> {
     refuse!("could not locate EFI PART GPT header at 512B or 4096B sector boundary")
 }
 
-fn read_and_verify_dual_gpt(
+pub(crate) fn read_and_verify_dual_gpt(
     disk: &File,
     disk_bytes: u64,
     sector_size: u64,
@@ -2312,7 +2339,7 @@ fn decode_gpt_copy(
     })
 }
 
-fn parse_gpt_entries(gpt: &RawGptCopy) -> Result<Vec<RawGptPart>> {
+pub(crate) fn parse_gpt_entries(gpt: &RawGptCopy) -> Result<Vec<RawGptPart>> {
     let mut out = Vec::new();
     let esz = gpt.entry_size as usize;
     for idx in 0..(gpt.num_entries as usize) {
@@ -2347,7 +2374,7 @@ fn parse_gpt_entries(gpt: &RawGptCopy) -> Result<Vec<RawGptPart>> {
     Ok(out)
 }
 
-fn build_target_gpt(
+pub(crate) fn build_target_gpt(
     orig: &RawGptCopy,
     stub_part_num: u32,
     stub_new_end_lba: u64,
@@ -2430,7 +2457,7 @@ fn verify_recovery_layout(disk: &File, j: &RelocateJournal) -> Result<()> {
     Ok(())
 }
 
-fn write_dual_gpt_from_primary(
+pub(crate) fn write_dual_gpt_from_primary(
     disk: &File,
     disk_bytes: u64,
     sector_size: u64,
@@ -2470,7 +2497,7 @@ fn write_dual_gpt_from_primary(
     Ok(())
 }
 
-fn verify_gpt_matches_snapshot(
+pub(crate) fn verify_gpt_matches_snapshot(
     disk: &File,
     disk_bytes: u64,
     sector_size: u64,
@@ -2485,7 +2512,7 @@ fn verify_gpt_matches_snapshot(
     Ok(pri)
 }
 
-fn detect_stub_apfs_uuid(disk: &File, stub_byte_offset: u64) -> Result<[u8; 16]> {
+pub(crate) fn detect_stub_apfs_uuid(disk: &File, stub_byte_offset: u64) -> Result<[u8; 16]> {
     let mut sb = [0u8; 96];
     disk.read_exact_at(&mut sb, stub_byte_offset)?;
     if &sb[32..36] != APFS_NXSB_MAGIC {
@@ -2550,7 +2577,7 @@ fn has_partitions(sys: &Path) -> Result<bool> {
 
 // Keep the descriptors alive through the last data and GPT write. Mount
 // listings alone cannot see other mount namespaces or every Btrfs device.
-fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<Vec<File>> {
+pub(crate) fn verify_part_nums_offline(disk_path: &Path, part_nums: &[u32]) -> Result<Vec<File>> {
     let mut claims = Vec::new();
     let meta = fs::metadata(disk_path)?;
     if meta.is_file() {
@@ -2665,7 +2692,7 @@ fn sys_block_path(dev: u64) -> PathBuf {
     PathBuf::from(format!("/sys/dev/block/{}:{}", libc_major(dev), libc_minor(dev)))
 }
 
-fn partition_node_path(disk: &Path, part_num: usize) -> PathBuf {
+pub(crate) fn partition_node_path(disk: &Path, part_num: usize) -> PathBuf {
     let s = disk.to_string_lossy();
     let sep = if s.ends_with(|c: char| c.is_ascii_digit()) {
         "p"
@@ -2675,7 +2702,7 @@ fn partition_node_path(disk: &Path, part_num: usize) -> PathBuf {
     PathBuf::from(format!("{s}{sep}{part_num}"))
 }
 
-fn parse_part_num_from_device(disk: &Path, partition: &Path) -> Result<usize> {
+pub(crate) fn parse_part_num_from_device(disk: &Path, partition: &Path) -> Result<usize> {
     let d = disk.to_string_lossy();
     let p = partition.to_string_lossy();
     if let Some(suffix) = p.strip_prefix(d.as_ref()) {
@@ -2732,7 +2759,7 @@ fn check_kernel_extent(
     Ok(())
 }
 
-fn verify_kernel_partitions(
+pub(crate) fn verify_kernel_partitions(
     disk: &File,
     path: &Path,
     journal: &RelocateJournal,
@@ -2788,7 +2815,7 @@ fn refresh_order(journal: &RelocateJournal, gpt: &RawGptCopy) -> Result<Vec<u32>
     Ok(parts.into_iter().map(|(_, num)| num).collect())
 }
 
-fn refresh_kernel_partitions(
+pub(crate) fn refresh_kernel_partitions(
     disk: &File,
     path: &Path,
     journal: &RelocateJournal,
@@ -2862,7 +2889,7 @@ fn read_blockdev_u64(dev: &Path, flag: &str) -> Result<u64> {
         .map_err(|_| Error::Refused(format!("invalid blockdev {flag} value {:?}", text.trim())))
 }
 
-fn drop_page_cache(file: &File, offset: u64, len: u64) {
+pub(crate) fn drop_page_cache(file: &File, offset: u64, len: u64) {
     // SAFETY: `posix_fadvise` on a valid raw file descriptor with POSIX_FADV_DONTNEED is safe
     // and only advises the kernel to release cached pages for that byte range.
     unsafe {
@@ -2875,7 +2902,7 @@ fn drop_page_cache(file: &File, offset: u64, len: u64) {
     }
 }
 
-fn align_down_4k_lba(lba: u64, sector_size: u64) -> u64 {
+pub(crate) fn align_down_4k_lba(lba: u64, sector_size: u64) -> u64 {
     let align_secs = (4096 / sector_size).max(1);
     (lba / align_secs) * align_secs
 }
@@ -2884,11 +2911,11 @@ fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-fn libc_major(dev: u64) -> u32 {
+pub(crate) fn libc_major(dev: u64) -> u32 {
     (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as u32
 }
 
-fn libc_minor(dev: u64) -> u32 {
+pub(crate) fn libc_minor(dev: u64) -> u32 {
     ((dev & 0xff) | ((dev >> 12) & !0xff)) as u32
 }
 
@@ -2916,7 +2943,7 @@ fn format_guid(g: &[u8; 16]) -> String {
 
 /// Test-only power-cut fault injection hook. Completely inactive unless
 /// `AURORA_STUB_RELOCATE_FAULT_AT` matches `checkpoint`.
-fn maybe_inject_relocate_fault(checkpoint: &str) {
+pub(crate) fn maybe_inject_relocate_fault(checkpoint: &str) {
     let Ok(target) = std::env::var("AURORA_STUB_RELOCATE_FAULT_AT") else {
         return;
     };
@@ -2926,7 +2953,7 @@ fn maybe_inject_relocate_fault(checkpoint: &str) {
     trigger_relocate_fault(checkpoint);
 }
 
-fn maybe_inject_chunk_fault(base: &str, session_chunk_num: u64, part_num: u32) {
+pub(crate) fn maybe_inject_chunk_fault(base: &str, session_chunk_num: u64, part_num: u32) {
     let Ok(target) = std::env::var("AURORA_STUB_RELOCATE_FAULT_AT") else {
         return;
     };
@@ -3617,6 +3644,100 @@ mod tests {
         let new_p10 = new_parts.iter().find(|p| p.part_num == 10).unwrap();
         assert_eq!(new_p10.start_lba, 256);
         assert_eq!(new_p10.size_sectors(), 2048); // grown 4 MiB -> 8 MiB!
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_mode_journal_v2_roundtrip_and_resume_after_live_dst_writes() {
+        let dir = temp_dir("live-v2-resume");
+        let img = dir.join("disk.img");
+        let ss: u64 = 4096;
+        let total_sectors: u64 = 8192; // 32 MiB
+        let disk_guid = [0x66u8; 16];
+
+        make_gpt_image(
+            &img,
+            ss,
+            total_sectors,
+            disk_guid,
+            &[
+                (10, GPT_TYPE_APFS, [10; 16], 256, 1024),
+                (11, GPT_TYPE_ESP, [11; 16], 1280, 512),
+                (13, GPT_TYPE_LINUX_FS, [13; 16], 1792, 2048),
+                (14, [0x99; 16], [14; 16], 5888, 512),
+            ],
+        );
+
+        let f = OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let p11_sha = write_deterministic_pattern(&f, 1280 * ss, (512 * ss) as usize, 0x22);
+        let _p13_sha = write_deterministic_pattern(&f, 1792 * ss, (2048 * ss) as usize, 0x44);
+        let p14_sha = write_deterministic_pattern(&f, 5888 * ss, (512 * ss) as usize, 0x55);
+
+        let opts = RelocateOptions {
+            action: RelocateAction::Start,
+            disk: img.clone(),
+            stub_partition: Some(PathBuf::from("p10")),
+            target_bytes: Some(8 * 1024 * 1024),
+            move_through: None,
+            chunk_bytes: Some(1024 * 1024),
+            journal_file: None,
+            journal_lba: None,
+            grow_apfs: false,
+            dry_run: false,
+            commit: true,
+            skip_power_check: true,
+            power_supply_root: None,
+            chassis_type: None,
+        };
+
+        let mut j = build_relocation_plan(
+            &f,
+            &img,
+            Path::new("p10"),
+            total_sectors * ss,
+            ss,
+            8 * 1024 * 1024,
+            &opts,
+        )
+        .unwrap();
+        assert!(!j.live_mode);
+
+        // Switch to live_mode = true (v2 slot encoding), simulate moving the
+        // tail chunk of p13 live, AND writing new live bytes to its dst!
+        j.live_mode = true;
+        j.generation = 2;
+        j.phase = RelocatePhase::Shifting;
+        let last_chunk = j.total_chunks - 1;
+        let spec = chunk_spec(&j, last_chunk).unwrap();
+        let live_new_bytes = vec![0xA5u8; spec.len];
+        let live_new_sha = sha256(&live_new_bytes);
+        f.write_all_at(&live_new_bytes, spec.dst_offset).unwrap();
+        j.completed_tail_start = last_chunk;
+        j.last_verified_chunk = Some(last_chunk);
+        j.last_verified_sha256 = [0u8; 32]; // live payload boundary
+
+        let encoded = encode_journal_slot(&j).unwrap();
+        assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), JOURNAL_VERSION_V2);
+        let decoded = decode_journal_slot(&encoded).unwrap();
+        assert_eq!(decoded, j);
+        assert!(decoded.live_mode);
+
+        let store = open_journal_store(&f, &j, None, true).unwrap();
+        persist_journal(&store, &j).unwrap();
+
+        // Resume offline (simulating cold initramfs after power cut mid-live-move):
+        // Must preserve the live writes in the already-moved tail chunk AND move
+        // all remaining chunks cleanly!
+        run_resume(&RelocateOptions {
+            action: RelocateAction::Resume,
+            ..opts.clone()
+        })
+        .unwrap();
+
+        assert_eq!(read_range_sha(&f, spec.dst_offset, spec.len), live_new_sha);
+        assert_eq!(read_range_sha(&f, (1280 + 1024) * ss, (512 * ss) as usize), p11_sha);
+        assert_eq!(read_range_sha(&f, 5888 * ss, (512 * ss) as usize), p14_sha);
 
         let _ = fs::remove_dir_all(&dir);
     }

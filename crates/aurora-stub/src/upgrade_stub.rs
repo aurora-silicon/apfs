@@ -874,6 +874,10 @@ pub struct Args {
     pub grow_target_mb: u64,
     pub skip_power_check: bool,
     pub poweroff: bool,
+    pub power_supply_root: Option<PathBuf>,
+    pub chassis_type: Option<String>,
+    pub token_only: bool,
+    pub non_interactive: bool,
     /// Test-only knob to avoid repeatedly hashing 272 MiB synthetic stub images
     /// in unoptimized debug builds for tests that focus on SEP/rollback/verify
     /// transitions (backup copy + read-back SHA-256 is tested directly).
@@ -932,6 +936,10 @@ impl Default for Args {
             grow_target_mb: DEFAULT_GROW_TARGET_MB,
             skip_power_check: false,
             poweroff: false,
+            power_supply_root: None,
+            chassis_type: None,
+            token_only: false,
+            non_interactive: false,
             #[cfg(test)]
             skip_container_backup_for_test: false,
         }
@@ -1048,7 +1056,11 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         refuse!("an upgrade is already in progress. Check --status before staging Stage 1");
     }
     if !args.skip_power_check || !ro.is_image {
-        check_upgrade_power(false)?;
+        check_upgrade_power_with(
+            false,
+            args.power_supply_root.as_deref(),
+            args.chassis_type.as_deref(),
+        )?;
     }
     let source = source_digest(&ro)?;
     let sys = SystemState::read(&ro.stub)?;
@@ -2284,7 +2296,11 @@ where
         if args.skip_power_check && !is_partition {
             return Ok(());
         }
-        check_upgrade_power(needs_grow)
+        check_upgrade_power_with(
+            needs_grow,
+            args.power_supply_root.as_deref(),
+            args.chassis_type.as_deref(),
+        )
     };
     require_power()?;
 
@@ -2312,6 +2328,9 @@ where
          target macOS {} ({ipsw_build}), system fw {sfr}",
         installed_rel.version, installed_rel.build, args.firmware
     );
+    if let Some(krel) = read_running_kernel_release() {
+        println!("  kernel:          {krel}");
+    }
     if !eval.qualified {
         if args.dev_allow_unqualified {
             println!("WARNING: --dev-allow-unqualified bypasses firmware qualification gate!");
@@ -2449,8 +2468,20 @@ where
         );
     }
 
+    // Compute whether firmware & Stage 1 are already current before requiring
+    // SEP transport or owner credentials (grow-only / Stage1-only / no-op
+    // never touch LocalPolicy or SEP).
+    let fw_already_current =
+        installed_rel.version == args.firmware && installed_rel.build == ipsw_build;
+    let stage1_already_current = sys
+        .boot_bin
+        .as_deref()
+        .is_some_and(|b| hex(&sha256(b)) == staged_sha)
+        && boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
+            .is_some_and(|e| hex(&e.payload_sha256) == staged_sha);
+
     // Validate SEP-commit owner inputs early (before any disk write!).
-    if args.policy_mode.uses_sep() && args.commit {
+    if !fw_already_current && args.policy_mode.uses_sep() && args.commit {
         if enclave.is_none() {
             refuse!(
                 "{} mode needs a Secure Enclave transport (/dev/sep-pnon); use --two-trip for the two-visit Recovery fallback",
@@ -2468,7 +2499,7 @@ where
         }
     }
 
-    // Check container free space vs growth requirement.
+    // Check container free space vs growth requirement (and plan live/offline growth read-only).
     let free_bytes = ro.stub.free_bytes()?;
     let size_bytes = ro.stub.size_bytes();
     println!(
@@ -2477,10 +2508,122 @@ where
         free_bytes >> 20,
         if needs_grow {
             format!(" (will grow in place to {} MB after backup)", args.grow_target_mb)
+        } else if args.grow_stub {
+            format!(" (>= {} MB target; skipping growth)", args.grow_target_mb)
         } else {
             String::new()
         }
     );
+    let live_auth_policy = if args.token_only {
+        crate::luks_shrink::ResizeAuthPolicy::TokenOnly
+    } else if args.non_interactive {
+        crate::luks_shrink::ResizeAuthPolicy::NonInteractiveOnly
+    } else {
+        crate::luks_shrink::ResizeAuthPolicy::TryNonInteractiveThenPrompt
+    };
+    if needs_grow && is_partition {
+        let Some(disk_path) = args.disk.as_ref() else {
+            refuse!(
+                "stub partition {} is {} MB (< {} MB target); pass --disk <whole-disk> to grow in place",
+                args.device.display(),
+                size_bytes >> 20,
+                args.grow_target_mb
+            );
+        };
+        let live_plan = crate::live_relocate::plan_live_relocate_grow(
+            &crate::live_relocate::LiveRelocateOptions {
+                disk: disk_path.clone(),
+                stub_partition: args.device.clone(),
+                target_bytes: grow_target_bytes,
+                chunk_bytes: None,
+                grow_apfs: true,
+                dry_run: true,
+                commit: false,
+                auth_policy: live_auth_policy,
+                skip_power_check: args.skip_power_check && !is_partition,
+                power_supply_root: args.power_supply_root.clone(),
+                chassis_type: args.chassis_type.clone(),
+            },
+        )?;
+        crate::live_relocate::print_live_grow_plan(&live_plan);
+    }
+
+    // Skip firmware staging if this stub is already running the exact target firmware build.
+    let build_stage1_only_args = || Args {
+        action: args.action,
+        device: args.device.clone(),
+        container: Some(container_uuid),
+        isc: args.isc.clone(),
+        journal: args.journal.clone(),
+        state_path: args.state_path.clone(),
+        commit: args.commit,
+        interactive: false,
+        peers: args.peers.clone(),
+        firmware: args.firmware.clone(),
+        dev_allow_unqualified: args.dev_allow_unqualified,
+        soc: args.soc.clone(),
+        board: args.board.clone(),
+        aura_version: args.aura_version.clone(),
+        custom: args.custom,
+        allow_downgrade: args.allow_downgrade,
+        stage1: args.stage1.clone(),
+        stage1_format: args.stage1_format,
+        stage1_sha256: args.stage1_sha256.clone(),
+        stage1_manifest: args.stage1_manifest.clone(),
+        step2: args.step2.clone(),
+        launcher_files: args.launcher_files.clone(),
+        esp: args.esp.clone(),
+        policy_mode: PolicyMode::Stage1Only,
+        uid: args.uid,
+        from_this_stub: args.from_this_stub,
+        disk: args.disk.clone(),
+        grow_stub: false,
+        grow_target_mb: args.grow_target_mb,
+        skip_power_check: args.skip_power_check,
+        poweroff: args.poweroff,
+        power_supply_root: args.power_supply_root.clone(),
+        chassis_type: args.chassis_type.clone(),
+        token_only: args.token_only,
+        non_interactive: args.non_interactive,
+        #[cfg(test)]
+        skip_container_backup_for_test: args.skip_container_backup_for_test,
+        ..Default::default()
+    };
+    if fw_already_current && !needs_grow && stage1_already_current {
+        println!(
+            "  up-to-date:      stub {stub_name:?} already has size {} MB (>= {} MB), firmware {} ({ipsw_build}), and matching Stage 1; nothing to do",
+            size_bytes >> 20,
+            args.grow_target_mb,
+            installed_rel.version
+        );
+        return Ok(());
+    }
+    if fw_already_current && !needs_grow && !stage1_already_current {
+        println!(
+            "  firmware:        already {} ({ipsw_build}); skipping firmware upgrade and updating Stage 1 only",
+            installed_rel.version
+        );
+        drop(ro);
+        return run_aura(&build_stage1_only_args(), startup);
+    }
+    if fw_already_current && needs_grow && !args.commit {
+        if stage1_already_current {
+            println!(
+                "  up-to-date:      firmware {} ({ipsw_build}) and Stage 1 are already current; only in-place stub growth to {} MB is needed (no Recovery trip)",
+                installed_rel.version,
+                args.grow_target_mb
+            );
+            println!("plan only: nothing was written without --commit.");
+            return Ok(());
+        }
+        println!(
+            "  firmware:        already {} ({ipsw_build}); after growing to {} MB, only Stage 1 will be updated",
+            installed_rel.version,
+            args.grow_target_mb
+        );
+        drop(ro);
+        return run_aura(&build_stage1_only_args(), startup);
+    }
 
     let backup_dir = args.backup_dir.clone().unwrap_or_else(|| {
         let ts = SystemTime::now()
@@ -2493,24 +2636,33 @@ where
 
     // Read the required Restore bundle before any owner prompt, backup,
     // container growth or owner sync. A failed transfer needs no rollback.
-    let media = firmware::UpgradeMedia::prepare(
-        &ro,
-        firmware::Args {
-            ipsw: Some(ipsw_loc.to_string()),
-            basesystem: args.basesystem.clone(),
-            mode: if args.commit { FwMode::Stage } else { FwMode::DryRun },
-            personalize: Some(Personalize {
-                apticket: args.apticket.clone(),
-                tss_url: args.tss_url.clone(),
-                tss_cacert: args.tss_cacert.clone(),
-            }),
-        },
-        &args.firmware,
-        &ipsw_build,
-        &sfr,
-    ).map_err(|e| Error::Refused(format!(
-        "restore media preflight failed before backup. No upgrade started. {e}"
-    )))?;
+    let media = if fw_already_current {
+        None
+    } else {
+        Some(
+            firmware::UpgradeMedia::prepare(
+                &ro,
+                firmware::Args {
+                    ipsw: Some(ipsw_loc.to_string()),
+                    basesystem: args.basesystem.clone(),
+                    mode: if args.commit { FwMode::Stage } else { FwMode::DryRun },
+                    personalize: Some(Personalize {
+                        apticket: args.apticket.clone(),
+                        tss_url: args.tss_url.clone(),
+                        tss_cacert: args.tss_cacert.clone(),
+                    }),
+                },
+                &args.firmware,
+                &ipsw_build,
+                &sfr,
+            )
+            .map_err(|e| {
+                Error::Refused(format!(
+                    "restore media preflight failed before backup. No upgrade started. {e}"
+                ))
+            })?,
+        )
+    };
 
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
@@ -2546,7 +2698,9 @@ where
             },
             false,
         )?;
-        media.stage(&mut dry_session, staged_boot_obj)?;
+        media
+            .expect("UpgradeMedia prepared when firmware staging is needed")
+            .stage(&mut dry_session, staged_boot_obj)?;
         println!("plan only: nothing was written without --commit.");
         return Ok(());
     }
@@ -2556,7 +2710,7 @@ where
     // Collect owner password in memory BEFORE writing to disk if a SEP commit
     // mode is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
     let mut owner_files = None;
-    let owner_auth = if args.policy_mode.uses_sep() {
+    let owner_auth = if !fw_already_current && args.policy_mode.uses_sep() {
         match injected_owner_secret {
             Some(pair) => Some(pair),
             None => {
@@ -2646,13 +2800,34 @@ where
     verify_before_staging(false)?;
     // ---- 3. Optional in-place container growth (after verified backup!) ----
     if needs_grow {
-        grow_stub_in_place(
+        grow_stub_in_place_with_opts(
             &args.device,
             args.disk.as_deref(),
             container_uuid,
             grow_target_bytes,
+            live_auth_policy,
+            args.skip_power_check && !is_partition,
+            args.power_supply_root.as_deref(),
+            args.chassis_type.as_deref(),
         )?;
         verify_before_staging(true)?;
+        if fw_already_current {
+            let _ = fs::remove_file(&state_path);
+            if stage1_already_current {
+                println!(
+                    "  up-to-date:      stub grown to {} MB; firmware {} ({ipsw_build}) and Stage 1 are already current; no Recovery trip needed",
+                    args.grow_target_mb,
+                    installed_rel.version
+                );
+                return Ok(());
+            }
+            println!(
+                "  firmware:        already {} ({ipsw_build}); stub grown to {} MB, updating Stage 1 only",
+                installed_rel.version,
+                args.grow_target_mb
+            );
+            return run_aura(&build_stage1_only_args(), startup);
+        }
     }
 
     // ---- 4. Journal missing or stale owner records on the stub only. ----
@@ -2699,7 +2874,9 @@ where
             None,
             Some((&state_path, &state)),
         )?;
-        media.stage(&mut stage_sess, staged_boot_obj)?;
+        media
+            .expect("UpgradeMedia prepared when firmware staging is needed")
+            .stage(&mut stage_sess, staged_boot_obj)?;
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
         firmware::verify_staged_boot(&stage_sess.stub)?;
@@ -3607,10 +3784,18 @@ fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
 }
 
 fn check_upgrade_power(growing: bool) -> Result<()> {
+    check_upgrade_power_with(growing, None, None)
+}
+
+fn check_upgrade_power_with(
+    growing: bool,
+    power_root: Option<&Path>,
+    chassis: Option<&str>,
+) -> Result<()> {
     use crate::growth_power::{check_growth_power_in, detect_chassis_requires_battery};
 
-    let sample_power = |root: &Path, chassis: Option<&str>| {
-        let require_battery = detect_chassis_requires_battery(chassis);
+    let sample_power = |root: &Path, ch: Option<&str>| {
+        let require_battery = detect_chassis_requires_battery(ch);
         if growing {
             check_growth_power_in(root, require_battery)
         } else {
@@ -3618,10 +3803,25 @@ fn check_upgrade_power(growing: bool) -> Result<()> {
         }
     };
     #[cfg(test)]
-    if let Some(sample) = tests::sample_test_power(&sample_power) {
-        return sample;
+    if power_root.is_none() && chassis.is_none() {
+        if let Some(sample) = tests::sample_test_power(&sample_power) {
+            return sample;
+        }
     }
-    sample_power(Path::new("/sys/class/power_supply"), None)
+    sample_power(
+        power_root.unwrap_or_else(|| Path::new("/sys/class/power_supply")),
+        chassis,
+    )
+}
+
+fn read_running_kernel_release() -> Option<String> {
+    let text = fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 fn check_ac_power_in(root: &Path, require_battery: bool) -> Result<()> {
@@ -3891,11 +4091,35 @@ fn copy_and_verify(src: &Path, dst: &Path, limit: Option<u64>) -> Result<(u64, S
 
 /// Grow the stub APFS container in place to `target_bytes`, preserving
 /// container UUID, volume group UUID, and all volumes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn grow_stub_in_place(
     device: &Path,
     disk: Option<&Path>,
     expected_container: [u8; 16],
     target_bytes: u64,
+) -> Result<u64> {
+    grow_stub_in_place_with_opts(
+        device,
+        disk,
+        expected_container,
+        target_bytes,
+        crate::luks_shrink::ResizeAuthPolicy::TryNonInteractiveThenPrompt,
+        false,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grow_stub_in_place_with_opts(
+    device: &Path,
+    disk: Option<&Path>,
+    expected_container: [u8; 16],
+    target_bytes: u64,
+    auth_policy: crate::luks_shrink::ResizeAuthPolicy,
+    skip_power_check: bool,
+    power_supply_root: Option<&Path>,
+    chassis_type: Option<&str>,
 ) -> Result<u64> {
     if is_block_device(device) {
         let cur_dev_size = file_or_block_size(device)?;
@@ -3909,7 +4133,23 @@ pub fn grow_stub_in_place(
                     target_bytes >> 20
                 );
             };
-            extend_gpt_partition_in_place(disk_path, device, target_bytes)?;
+            // Handles contiguous free space (normal grow), offline moving partitions,
+            // AND live mounted LUKS2+Btrfs root (online shrink + dm-mirror move + APFS grow).
+            crate::live_relocate::run_live_relocate_grow(
+                &crate::live_relocate::LiveRelocateOptions {
+                    disk: disk_path.to_path_buf(),
+                    stub_partition: device.to_path_buf(),
+                    target_bytes,
+                    chunk_bytes: None,
+                    grow_apfs: true,
+                    dry_run: false,
+                    commit: true,
+                    auth_policy,
+                    skip_power_check,
+                    power_supply_root: power_supply_root.map(Path::to_path_buf),
+                    chassis_type: chassis_type.map(str::to_string),
+                },
+            )?;
         }
     } else {
         let meta = fs::metadata(device)?;
@@ -3940,6 +4180,7 @@ pub fn grow_stub_in_place(
     Ok(grown_bytes)
 }
 
+#[allow(dead_code)]
 fn extend_gpt_partition_in_place(disk: &Path, partition: &Path, target_bytes: u64) -> Result<()> {
     let out = Command::new("sfdisk")
         .args(["--json", &disk.to_string_lossy()])
@@ -4227,6 +4468,155 @@ mod tests {
             assert!(detect_chassis_requires_battery(Some(raw)));
         }
         assert!(!detect_chassis_requires_battery(Some("desktop\0")));
+    }
+
+    #[test]
+    fn upgrade_stub_skips_when_already_sized_and_current_or_grows_only_without_recovery() {
+        let env = build_env("already-current", "27.2", false);
+        let ipsw_same = env.tmp.0.join("same-13.5.ipsw");
+        write_test_ipsw(&ipsw_same, "13.5", "22G74", 0x35, b"135");
+        let same_s1_path = env.tmp.0.join("same-m1n1.bin");
+        let same_s1_bytes = make_legacy_stage1("1.0.0b18");
+        fs::write(&same_s1_path, &same_s1_bytes).unwrap();
+        let same_s1_sha = hex(&sha256(&same_s1_bytes));
+        let same_manifest = env.tmp.0.join("same-stage1-manifest.json");
+        fs::write(
+            &same_manifest,
+            format!(
+                r#"{{
+                  "latest": "v1.0.0b18",
+                  "releases": [{{
+                    "tag": "v1.0.0b18",
+                    "url": "same-m1n1.bin",
+                    "sha256": "{same_s1_sha}",
+                    "size": {}
+                  }}]
+                }}"#,
+                same_s1_bytes.len()
+            ),
+        )
+        .unwrap();
+
+        // Enroll the installed boot.bin on Preboot so `boot::enrolled_for` sees a paired installed stub.
+        {
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: None,
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
+            let fuos_im4p = im4p(b"fuos", &boot_bin);
+            let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+            let coih_bytes = sha384(&fuos_im4m);
+            let coih_hex = hex_upper(&coih_bytes);
+            let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+            let vgid_s = s.stub.vgid_text();
+            let kc_dir = format!(
+                "{vgid_s}/boot/{}/System/Library/Caches/com.apple.kernelcaches",
+                env.old_active
+            );
+            crate::edit::apply(
+                &mut s.stub,
+                Role::Preboot,
+                &[
+                    crate::edit::Op::Mkdir { path: kc_dir.clone() },
+                    crate::edit::Op::Write {
+                        path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                        content: crate::edit::Content::Bytes(enrolled_img4),
+                        mode: 0o644,
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+            drop(s);
+
+            let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&env.old_active).unwrap();
+            let main_pol = img4_wrap(
+                &im4p(b"lpol", &[b'M', b':', 1, b':', 0x22]),
+                &im4m(
+                    &[
+                        (b"nsih", der_oct(&nsih_bytes)),
+                        (b"coih", der_oct(&coih_bytes)),
+                    ],
+                    &[],
+                ),
+            );
+            let rec_pol = img4_wrap(
+                &im4p(b"lpol", &[b'R', b':', 1, b':', 0x22]),
+                &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+            );
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            let existing: Vec<String> = isc
+                .listing()
+                .unwrap()
+                .get(&env.vgid)
+                .into_iter()
+                .flat_map(|m| {
+                    m.iter().flat_map(|(lpnh, parts)| {
+                        parts.iter().map(move |p| iscp::path(&env.vgid, lpnh, *p))
+                    })
+                })
+                .collect();
+            if !existing.is_empty() {
+                isc.remove(&existing).unwrap();
+            }
+            let lpnh = hex_upper(&[0x44u8; 48]);
+            isc.write_new(&[
+                (iscp::path(&env.vgid, &lpnh, Part::Main), main_pol),
+                (iscp::path(&env.vgid, &lpnh, Part::Recovery), rec_pol),
+                (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
+            ])
+            .unwrap();
+        }
+
+        let before_xid = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+            .unwrap()
+            .cx
+            .xid();
+        let before_size = fs::metadata(&env.stub_img).unwrap().len();
+
+        // 1. Stub already >= target (272 MiB >= 256 MiB), fw == 13.5 (22G74), Stage 1 matches -> no-op!
+        let mut args = base_upgrade_args(&env);
+        args.firmware = "13.5".into();
+        args.ipsw = Some(ipsw_same.to_string_lossy().into_owned());
+        args.stage1_manifest = Some(same_manifest.clone());
+        args.dev_allow_unqualified = true;
+        args.grow_stub = true;
+        args.grow_target_mb = 256;
+        args.commit = true;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
+        assert!(!sep.committed, "no SEP commit when already up to date");
+        assert!(!args.state_path.as_ref().unwrap().exists(), "no upgrade state written on no-op");
+        assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), before_size);
+        let after_noop_xid = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap()))
+            .unwrap()
+            .cx
+            .xid();
+        assert_eq!(after_noop_xid, before_xid, "container must not be modified on no-op");
+
+        // 2. Stub smaller than target (272 MiB < 304 MiB), fw & Stage 1 current -> grows in place, no Recovery trip!
+        args.grow_target_mb = 304;
+        args.commit = false;
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
+        assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), before_size, "dry-run must not grow");
+
+        args.commit = true;
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
+        assert!(!sep.committed, "grow-only must not commit SEP policy");
+        assert!(!args.state_path.as_ref().unwrap().exists(), "grow-only cleans up pre-staging state");
+        assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), 304 << 20);
+        let grown = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        assert_eq!(grown.size_bytes(), 304 << 20);
+        assert_eq!(grown.uuid, env.container_uuid);
     }
 
     #[test]
