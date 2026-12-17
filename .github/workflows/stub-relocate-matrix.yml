@@ -81,6 +81,11 @@ jobs:
               --apfuse-bin target/release/apfuse \
               --only live-luks-happy \
               --report-md "$RUNNER_TEMP/live-move-matrix.md"
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only live-mlock-fail-cleanup \
+              --report-md "$RUNNER_TEMP/live-move-mlock.md"
           fi
 
       - name: Publish matrix summary

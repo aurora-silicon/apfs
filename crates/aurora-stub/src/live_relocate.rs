@@ -397,14 +397,6 @@ impl DmControl {
         res.map_err(|e| Error::Refused(format!("DM_TABLE_LOAD({name}) failed: {e}")))
     }
 
-    fn table_clear(&self, name: &str) -> Result<()> {
-        let hdr = init_dm_ioctl(name, None, std::mem::size_of::<DmIoctl>(), 0)?;
-        let mut buf: [u8; 312] = unsafe { std::mem::transmute(hdr) };
-        self.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut buf).map_err(|e| {
-            Error::Refused(format!("DM_TABLE_CLEAR({name}) failed: {e}"))
-        })
-    }
-
     fn table_status(&self, name: &str, raw_table: bool) -> Result<Vec<(u64, u64, String, String)>> {
         let mut cap = 16 * 1024usize;
         for _ in 0..4 {
@@ -459,35 +451,58 @@ impl DmControl {
         refuse!("DM_TABLE_STATUS({name}) exceeded buffer limit")
     }
 
-    /// Load a new inactive table while LIVE, then atomically suspend -> resume
-    /// in-process under `mlockall`.
+    /// Acquire `mlockall` and prepare ioctl buffers BEFORE loading any inactive
+    /// table, then atomically suspend -> resume in-process. An RAII guard clears
+    /// the inactive table on any failure before resume.
     fn atomic_swap(&self, name: &str, targets: &[DmTarget], secure: bool) -> Result<()> {
-        self.table_load(name, targets, secure)?;
         let mut suspend_buf: [u8; 312] = unsafe {
             std::mem::transmute(init_dm_ioctl(name, None, 312, DM_SUSPEND_FLAG)?)
         };
         let mut resume_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
-        let _mlock = MlockGuard::lock()?;
+        let clear_buf: [u8; 312] =
+            unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
+        let _mlock = MlockGuard::lock_for(name)?;
+        self.table_load(name, targets, secure)?;
+
+        struct InactiveTableGuard<'a> {
+            ctl: &'a DmControl,
+            clear_buf: [u8; 312],
+            armed: bool,
+        }
+        impl Drop for InactiveTableGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let _ = self.ctl.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut self.clear_buf);
+                }
+            }
+        }
+        let mut inactive = InactiveTableGuard {
+            ctl: self,
+            clear_buf,
+            armed: true,
+        };
+
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
-            let _ = self.table_clear(name);
             refuse!("DM_DEV_SUSPEND(suspend, {name}) failed: {e}");
         }
-        // Unconditionally resume even on error.
+        // Resume activates the loaded table (clearing the inactive slot).
+        inactive.armed = false;
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut resume_buf) {
             refuse!("DM_DEV_SUSPEND(resume, {name}) failed: {e}");
         }
         Ok(())
     }
 
-    /// Pre-load `targets` while LIVE, then under `mlockall`:
+    /// Acquire `mlockall`, pre-load `targets` while LIVE, then:
     /// 1. `DM_DEV_SUSPEND` (flushes all in-flight mirrored writes to BOTH legs),
     /// 2. `fdatasync(disk)` + write A/B journal slot + `fdatasync(disk)` + readback verify,
     /// 3. Optional fault injection right after journal commit (before resume),
     /// 4. `DM_DEV_RESUME` (activates `targets`).
     ///
-    /// If writing or verifying the journal fails before step 4, clears the
-    /// inactive table and resumes the OLD table so `/` is NEVER left suspended.
+    /// If locking fails, no inactive table is loaded. If suspend or journal
+    /// verification fails, clears the inactive table and resumes the OLD table
+    /// so `/` is NEVER left suspended or with a stale inactive table.
     #[allow(clippy::too_many_arguments)]
     fn atomic_checkpoint_swap(
         &self,
@@ -499,7 +514,6 @@ impl DmControl {
         readback_buf: &mut [u8],
         fault_before_resume: Option<&str>,
     ) -> Result<()> {
-        self.table_load(name, targets, false)?;
         let mut suspend_buf: [u8; 312] = unsafe {
             std::mem::transmute(init_dm_ioctl(name, None, 312, DM_SUSPEND_FLAG)?)
         };
@@ -508,7 +522,8 @@ impl DmControl {
         let mut clear_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
 
-        let _mlock = MlockGuard::lock()?;
+        let _mlock = MlockGuard::lock_for(name)?;
+        self.table_load(name, targets, false)?;
 
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
             let _ = self.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut clear_buf);
@@ -572,6 +587,17 @@ struct MlockGuard {
 }
 
 impl MlockGuard {
+    fn lock_for(dm_name: &str) -> Result<Self> {
+        if let Ok(target) = std::env::var("AURORA_STUB_LIVE_FORCE_MLOCK_FAIL") {
+            if target == "1" || target == dm_name {
+                return Err(Error::Refused(format!(
+                    "mlockall(MCL_CURRENT | MCL_FUTURE) failed before DM suspend for {dm_name} (injected ENOMEM); refusing to suspend root backing unlocked"
+                )));
+            }
+        }
+        Self::lock()
+    }
+
     fn lock() -> Result<Self> {
         let try_mlock = || unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
         if try_mlock() == 0 {
@@ -862,6 +888,7 @@ pub fn build_backing_targets(
 struct LinkedVolumeKey {
     key_spec: String,
     temp_key_id: Option<i32>,
+    fallback_ring: Option<i32>,
 }
 
 impl LinkedVolumeKey {
@@ -885,6 +912,7 @@ impl LinkedVolumeKey {
                     return Ok(Self {
                         key_spec: crypt_table.key_spec.clone(),
                         temp_key_id: None,
+                        fallback_ring: None,
                     });
                 }
             }
@@ -1027,22 +1055,59 @@ impl LinkedVolumeKey {
     }
 
     fn finish_linked(session_keyring_id: i32, desc: &str, key_bytes: usize) -> Result<Self> {
+        Self::finish_linked_with(
+            session_keyring_id,
+            desc,
+            key_bytes,
+            search_key_in_keyring,
+            link_key_to_keyring,
+            revoke_and_unlink_key,
+        )
+    }
+
+    fn finish_linked_with<S, L, C>(
+        session_keyring_id: i32,
+        desc: &str,
+        key_bytes: usize,
+        mut search: S,
+        mut link: L,
+        mut cleanup: C,
+    ) -> Result<Self>
+    where
+        S: FnMut(i32, &str, &str) -> Option<i32>,
+        L: FnMut(i32, i32) -> io::Result<()>,
+        C: FnMut(i32, Option<i32>),
+    {
         // Verify the linked key is searchable BEFORE shrinking Btrfs or calling DM_TABLE_LOAD.
         // Check both `user` and `logon` across `@s`, `@us`, and `@u` to handle every
-        // cryptsetup version (2.7.0+); if found in `@us`/`@u`, link it into `@s`.
+        // cryptsetup version (2.7.0+); if found only in `@us`/`@u`, require both
+        // `KEYCTL_LINK` into `@s` AND a confirmed `@s` lookup before returning Ok.
         for ktype in ["user", "logon"] {
-            if let Some(kid) = search_key_in_keyring(session_keyring_id, ktype, desc) {
+            if let Some(kid) = search(session_keyring_id, ktype, desc) {
                 return Ok(Self {
                     key_spec: format!(":{key_bytes}:{ktype}:{desc}"),
                     temp_key_id: Some(kid),
+                    fallback_ring: None,
                 });
             }
             for fallback_ring in [KEY_SPEC_USER_SESSION_KEYRING, KEY_SPEC_USER_KEYRING] {
-                if let Some(kid) = search_key_in_keyring(fallback_ring, ktype, desc) {
-                    let _ = link_key_to_keyring(kid, session_keyring_id);
+                if let Some(kid) = search(fallback_ring, ktype, desc) {
+                    if let Err(e) = link(kid, session_keyring_id) {
+                        cleanup(kid, Some(fallback_ring));
+                        refuse!(
+                            "failed to link volume key {desc:?} from keyring {fallback_ring} into session keyring {session_keyring_id}: {e}"
+                        );
+                    }
+                    if search(session_keyring_id, ktype, desc) != Some(kid) {
+                        cleanup(kid, Some(fallback_ring));
+                        refuse!(
+                            "linked volume key {desc:?} into session keyring {session_keyring_id}, but subsequent session lookup failed"
+                        );
+                    }
                     return Ok(Self {
                         key_spec: format!(":{key_bytes}:{ktype}:{desc}"),
                         temp_key_id: Some(kid),
+                        fallback_ring: Some(fallback_ring),
                     });
                 }
             }
@@ -1056,7 +1121,7 @@ impl LinkedVolumeKey {
 impl Drop for LinkedVolumeKey {
     fn drop(&mut self) {
         if let Some(kid) = self.temp_key_id.take() {
-            revoke_and_unlink_key(kid);
+            revoke_and_unlink_key(kid, self.fallback_ring.take());
         }
     }
 }
@@ -1107,7 +1172,7 @@ fn search_key_in_keyring(keyring: i32, key_type: &str, desc: &str) -> Option<i32
     if rc < 0 { None } else { Some(rc as i32) }
 }
 
-fn link_key_to_keyring(key_id: i32, keyring: i32) -> bool {
+fn link_key_to_keyring(key_id: i32, keyring: i32) -> io::Result<()> {
     // SAFETY: scalar key serial IDs passed to `keyctl(KEYCTL_LINK, ...)`.
     let rc = unsafe {
         libc::syscall(
@@ -1117,10 +1182,14 @@ fn link_key_to_keyring(key_id: i32, keyring: i32) -> bool {
             keyring as libc::c_long,
         )
     };
-    rc >= 0
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
-fn revoke_and_unlink_key(key_id: i32) {
+fn revoke_and_unlink_key(key_id: i32, extra_ring: Option<i32>) {
     // SAFETY: scalar key serial IDs passed to `keyctl(KEYCTL_UNLINK / KEYCTL_REVOKE)`.
     unsafe {
         let _ = libc::syscall(
@@ -1129,6 +1198,14 @@ fn revoke_and_unlink_key(key_id: i32) {
             key_id as libc::c_long,
             KEY_SPEC_SESSION_KEYRING as libc::c_long,
         );
+        if let Some(ring) = extra_ring {
+            let _ = libc::syscall(
+                libc::SYS_keyctl,
+                KEYCTL_UNLINK,
+                key_id as libc::c_long,
+                ring as libc::c_long,
+            );
+        }
         let _ = libc::syscall(libc::SYS_keyctl, KEYCTL_REVOKE, key_id as libc::c_long);
     }
 }
@@ -2593,5 +2670,85 @@ mod tests {
         assert_eq!(t3.len(), 1);
         assert_eq!((t3[0].sector_start, t3[0].length), (0, 10000));
         assert_eq!(t3[0].params, "/dev/loop2 5000");
+    }
+
+    #[test]
+    fn finish_linked_rejects_denied_fallback_link_and_cleans_up_key() {
+        const SESSION_RING: i32 = 4242;
+        const KEY_ID: i32 = 7777;
+
+        // 1. Fallback search hits `@u`, but `KEYCTL_LINK` fails with EDQUOT -> MUST refuse AND clean up key!
+        let mut cleaned: Vec<(i32, Option<i32>)> = Vec::new();
+        let err = LinkedVolumeKey::finish_linked_with(
+            SESSION_RING,
+            "aurora-test-vk",
+            64,
+            |ring, ktype, _| {
+                if ring == KEY_SPEC_USER_KEYRING && ktype == "user" {
+                    Some(KEY_ID)
+                } else {
+                    None
+                }
+            },
+            |_, _| Err(io::Error::from_raw_os_error(libc::EDQUOT)),
+            |kid, ring| cleaned.push((kid, ring)),
+        )
+        .err()
+        .expect("denied fallback link must fail");
+        assert!(err.to_string().contains("failed to link volume key"), "{err}");
+        assert_eq!(cleaned, vec![(KEY_ID, Some(KEY_SPEC_USER_KEYRING))]);
+
+        // 2. Fallback link returns Ok, but re-lookup in session keyring still misses -> MUST refuse AND clean up!
+        cleaned.clear();
+        let err = LinkedVolumeKey::finish_linked_with(
+            SESSION_RING,
+            "aurora-test-vk",
+            64,
+            |ring, ktype, _| {
+                if ring == KEY_SPEC_USER_KEYRING && ktype == "user" {
+                    Some(KEY_ID)
+                } else {
+                    None
+                }
+            },
+            |_, _| Ok(()),
+            |kid, ring| cleaned.push((kid, ring)),
+        )
+        .err()
+        .expect("unverified session lookup after link must fail");
+        assert!(err.to_string().contains("subsequent session lookup failed"), "{err}");
+        assert_eq!(cleaned, vec![(KEY_ID, Some(KEY_SPEC_USER_KEYRING))]);
+
+        // 3. Fallback link returns Ok AND subsequent session lookup confirms KEY_ID -> returns Ok!
+        let linked = std::cell::Cell::new(false);
+        cleaned.clear();
+        let mut vk = LinkedVolumeKey::finish_linked_with(
+            SESSION_RING,
+            "aurora-test-vk",
+            64,
+            |ring, ktype, _| {
+                if ktype != "user" {
+                    return None;
+                }
+                if ring == KEY_SPEC_USER_KEYRING || (ring == SESSION_RING && linked.get()) {
+                    Some(KEY_ID)
+                } else {
+                    None
+                }
+            },
+            |kid, dst| {
+                assert_eq!((kid, dst), (KEY_ID, SESSION_RING));
+                linked.set(true);
+                Ok(())
+            },
+            |kid, ring| cleaned.push((kid, ring)),
+        )
+        .expect("verified fallback link should succeed");
+        assert_eq!(vk.key_spec, ":64:user:aurora-test-vk");
+        assert_eq!(vk.temp_key_id, Some(KEY_ID));
+        assert_eq!(vk.fallback_ring, Some(KEY_SPEC_USER_KEYRING));
+        assert!(cleaned.is_empty());
+        // Disarm real kernel Drop cleanup for fake key serial.
+        vk.temp_key_id = None;
     }
 }

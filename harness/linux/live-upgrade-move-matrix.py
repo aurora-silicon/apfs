@@ -382,6 +382,89 @@ echo "VM_REFUSALS_ALL_OK"
         )
 
 
+def run_mlock_fail_case(base, aurora_stub: Path, apfuse_bin: Path, initrd: Path, kernel: Path, case_dir: Path):
+    """Prove forced mlockall failure at the root DM swap leaves zero inactive table or backing."""
+    t0 = time.monotonic()
+    name = "kvm-4k-live-mlock-fail-cleanup"
+    try:
+        fix = base.build_multi_partition_fixture(
+            case_dir, apfuse_bin, layout="j616s-4k", sector_size=4096, root_kind="luks2-btrfs"
+        )
+        p_stub = f"/dev/vda{fix.stub_part}"
+        p_esp = f"/dev/vda{fix.esp_part}"
+        p_boot = f"/dev/vda{fix.boot_part}"
+        p_root = f"/dev/vda{fix.root_part}"
+
+        vm_script = f"""set -euo pipefail
+for m in virtio_pci virtio_blk dm_mod dm_crypt dm_mirror dm_log dm_region_hash loop btrfs ext4 vfat fat nls_cp437 nls_iso8859-1; do
+    modprobe "$m" 2>/dev/null || true
+done
+for i in $(seq 1 50); do
+    if test -b {p_root}; then break; fi
+    sleep 0.1
+done
+{base.kvm_power_setup_bash(True, 80)}
+{guest_pty_helper_py()}
+
+echo -n "{base.TEST_PASSPHRASE}" | cryptsetup open --batch-mode {p_root} root -
+mkdir -p /mnt/root /mnt/boot /mnt/efi
+mount /dev/mapper/root /mnt/root
+mount {p_boot} /mnt/boot
+mount {p_esp} /mnt/efi
+
+# Force mlockall failure specifically on the `root` DM swap!
+export AURORA_STUB_LIVE_FORCE_MLOCK_FAIL=root
+if python3 /tmp/run_pty.py "{base.TEST_PASSPHRASE}" \
+    aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
+    --target-mb {fix.stub_target_mib} --chunk-mb 4 \
+    --power-supply-root /tmp/pwr --chassis-type laptop --commit; then
+    echo "FAIL_MLOCK_DID_NOT_REFUSE"; exit 1
+fi
+
+# Verify ZERO inactive DM table was left on `root`, no temporary backing or loop remains,
+# and ESP + /boot + /mnt/root are all mounted and intact!
+INACTIVE=$(dmsetup table --inactive root 2>/dev/null || true)
+if test -n "$INACTIVE"; then
+    echo "FAIL_INACTIVE_TABLE_LEFT: $INACTIVE"; exit 1
+fi
+if dmsetup ls | grep -q aurora-move-backing; then
+    echo "FAIL_BACKING_LEFT"; exit 1
+fi
+if test -n "$(losetup -a)"; then
+    echo "FAIL_LOOP_LEFT: $(losetup -a)"; exit 1
+fi
+mountpoint -q /mnt/root || {{ echo "FAIL_ROOT_UNMOUNTED"; exit 1; }}
+mountpoint -q /mnt/boot || {{ echo "FAIL_BOOT_UNMOUNTED"; exit 1; }}
+mountpoint -q /mnt/efi || {{ echo "FAIL_EFI_UNMOUNTED"; exit 1; }}
+{sha_checks_bash("/mnt/root", fix.root_sums)}
+{sha_checks_bash("/mnt/boot", fix.boot_sums)}
+{sha_checks_bash("/mnt/efi", fix.esp_sums)}
+
+umount /mnt/efi /mnt/boot /mnt/root
+cryptsetup close root
+echo "VM_MLOCK_FAIL_CLEANUP_OK"
+"""
+        rc, out, _ = base.run_kvm_guest(initrd, kernel, fix.img, 4096, vm_script, timeout=180)
+        if rc != 0 or "VM_MLOCK_FAIL_CLEANUP_OK" not in out:
+            raise AssertionError(f"mlock-fail VM failed (rc={rc}):\n{out[-1200:]}")
+        gpt_parts = base.verify_dual_gpt_entries(fix.img, 4096)
+        assert gpt_parts[fix.stub_part][1] * 4096 == fix.stub_orig_mib * MIB
+        for pnum, (ps, pl, exp_sha) in fix.protected_ranges.items():
+            assert base.sha256_range(fix.img, ps * 4096, pl * 4096) == exp_sha
+
+        return base.CaseResult(
+            name, "kvm", "j616s-4k", 4096, "mlock-fail-root", "clean-unwind",
+            "PASS", time.monotonic() - t0,
+            "forced mlockall ENOMEM on root swap refused cleanly; dmsetup table --inactive root empty; backing/loop/mounts/GPT intact",
+        )
+    except Exception as e:
+        return base.CaseResult(
+            name, "kvm", "j616s-4k", 4096, "mlock-fail-root", "clean-unwind",
+            "FAIL", time.monotonic() - t0,
+            " | ".join(l.strip() for l in str(e).splitlines() if l.strip())[-280:],
+        )
+
+
 def run_direct_extend_case(base, aurora_stub: Path, apfuse_bin: Path, initrd: Path, kernel: Path, case_dir: Path):
     """Prove unencrypted layout with contiguous free space grows stub in place directly (no relocation)."""
     t0 = time.monotonic()
@@ -542,6 +625,9 @@ def main():
             fault_at="after-chunk-checkpoint:mid", do_rollback=True,
         )),
         ("kvm-4k-live-safety-refusals", lambda d: run_refusal_case(
+            base, args.bin, args.apfuse_bin, initrd, kernel, d,
+        )),
+        ("kvm-4k-live-mlock-fail-cleanup", lambda d: run_mlock_fail_case(
             base, args.bin, args.apfuse_bin, initrd, kernel, d,
         )),
     ]
