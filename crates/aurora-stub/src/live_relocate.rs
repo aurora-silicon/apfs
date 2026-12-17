@@ -468,7 +468,7 @@ impl DmControl {
         };
         let mut resume_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
-        let _mlock = MlockGuard::lock();
+        let _mlock = MlockGuard::lock()?;
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
             let _ = self.table_clear(name);
             refuse!("DM_DEV_SUSPEND(suspend, {name}) failed: {e}");
@@ -508,7 +508,7 @@ impl DmControl {
         let mut clear_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
 
-        let _mlock = MlockGuard::lock();
+        let _mlock = MlockGuard::lock()?;
 
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
             let _ = self.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut clear_buf);
@@ -572,10 +572,27 @@ struct MlockGuard {
 }
 
 impl MlockGuard {
-    fn lock() -> Self {
-        // SAFETY: standard POSIX mlockall to prevent page faults while root DM is suspended.
-        let rc = unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
-        Self { locked: rc == 0 }
+    fn lock() -> Result<Self> {
+        let try_mlock = || unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) };
+        if try_mlock() == 0 {
+            return Ok(Self { locked: true });
+        }
+        // Best-effort raise RLIMIT_MEMLOCK as root before retrying once.
+        let unlim = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: valid rlimit struct for RLIMIT_MEMLOCK.
+        unsafe {
+            let _ = libc::setrlimit(libc::RLIMIT_MEMLOCK, &unlim);
+        }
+        if try_mlock() == 0 {
+            return Ok(Self { locked: true });
+        }
+        Err(Error::Refused(format!(
+            "mlockall(MCL_CURRENT | MCL_FUTURE) failed before DM suspend ({}); refusing to suspend root backing unlocked",
+            io::Error::last_os_error()
+        )))
     }
 }
 
@@ -850,7 +867,10 @@ struct LinkedVolumeKey {
 impl LinkedVolumeKey {
     fn acquire(
         crypt_table: &LiveCryptTable,
-        part_path: &Path,
+        disk: &Path,
+        root_old_start_bytes: u64,
+        payload_offset_bytes: u64,
+        sector_size: u64,
         has_tokens: bool,
         auth_policy: ResizeAuthPolicy,
     ) -> Result<Self> {
@@ -873,7 +893,9 @@ impl LinkedVolumeKey {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let desc = format!("aurora-live-vk-{}-{:x}", std::process::id(), ts);
+        let pid = std::process::id();
+        let desc = format!("aurora-live-vk-{pid}-{ts:x}");
+        let probe_name = format!("aurora-vk-probe-{pid}");
         // Join a fresh anonymous session keyring attached directly to `current->cred`
         // BEFORE spawning `cryptsetup`. Unlike `KEYCTL_GET_KEYRING_ID(@s, 1)` (which
         // can fall back to `@us` without attaching a session keyring on non-PAM /
@@ -882,25 +904,54 @@ impl LinkedVolumeKey {
         // with full possessor permissions across all Linux kernels.
         let session_keyring_id = join_anonymous_session_keyring()?;
         let link_arg = format!("@s::%user:{desc}");
-        let part_s = part_path.to_string_lossy().to_string();
+
+        // Attach a temporary read-only loop device covering ONLY the LUKS2 header +
+        // one payload sector. Using `cryptsetup open --readonly --link-vk-to-keyring`
+        // on this read-only loop avoids EBUSY on the mounted root partition AND works
+        // identically on cryptsetup 2.7.0 (where `--test-passphrase` does not link
+        // keys) through 2.8.x+, while still prompting at most once.
+        let hdr_window = payload_offset_bytes.saturating_add(sector_size.max(4096) * 16);
+        let hdr_loop = LoopBacking::attach_readonly_slice(
+            disk,
+            sector_size,
+            root_old_start_bytes,
+            hdr_window,
+        )?;
+        let hdr_dev = hdr_loop.path.to_string_lossy().to_string();
+
+        struct ProbeCloseGuard(String);
+        impl Drop for ProbeCloseGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("cryptsetup")
+                    .args(["close", &self.0])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _close_probe = ProbeCloseGuard(probe_name.clone());
 
         // 2. Try enrolled token non-interactively if requested or available.
         if matches!(auth_policy, ResizeAuthPolicy::TokenOnly) {
             let st = Command::new("cryptsetup")
                 .args([
                     "open",
-                    "--test-passphrase",
+                    "--readonly",
                     "--token-only",
                     "--batch-mode",
                     "--link-vk-to-keyring",
                     &link_arg,
-                    &part_s,
+                    &hdr_dev,
+                    &probe_name,
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output()?;
             if st.status.success() {
+                drop(_close_probe);
+                drop(hdr_loop);
                 return Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes);
             }
             refuse!(
@@ -913,18 +964,21 @@ impl LinkedVolumeKey {
             let st = Command::new("cryptsetup")
                 .args([
                     "open",
-                    "--test-passphrase",
+                    "--readonly",
                     "--token-only",
                     "--batch-mode",
                     "--link-vk-to-keyring",
                     &link_arg,
-                    &part_s,
+                    &hdr_dev,
+                    &probe_name,
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .output()?;
             if st.status.success() {
+                drop(_close_probe);
+                drop(hdr_loop);
                 return Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes);
             }
         }
@@ -940,12 +994,13 @@ impl LinkedVolumeKey {
         let mut cmd = Command::new("cryptsetup");
         cmd.args([
             "open",
-            "--test-passphrase",
+            "--readonly",
             "--tries",
             "1",
             "--link-vk-to-keyring",
             &link_arg,
-            &part_s,
+            &hdr_dev,
+            &probe_name,
         ]);
         if unsafe { libc::isatty(libc::STDIN_FILENO) == 1 } {
             cmd.stdin(Stdio::inherit());
@@ -966,6 +1021,8 @@ impl LinkedVolumeKey {
         if !st.success() {
             refuse!("cryptsetup volume-key authentication failed or was cancelled");
         }
+        drop(_close_probe);
+        drop(hdr_loop);
         Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes)
     }
 
@@ -1093,6 +1150,43 @@ struct LoopBacking {
 }
 
 impl LoopBacking {
+    fn attach_readonly_slice(
+        disk: &Path,
+        sector_size: u64,
+        offset_bytes: u64,
+        sizelimit_bytes: u64,
+    ) -> Result<Self> {
+        let out = Command::new("losetup")
+            .args([
+                "--show",
+                "-f",
+                "-r",
+                "--sector-size",
+                &sector_size.to_string(),
+                "--offset",
+                &offset_bytes.to_string(),
+                "--sizelimit",
+                &sizelimit_bytes.to_string(),
+                &disk.to_string_lossy(),
+            ])
+            .output()?;
+        if !out.status.success() {
+            refuse!(
+                "losetup -r slice failed for {}: {}",
+                disk.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        if path.as_os_str().is_empty() {
+            refuse!("losetup returned an empty loop device path");
+        }
+        Ok(Self {
+            path,
+            detached: false,
+        })
+    }
+
     fn attach(disk: &Path, sector_size: u64) -> Result<Self> {
         let out = Command::new("losetup")
             .args([
@@ -1714,7 +1808,10 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
     //    Btrfs so if authentication is cancelled, Btrfs is not even touched!
     let vk = LinkedVolumeKey::acquire(
         &crypt_table,
-        &plan.root_part_path,
+        &opts.disk,
+        plan.root_old_start_lba * plan.sector_size,
+        plan.payload_offset_bytes,
+        plan.sector_size,
         plan.has_tokens,
         opts.auth_policy,
     )?;
