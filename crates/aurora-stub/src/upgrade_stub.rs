@@ -2538,6 +2538,13 @@ where
     // never touch LocalPolicy or SEP).
     let fw_already_current =
         installed_rel.version == args.firmware && installed_rel.build == ipsw_build;
+    // Growth and no-op paths retain the current boot policy. An enrolled
+    // payload hash alone cannot prove that its fuOS manifest is authorized.
+    if fw_already_current {
+        let active = preboot_active.as_deref()
+            .ok_or_else(|| Error::Refused("no active boot directory".into()))?;
+        firmware::verify_paired_stage1(&ro, &sys, active, true)?;
+    }
     if fw_already_current && needs_grow && !ro.is_image {
         firmware::check_growth_floor(&ro.stub, &installed_rel.version, Path::new("/proc/device-tree/chosen"))?;
     }
@@ -2876,8 +2883,29 @@ where
 
     // Backup verification can take minutes. Leave the verified backups and
     // the BackedUp record available to checked rollback on refusal.
+    let recheck_retained_pair = || -> Result<()> {
+        if !fw_already_current || !needs_grow {
+            return Ok(());
+        }
+        let current = Session::open(Options {
+            device: args.device.clone(),
+            container: Some(container_uuid),
+            journal: args.journal.clone(),
+            isc: Some(args.isc.clone()),
+            commit: false,
+        }, false)?;
+        if current.stub.vgid != vgid || !current.journal.is_empty()
+            || Some(source_digest(&current)?) != state.source_sha256
+        {
+            refuse!("the current stub changed during growth preflight");
+        }
+        let active = boot::active(&current.stub, Role::Preboot)?
+            .ok_or_else(|| Error::Refused("no active boot directory".into()))?;
+        let sys = SystemState::read(&current.stub)?;
+        firmware::verify_paired_stage1(&current, &sys, &active, true)
+    };
     let verify_before_staging = |grown: bool| {
-        require_power().map_err(|e| {
+        require_power().and_then(|_| recheck_retained_pair()).map_err(|e| {
             let reason = match e {
                 Error::Refused(reason) => reason,
                 other => other.to_string(),
@@ -4639,6 +4667,7 @@ mod tests {
         )
         .unwrap();
 
+        let original_manifest;
         // Enroll the installed boot.bin on Preboot so `boot::enrolled_for` sees a paired installed stub.
         {
             let mut s = Session::open(
@@ -4710,6 +4739,7 @@ mod tests {
                 isc.remove(&existing).unwrap();
             }
             let lpnh = hex_upper(&[0x44u8; 48]);
+            original_manifest = fuos_im4m.clone();
             isc.write_new(&[
                 (iscp::path(&env.vgid, &lpnh, Part::Main), main_pol),
                 (iscp::path(&env.vgid, &lpnh, Part::Recovery), rec_pol),
@@ -4736,6 +4766,28 @@ mod tests {
         args.commit = true;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
+        // Keep boot.bin, the enrolled object and both policies intact.
+        // Only the separate fuOS manifest disagrees with the policy coih.
+        let path = iscp::path(&env.vgid, &hex_upper(&[0x44u8; 48]), Part::Fuos);
+        let replace_manifest = |bytes| {
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            isc.remove(std::slice::from_ref(&path)).unwrap();
+            isc.write_new(&[(path.clone(), bytes)]).unwrap();
+        };
+        replace_manifest(im4m(&[], &[(b"fuos", sha384(b"unrelated Stage 1"))]));
+        for (target, commit) in [(256, false), (256, true), (304, false), (304, true)] {
+            args.grow_target_mb = target;
+            args.commit = commit;
+            let error = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None)
+                .unwrap_err().to_string();
+            assert!(error.contains("fuOS manifest"), "{error}");
+            assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), before_size);
+            assert!(!args.state_path.as_ref().unwrap().exists());
+            assert!(startup.history.is_empty() && !sep.committed);
+        }
+        replace_manifest(original_manifest);
+        args.grow_target_mb = 256;
+        args.commit = true;
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
         assert!(!sep.committed, "no SEP commit when already up to date");
         assert!(!args.state_path.as_ref().unwrap().exists(), "no upgrade state written on no-op");
