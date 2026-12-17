@@ -261,6 +261,9 @@ commands:
       --grow-stub              grow stub container in place if smaller than target (default on in automatic mode)
       --no-grow-stub           skip automatic in-place stub growth
       --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
+      --recovery-image <path>  verified independent aurora-relocate recovery image/dir for live root move
+      --allow-no-recovery-image
+                               opt in to live root move without a locally verified recovery image
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
       --poweroff               power off automatically after ReadyForRecovery
   shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
@@ -275,6 +278,9 @@ commands:
       --live                   online shrink + live dm-mirror move of mounted LUKS2 root (no reboot)
       --token-only             with --live, require an enrolled LUKS2 token (never prompt)
       --non-interactive        with --live, never prompt interactively on a terminal
+      --recovery-image <path>  with --live, verified independent aurora-relocate recovery image/dir
+      --allow-no-recovery-image
+                               with --live, opt in without a locally verified recovery image
       --disk <path>            whole disk containing the GPT partition table
       --device <path>          stub partition to grow in place
       --target-mb <mb>         new stub partition size in MiB (must be larger than current)
@@ -398,6 +404,8 @@ struct Args {
     no_grow_apfs: bool,
     relocate_resume: bool,
     relocate_live: bool,
+    recovery_image: Option<PathBuf>,
+    allow_no_recovery_image: bool,
     power_supply_root: Option<PathBuf>,
     chassis_type: Option<String>,
 }
@@ -549,6 +557,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--poweroff",
             "--token-only",
             "--non-interactive",
+            "--recovery-image",
+            "--allow-no-recovery-image",
             "--power-supply-root",
             "--chassis-type",
         ],
@@ -575,6 +585,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--live",
             "--token-only",
             "--non-interactive",
+            "--recovery-image",
+            "--allow-no-recovery-image",
             "--skip-power-check",
             "--power-supply-root",
             "--chassis-type",
@@ -635,6 +647,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--no-grow-apfs"
                 | "--resume"
                 | "--live"
+                | "--allow-no-recovery-image"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -779,6 +792,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--allow-no-recovery-image" => {
+                    if std::mem::replace(&mut a.allow_no_recovery_image, true) {
+                        return Err(usage("--allow-no-recovery-image given twice".into()));
+                    }
+                    continue;
+                }
                 "--probe-main-full" => {
                     if std::mem::replace(&mut a.probe_main_full, true) {
                         return Err(usage("--probe-main-full given twice".into()));
@@ -879,6 +898,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--chunk-mb" => a.chunk_mb.replace(value).map(drop),
             "--journal-file" => a.journal_file.replace(value.into()).map(drop),
             "--journal-lba" => a.journal_lba.replace(value).map(drop),
+            "--recovery-image" => a.recovery_image.replace(value.into()).map(drop),
             "--power-supply-root" => a.power_supply_root.replace(value.into()).map(drop),
             "--chassis-type" => a.chassis_type.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
@@ -1110,6 +1130,8 @@ fn run(mut a: Args) -> Result<(), Error> {
                 skip_power_check: a.skip_power_check,
                 power_supply_root: a.power_supply_root.clone(),
                 chassis_type: a.chassis_type.clone(),
+                recovery_image: a.recovery_image.clone(),
+                allow_no_recovery_image: a.allow_no_recovery_image,
             });
         }
         return stub_relocate::run_relocate_grow(&stub_relocate::RelocateOptions {
@@ -1473,6 +1495,8 @@ fn upgrade_stub_command(
         chassis_type: a.chassis_type,
         token_only: a.token_only,
         non_interactive: a.non_interactive,
+        recovery_image: a.recovery_image,
+        allow_no_recovery_image: a.allow_no_recovery_image,
         #[cfg(test)]
         skip_container_backup_for_test: false,
     };
@@ -2141,23 +2165,31 @@ mod tests {
             "--device=/dev/nvme0n1p10",
             "--target-mb=8192",
             "--token-only",
+            "--recovery-image=/mnt/aurora-recovery/initramfs-aurora-relocate.img",
             "--dry-run",
         ])
         .unwrap();
         assert_eq!(live.command, "relocate-grow");
         assert!(live.relocate_live);
         assert!(live.token_only);
+        assert_eq!(
+            live.recovery_image.as_deref(),
+            Some(std::path::Path::new("/mnt/aurora-recovery/initramfs-aurora-relocate.img"))
+        );
+        assert!(!live.allow_no_recovery_image);
         assert!(matches!(live.mode, Some(firmware::Mode::DryRun)));
 
         let no_grow = parse_args(&[
             "upgrade-stub",
             "--no-grow-stub",
             "--non-interactive",
+            "--allow-no-recovery-image",
             "--dry-run",
         ])
         .unwrap();
         assert!(no_grow.no_grow_stub);
         assert!(no_grow.non_interactive);
+        assert!(no_grow.allow_no_recovery_image);
         assert!(!no_grow.grow_stub);
 
         // --grow-stub and --no-grow-stub conflict.

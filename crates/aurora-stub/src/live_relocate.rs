@@ -185,6 +185,8 @@ pub struct LiveRelocateOptions {
     pub skip_power_check: bool,
     pub power_supply_root: Option<PathBuf>,
     pub chassis_type: Option<String>,
+    pub recovery_image: Option<PathBuf>,
+    pub allow_no_recovery_image: bool,
 }
 
 /// High-level plan returned by [`plan_live_relocate_grow`].
@@ -249,6 +251,7 @@ pub struct LiveLuksPlan {
     #[allow(dead_code)]
     pub current_mapping_bytes: u64,
     pub target_inner_bytes: u64,
+    pub verified_recovery: Option<PathBuf>,
 }
 
 /// Decode a Linux kernel `huge_encode_dev` `u64` into `(major, minor)`.
@@ -451,58 +454,85 @@ impl DmControl {
         refuse!("DM_TABLE_STATUS({name}) exceeded buffer limit")
     }
 
-    /// Acquire `mlockall` and prepare ioctl buffers BEFORE loading any inactive
-    /// table, then atomically suspend -> resume in-process. An RAII guard clears
-    /// the inactive table on any failure before resume.
+    /// Verify in-place (zero heap allocations on the healthy path) that `name`
+    /// has a `mirror` segment reporting 100% sync and `AA` leg health, using a
+    /// caller-owned buffer and pre-built ioctl header suitable for calling
+    /// while the DM device is suspended.
+    fn verify_mirror_complete_noalloc(
+        &self,
+        name: &str,
+        status_hdr_bytes: &[u8; 312],
+        buf: &mut [u8],
+        force_degraded: bool,
+    ) -> Result<()> {
+        if force_degraded {
+            return Err(Error::Verify(format!(
+                "dm-mirror leg degraded after suspend on {name} (injected AD)"
+            )));
+        }
+        buf.fill(0);
+        buf[..312].copy_from_slice(status_hdr_bytes);
+        self.ioctl_raw(DM_TABLE_STATUS_CMD, buf)
+            .map_err(|e| Error::Refused(format!("DM_TABLE_STATUS({name}) while suspended failed: {e}")))?;
+        verify_mirror_status_ioctl_buf(name, buf)
+    }
+
+    /// Acquire `mlockall`, mask termination signals, and prepare ioctl buffers
+    /// BEFORE loading any inactive table, then atomically suspend -> resume
+    /// in-process. If suspend fails, the inactive table is cleared. If resume
+    /// fails, the inactive table is cleared and the previous table is resumed
+    /// using a pre-initialized fallback buffer so the device is never left frozen.
     fn atomic_swap(&self, name: &str, targets: &[DmTarget], secure: bool) -> Result<()> {
         let mut suspend_buf: [u8; 312] = unsafe {
             std::mem::transmute(init_dm_ioctl(name, None, 312, DM_SUSPEND_FLAG)?)
         };
-        let mut resume_buf: [u8; 312] =
+        let resume_buf: [u8; 312] =
+            unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
+        let fallback_resume_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
         let clear_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
+
         let _mlock = MlockGuard::lock_for(name)?;
         self.table_load(name, targets, secure)?;
 
-        struct InactiveTableGuard<'a> {
-            ctl: &'a DmControl,
-            clear_buf: [u8; 312],
-            armed: bool,
-        }
-        impl Drop for InactiveTableGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let _ = self.ctl.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut self.clear_buf);
-                }
-            }
-        }
         let mut inactive = InactiveTableGuard {
             ctl: self,
             clear_buf,
             armed: true,
         };
+        let _sigmask = SignalMaskGuard::block_termination_signals()?;
 
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
             refuse!("DM_DEV_SUSPEND(suspend, {name}) failed: {e}");
         }
-        // Resume activates the loaded table (clearing the inactive slot).
+        // Device is now suspended: transfer cleanup ownership to SuspendGuard,
+        // which clears the inactive table and resumes the old table if resume fails.
         inactive.armed = false;
-        if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut resume_buf) {
-            refuse!("DM_DEV_SUSPEND(resume, {name}) failed: {e}");
-        }
+        let guard = SuspendGuard {
+            ctl: self,
+            resume_buf,
+            fallback_resume_buf,
+            clear_buf,
+            active: true,
+        };
+        guard.commit_resume().map_err(|e| {
+            Error::Refused(format!("DM_DEV_SUSPEND(resume, {name}) failed: {e}"))
+        })?;
         Ok(())
     }
 
-    /// Acquire `mlockall`, pre-load `targets` while LIVE, then:
+    /// Acquire `mlockall`, mask termination signals, pre-load `targets` while LIVE, then:
     /// 1. `DM_DEV_SUSPEND` (flushes all in-flight mirrored writes to BOTH legs),
-    /// 2. `fdatasync(disk)` + write A/B journal slot + `fdatasync(disk)` + readback verify,
-    /// 3. Optional fault injection right after journal commit (before resume),
-    /// 4. `DM_DEV_RESUME` (activates `targets`).
+    /// 2. Re-verify `dm-mirror` status is still `AA` and 100% synced (zero allocations),
+    /// 3. `fdatasync(disk)` + write A/B journal slot + `fdatasync(disk)` + readback verify,
+    /// 4. Optional fault injection right after journal commit (before resume),
+    /// 5. `DM_DEV_RESUME` (activates `targets`).
     ///
-    /// If locking fails, no inactive table is loaded. If suspend or journal
-    /// verification fails, clears the inactive table and resumes the OLD table
-    /// so `/` is NEVER left suspended or with a stale inactive table.
+    /// If locking fails, no inactive table is loaded. If suspend, post-suspend
+    /// mirror health check, journal verification, or resume fails, clears the
+    /// inactive table and resumes the OLD table so `/` is NEVER left suspended
+    /// or with a stale inactive table.
     #[allow(clippy::too_many_arguments)]
     fn atomic_checkpoint_swap(
         &self,
@@ -512,6 +542,7 @@ impl DmControl {
         journal_slot_offset: u64,
         slot_bytes: &[u8],
         readback_buf: &mut [u8],
+        status_buf: &mut [u8],
         fault_before_resume: Option<&str>,
     ) -> Result<()> {
         let mut suspend_buf: [u8; 312] = unsafe {
@@ -519,47 +550,43 @@ impl DmControl {
         };
         let resume_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
-        let mut clear_buf: [u8; 312] =
+        let fallback_resume_buf: [u8; 312] =
             unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
+        let clear_buf: [u8; 312] =
+            unsafe { std::mem::transmute(init_dm_ioctl(name, None, 312, 0)?) };
+        let status_hdr_bytes: [u8; 312] =
+            unsafe { std::mem::transmute(init_dm_ioctl(name, None, status_buf.len(), 0)?) };
+        let force_degraded = std::env::var("AURORA_STUB_LIVE_FORCE_POST_SUSPEND_DEGRADED")
+            .is_ok_and(|v| v == "1");
 
         let _mlock = MlockGuard::lock_for(name)?;
         self.table_load(name, targets, false)?;
 
+        let mut inactive = InactiveTableGuard {
+            ctl: self,
+            clear_buf,
+            armed: true,
+        };
+        let _sigmask = SignalMaskGuard::block_termination_signals()?;
+
         if let Err(e) = self.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut suspend_buf) {
-            let _ = self.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut clear_buf);
             refuse!("DM_DEV_SUSPEND(suspend, {name}) failed: {e}");
         }
-
-        // RAII guard ensures DM_DEV_RESUME runs even on early error or panic!
-        struct SuspendGuard<'a> {
-            ctl: &'a DmControl,
-            resume_buf: [u8; 312],
-            clear_buf: [u8; 312],
-            active: bool,
-        }
-        impl SuspendGuard<'_> {
-            fn commit_resume(mut self) -> io::Result<()> {
-                self.active = false;
-                self.ctl.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut self.resume_buf)
-            }
-        }
-        impl Drop for SuspendGuard<'_> {
-            fn drop(&mut self) {
-                if self.active {
-                    let _ = self.ctl.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut self.clear_buf);
-                    let _ = self.ctl.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut self.resume_buf);
-                }
-            }
-        }
+        inactive.armed = false;
 
         let guard = SuspendGuard {
             ctl: self,
             resume_buf,
+            fallback_resume_buf,
             clear_buf,
             active: true,
         };
 
         // Zero allocations, zero `/` filesystem calls while suspended!
+        // Re-verify mirror leg health (`AA`) and 100% sync AFTER suspend flushed
+        // all in-flight writes, before committing the journal slot.
+        self.verify_mirror_complete_noalloc(name, &status_hdr_bytes, status_buf, force_degraded)?;
+
         disk.sync_data()?;
         disk.write_all_at(slot_bytes, journal_slot_offset)?;
         disk.sync_data()?;
@@ -580,6 +607,165 @@ impl DmControl {
         })?;
         Ok(())
     }
+}
+
+trait DmIoctlRaw {
+    fn ioctl_raw(&self, cmd: u32, buf: &mut [u8]) -> io::Result<()>;
+}
+
+impl DmIoctlRaw for DmControl {
+    fn ioctl_raw(&self, cmd: u32, buf: &mut [u8]) -> io::Result<()> {
+        DmControl::ioctl_raw(self, cmd, buf)
+    }
+}
+
+struct InactiveTableGuard<'a, C: DmIoctlRaw> {
+    ctl: &'a C,
+    clear_buf: [u8; 312],
+    armed: bool,
+}
+
+impl<C: DmIoctlRaw> Drop for InactiveTableGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.ctl.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut self.clear_buf);
+        }
+    }
+}
+
+/// RAII guard for a suspended DM device. `commit_resume()` only disarms the
+/// fallback if `DM_DEV_SUSPEND(resume)` returns `Ok(())`; on any error (or
+/// early unwind while suspended), `Drop` clears the inactive table and resumes
+/// the previous active table with a separate pre-initialized ioctl buffer.
+struct SuspendGuard<'a, C: DmIoctlRaw> {
+    ctl: &'a C,
+    resume_buf: [u8; 312],
+    fallback_resume_buf: [u8; 312],
+    clear_buf: [u8; 312],
+    active: bool,
+}
+
+impl<C: DmIoctlRaw> SuspendGuard<'_, C> {
+    fn commit_resume(mut self) -> io::Result<()> {
+        let res = self.ctl.ioctl_raw(DM_DEV_SUSPEND_CMD, &mut self.resume_buf);
+        if res.is_ok() {
+            self.active = false;
+        }
+        res
+    }
+}
+
+impl<C: DmIoctlRaw> Drop for SuspendGuard<'_, C> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.ctl.ioctl_raw(DM_TABLE_CLEAR_CMD, &mut self.clear_buf);
+            let _ = self
+                .ctl
+                .ioctl_raw(DM_DEV_SUSPEND_CMD, &mut self.fallback_resume_buf);
+        }
+    }
+}
+
+/// Mask catchable termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`)
+/// across a suspended DM window so the process cannot be terminated before
+/// `SuspendGuard` resumes `/`.
+struct SignalMaskGuard {
+    old_set: libc::sigset_t,
+    active: bool,
+}
+
+impl SignalMaskGuard {
+    fn block_termination_signals() -> Result<Self> {
+        // SAFETY: zero-initialized sigset_t populated via sigemptyset/sigaddset
+        // and passed to sigprocmask(SIG_BLOCK, &block, &old_set).
+        unsafe {
+            let mut block: libc::sigset_t = std::mem::zeroed();
+            let mut old_set: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&mut block) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                if libc::sigaddset(&mut block, sig) != 0 {
+                    return Err(io::Error::last_os_error().into());
+                }
+            }
+            if libc::sigprocmask(libc::SIG_BLOCK, &block, &mut old_set) != 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            Ok(Self {
+                old_set,
+                active: true,
+            })
+        }
+    }
+}
+
+impl Drop for SignalMaskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: restores the exact signal mask saved in `block_termination_signals`.
+            unsafe {
+                let _ = libc::sigprocmask(libc::SIG_SETMASK, &self.old_set, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+/// Parse a raw `DM_TABLE_STATUS` ioctl response buffer without heap allocation
+/// and verify that the `mirror` segment is still 100% synced with `AA` health.
+fn verify_mirror_status_ioctl_buf(name: &str, buf: &[u8]) -> Result<()> {
+    if buf.len() < std::mem::size_of::<DmIoctl>() {
+        refuse!("DM_TABLE_STATUS buffer too small for {name}");
+    }
+    let out_hdr: DmIoctl = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const DmIoctl) };
+    if (out_hdr.flags & DM_BUFFER_FULL_FLAG) != 0 {
+        refuse!("DM_TABLE_STATUS({name}) overflowed post-suspend buffer");
+    }
+    let data_start = out_hdr.data_start as usize;
+    let mut rel = 0usize;
+    let mut found_mirror = false;
+    for _ in 0..out_hdr.target_count {
+        let abs = data_start.saturating_add(rel);
+        if abs.saturating_add(40) > buf.len() {
+            refuse!("truncated DM_TABLE_STATUS response for {name}");
+        }
+        let spec: DmTargetSpec =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(abs) as *const DmTargetSpec) };
+        let ttype_end = spec
+            .target_type
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(DM_MAX_TYPE_NAME);
+        if &spec.target_type[..ttype_end] == b"mirror" {
+            found_mirror = true;
+            let param_start = abs + 40;
+            let param_end = buf[param_start..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| param_start + p)
+                .unwrap_or(buf.len());
+            let status_str = std::str::from_utf8(&buf[param_start..param_end])
+                .map_err(|_| Error::Verify(format!("non-UTF-8 dm-mirror status on {name}")))?;
+            match parse_mirror_status(status_str)? {
+                MirrorSync::Complete { .. } => {}
+                MirrorSync::Syncing { synced, total } => {
+                    return Err(Error::Verify(format!(
+                        "dm-mirror on {name} not 100% synced after suspend ({synced}/{total})"
+                    )));
+                }
+            }
+        }
+        if spec.next == 0 {
+            break;
+        }
+        rel = spec.next as usize;
+    }
+    if !found_mirror {
+        return Err(Error::Verify(format!(
+            "mirror target missing from {name} status after suspend"
+        )));
+    }
+    Ok(())
 }
 
 struct MlockGuard {
@@ -709,34 +895,44 @@ fn parse_crypt_key_bytes(key_spec: &str) -> Result<usize> {
 }
 
 /// Parse a `dm-mirror` runtime status string (from `DM_TABLE_STATUS` without
-/// `DM_STATUS_TABLE_FLAG`).
+/// `DM_STATUS_TABLE_FLAG`) without heap allocation.
 ///
 /// Format: `<num_devs> <dev0> <dev1> <synced>/<total> <num_health> <health_chars> ...`
 pub fn parse_mirror_status(status: &str) -> Result<MirrorSync> {
-    let toks: Vec<&str> = status.split_whitespace().collect();
-    if toks.len() < 4 {
+    let mut toks = status.split_whitespace();
+    let Some(num_devs_s) = toks.next() else {
         refuse!("truncated dm-mirror status: {status:?}");
-    }
-    let num_devs: usize = toks[0]
+    };
+    let num_devs: usize = num_devs_s
         .parse()
-        .map_err(|_| Error::Refused(format!("invalid dm-mirror device count {:?}", toks[0])))?;
+        .map_err(|_| Error::Refused(format!("invalid dm-mirror device count {num_devs_s:?}")))?;
     if num_devs != 2 {
         refuse!("expected 2-leg dm-mirror, got {num_devs}");
     }
-    let sync_idx = 1 + num_devs;
-    if toks.len() <= sync_idx + 2 {
-        refuse!("truncated dm-mirror health fields: {status:?}");
+    // Skip `<dev0> <dev1>`
+    if toks.next().is_none() || toks.next().is_none() {
+        refuse!("truncated dm-mirror status: {status:?}");
     }
-    let (synced_s, total_s) = toks[sync_idx]
+    let Some(sync_tok) = toks.next() else {
+        refuse!("truncated dm-mirror status: {status:?}");
+    };
+    // Skip `<num_health>` and read `<health_chars>`
+    let _num_health = toks
+        .next()
+        .ok_or_else(|| Error::Refused(format!("truncated dm-mirror health fields: {status:?}")))?;
+    let health_chars = toks
+        .next()
+        .ok_or_else(|| Error::Refused(format!("truncated dm-mirror health fields: {status:?}")))?;
+
+    let (synced_s, total_s) = sync_tok
         .split_once('/')
-        .ok_or_else(|| Error::Refused(format!("invalid dm-mirror sync ratio {:?}", toks[sync_idx])))?;
+        .ok_or_else(|| Error::Refused(format!("invalid dm-mirror sync ratio {sync_tok:?}")))?;
     let synced: u64 = synced_s
         .parse()
         .map_err(|_| Error::Refused(format!("invalid dm-mirror synced count {synced_s:?}")))?;
     let total: u64 = total_s
         .parse()
         .map_err(|_| Error::Refused(format!("invalid dm-mirror total count {total_s:?}")))?;
-    let health_chars = toks[sync_idx + 2];
     if health_chars != "AA" {
         return Err(Error::Verify(format!(
             "dm-mirror leg degraded during live move (health={health_chars:?}, status={status:?})"
@@ -844,7 +1040,7 @@ pub fn build_backing_targets(
                 length: clen,
                 target_type: "mirror".into(),
                 params: format!(
-                    "core 1 {region} 2 {backing_dev} {} {backing_dev} {}",
+                    "core 1 {region} 2 {backing_dev} {} {backing_dev} {} 1 handle_errors",
                     old_data_lba_512 + cstart,
                     new_data_lba_512 + cstart
                 ),
@@ -1325,16 +1521,44 @@ impl Drop for LoopBacking {
     }
 }
 
+/// Filter `/proc/self/mounts` options so they can be passed back to `mount -o`
+/// without losing security or filesystem options (`umask=`, `fmask=`, `dmask=`,
+/// `ro`, `nosuid`, `nodev`, `noexec`, `subvol=`, etc.) while dropping kernel-only
+/// status flags (such as `seclabel`) that `mount(8)` rejects.
+pub fn filter_remount_options(_fstype: &str, raw_options: &str) -> String {
+    raw_options
+        .split(',')
+        .map(str::trim)
+        .filter(|opt| !opt.is_empty() && *opt != "seclabel")
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn build_remount_command(m: &SavedMount) -> Command {
+    let opts = filter_remount_options(&m.fstype, &m.options);
+    let mut cmd = Command::new("mount");
+    cmd.args(["-t", &m.fstype]);
+    if !opts.is_empty() {
+        cmd.args(["-o", &opts]);
+    }
+    cmd.arg(&m.part_path).arg(&m.mountpoint);
+    cmd
+}
+
 /// RAII wrapper that unmounts non-root moving partitions (ESP, `/boot`) before
-/// relocation and guarantees remounting them afterwards or on error unwind.
+/// relocation and guarantees remounting them with their original mount options
+/// on early error unwind (before gen-1 journal persistence) or explicitly after
+/// `RelocatePhase::Completed`.
 struct TemporarilyUnmounted {
     unmounted: Vec<SavedMount>,
+    drop_remount: bool,
 }
 
 impl TemporarilyUnmounted {
     fn unmount_all(mounts: &[SavedMount]) -> Result<Self> {
         let mut guard = Self {
             unmounted: Vec::with_capacity(mounts.len()),
+            drop_remount: true,
         };
         // Unmount deepest mountpoints first (e.g. `/boot/efi` before `/boot`!).
         let mut ordered = mounts.to_vec();
@@ -1356,17 +1580,23 @@ impl TemporarilyUnmounted {
         Ok(guard)
     }
 
+    /// Disarm automatic remount on drop (called once generation 1 of the
+    /// relocation journal is persisted, so post-journal errors never remount
+    /// `/boot` or the ESP read-write at stale offsets and alter their 64 KiB
+    /// header prefixes). Saved mounts are retained for explicit `remount_all()`
+    /// after `RelocatePhase::Completed` is persisted.
+    fn disarm_drop(&mut self) {
+        self.drop_remount = false;
+    }
+
     fn remount_all(mut self) -> Result<()> {
+        self.drop_remount = false;
         // Remount shallowest mountpoints first (e.g. `/boot` before `/boot/efi`!).
         let mut ordered = std::mem::take(&mut self.unmounted);
         ordered.sort_by(|a, b| a.mountpoint.as_os_str().len().cmp(&b.mountpoint.as_os_str().len()));
         let mut first_err = None;
         for m in ordered {
-            let out = Command::new("mount")
-                .args(["-t", &m.fstype])
-                .arg(&m.part_path)
-                .arg(&m.mountpoint)
-                .output();
+            let out = build_remount_command(&m).output();
             match out {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => {
@@ -1395,16 +1625,13 @@ impl TemporarilyUnmounted {
 
 impl Drop for TemporarilyUnmounted {
     fn drop(&mut self) {
-        if self.unmounted.is_empty() {
+        if !self.drop_remount || self.unmounted.is_empty() {
             return;
         }
         let mut ordered = std::mem::take(&mut self.unmounted);
         ordered.sort_by(|a, b| a.mountpoint.as_os_str().len().cmp(&b.mountpoint.as_os_str().len()));
         for m in ordered {
-            let _ = Command::new("mount")
-                .args(["-t", &m.fstype])
-                .arg(&m.part_path)
-                .arg(&m.mountpoint)
+            let _ = build_remount_command(&m)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1492,7 +1719,15 @@ pub fn plan_live_relocate_grow(opts: &LiveRelocateOptions) -> Result<LiveGrowPla
         .get(ord_stub_pos + 1)
         .map_or(pri.last_usable_lba + 1, |p| p.start_lba);
     let immediate_gap = next_start_after_stub.saturating_sub(stub_part.end_lba + 1);
-    if immediate_gap >= needed_extra_sectors {
+    let journal_reserve_sectors = JOURNAL_TOTAL_BYTES / sector_size;
+    let direct_journal_lba = stub_relocate::align_down_4k_lba(
+        next_start_after_stub.saturating_sub(journal_reserve_sectors),
+        sector_size,
+    );
+    let stub_new_end_excl = stub_part.start_lba + stub_new_sectors;
+    if immediate_gap >= needed_extra_sectors + journal_reserve_sectors
+        && direct_journal_lba >= stub_new_end_excl
+    {
         return Ok(LiveGrowPlan::DirectExtend {
             stub_part_num: stub_part.part_num,
             cur_bytes,
@@ -1629,7 +1864,8 @@ pub fn plan_live_relocate_grow(opts: &LiveRelocateOptions) -> Result<LiveGrowPla
         non_root_mounts.extend(mounts);
     }
 
-    Ok(LiveGrowPlan::LiveLuksRelocate(Box::new(LiveLuksPlan {
+    let moving_part_nums: Vec<u32> = chain.iter().map(|p| p.part_num).collect();
+    let mut live_plan = LiveLuksPlan {
         disk: opts.disk.clone(),
         stub_partition: opts.stub_partition.clone(),
         stub_part_num: stub_part.part_num,
@@ -1639,7 +1875,7 @@ pub fn plan_live_relocate_grow(opts: &LiveRelocateOptions) -> Result<LiveGrowPla
         shift_sectors,
         shift_bytes,
         chunk_bytes,
-        moving_part_nums: chain.iter().map(|p| p.part_num).collect(),
+        moving_part_nums,
         non_root_mounts,
         root_part_num: root_part.part_num,
         root_part_path,
@@ -1655,7 +1891,244 @@ pub fn plan_live_relocate_grow(opts: &LiveRelocateOptions) -> Result<LiveGrowPla
         btrfs_devid,
         current_mapping_bytes,
         target_inner_bytes,
-    })))
+        verified_recovery: None,
+    };
+    live_plan.verified_recovery = verify_live_recovery_readiness(opts, &live_plan)?;
+
+    Ok(LiveGrowPlan::LiveLuksRelocate(Box::new(live_plan)))
+}
+
+const DEFAULT_RECOVERY_MOUNT_CANDIDATES: &[&str] = &[
+    "/run/aurora-recovery",
+    "/mnt/aurora-recovery",
+    "/var/lib/aurora-recovery",
+];
+
+/// Mountinfo entry used to resolve which backing device and filesystem type a
+/// recovery image path resides on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountInfoEntry {
+    dev_major: u32,
+    dev_minor: u32,
+    mountpoint: PathBuf,
+    fstype: String,
+    source: String,
+}
+
+fn parse_mountinfo_entries(content: &str) -> Vec<MountInfoEntry> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let ltoks: Vec<&str> = left.split_whitespace().collect();
+        let rtoks: Vec<&str> = right.split_whitespace().collect();
+        if ltoks.len() < 5 || rtoks.len() < 2 {
+            continue;
+        }
+        let Some((maj_s, min_s)) = ltoks[2].split_once(':') else {
+            continue;
+        };
+        let (Ok(dev_major), Ok(dev_minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+        out.push(MountInfoEntry {
+            dev_major,
+            dev_minor,
+            mountpoint: PathBuf::from(unescape_mount_path(ltoks[4])),
+            fstype: rtoks[0].to_string(),
+            source: unescape_mount_path(rtoks[1]),
+        });
+    }
+    out
+}
+
+fn find_mount_for_path<'a>(canon: &Path, entries: &'a [MountInfoEntry]) -> Option<&'a MountInfoEntry> {
+    entries
+        .iter()
+        .filter(|e| canon == e.mountpoint || canon.starts_with(&e.mountpoint))
+        .max_by_key(|e| e.mountpoint.as_os_str().len())
+}
+
+fn is_volatile_fstype(fstype: &str) -> bool {
+    matches!(
+        fstype,
+        "tmpfs" | "ramfs" | "devtmpfs" | "proc" | "sysfs" | "cgroup" | "cgroup2" | "debugfs"
+            | "tracefs" | "securityfs" | "pstore" | "efivarfs" | "rootfs" | "overlay"
+            | "fuse.overlayfs"
+    )
+}
+
+fn directory_has_relocate_recovery_payload(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "aurora-relocate-initramfs.sh",
+        "aurora-relocate.service",
+        "usr/bin/aurora-relocate-initramfs.sh",
+        "usr/lib/systemd/system/aurora-relocate.service",
+        "initramfs-aurora-relocate.img",
+    ];
+    MARKERS.iter().any(|m| {
+        let p = dir.join(m);
+        fs::metadata(&p).is_ok_and(|md| md.is_file() && md.len() > 0)
+    })
+}
+
+fn validate_recovery_candidate(
+    candidate: &Path,
+    forbidden_st_devs: &[u64],
+    forbidden_rdevs: &[(u32, u32)],
+    mountinfo: &[MountInfoEntry],
+) -> Result<PathBuf> {
+    let canon = fs::canonicalize(candidate).map_err(|e| {
+        Error::Refused(format!(
+            "recovery image path {} is not accessible ({e})",
+            candidate.display()
+        ))
+    })?;
+    let meta = fs::metadata(&canon)?;
+    if meta.is_file() {
+        if meta.len() == 0 {
+            refuse!("recovery image {} is empty", canon.display());
+        }
+    } else if meta.is_dir() {
+        if !directory_has_relocate_recovery_payload(&canon) {
+            refuse!(
+                "recovery directory {} does not contain an aurora-relocate recovery hook/service/image",
+                canon.display()
+            );
+        }
+    } else {
+        refuse!(
+            "recovery image {} must be a regular file or recovery directory",
+            canon.display()
+        );
+    }
+
+    if forbidden_st_devs.contains(&meta.dev()) {
+        refuse!(
+            "recovery image {} resides on a moving filesystem; it must live on an independent persistent device",
+            canon.display()
+        );
+    }
+    let Some(m) = find_mount_for_path(&canon, mountinfo) else {
+        refuse!(
+            "cannot determine backing mount for recovery image {}; refusing unverified recovery path",
+            canon.display()
+        );
+    };
+    if is_volatile_fstype(&m.fstype) {
+        refuse!(
+            "recovery image {} resides on non-persistent filesystem {} ({}); it would not survive a power cut",
+            canon.display(),
+            m.fstype,
+            m.mountpoint.display()
+        );
+    }
+    if forbidden_rdevs.contains(&(m.dev_major, m.dev_minor)) {
+        refuse!(
+            "recovery image {} resides on moving device {}:{} ({}); it must live on an independent persistent device",
+            canon.display(),
+            m.dev_major,
+            m.dev_minor,
+            m.mountpoint.display()
+        );
+    }
+    if m.source.starts_with('/') {
+        if let Ok(smeta) = fs::metadata(&m.source) {
+            if smeta.file_type().is_block_device() {
+                let srdev = (
+                    stub_relocate::libc_major(smeta.rdev()),
+                    stub_relocate::libc_minor(smeta.rdev()),
+                );
+                if forbidden_rdevs.contains(&srdev) {
+                    refuse!(
+                        "recovery image {} is backed by moving/stub block device {} ({}:{}); it must live on an independent persistent device",
+                        canon.display(),
+                        m.source,
+                        srdev.0,
+                        srdev.1
+                    );
+                }
+            }
+        }
+    }
+    Ok(canon)
+}
+
+/// Verify that a separately bootable `aurora-relocate` recovery image resides on
+/// an independent persistent device outside the moving ESP, `/boot`, encrypted
+/// root, and growing stub — or require explicit `--allow-no-recovery-image`.
+fn verify_live_recovery_readiness(
+    opts: &LiveRelocateOptions,
+    plan: &LiveLuksPlan,
+) -> Result<Option<PathBuf>> {
+    let mut forbidden_st_devs = Vec::new();
+    if let Ok(rm) = fs::metadata(&plan.root_mountpoint) {
+        forbidden_st_devs.push(rm.dev());
+    }
+    for m in &plan.non_root_mounts {
+        if let Ok(mm) = fs::metadata(&m.mountpoint) {
+            forbidden_st_devs.push(mm.dev());
+        }
+    }
+
+    let mut forbidden_rdevs = Vec::new();
+    let mut push_rdev = |p: &Path| {
+        if let Ok(md) = fs::metadata(p) {
+            if md.file_type().is_block_device() {
+                forbidden_rdevs.push((
+                    stub_relocate::libc_major(md.rdev()),
+                    stub_relocate::libc_minor(md.rdev()),
+                ));
+            }
+        }
+    };
+    push_rdev(&plan.mapper_dev);
+    push_rdev(&plan.root_part_path);
+    push_rdev(&plan.stub_partition);
+    for &pnum in &plan.moving_part_nums {
+        push_rdev(&stub_relocate::partition_node_path(&plan.disk, pnum as usize));
+    }
+
+    let mountinfo_raw = fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
+        Error::Refused(format!(
+            "cannot read /proc/self/mountinfo to verify independent recovery image: {e}"
+        ))
+    })?;
+    let mountinfo = parse_mountinfo_entries(&mountinfo_raw);
+
+    if let Some(explicit) = &opts.recovery_image {
+        let verified = validate_recovery_candidate(
+            explicit,
+            &forbidden_st_devs,
+            &forbidden_rdevs,
+            &mountinfo,
+        )?;
+        return Ok(Some(verified));
+    }
+
+    for candidate in DEFAULT_RECOVERY_MOUNT_CANDIDATES {
+        let p = Path::new(candidate);
+        if p.exists() {
+            if let Ok(verified) =
+                validate_recovery_candidate(p, &forbidden_st_devs, &forbidden_rdevs, &mountinfo)
+            {
+                return Ok(Some(verified));
+            }
+        }
+    }
+
+    if opts.allow_no_recovery_image {
+        return Ok(None);
+    }
+
+    refuse!(
+        "refusing live encrypted root move: no separately bootable aurora-relocate recovery image was verified on an independent persistent device outside the moving ESP, /boot, and encrypted root. \
+         A power cut mid-move requires independent recovery media to replay the on-disk relocation journal. \
+         Pass --recovery-image <path> pointing to a verified independent recovery image/directory, \
+         pass --allow-no-recovery-image if you have external recovery media ready and accept the risk, \
+         or pass --no-grow-stub to skip stub growth"
+    )
 }
 
 fn inspect_non_root_moving_partition(ppath: &Path, part_num: u32) -> Result<Vec<SavedMount>> {
@@ -1787,6 +2260,10 @@ pub fn print_live_grow_plan(plan: &LiveGrowPlan) {
                 p.root_target_bytes >> 20
             );
             println!("  move:  partitions {:?} (journaled A/B, crash-safe, no reboot)", p.moving_part_nums);
+            match &p.verified_recovery {
+                Some(path) => println!("  recovery: verified independent image at {}", path.display()),
+                None => println!("  recovery: none verified locally (--allow-no-recovery-image opt-in)"),
+            }
             for m in &p.non_root_mounts {
                 println!(
                     "  temp-umount: part={} {} ({})",
@@ -1855,8 +2332,15 @@ fn check_live_power(opts: &LiveRelocateOptions, require_battery_override: Option
 }
 
 fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -> Result<()> {
-    // 1. Refuse before touching anything if dm-mirror is missing or an active
-    //    relocation journal already exists on disk.
+    // 1. Refuse before touching anything if recovery readiness fails, dm-mirror
+    //    is missing, or an active relocation journal already exists on disk.
+    if verify_live_recovery_readiness(opts, plan)?.is_none() {
+        eprintln!(
+            "WARNING: proceeding with live encrypted root move without a locally verified \
+             independent recovery image (--allow-no-recovery-image); keep external recovery \
+             media with aurora-stub ready."
+        );
+    }
     ensure_dm_mirror_available()?;
     {
         let (disk_ro, disk_bytes, sector_size) = stub_relocate::open_disk(&opts.disk, false)?;
@@ -1878,8 +2362,20 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
     }
 
     // 2. Unmount non-root moving partitions (ESP, /boot) first — fail fast with
-    //    zero disk writes if any is busy!
-    let unmounted_guard = TemporarilyUnmounted::unmount_all(&plan.non_root_mounts)?;
+    //    zero disk writes if any is busy — then immediately claim O_EXCL on the
+    //    stub and all unmounted moving partitions so no automounter or other
+    //    mount namespace can remount them mid-copy.
+    //    Drop ordering: `excl_claims` is declared AFTER `unmounted_guard`, so
+    //    early errors before gen-1 journal persist release O_EXCL BEFORE
+    //    `unmounted_guard` remounts `/boot` and the ESP.
+    let mut unmounted_guard = TemporarilyUnmounted::unmount_all(&plan.non_root_mounts)?;
+    let mut non_root_offline_nums = vec![plan.stub_part_num];
+    for &pnum in &plan.moving_part_nums {
+        if pnum != plan.root_part_num {
+            non_root_offline_nums.push(pnum);
+        }
+    }
+    let excl_claims = stub_relocate::verify_part_nums_offline(&opts.disk, &non_root_offline_nums)?;
 
     // 3. Acquire the LUKS2 volume key into the session keyring BEFORE shrinking
     //    Btrfs so if authentication is cancelled, Btrfs is not even touched!
@@ -2011,6 +2507,12 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
         shrink_gpt_and_refresh(&opts.disk, plan.root_part_num as usize, target_part_sectors)?;
     }
 
+    // Claim O_EXCL on the now-detached `root_part` too (declared AFTER
+    // `pre_move_reattach`, so early errors before gen-1 persist release O_EXCL
+    // before `pre_move_reattach` swaps dm-crypt back onto `root_part`).
+    let root_excl_claim =
+        stub_relocate::verify_part_nums_offline(&opts.disk, &[plan.root_part_num])?;
+
     // 8. Build the unified `RelocateJournal` (`live_mode = true`) over the now-shrunk GPT!
     let (disk_file, disk_bytes, sector_size) = stub_relocate::open_disk(&opts.disk, true)?;
     let prev_journals = stub_relocate::scan_disk_journals(&disk_file, disk_bytes, sector_size)?;
@@ -2045,9 +2547,13 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
     journal.generation = 1;
     journal.phase = RelocatePhase::Shifting;
     stub_relocate::persist_journal(&store, &journal)?;
-    // From here on, chunks may move to dst; never revert dm-crypt back onto old pR
-    // or tear down the live backing on error — keep `/` live and let cold-boot
-    // initramfs resume/rollback from the A/B journal.
+    // From here on, chunks may move to dst; never revert dm-crypt back onto old pR,
+    // never tear down the live backing, and never remount `/boot` or the ESP on
+    // error unwind (mounting read-write at old/in-transit offsets mutates superblock
+    // or boot-sector flags and breaks `verify_moving_headers()` during `--resume` /
+    // `--rollback`). Keep `/` live and let cold-boot initramfs resume/rollback from
+    // the A/B journal; explicit `remount_all()` runs only after `Completed`.
+    unmounted_guard.disarm_drop();
     pre_move_reattach.armed = false;
     backing_cleanup.keep_alive();
     bloop.keep_alive();
@@ -2065,6 +2571,7 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
     let mut copy_buf = vec![0u8; journal.chunk_bytes as usize];
     let mut copy_rb = vec![0u8; journal.chunk_bytes as usize];
     let mut journal_rb = vec![0u8; JOURNAL_SLOT_BYTES as usize];
+    let mut status_buf = vec![0u8; 4096];
 
     while journal.completed_tail_start > 0 {
         check_live_power(opts, Some(journal.require_battery))?;
@@ -2135,6 +2642,7 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
                 slot_offset,
                 &slot_bytes,
                 &mut journal_rb,
+                &mut status_buf,
                 fault_tag,
             )?;
 
@@ -2228,8 +2736,11 @@ fn execute_live_luks_relocate(opts: &LiveRelocateOptions, plan: &LiveLuksPlan) -
     stub_relocate::persist_journal(&store, &journal)?;
     stub_relocate::maybe_inject_relocate_fault("after-gpt-update");
 
-    // 12. Refresh kernel partitions LIVE in reverse physical order (`partx -u`)!
+    // 12. Release O_EXCL partition claims right before refreshing kernel
+    //     partitions LIVE in reverse physical order (`partx -u`)!
     //     Succeeds cleanly because `root_part` has 0 holders (root runs on `aurora-move-backing`).
+    drop(root_excl_claim);
+    drop(excl_claims);
     stub_relocate::refresh_kernel_partitions(&disk_file, &opts.disk, &journal, &gpt)?;
 
     // 13. Reattach `dm-crypt` directly back onto the moved `root_part` at its new LBA!
@@ -2657,6 +3168,7 @@ mod tests {
         assert_eq!((t[1].sector_start, t[1].length, t[1].target_type.as_str()), (4000, 2000, "mirror"));
         assert_eq!((t[2].sector_start, t[2].length, t[2].target_type.as_str()), (6000, 4000, "linear"));
         assert!(t[1].params.contains("/dev/loop2 5000 /dev/loop2 9000"));
+        assert!(t[1].params.ends_with(" 1 handle_errors"), "got {:?}", t[1].params);
 
         // Post-chunk linear table
         let t2 = build_backing_targets("/dev/loop2", 1000, 5000, 10000, 4000, None, 4096).unwrap();
@@ -2750,5 +3262,356 @@ mod tests {
         assert!(cleaned.is_empty());
         // Disarm real kernel Drop cleanup for fake key serial.
         vk.temp_key_id = None;
+    }
+
+    #[test]
+    fn filter_remount_options_preserves_security_flags_and_strips_seclabel() {
+        assert_eq!(
+            filter_remount_options(
+                "vfat",
+                "rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=winnt,nosuid,nodev,noexec,errors=remount-ro"
+            ),
+            "rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=ascii,shortname=winnt,nosuid,nodev,noexec,errors=remount-ro"
+        );
+        assert_eq!(
+            filter_remount_options("ext4", "rw,relatime,seclabel,nosuid,nodev,errors=remount-ro"),
+            "rw,relatime,nosuid,nodev,errors=remount-ro"
+        );
+        assert_eq!(
+            filter_remount_options("btrfs", "ro,relatime,seclabel,subvolid=256,subvol=/@boot"),
+            "ro,relatime,subvolid=256,subvol=/@boot"
+        );
+        assert_eq!(filter_remount_options("ext4", "seclabel"), "");
+    }
+
+    #[test]
+    fn temporarily_unmounted_disarm_drop_suppresses_automatic_remount() {
+        let mut g = TemporarilyUnmounted {
+            unmounted: vec![SavedMount {
+                part_num: 11,
+                part_path: PathBuf::from("/dev/nonexistent-test-part11"),
+                mountpoint: PathBuf::from("/nonexistent-test-efi"),
+                fstype: "vfat".into(),
+                options: "rw,fmask=0077,dmask=0077".into(),
+            }],
+            drop_remount: true,
+        };
+        assert!(g.drop_remount);
+        g.disarm_drop();
+        assert!(!g.drop_remount);
+        // Saved mounts stay available for explicit `remount_all()` after Completed,
+        // while dropping `g` is a no-op because `drop_remount` is false.
+        assert_eq!(g.unmounted.len(), 1);
+        drop(g);
+    }
+
+    #[test]
+    fn signal_mask_guard_blocks_and_restores_termination_signals() {
+        let is_blocked = |sig: libc::c_int| -> bool {
+            unsafe {
+                let mut cur: libc::sigset_t = std::mem::zeroed();
+                assert_eq!(libc::sigprocmask(libc::SIG_SETMASK, std::ptr::null(), &mut cur), 0);
+                libc::sigismember(&cur, sig) == 1
+            }
+        };
+        let prev_int = is_blocked(libc::SIGINT);
+        let prev_term = is_blocked(libc::SIGTERM);
+        let prev_hup = is_blocked(libc::SIGHUP);
+        let prev_quit = is_blocked(libc::SIGQUIT);
+
+        {
+            let _guard = SignalMaskGuard::block_termination_signals().unwrap();
+            assert!(is_blocked(libc::SIGINT));
+            assert!(is_blocked(libc::SIGTERM));
+            assert!(is_blocked(libc::SIGHUP));
+            assert!(is_blocked(libc::SIGQUIT));
+        }
+
+        assert_eq!(is_blocked(libc::SIGINT), prev_int);
+        assert_eq!(is_blocked(libc::SIGTERM), prev_term);
+        assert_eq!(is_blocked(libc::SIGHUP), prev_hup);
+        assert_eq!(is_blocked(libc::SIGQUIT), prev_quit);
+    }
+
+    #[test]
+    fn verify_mirror_status_ioctl_buf_checks_health_and_sync_without_alloc() {
+        let build_buf = |ttype: &str, status: &str, flags: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; 4096];
+            let mut hdr = init_dm_ioctl("aurora-test", None, buf.len(), flags).unwrap();
+            hdr.target_count = 1;
+            let hdr_bytes: [u8; 312] = unsafe { std::mem::transmute(hdr) };
+            buf[..312].copy_from_slice(&hdr_bytes);
+            let mut spec = DmTargetSpec {
+                sector_start: 0,
+                length: 1024,
+                status: 0,
+                next: 0,
+                target_type: [0u8; DM_MAX_TYPE_NAME],
+            };
+            spec.target_type[..ttype.len()].copy_from_slice(ttype.as_bytes());
+            let spec_bytes: [u8; 40] = unsafe { std::mem::transmute(spec) };
+            buf[312..352].copy_from_slice(&spec_bytes);
+            buf[352..352 + status.len()].copy_from_slice(status.as_bytes());
+            buf[352 + status.len()] = 0;
+            buf
+        };
+
+        // 100% synced and AA -> OK
+        let ok = build_buf("mirror", "2 7:2 7:2 32/32 1 AA 1 core", 0);
+        verify_mirror_status_ioctl_buf("aurora-test", &ok).unwrap();
+
+        // Degraded destination leg (AD) or source leg (DA) -> FAIL
+        let ad = build_buf("mirror", "2 7:2 7:2 32/32 1 AD 1 core", 0);
+        assert!(verify_mirror_status_ioctl_buf("aurora-test", &ad).is_err());
+        let da = build_buf("mirror", "2 7:2 7:2 32/32 1 DA 1 core", 0);
+        assert!(verify_mirror_status_ioctl_buf("aurora-test", &da).is_err());
+
+        // Not 100% synced -> FAIL
+        let partial = build_buf("mirror", "2 7:2 7:2 31/32 1 AA 1 core", 0);
+        assert!(verify_mirror_status_ioctl_buf("aurora-test", &partial).is_err());
+
+        // Missing mirror segment -> FAIL
+        let lin = build_buf("linear", "", 0);
+        assert!(verify_mirror_status_ioctl_buf("aurora-test", &lin).is_err());
+
+        // Overflow flag -> FAIL
+        let full = build_buf("mirror", "2 7:2 7:2 32/32 1 AA 1 core", DM_BUFFER_FULL_FLAG);
+        assert!(verify_mirror_status_ioctl_buf("aurora-test", &full).is_err());
+    }
+
+    #[test]
+    fn direct_extend_requires_on_disk_journal_reservation() {
+        let sector_size = 4096u64;
+        let mib = 1024 * 1024u64;
+        let mib_sec = mib / sector_size;
+        let j_sec = JOURNAL_TOTAL_BYTES / sector_size; // 64 sectors (256 KiB)
+
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-live-direct-gap-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Helper to write a valid dual GPT with stub p1 (32 MiB) + exact `gap_sectors` + protected p2 (4 MiB).
+        let write_disk = |path: &Path, gap_sectors: u64| {
+            let disk_bytes = 64 * mib;
+            let f = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            f.set_len(disk_bytes).unwrap();
+            let last_lba = disk_bytes / sector_size - 1;
+            let entry_sectors = (128u64 * 128).div_ceil(sector_size);
+            let first_usable = 2 + entry_sectors;
+            let last_usable = last_lba - 1 - entry_sectors;
+            let p1_start = 1 * mib_sec;
+            let p1_len = 32 * mib_sec;
+            let p1_end = p1_start + p1_len - 1;
+            let p2_start = p1_end + 1 + gap_sectors;
+            let p2_end = p2_start + 4 * mib_sec - 1;
+
+            let mut entries = vec![0u8; 128 * 128];
+            let put_entry = |buf: &mut [u8], idx: usize, type_guid: [u8; 16], part_guid: [u8; 16], s: u64, e: u64| {
+                let off = idx * 128;
+                buf[off..off + 16].copy_from_slice(&type_guid);
+                buf[off + 16..off + 32].copy_from_slice(&part_guid);
+                buf[off + 32..off + 40].copy_from_slice(&s.to_le_bytes());
+                buf[off + 40..off + 48].copy_from_slice(&e.to_le_bytes());
+            };
+            // Apple APFS (non-movable stub) + Apple Recovery (protected non-movable tail)
+            let apfs_guid = [0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac];
+            let rec_guid = [0x00, 0x65, 0x74, 0x42, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac];
+            put_entry(&mut entries, 0, apfs_guid, [1u8; 16], p1_start, p1_end);
+            put_entry(&mut entries, 1, rec_guid, [2u8; 16], p2_start, p2_end);
+
+            let mut hdr = vec![0u8; sector_size as usize];
+            hdr[0..8].copy_from_slice(b"EFI PART");
+            hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
+            hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+            hdr[32..40].copy_from_slice(&last_lba.to_le_bytes());
+            hdr[40..48].copy_from_slice(&first_usable.to_le_bytes());
+            hdr[48..56].copy_from_slice(&last_usable.to_le_bytes());
+            hdr[56..72].copy_from_slice(&[0x55u8; 16]);
+            hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+            hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
+            hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+            let ecrc = stub_relocate::crc32_ieee(&entries);
+            hdr[88..92].copy_from_slice(&ecrc.to_le_bytes());
+            let hcrc = stub_relocate::crc32_ieee(&hdr[..92]);
+            hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
+            stub_relocate::write_dual_gpt_from_primary(&f, disk_bytes, sector_size, &hdr, &entries, None).unwrap();
+        };
+
+        let target_bytes = 40 * mib; // needs 8 MiB extra
+        let needed_extra = 8 * mib_sec;
+
+        // Case 1: gap == needed_extra (missing the 256 KiB journal reservation) -> MUST NOT return DirectExtend!
+        let tight = dir.join("tight.img");
+        write_disk(&tight, needed_extra);
+        let opts_tight = LiveRelocateOptions {
+            disk: tight.clone(),
+            stub_partition: PathBuf::from(format!("{}p1", tight.display())),
+            target_bytes,
+            chunk_bytes: None,
+            grow_apfs: false,
+            dry_run: true,
+            commit: false,
+            auth_policy: ResizeAuthPolicy::NonInteractiveOnly,
+            skip_power_check: true,
+            power_supply_root: None,
+            chassis_type: None,
+            recovery_image: None,
+            allow_no_recovery_image: false,
+        };
+        assert!(
+            !matches!(plan_live_relocate_grow(&opts_tight), Ok(LiveGrowPlan::DirectExtend { .. })),
+            "gap without journal reservation must not classify as DirectExtend"
+        );
+
+        // Case 2: gap == needed_extra + journal_reserve_sectors -> MUST return DirectExtend!
+        let exact = dir.join("exact.img");
+        write_disk(&exact, needed_extra + j_sec);
+        let opts_exact = LiveRelocateOptions {
+            disk: exact.clone(),
+            stub_partition: PathBuf::from(format!("{}p1", exact.display())),
+            ..opts_tight
+        };
+        assert!(matches!(
+            plan_live_relocate_grow(&opts_exact).unwrap(),
+            LiveGrowPlan::DirectExtend { stub_part_num: 1, .. }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_recovery_candidate_rejects_moving_and_volatile_and_accepts_independent() {
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-live-recovery-check-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("initramfs-aurora-relocate.img");
+        fs::write(&img, b"non-empty-recovery-image").unwrap();
+        let empty = dir.join("empty.img");
+        fs::write(&empty, b"").unwrap();
+        let empty_dir = dir.join("empty-dir");
+        fs::create_dir(&empty_dir).unwrap();
+        let hook_dir = dir.join("hook-dir");
+        fs::create_dir(&hook_dir).unwrap();
+        fs::write(hook_dir.join("aurora-relocate-initramfs.sh"), b"#!/bin/sh\n").unwrap();
+
+        let canon_dir = fs::canonicalize(&dir).unwrap();
+        let img_dev = fs::metadata(&img).unwrap().dev();
+        let mi_persistent = parse_mountinfo_entries(&format!(
+            "100 1 8:1 / {} rw,relatime - ext4 /dev/sda1 rw\n",
+            canon_dir.display()
+        ));
+        let mi_volatile = parse_mountinfo_entries(&format!(
+            "101 1 0:42 / {} rw,nosuid - tmpfs tmpfs rw\n",
+            canon_dir.display()
+        ));
+        let mi_overlay = parse_mountinfo_entries(&format!(
+            "102 1 0:43 / {} rw,relatime - overlay overlay rw\n",
+            canon_dir.display()
+        ));
+
+        // Missing, empty file, empty dir -> rejected
+        assert!(validate_recovery_candidate(&dir.join("missing"), &[], &[], &mi_persistent).is_err());
+        assert!(validate_recovery_candidate(&empty, &[], &[], &mi_persistent).is_err());
+        assert!(validate_recovery_candidate(&empty_dir, &[], &[], &mi_persistent).is_err());
+
+        // Unknown mount (empty mountinfo) -> fail-closed rejected
+        assert!(validate_recovery_candidate(&img, &[], &[], &[]).is_err());
+
+        // Forbidden st_dev -> rejected
+        assert!(validate_recovery_candidate(&img, &[img_dev], &[], &mi_persistent).is_err());
+
+        // Forbidden device major:minor -> rejected
+        assert!(validate_recovery_candidate(&img, &[], &[(8, 1)], &mi_persistent).is_err());
+
+        // Volatile tmpfs or overlayfs -> rejected
+        assert!(validate_recovery_candidate(&img, &[], &[], &mi_volatile).is_err());
+        assert!(validate_recovery_candidate(&img, &[], &[], &mi_overlay).is_err());
+
+        // Independent persistent regular file and marker directory -> accepted
+        assert!(validate_recovery_candidate(&img, &[], &[(259, 13)], &mi_persistent).is_ok());
+        assert!(validate_recovery_candidate(&hook_dir, &[], &[(259, 13)], &mi_persistent).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_guard_clears_and_resumes_fallback_on_resume_error_or_early_drop() {
+        use std::cell::RefCell;
+
+        struct FakeDm {
+            fail_first_resume: bool,
+            calls: RefCell<Vec<(u32, u8)>>,
+        }
+        impl DmIoctlRaw for FakeDm {
+            fn ioctl_raw(&self, cmd: u32, buf: &mut [u8]) -> io::Result<()> {
+                let tag = buf[0];
+                let mut calls = self.calls.borrow_mut();
+                calls.push((cmd, tag));
+                if self.fail_first_resume && cmd == DM_DEV_SUSPEND_CMD && tag == 1 {
+                    // Simulate kernel mutating resume_buf on error!
+                    buf[0] = 0xff;
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                Ok(())
+            }
+        }
+
+        fn mk_guard(ctl: &FakeDm) -> SuspendGuard<'_, FakeDm> {
+            SuspendGuard {
+                ctl,
+                resume_buf: [1u8; 312],
+                fallback_resume_buf: [2u8; 312],
+                clear_buf: [3u8; 312],
+                active: true,
+            }
+        }
+
+        // 1. Successful commit_resume -> only primary resume runs, no clear or fallback
+        let ok_dm = FakeDm {
+            fail_first_resume: false,
+            calls: RefCell::new(Vec::new()),
+        };
+        mk_guard(&ok_dm).commit_resume().unwrap();
+        assert_eq!(*ok_dm.calls.borrow(), vec![(DM_DEV_SUSPEND_CMD, 1)]);
+
+        // 2. Failed commit_resume -> Drop MUST run DM_TABLE_CLEAR then fallback DM_DEV_SUSPEND(resume)!
+        let fail_dm = FakeDm {
+            fail_first_resume: true,
+            calls: RefCell::new(Vec::new()),
+        };
+        assert!(mk_guard(&fail_dm).commit_resume().is_err());
+        assert_eq!(
+            *fail_dm.calls.borrow(),
+            vec![
+                (DM_DEV_SUSPEND_CMD, 1),
+                (DM_TABLE_CLEAR_CMD, 3),
+                (DM_DEV_SUSPEND_CMD, 2),
+            ]
+        );
+
+        // 3. Early drop before commit_resume -> Drop runs DM_TABLE_CLEAR then fallback resume!
+        let unwind_dm = FakeDm {
+            fail_first_resume: false,
+            calls: RefCell::new(Vec::new()),
+        };
+        {
+            let _g = mk_guard(&unwind_dm);
+        }
+        assert_eq!(
+            *unwind_dm.calls.borrow(),
+            vec![(DM_TABLE_CLEAR_CMD, 3), (DM_DEV_SUSPEND_CMD, 2)]
+        );
     }
 }

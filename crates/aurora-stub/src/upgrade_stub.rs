@@ -878,6 +878,8 @@ pub struct Args {
     pub chassis_type: Option<String>,
     pub token_only: bool,
     pub non_interactive: bool,
+    pub recovery_image: Option<PathBuf>,
+    pub allow_no_recovery_image: bool,
     /// Test-only knob to avoid repeatedly hashing 272 MiB synthetic stub images
     /// in unoptimized debug builds for tests that focus on SEP/rollback/verify
     /// transitions (backup copy + read-back SHA-256 is tested directly).
@@ -940,6 +942,8 @@ impl Default for Args {
             chassis_type: None,
             token_only: false,
             non_interactive: false,
+            recovery_image: None,
+            allow_no_recovery_image: false,
             #[cfg(test)]
             skip_container_backup_for_test: false,
         }
@@ -1031,9 +1035,50 @@ fn seal_staging(journal: &crate::journal::Journal) -> Result<UpgradeState> {
     Ok(state)
 }
 
+fn upgrade_confirmation_prompt(
+    name: &str,
+    firmware: Option<&str>,
+    replace_stage1: bool,
+    grow_to_mib: Option<u64>,
+    uses_sep: bool,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(size) = grow_to_mib {
+        parts.push(format!(
+            "Grow the stub to {size} MiB. This may shrink Linux storage and move partitions in place. Completed growth stays in place if later steps are cancelled."
+        ));
+    }
+    if let Some(version) = firmware {
+        parts.push(format!(
+            "Upgrade firmware to {version} and replace Stage 1."
+        ));
+        if uses_sep {
+            parts.push("This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.".into());
+        } else {
+            parts.push("Finish enrollment in two Recovery visits.".into());
+        }
+    } else if replace_stage1 {
+        parts.push("Replace Stage 1 and select this stub for Recovery.".into());
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "BREAKING CHANGE. Apply these changes to {name:?}? {}",
+            parts.join(" ")
+        )
+    })
+}
+
 // A Stage 1-only update owns the same journal and startup handoff, but never
 // opens a policy transport or writes Preboot, Recovery or iSCPreboot.
 fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
+    run_aura_with_plan(args, startup, None)
+}
+
+fn run_aura_with_plan<S: StartupControl>(
+    args: &Args,
+    startup: &mut S,
+    planned_digest: Option<&str>,
+) -> Result<()> {
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
     }
@@ -1095,12 +1140,19 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if boot::startup_group(&original).is_none() {
         refuse!("cannot identify the original startup volume");
     }
-    if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "Replace Stage 1 on {name:?} and select it for Finish Installation?"
-    ))? {
+    if planned_digest.is_none()
+        && args.interactive
+        && args.commit
+        && !crate::upgrade_host::confirm(&format!(
+            "Replace Stage 1 on {name:?} and select it for Finish Installation?"
+        ))?
+    {
         refuse!("Stage 1 upgrade cancelled");
     }
     let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro, &sys, args)?;
+    if planned_digest.is_some_and(|expected| expected != digest) {
+        refuse!("Stage 1 changed after planning; check the release and retry (completed growth remains in place)");
+    }
     if &incoming.boot_bin == current {
         refuse!("the requested Stage 1 is already installed");
     }
@@ -2442,15 +2494,6 @@ where
         );
     }
 
-    if args.interactive && args.dev_allow_unqualified {
-        println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
-    }
-    if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.",
-        args.firmware
-    ))? {
-        refuse!("stub upgrade cancelled");
-    }
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro, &sys, args)?;
@@ -2543,6 +2586,8 @@ where
                 skip_power_check: args.skip_power_check && !is_partition,
                 power_supply_root: args.power_supply_root.clone(),
                 chassis_type: args.chassis_type.clone(),
+                recovery_image: args.recovery_image.clone(),
+                allow_no_recovery_image: args.allow_no_recovery_image,
             },
         )?;
         crate::live_relocate::print_live_grow_plan(&live_plan);
@@ -2557,7 +2602,7 @@ where
         journal: args.journal.clone(),
         state_path: args.state_path.clone(),
         commit: args.commit,
-        interactive: false,
+        interactive: args.interactive,
         peers: args.peers.clone(),
         firmware: args.firmware.clone(),
         dev_allow_unqualified: args.dev_allow_unqualified,
@@ -2585,6 +2630,8 @@ where
         chassis_type: args.chassis_type.clone(),
         token_only: args.token_only,
         non_interactive: args.non_interactive,
+        recovery_image: args.recovery_image.clone(),
+        allow_no_recovery_image: args.allow_no_recovery_image,
         #[cfg(test)]
         skip_container_backup_for_test: args.skip_container_backup_for_test,
         ..Default::default()
@@ -2623,6 +2670,22 @@ where
         );
         drop(ro);
         return run_aura(&build_stage1_only_args(), startup);
+    }
+    if args.interactive && args.commit {
+        if args.dev_allow_unqualified && (!fw_already_current || !stage1_already_current) {
+            println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
+        }
+        if let Some(question) = upgrade_confirmation_prompt(
+            &stub_name,
+            (!fw_already_current).then_some(args.firmware.as_str()),
+            !stage1_already_current,
+            needs_grow.then_some(args.grow_target_mb),
+            args.policy_mode.uses_sep(),
+        ) {
+            if !crate::upgrade_host::confirm(&question)? {
+                refuse!("stub upgrade cancelled");
+            }
+        }
     }
 
     let backup_dir = args.backup_dir.clone().unwrap_or_else(|| {
@@ -2809,6 +2872,8 @@ where
             args.skip_power_check && !is_partition,
             args.power_supply_root.as_deref(),
             args.chassis_type.as_deref(),
+            args.recovery_image.as_deref(),
+            args.allow_no_recovery_image,
         )?;
         verify_before_staging(true)?;
         if fw_already_current {
@@ -2826,7 +2891,11 @@ where
                 installed_rel.version,
                 args.grow_target_mb
             );
-            return run_aura(&build_stage1_only_args(), startup);
+            return run_aura_with_plan(
+                &build_stage1_only_args(),
+                startup,
+                state.staged_stage1_sha256.as_deref(),
+            );
         }
     }
 
@@ -4107,6 +4176,8 @@ pub fn grow_stub_in_place(
         false,
         None,
         None,
+        None,
+        false,
     )
 }
 
@@ -4120,6 +4191,8 @@ fn grow_stub_in_place_with_opts(
     skip_power_check: bool,
     power_supply_root: Option<&Path>,
     chassis_type: Option<&str>,
+    recovery_image: Option<&Path>,
+    allow_no_recovery_image: bool,
 ) -> Result<u64> {
     if is_block_device(device) {
         let cur_dev_size = file_or_block_size(device)?;
@@ -4148,6 +4221,8 @@ fn grow_stub_in_place_with_opts(
                     skip_power_check,
                     power_supply_root: power_supply_root.map(Path::to_path_buf),
                     chassis_type: chassis_type.map(str::to_string),
+                    recovery_image: recovery_image.map(Path::to_path_buf),
+                    allow_no_recovery_image,
                 },
             )?;
         }
@@ -4583,6 +4658,7 @@ mod tests {
         let before_size = fs::metadata(&env.stub_img).unwrap().len();
 
         // 1. Stub already >= target (272 MiB >= 256 MiB), fw == 13.5 (22G74), Stage 1 matches -> no-op!
+        //    Even with `interactive = true` (non-TTY stdin in tests), no-op MUST NOT prompt!
         let mut args = base_upgrade_args(&env);
         args.firmware = "13.5".into();
         args.ipsw = Some(ipsw_same.to_string_lossy().into_owned());
@@ -4591,6 +4667,7 @@ mod tests {
         args.grow_stub = true;
         args.grow_target_mb = 256;
         args.commit = true;
+        args.interactive = true;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
@@ -4604,12 +4681,15 @@ mod tests {
         assert_eq!(after_noop_xid, before_xid, "container must not be modified on no-op");
 
         // 2. Stub smaller than target (272 MiB < 304 MiB), fw & Stage 1 current -> grows in place, no Recovery trip!
+        //    Dry-run with `interactive = true` MUST NOT prompt either!
         args.grow_target_mb = 304;
         args.commit = false;
+        args.interactive = true;
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
         assert_eq!(fs::metadata(&env.stub_img).unwrap().len(), before_size, "dry-run must not grow");
 
         args.commit = true;
+        args.interactive = false;
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
         assert!(!sep.committed, "grow-only must not commit SEP policy");
         assert!(!args.state_path.as_ref().unwrap().exists(), "grow-only cleans up pre-staging state");
@@ -4617,6 +4697,44 @@ mod tests {
         let grown = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
         assert_eq!(grown.size_bytes(), 304 << 20);
         assert_eq!(grown.uuid, env.container_uuid);
+    }
+
+    #[test]
+    fn upgrade_confirmation_prompt_tailors_message_and_skips_noop() {
+        // No-op -> None
+        assert_eq!(
+            upgrade_confirmation_prompt("Aurora", None, false, None, true),
+            None
+        );
+
+        // Grow-only -> mentions growth, NO firmware/policy/Recovery claims
+        let grow = upgrade_confirmation_prompt("Aurora", None, false, Some(8192), true).unwrap();
+        assert!(grow.contains("Grow the stub to 8192 MiB"), "{grow}");
+        assert!(!grow.contains("Upgrade firmware"), "{grow}");
+        assert!(!grow.contains("boot policies"), "{grow}");
+        assert!(!grow.contains("Recovery"), "{grow}");
+
+        // Stage 1 only -> mentions Stage 1 + Recovery, NO firmware/policy claims
+        let s1 = upgrade_confirmation_prompt("Aurora", None, true, None, true).unwrap();
+        assert!(s1.contains("Replace Stage 1"), "{s1}");
+        assert!(!s1.contains("Upgrade firmware"), "{s1}");
+        assert!(!s1.contains("boot policies"), "{s1}");
+
+        // Grow + Stage 1 -> mentions both, NO firmware/policy claims
+        let grow_s1 = upgrade_confirmation_prompt("Aurora", None, true, Some(8192), true).unwrap();
+        assert!(grow_s1.contains("Grow the stub to 8192 MiB"), "{grow_s1}");
+        assert!(grow_s1.contains("Replace Stage 1"), "{grow_s1}");
+        assert!(!grow_s1.contains("Upgrade firmware"), "{grow_s1}");
+
+        // Firmware + Stage 1 + grow (SEP vs two-trip)
+        let fw_sep = upgrade_confirmation_prompt("Aurora", Some("27.2"), true, Some(8192), true).unwrap();
+        assert!(fw_sep.contains("Grow the stub to 8192 MiB"), "{fw_sep}");
+        assert!(fw_sep.contains("Upgrade firmware to 27.2"), "{fw_sep}");
+        assert!(fw_sep.contains("commits new boot policies"), "{fw_sep}");
+
+        let fw_two = upgrade_confirmation_prompt("Aurora", Some("27.2"), true, None, false).unwrap();
+        assert!(fw_two.contains("two Recovery visits"), "{fw_two}");
+        assert!(!fw_two.contains("commits new boot policies"), "{fw_two}");
     }
 
     #[test]

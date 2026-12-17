@@ -86,6 +86,11 @@ jobs:
               --apfuse-bin target/release/apfuse \
               --only live-mlock-fail-cleanup \
               --report-md "$RUNNER_TEMP/live-move-mlock.md"
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only post-gen1-degraded-mirror \
+              --report-md "$RUNNER_TEMP/live-move-degraded.md"
           fi
 
       - name: Publish matrix summary

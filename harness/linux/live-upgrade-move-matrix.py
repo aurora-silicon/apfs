@@ -49,7 +49,7 @@ def build_live_kvm_initrd(base, aurora_stub: Path, apfuse_bin: Path, hook: Path,
     """Build KVM initrd adding losetup + dm_mirror/dm_log/dm_region_hash/loop."""
     for prog in (
         "losetup", "mountpoint", "seq", "date", "wc", "head", "tail",
-        "tr", "cut", "find", "cp", "mktemp",
+        "tr", "cut", "find", "cp", "mktemp", "mkfs.ext4",
     ):
         if prog not in base.KVM_PROGRAMS:
             base.KVM_PROGRAMS.append(prog)
@@ -150,13 +150,19 @@ done
         if fix.boot_part is not None:
             mount_boot_block = f"""
 mkdir -p /mnt/boot
-mount {p_boot} /mnt/boot
+mount -o nosuid,nodev {p_boot} /mnt/boot
 {sha_checks_bash("/mnt/boot", fix.boot_sums)}
 """
             verify_boot_block = f"""
 mountpoint -q /mnt/boot || {{ echo "FAIL_BOOT_NOT_REMOUNTED"; exit 1; }}
+BOOT_OPTS=$(awk '$2 == "/mnt/boot" {{print $4}}' /proc/self/mounts)
+echo "BOOT_OPTS_AFTER=$BOOT_OPTS"
+echo "$BOOT_OPTS" | grep -q 'nosuid' || {{ echo "FAIL_BOOT_LOST_NOSUID: $BOOT_OPTS"; exit 1; }}
+echo "$BOOT_OPTS" | grep -q 'nodev' || {{ echo "FAIL_BOOT_LOST_NODEV: $BOOT_OPTS"; exit 1; }}
 {sha_checks_bash("/mnt/boot", fix.boot_sums)}
 """
+
+        first_esp_file = next(iter(fix.esp_sums.keys()))
 
         fault_env = ""
         kill_marker = None
@@ -190,7 +196,7 @@ wait "$WRITER_PID" 2>/dev/null || true
 echo -n "{base.TEST_PASSPHRASE}" | cryptsetup open --batch-mode {p_root} root -
 mkdir -p /mnt/root /mnt/efi
 mount /dev/mapper/root /mnt/root
-mount {p_esp} /mnt/efi
+mount -o umask=0077,nosuid,nodev,noexec {p_esp} /mnt/efi
 {sha_checks_bash("/mnt/efi", fix.esp_sums)}
 {sha_checks_bash("/mnt/root", fix.root_sums)}
 {mount_boot_block}
@@ -198,6 +204,7 @@ mount {p_esp} /mnt/efi
 # Dry-run first (must succeed with zero changes)
 aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
     --target-mb {fix.stub_target_mib} --chunk-mb 4 \
+    --allow-no-recovery-image \
     --power-supply-root /tmp/pwr --chassis-type laptop --dry-run
 
 # Start concurrent live writer on mounted LUKS2+Btrfs root!
@@ -207,13 +214,25 @@ aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
 python3 /tmp/run_pty.py "{base.TEST_PASSPHRASE}" \
     aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
     --target-mb {fix.stub_target_mib} --chunk-mb 4 \
+    --allow-no-recovery-image \
     --power-supply-root /tmp/pwr --chassis-type laptop --commit
 
 {stop_writer}
 
-# Verify LIVE state right after live move (ZERO REBOOT!)
+# Verify LIVE state right after live move (ZERO REBOOT!), including preserved
+# mount security options (umask/fmask/dmask=0077, nosuid, nodev, noexec)!
 mountpoint -q /mnt/root || {{ echo "FAIL_ROOT_NOT_MOUNTED"; exit 1; }}
 mountpoint -q /mnt/efi || {{ echo "FAIL_EFI_NOT_MOUNTED"; exit 1; }}
+EFI_OPTS=$(awk '$2 == "/mnt/efi" {{print $4}}' /proc/self/mounts)
+echo "EFI_OPTS_AFTER=$EFI_OPTS"
+echo "$EFI_OPTS" | grep -q 'fmask=0077' || {{ echo "FAIL_EFI_LOST_FMASK: $EFI_OPTS"; exit 1; }}
+echo "$EFI_OPTS" | grep -q 'dmask=0077' || {{ echo "FAIL_EFI_LOST_DMASK: $EFI_OPTS"; exit 1; }}
+echo "$EFI_OPTS" | grep -q 'nosuid' || {{ echo "FAIL_EFI_LOST_NOSUID: $EFI_OPTS"; exit 1; }}
+echo "$EFI_OPTS" | grep -q 'nodev' || {{ echo "FAIL_EFI_LOST_NODEV: $EFI_OPTS"; exit 1; }}
+echo "$EFI_OPTS" | grep -q 'noexec' || {{ echo "FAIL_EFI_LOST_NOEXEC: $EFI_OPTS"; exit 1; }}
+EFI_MODE=$(stat -c %a "/mnt/efi/{first_esp_file}")
+echo "EFI_FILE_MODE_AFTER=$EFI_MODE"
+test "$EFI_MODE" = "700" -o "$EFI_MODE" = "600" || {{ echo "FAIL_EFI_WORLD_READABLE: $EFI_MODE"; exit 1; }}
 {sha_checks_bash("/mnt/efi", fix.esp_sums)}
 {sha_checks_bash("/mnt/root", fix.root_sums)}
 {verify_boot_block}
@@ -334,25 +353,52 @@ mount {p_esp} /mnt/efi
 
 # 1. Battery 50% -> REFUSE
 {base.kvm_power_setup_bash(True, 50)}
-if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
+if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --allow-no-recovery-image --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
     echo "FAIL_ACCEPTED_50"; exit 1
 fi
 
 # 2. AC offline -> REFUSE
 {base.kvm_power_setup_bash(False, 90)}
-if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
+if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --allow-no-recovery-image --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
     echo "FAIL_ACCEPTED_AC_OFFLINE"; exit 1
 fi
 
-# 3. Busy /mnt/boot -> REFUSE cleanly before touching Btrfs or GPT
+# 3. Missing independent recovery image (default without --recovery-image or --allow-no-recovery-image) -> REFUSE
 {base.kvm_power_setup_bash(True, 80)}
+NORECOV=$(aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1) && {{ echo "FAIL_ACCEPTED_NO_RECOVERY"; exit 1; }} || true
+echo "$NORECOV" | grep -q "no separately bootable aurora-relocate recovery image" || {{ echo "FAIL_BAD_NORECOV_MSG: $NORECOV"; exit 1; }}
+
+# 4. --recovery-image on moving root, moving /boot, moving ESP, or volatile /tmp -> REFUSE
+echo "not-independent" > /mnt/root/fake-rec.img
+echo "volatile" > /tmp/volatile-rec.img
+for bad_rec in /mnt/root/fake-rec.img "/mnt/boot/{first_boot_file}" /tmp/volatile-rec.img; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --recovery-image "$bad_rec" --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_BAD_RECOVERY: $bad_rec"; exit 1
+    fi
+done
+rm -f /mnt/root/fake-rec.img /tmp/volatile-rec.img
+
+# 5. Independent persistent ext4 recovery filesystem (mounted at /mnt/aurora-recovery) -> ACCEPTED (explicit AND auto-detected)!
+dd if=/dev/zero of=/tmp/rec-disk.img bs=1M count=2 status=none
+mkfs.ext4 -F -q /tmp/rec-disk.img
+REC_LOOP=$(losetup --find --show /tmp/rec-disk.img)
+mkdir -p /mnt/aurora-recovery
+mount "$REC_LOOP" /mnt/aurora-recovery
+cp /usr/bin/aurora-relocate-initramfs.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+umount /mnt/aurora-recovery
+losetup -d "$REC_LOOP"
+rm -f /tmp/rec-disk.img
+
+# 6. Busy /mnt/boot -> REFUSE cleanly before touching Btrfs or GPT
 exec 9< "/mnt/boot/{first_boot_file}"
-if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
+if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --allow-no-recovery-image --power-supply-root /tmp/pwr --chassis-type laptop --non-interactive --commit; then
     echo "FAIL_ACCEPTED_BUSY_BOOT"; exit 1
 fi
 exec 9<&-
 
-# 4. Stub already >= target (64 MiB >= 64 MiB) -> clean no-op skip!
+# 7. Stub already >= target (64 MiB >= 64 MiB) -> clean no-op skip (needs NO recovery image)!
 OUT=$(aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_orig_mib} --power-supply-root /tmp/pwr --chassis-type laptop --commit)
 echo "$OUT"
 echo "$OUT" | grep -q "skipping growth"
@@ -409,20 +455,29 @@ done
 echo -n "{base.TEST_PASSPHRASE}" | cryptsetup open --batch-mode {p_root} root -
 mkdir -p /mnt/root /mnt/boot /mnt/efi
 mount /dev/mapper/root /mnt/root
-mount {p_boot} /mnt/boot
-mount {p_esp} /mnt/efi
+mount -o nosuid,nodev {p_boot} /mnt/boot
+mount -o umask=0077,nosuid,nodev,noexec {p_esp} /mnt/efi
 
 # Force mlockall failure specifically on the `root` DM swap!
 export AURORA_STUB_LIVE_FORCE_MLOCK_FAIL=root
-if python3 /tmp/run_pty.py "{base.TEST_PASSPHRASE}" \
+set +e
+MLOCK_OUT=$(python3 /tmp/run_pty.py "{base.TEST_PASSPHRASE}" \
     aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
     --target-mb {fix.stub_target_mib} --chunk-mb 4 \
-    --power-supply-root /tmp/pwr --chassis-type laptop --commit; then
+    --allow-no-recovery-image \
+    --power-supply-root /tmp/pwr --chassis-type laptop --commit 2>&1)
+MLOCK_RC=$?
+set -e
+echo "$MLOCK_OUT"
+if test "$MLOCK_RC" -eq 0; then
     echo "FAIL_MLOCK_DID_NOT_REFUSE"; exit 1
 fi
+echo "$MLOCK_OUT" | grep -q "mlockall(MCL_CURRENT | MCL_FUTURE) failed before DM suspend for root (injected ENOMEM)" || {{
+    echo "FAIL_MISSING_INJECTED_MLOCK_DIAGNOSTIC"; exit 1
+}}
 
 # Verify ZERO inactive DM table was left on `root`, no temporary backing or loop remains,
-# and ESP + /boot + /mnt/root are all mounted and intact!
+# and ESP + /boot + /mnt/root are all remounted with their original security options intact!
 INACTIVE=$(dmsetup table --inactive root 2>/dev/null || true)
 if test -n "$INACTIVE"; then
     echo "FAIL_INACTIVE_TABLE_LEFT: $INACTIVE"; exit 1
@@ -436,6 +491,11 @@ fi
 mountpoint -q /mnt/root || {{ echo "FAIL_ROOT_UNMOUNTED"; exit 1; }}
 mountpoint -q /mnt/boot || {{ echo "FAIL_BOOT_UNMOUNTED"; exit 1; }}
 mountpoint -q /mnt/efi || {{ echo "FAIL_EFI_UNMOUNTED"; exit 1; }}
+EFI_OPTS=$(awk '$2 == "/mnt/efi" {{print $4}}' /proc/self/mounts)
+echo "$EFI_OPTS" | grep -q 'fmask=0077' || {{ echo "FAIL_UNWIND_EFI_LOST_FMASK: $EFI_OPTS"; exit 1; }}
+echo "$EFI_OPTS" | grep -q 'nosuid' || {{ echo "FAIL_UNWIND_EFI_LOST_NOSUID: $EFI_OPTS"; exit 1; }}
+BOOT_OPTS=$(awk '$2 == "/mnt/boot" {{print $4}}' /proc/self/mounts)
+echo "$BOOT_OPTS" | grep -q 'nosuid' || {{ echo "FAIL_UNWIND_BOOT_LOST_NOSUID: $BOOT_OPTS"; exit 1; }}
 {sha_checks_bash("/mnt/root", fix.root_sums)}
 {sha_checks_bash("/mnt/boot", fix.boot_sums)}
 {sha_checks_bash("/mnt/efi", fix.esp_sums)}
@@ -455,11 +515,131 @@ echo "VM_MLOCK_FAIL_CLEANUP_OK"
         return base.CaseResult(
             name, "kvm", "j616s-4k", 4096, "mlock-fail-root", "clean-unwind",
             "PASS", time.monotonic() - t0,
-            "forced mlockall ENOMEM on root swap refused cleanly; dmsetup table --inactive root empty; backing/loop/mounts/GPT intact",
+            "forced mlockall ENOMEM diagnostic verified; dmsetup table --inactive root empty; backing/loop/mounts/opts/GPT intact",
         )
     except Exception as e:
         return base.CaseResult(
             name, "kvm", "j616s-4k", 4096, "mlock-fail-root", "clean-unwind",
+            "FAIL", time.monotonic() - t0,
+            " | ".join(l.strip() for l in str(e).splitlines() if l.strip())[-280:],
+        )
+
+
+def run_post_gen1_degraded_mirror_case(
+    base, aurora_stub: Path, apfuse_bin: Path, initrd: Path, kernel: Path, case_dir: Path
+):
+    """Prove post-suspend degraded mirror (after gen-1 journal persist) clears
+    inactive table + resumes old mirror so `/` stays live, leaves `/boot` and
+    ESP unmounted (preserving 64 KiB header prefixes), refuses without advancing
+    the journal, AND allows cold-boot initramfs resume to complete cleanly."""
+    t0 = time.monotonic()
+    name = "kvm-4k-post-gen1-degraded-mirror"
+    try:
+        fix = base.build_multi_partition_fixture(
+            case_dir, apfuse_bin, layout="j616s-4k", sector_size=4096, root_kind="luks2-btrfs"
+        )
+        p_stub = f"/dev/vda{fix.stub_part}"
+        p_esp = f"/dev/vda{fix.esp_part}"
+        p_boot = f"/dev/vda{fix.boot_part}"
+        p_root = f"/dev/vda{fix.root_part}"
+
+        vm1_script = f"""set -euo pipefail
+for m in virtio_pci virtio_blk dm_mod dm_crypt dm_mirror dm_log dm_region_hash loop btrfs ext4 vfat fat nls_cp437 nls_iso8859-1; do
+    modprobe "$m" 2>/dev/null || true
+done
+for i in $(seq 1 50); do
+    if test -b {p_root}; then break; fi
+    sleep 0.1
+done
+{base.kvm_power_setup_bash(True, 80)}
+{guest_pty_helper_py()}
+
+echo -n "{base.TEST_PASSPHRASE}" | cryptsetup open --batch-mode {p_root} root -
+mkdir -p /mnt/root /mnt/boot /mnt/efi
+mount /dev/mapper/root /mnt/root
+mount -o nosuid,nodev {p_boot} /mnt/boot
+mount -o umask=0077,nosuid,nodev,noexec {p_esp} /mnt/efi
+
+# Inject degraded mirror leg after DM_DEV_SUSPEND on chunk 1 (after gen-1 journal persist!)
+export AURORA_STUB_LIVE_FORCE_POST_SUSPEND_DEGRADED=1
+set +e
+DEG_OUT=$(python3 /tmp/run_pty.py "{base.TEST_PASSPHRASE}" \
+    aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} \
+    --target-mb {fix.stub_target_mib} --chunk-mb 4 \
+    --allow-no-recovery-image \
+    --power-supply-root /tmp/pwr --chassis-type laptop --commit 2>&1)
+DEG_RC=$?
+set -e
+echo "$DEG_OUT"
+if test "$DEG_RC" -eq 0; then
+    echo "FAIL_DEGRADED_DID_NOT_REFUSE"; exit 1
+fi
+echo "$DEG_OUT" | grep -q "dm-mirror leg degraded after suspend" || {{
+    echo "FAIL_MISSING_DEGRADED_DIAGNOSTIC"; exit 1
+}}
+
+# 1. `/` MUST still be LIVE and NOT frozen (SuspendGuard cleared inactive + resumed mirror)!
+mountpoint -q /mnt/root || {{ echo "FAIL_ROOT_UNMOUNTED"; exit 1; }}
+echo "still-alive-after-degraded" > /mnt/root/post-degraded.txt
+btrfs filesystem sync /mnt/root
+BACKING=$(dmsetup ls | awk '/aurora-move-backing/ {{print $1}}')
+test -n "$BACKING" || {{ echo "FAIL_BACKING_MISSING"; exit 1; }}
+INACTIVE_B=$(dmsetup table --inactive "$BACKING" 2>/dev/null || true)
+if test -n "$INACTIVE_B"; then
+    echo "FAIL_INACTIVE_BACKING_TABLE_LEFT: $INACTIVE_B"; exit 1
+fi
+# 2. `/mnt/boot` and `/mnt/efi` MUST remain UNMOUNTED (unmounted_guard disarmed after gen-1)!
+if mountpoint -q /mnt/boot; then echo "FAIL_BOOT_REMOUNTED_AFTER_GEN1"; exit 1; fi
+if mountpoint -q /mnt/efi; then echo "FAIL_EFI_REMOUNTED_AFTER_GEN1"; exit 1; fi
+# 3. Journal MUST remain at gen=1 (degraded mirror prevented checkpoint write)!
+ST=$(aurora-stub relocate-grow --status --disk /dev/vda)
+echo "STATUS_AFTER_DEGRADED=$ST"
+echo "$ST" | grep -q "active=true"
+echo "$ST" | grep -q "gen=1 "
+
+# Clean shutdown into cold-boot recovery VM2
+umount /mnt/root
+cryptsetup close root
+dmsetup remove "$BACKING"
+losetup -D
+echo "VM1_POST_GEN1_DEGRADED_OK"
+"""
+        rc1, out1, _ = base.run_kvm_guest(initrd, kernel, fix.img, 4096, vm1_script, timeout=180)
+        if rc1 != 0 or "VM1_POST_GEN1_DEGRADED_OK" not in out1:
+            raise AssertionError(f"VM1 post-gen1 degraded test failed (rc={rc1}):\n{out1[-1400:]}")
+
+        # Cold-boot VM2: verify `aurora-relocate-initramfs.sh` resumes cleanly without
+        # `verify_moving_headers()` mismatch (proving /boot + ESP were NOT mutated)!
+        vm2_script = f"""set -euo pipefail
+for m in virtio_pci virtio_blk dm_mod dm_crypt btrfs ext4 vfat fat nls_cp437 nls_iso8859-1; do
+    modprobe "$m" 2>/dev/null || true
+done
+for i in $(seq 1 50); do
+    if test -b /dev/vda1; then break; fi
+    sleep 0.1
+done
+{base.kvm_power_setup_bash(True, 80)}
+aurora-relocate-initramfs.sh /dev/vda --power-supply-root /tmp/pwr --chassis-type laptop
+aurora-stub relocate-grow --status --disk /dev/vda | grep 'active=false phase=completed'
+echo "VM2_COLD_RESUME_OK"
+"""
+        rc2, out2, _ = base.run_kvm_guest(initrd, kernel, fix.img, 4096, vm2_script, timeout=180)
+        if rc2 != 0 or "VM2_COLD_RESUME_OK" not in out2:
+            raise AssertionError(f"VM2 cold resume after post-gen1 error failed (rc={rc2}):\n{out2[-1400:]}")
+
+        gpt_entries = base.verify_dual_gpt_entries(fix.img, 4096)
+        mib_sec = MIB // 4096
+        fix.root_shrink_mib = gpt_entries[fix.root_part][1] // mib_sec
+        base.verify_fixture_cold(apfuse_bin, fix, case_dir, expect_grown=True)
+
+        return base.CaseResult(
+            name, "kvm", "j616s-4k", 4096, "post-gen1-degraded-mirror", "no-remount+resume-ok",
+            "PASS", time.monotonic() - t0,
+            "degraded mirror refused before checkpoint; `/` stayed live, `/boot`+ESP stayed unmounted, gen=1 intact, cold initramfs resume+fsck+APFS PASS",
+        )
+    except Exception as e:
+        return base.CaseResult(
+            name, "kvm", "j616s-4k", 4096, "post-gen1-degraded-mirror", "no-remount+resume-ok",
             "FAIL", time.monotonic() - t0,
             " | ".join(l.strip() for l in str(e).splitlines() if l.strip())[-280:],
         )
@@ -628,6 +808,9 @@ def main():
             base, args.bin, args.apfuse_bin, initrd, kernel, d,
         )),
         ("kvm-4k-live-mlock-fail-cleanup", lambda d: run_mlock_fail_case(
+            base, args.bin, args.apfuse_bin, initrd, kernel, d,
+        )),
+        ("kvm-4k-post-gen1-degraded-mirror", lambda d: run_post_gen1_degraded_mirror_case(
             base, args.bin, args.apfuse_bin, initrd, kernel, d,
         )),
     ]

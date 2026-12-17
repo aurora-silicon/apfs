@@ -357,15 +357,19 @@ pub fn configure(args: &mut Args) -> Result<()> {
                 args.ipsw = Some(IPSW.into());
             }
         }
-        if args.mode != Some(firmware::Mode::DryRun) {
-            args.interactive = true;
-            args.commit = true;
-        }
+        apply_automatic_commit_mode(args);
     }
     args.container = Some(uuid_text(&target.container));
     args.device = Some(target.device);
     args.isc = Some(target.isc);
     Ok(())
+}
+
+fn apply_automatic_commit_mode(args: &mut Args) {
+    if args.mode != Some(firmware::Mode::DryRun) {
+        args.interactive = !args.non_interactive;
+        args.commit = true;
+    }
 }
 
 /// Only a successful handoff to the currently booted group can initiate
@@ -548,5 +552,29 @@ mod tests {
         assert!(pick(vec![isc.clone(), row("d3", "d"), row("d4", "d")]).is_err());
         assert!(pick(vec![isc.clone(), isc, row("d3", "d")]).is_err());
         assert!(pick(vec![row("d3", "d")]).is_err());
+    }
+
+    #[test]
+    fn automatic_commit_mode_respects_non_interactive_and_dry_run() {
+        let mut normal = Args::default();
+        apply_automatic_commit_mode(&mut normal);
+        assert!(normal.commit);
+        assert!(normal.interactive);
+
+        let mut non_interactive = Args {
+            non_interactive: true,
+            ..Default::default()
+        };
+        apply_automatic_commit_mode(&mut non_interactive);
+        assert!(non_interactive.commit);
+        assert!(!non_interactive.interactive);
+
+        let mut dry = Args {
+            mode: Some(firmware::Mode::DryRun),
+            ..Default::default()
+        };
+        apply_automatic_commit_mode(&mut dry);
+        assert!(!dry.commit);
+        assert!(!dry.interactive);
     }
 }
