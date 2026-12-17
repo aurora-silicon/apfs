@@ -1071,7 +1071,9 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         }
     }
     if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
-        refuse!("the system firmware is below the required floor");
+        refuse!(
+            "system firmware {sfr} is below 27.2 or the installed stub; update macOS to 27.2 or newer first, then run this again"
+        );
     }
     let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
         refuse!("no active boot directory");
@@ -2272,7 +2274,8 @@ where
     let sfr = firmware::validate_version(&sfr)?;
     if firmware::version_gt(&args.firmware, &sfr) {
         refuse!(
-            "target firmware {} is newer than system firmware {sfr}; update system firmware first",
+            "target firmware {} is newer than system firmware {sfr}; update macOS to {} or newer first (Software Update in macOS, or a macOS reinstall from Recovery), then run this again",
+            args.firmware,
             args.firmware
         );
     }
@@ -5952,6 +5955,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err_sfr.contains("newer than system firmware"), "{err_sfr}");
+        assert!(err_sfr.contains("update macOS to 27.2 or newer first"), "{err_sfr}");
 
         // 3. Issue #419: pre-existing LocalPolicy.before-upgrade (even empty) is refused!
         let env_rep = build_env("refuse-419", "27.2", true);
