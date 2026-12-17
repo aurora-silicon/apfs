@@ -56,6 +56,7 @@ mod iscp;
 mod journal;
 mod json;
 mod keys;
+mod live_relocate;
 mod luks_shrink;
 mod m1n1;
 mod owner;
@@ -257,8 +258,12 @@ commands:
       --backup-dir <dir>       SHA-256 verified backup directory
       --state <path>           upgrade state file (default /var/lib/aurora-stub/<uuid>.upgrade-state.json)
       --disk <path>            whole internal disk (GPT backup and in-place grow)
-      --grow-stub              grow stub container in place if free space is short
+      --grow-stub              grow stub container in place if smaller than target (default on in automatic mode)
+      --no-grow-stub           skip automatic in-place stub growth
       --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
+      --recovery-image <path>  verified independent aurora-relocate recovery image/dir for live root move
+      --allow-no-recovery-image
+                               opt in to live root move without a locally verified recovery image
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
       --poweroff               power off automatically after ReadyForRecovery
   shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
@@ -269,7 +274,13 @@ commands:
       --dry-run                verify layout and print shrink plan without writing
       --token-only             require an enrolled token for cryptsetup resize, never prompt
       --non-interactive        never prompt interactively on a terminal
-  relocate-grow     offline crash-safe partition right-shift and in-place stub grow
+  relocate-grow     crash-safe partition right-shift and in-place stub grow (offline or --live)
+      --live                   online shrink + live dm-mirror move of mounted LUKS2 root (no reboot)
+      --token-only             with --live, require an enrolled LUKS2 token (never prompt)
+      --non-interactive        with --live, never prompt interactively on a terminal
+      --recovery-image <path>  with --live, verified independent aurora-relocate recovery image/dir
+      --allow-no-recovery-image
+                               with --live, opt in without a locally verified recovery image
       --disk <path>            whole disk containing the GPT partition table
       --device <path>          stub partition to grow in place
       --target-mb <mb>         new stub partition size in MiB (must be larger than current)
@@ -377,6 +388,7 @@ struct Args {
     backup_dir: Option<PathBuf>,
     state: Option<PathBuf>,
     grow_stub: bool,
+    no_grow_stub: bool,
     grow_target_mb: Option<String>,
     skip_power_check: bool,
     poweroff: bool,
@@ -391,6 +403,9 @@ struct Args {
     journal_lba: Option<String>,
     no_grow_apfs: bool,
     relocate_resume: bool,
+    relocate_live: bool,
+    recovery_image: Option<PathBuf>,
+    allow_no_recovery_image: bool,
     power_supply_root: Option<PathBuf>,
     chassis_type: Option<String>,
 }
@@ -536,9 +551,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--state",
             "--disk",
             "--grow-stub",
+            "--no-grow-stub",
             "--grow-target-mb",
             "--skip-power-check",
             "--poweroff",
+            "--token-only",
+            "--non-interactive",
+            "--recovery-image",
+            "--allow-no-recovery-image",
+            "--power-supply-root",
+            "--chassis-type",
         ],
         "shrink-root" => &[
             "--disk",
@@ -560,6 +582,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--rollback",
             "--status",
             "--dry-run",
+            "--live",
+            "--token-only",
+            "--non-interactive",
+            "--recovery-image",
+            "--allow-no-recovery-image",
             "--skip-power-check",
             "--power-supply-root",
             "--chassis-type",
@@ -612,12 +639,15 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--full-main-policy"
                 | "--fallback-default"
                 | "--grow-stub"
+                | "--no-grow-stub"
                 | "--skip-power-check"
                 | "--poweroff"
                 | "--token-only"
                 | "--non-interactive"
                 | "--no-grow-apfs"
                 | "--resume"
+                | "--live"
+                | "--allow-no-recovery-image"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -714,6 +744,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--no-grow-stub" => {
+                    if std::mem::replace(&mut a.no_grow_stub, true) {
+                        return Err(usage("--no-grow-stub given twice".into()));
+                    }
+                    continue;
+                }
                 "--skip-power-check" => {
                     if std::mem::replace(&mut a.skip_power_check, true) {
                         return Err(usage("--skip-power-check given twice".into()));
@@ -747,6 +783,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--resume" => {
                     if std::mem::replace(&mut a.relocate_resume, true) {
                         return Err(usage("--resume given twice".into()));
+                    }
+                    continue;
+                }
+                "--live" => {
+                    if std::mem::replace(&mut a.relocate_live, true) {
+                        return Err(usage("--live given twice".into()));
+                    }
+                    continue;
+                }
+                "--allow-no-recovery-image" => {
+                    if std::mem::replace(&mut a.allow_no_recovery_image, true) {
+                        return Err(usage("--allow-no-recovery-image given twice".into()));
                     }
                     continue;
                 }
@@ -850,6 +898,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--chunk-mb" => a.chunk_mb.replace(value).map(drop),
             "--journal-file" => a.journal_file.replace(value.into()).map(drop),
             "--journal-lba" => a.journal_lba.replace(value).map(drop),
+            "--recovery-image" => a.recovery_image.replace(value.into()).map(drop),
             "--power-supply-root" => a.power_supply_root.replace(value.into()).map(drop),
             "--chassis-type" => a.chassis_type.replace(value).map(drop),
             _ => unreachable!("flag checked against the allowed list"),
@@ -1044,6 +1093,46 @@ fn run(mut a: Args) -> Result<(), Error> {
         let dry_run = a.mode == Some(firmware::Mode::DryRun);
         if dry_run && a.commit {
             return Err(usage("relocate-grow cannot combine --dry-run and --commit"));
+        }
+        if a.relocate_live {
+            if action != stub_relocate::RelocateAction::Start {
+                return Err(usage(
+                    "relocate-grow --live cannot combine with --resume, --rollback, or --status",
+                ));
+            }
+            if a.journal_file.is_some() || a.journal_lba.is_some() || move_through.is_some() {
+                return Err(usage(
+                    "relocate-grow --live uses the automatic on-disk tail journal and moving chain",
+                ));
+            }
+            let Some(stub_partition) = a.device.clone() else {
+                return Err(usage("relocate-grow --live needs --device <stub-partition>"));
+            };
+            let Some(target_bytes) = target_bytes else {
+                return Err(usage("relocate-grow --live needs --target-mb <mib>"));
+            };
+            let auth_policy = if a.token_only {
+                luks_shrink::ResizeAuthPolicy::TokenOnly
+            } else if a.non_interactive {
+                luks_shrink::ResizeAuthPolicy::NonInteractiveOnly
+            } else {
+                luks_shrink::ResizeAuthPolicy::TryNonInteractiveThenPrompt
+            };
+            return live_relocate::run_live_relocate_grow(&live_relocate::LiveRelocateOptions {
+                disk,
+                stub_partition,
+                target_bytes,
+                chunk_bytes,
+                grow_apfs: !a.no_grow_apfs,
+                dry_run,
+                commit: a.commit,
+                auth_policy,
+                skip_power_check: a.skip_power_check,
+                power_supply_root: a.power_supply_root.clone(),
+                chassis_type: a.chassis_type.clone(),
+                recovery_image: a.recovery_image.clone(),
+                allow_no_recovery_image: a.allow_no_recovery_image,
+            });
         }
         return stub_relocate::run_relocate_grow(&stub_relocate::RelocateOptions {
             action,
@@ -1398,10 +1487,16 @@ fn upgrade_stub_command(
         from_this_stub: a.from_this_stub,
         backup_dir: a.backup_dir,
         disk: a.disk,
-        grow_stub: a.grow_stub,
+        grow_stub: a.grow_stub && !a.no_grow_stub,
         grow_target_mb,
         skip_power_check: a.skip_power_check,
         poweroff: a.poweroff,
+        power_supply_root: a.power_supply_root,
+        chassis_type: a.chassis_type,
+        token_only: a.token_only,
+        non_interactive: a.non_interactive,
+        recovery_image: a.recovery_image,
+        allow_no_recovery_image: a.allow_no_recovery_image,
         #[cfg(test)]
         skip_container_backup_for_test: false,
     };
@@ -2059,5 +2154,72 @@ mod tests {
 
         // Reject --firmware on unrelated commands.
         assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--firmware=27.2"]).is_err());
+    }
+
+    #[test]
+    fn parses_live_relocate_and_no_grow_stub_flags_and_rejects_conflicts() {
+        let live = parse_args(&[
+            "relocate-grow",
+            "--live",
+            "--disk=/dev/nvme0n1",
+            "--device=/dev/nvme0n1p10",
+            "--target-mb=8192",
+            "--token-only",
+            "--recovery-image=/mnt/aurora-recovery/initramfs-aurora-relocate.img",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(live.command, "relocate-grow");
+        assert!(live.relocate_live);
+        assert!(live.token_only);
+        assert_eq!(
+            live.recovery_image.as_deref(),
+            Some(std::path::Path::new("/mnt/aurora-recovery/initramfs-aurora-relocate.img"))
+        );
+        assert!(!live.allow_no_recovery_image);
+        assert!(matches!(live.mode, Some(firmware::Mode::DryRun)));
+
+        let no_grow = parse_args(&[
+            "upgrade-stub",
+            "--no-grow-stub",
+            "--non-interactive",
+            "--allow-no-recovery-image",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(no_grow.no_grow_stub);
+        assert!(no_grow.non_interactive);
+        assert!(no_grow.allow_no_recovery_image);
+        assert!(!no_grow.grow_stub);
+
+        // --grow-stub and --no-grow-stub conflict.
+        let both = parse_args(&[
+            "upgrade-stub",
+            "--grow-stub",
+            "--no-grow-stub",
+            "--device=/tmp/stub.img",
+            "--isc=/tmp/isc.img",
+        ])
+        .unwrap();
+        assert!(run(both).is_err());
+
+        // --live conflicts with --resume, --rollback, --status, and --journal-file.
+        for bad in [
+            vec!["relocate-grow", "--live", "--resume", "--disk=/dev/vda", "--commit"],
+            vec!["relocate-grow", "--live", "--rollback", "--disk=/dev/vda", "--commit"],
+            vec!["relocate-grow", "--live", "--status", "--disk=/dev/vda"],
+            vec![
+                "relocate-grow",
+                "--live",
+                "--disk=/dev/vda",
+                "--device=/dev/vda10",
+                "--target-mb=8192",
+                "--journal-file=/tmp/j.bin",
+                "--dry-run",
+            ],
+        ] {
+            let parsed = parse_args(&bad).unwrap();
+            assert!(run(parsed).is_err(), "expected conflict for {bad:?}");
+        }
     }
 }
