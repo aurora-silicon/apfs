@@ -229,6 +229,9 @@ pub struct UpgradeState {
     pub staged_stage1_sha256: Option<String>,
     pub staged_stage1_version: Option<String>,
     pub auto_finalize: bool,
+    /// Growth on current firmware requires the original paired enrollment
+    /// to remain valid. Legacy migrations may start with a different boot.bin.
+    pub require_retained_pair: bool,
     pub source_sha256: Option<String>,
     pub staged_journal_sha256: Option<String>,
     pub closed_journal_sha256: Option<String>,
@@ -375,6 +378,8 @@ impl UpgradeState {
             staged_stage1_sha256: opt_str("staged_stage1_sha256")?,
             staged_stage1_version: opt_str("staged_stage1_version")?,
             auto_finalize: doc.get("auto_finalize").is_some() && req_bool("auto_finalize")?,
+            require_retained_pair: doc.get("require_retained_pair").is_some()
+                && req_bool("require_retained_pair")?,
             source_sha256: opt_str("source_sha256")?,
             staged_journal_sha256: opt_str("staged_journal_sha256")?,
             closed_journal_sha256: opt_str("closed_journal_sha256")?,
@@ -445,6 +450,9 @@ impl UpgradeState {
         );
         if self.handoff_boot_volume_raw.is_some() {
             map.insert("handoff_boot_volume_raw".into(), opt_val(&self.handoff_boot_volume_raw));
+        }
+        if self.require_retained_pair {
+            map.insert("require_retained_pair".into(), Value::Bool(true));
         }
         map.insert("source_sha256".into(), opt_val(&self.source_sha256));
         map.insert(
@@ -990,6 +998,7 @@ fn new_upgrade_state(
         boot_restitched: false,
         proposed_lpnh_sha256: None,
         phase: Phase::Preflight,
+        require_retained_pair: false,
         source_sha256: Some(source),
         staged_journal_sha256: None,
         closed_journal_sha256: None,
@@ -1952,12 +1961,22 @@ fn source_digest(s: &Session) -> Result<String> {
     Ok(hex(&hash.finish()))
 }
 
+fn verify_retained_pair(s: &Session) -> Result<()> {
+    let active = boot::active(&s.stub, Role::Preboot)?
+        .ok_or_else(|| Error::Refused("no active boot directory".into()))?;
+    let sys = SystemState::read(&s.stub)?;
+    firmware::verify_paired_stage1(s, &sys, &active, true)
+}
+
 fn check_restore(s: &Session, st: &UpgradeState) -> Result<()> {
     let Some(expected) = &st.source_sha256 else {
         refuse!("no original startup record, keep the fallback selected");
     };
     if !s.journal.is_empty() || &source_digest(s)? != expected {
         refuse!("the original startup files have not been verified, keep the fallback selected");
+    }
+    if st.require_retained_pair {
+        verify_retained_pair(s)?;
     }
     Ok(())
 }
@@ -2849,6 +2868,7 @@ where
         args, &ro.stub, args.firmware.clone(), original_boot_raw.clone(),
         source_digest(&ro)?, staged_sha.clone(), staged_version,
     );
+    state.require_retained_pair = fw_already_current && needs_grow;
     if let Some(selection) = &args.selection {
         selection.recheck(&ro.stub)?;
     }
@@ -2884,7 +2904,7 @@ where
     // Backup verification can take minutes. Leave the verified backups and
     // the BackedUp record available to checked rollback on refusal.
     let recheck_retained_pair = || -> Result<()> {
-        if !fw_already_current || !needs_grow {
+        if !state.require_retained_pair {
             return Ok(());
         }
         let current = Session::open(Options {
@@ -2899,10 +2919,7 @@ where
         {
             refuse!("the current stub changed during growth preflight");
         }
-        let active = boot::active(&current.stub, Role::Preboot)?
-            .ok_or_else(|| Error::Refused("no active boot directory".into()))?;
-        let sys = SystemState::read(&current.stub)?;
-        firmware::verify_paired_stage1(&current, &sys, &active, true)
+        verify_retained_pair(&current)
     };
     let verify_before_staging = |grown: bool| {
         if let Err(error) = recheck_retained_pair() {
@@ -4784,6 +4801,19 @@ mod tests {
             isc.remove(std::slice::from_ref(&path)).unwrap();
             isc.write_new(&[(path.clone(), bytes)]).unwrap();
         };
+        let mut record = {
+            let s = Session::open(Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: false,
+            }, false).unwrap();
+            new_upgrade_state(&args, &s.stub, args.firmware.clone(), startup.current_raw.clone(),
+                source_digest(&s).unwrap(), same_s1_sha.clone(), None)
+        };
+        record.phase = Phase::BackedUp;
+        record.require_retained_pair = true;
         replace_manifest(im4m(&[], &[(b"fuos", sha384(b"unrelated Stage 1"))]));
         for (target, commit) in [(256, false), (256, true), (304, false), (304, true)] {
             args.grow_target_mb = target;
@@ -4795,7 +4825,21 @@ mod tests {
             assert!(!args.state_path.as_ref().unwrap().exists());
             assert!(startup.history.is_empty() && !sep.committed);
         }
+        let state_path = args.state_path.as_ref().unwrap();
+        record.save(state_path).unwrap();
+        let saved = fs::read(state_path).unwrap();
+        args.action = Action::Rollback;
+        for commit in [false, true] {
+            args.commit = commit;
+            let error = run_rollback(&args, &mut startup).unwrap_err().to_string();
+            assert!(error.contains("fuOS manifest"), "{error}");
+            assert_eq!(fs::read(state_path).unwrap(), saved);
+            assert!(startup.history.is_empty());
+        }
         replace_manifest(original_manifest);
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(!state_path.exists());
+        args.action = Action::Upgrade;
         args.grow_target_mb = 256;
         args.commit = true;
         run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
@@ -6581,6 +6625,7 @@ mod tests {
             staged_stage1_sha256: None,
             staged_stage1_version: None,
             auto_finalize: false,
+            require_retained_pair: false,
             source_sha256: None,
             staged_journal_sha256: None,
             closed_journal_sha256: None,
