@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: MIT OR GPL-2.0-only
+name: Linux arm64 restore media helper for PR 186
+on:
+  push:
+    branches: [cloud-build/stub-7898fd8fc837]
+permissions:
+  contents: read
+jobs:
+  helper:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 7898fd8fc83748b4883ae3c17bb9f07f917c5342
+          persist-credentials: false
+      - name: Build the exact review head and record the digest
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = 7898fd8fc83748b4883ae3c17bb9f07f917c5342
+          test "$(uname -m)" = aarch64
+          rustc -Vv
+          nice -n 15 cargo build --locked --release -j 2 -p aurora-stub
+          mkdir artifact
+          strip -o artifact/aurora-stub target/release/aurora-stub
+          cd artifact
+          file aurora-stub
+          sha256sum aurora-stub | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: aurora-stub-linux-aarch64-7898fd8fc837
+          path: artifact/
+          if-no-files-found: error
+          retention-days: 14
