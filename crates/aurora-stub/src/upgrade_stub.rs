@@ -1251,6 +1251,39 @@ fn status_selection<S: StartupControl>(
     check_selection(st, startup)
 }
 
+// Rollback also accepts a return to the original startup disk. Recovery
+// requires the staged target to remain selected in both views.
+fn stage1_recovery_blocked<S: StartupControl>(
+    st: &UpgradeState,
+    markers: Markers,
+    rollback_checked: bool,
+    name: &str,
+    target: [u8; 16],
+    startup: &S,
+) -> bool {
+    if st.policy_mode != PolicyMode::Stage1Only
+        || st.phase != Phase::ReadyForRecovery
+        || markers != Markers::Armed
+    {
+        return false;
+    }
+    let Some(saved) = st.handoff_boot_volume_raw.as_deref() else {
+        return true;
+    };
+    if !rollback_checked || st.stub_name != name || boot::startup_group(saved) != Some(target)
+        || startup.verify_picker(name).is_err()
+    {
+        return true;
+    }
+    let Ok(raw) = startup.read_boot_volume_raw() else {
+        return true;
+    };
+    fn value(raw: &str) -> &str {
+        raw.strip_prefix("system:boot-volume=").unwrap_or(raw)
+    }
+    !value(&raw).eq_ignore_ascii_case(value(saved))
+}
+
 fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()> {
     let s = Session::open(
         Options {
@@ -1337,6 +1370,11 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             let interrupted = interrupted_handoff(
                 &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
             );
+            let interrupted = interrupted.or_else(|| {
+                stage1_recovery_blocked(
+                    &st, sys.markers(), selection.is_ok(), stub_name, s.stub.vgid, startup,
+                ).then_some("Cannot confirm the staged Stage 1 startup disk. Do not start Recovery. Check the journal, startup selection and picker.")
+            });
             let post_visit = post_visit_guidance(&st, sys.markers());
             if interrupted.is_some() {
                 println!("  upgrade state:   incomplete, do not start Recovery");
@@ -1364,7 +1402,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 yes(st.policy_commit_ambiguous)
             );
             println!("  rollback safe:   {}", yes(selection.is_ok()));
-            if interrupted.is_some() || (st.policy_mode == PolicyMode::TwoTrip
+            if (interrupted.is_some() && st.policy_mode != PolicyMode::Stage1Only) || (st.policy_mode == PolicyMode::TwoTrip
                 && matches!(st.phase, Phase::PolicyRetired | Phase::ReadyForRecovery))
             {
                 match selection {
@@ -1384,11 +1422,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
             } else if st.policy_mode == PolicyMode::Stage1Only && st.phase == Phase::ReadyForRecovery {
-                if selection.is_ok() {
-                    println!("  next step:       Hold power, pick {:?}, then Continue. Finish Installation will enroll Stage 1. Check `upgrade-aura --verify` on return to Linux.", st.stub_name);
-                } else {
-                    println!("  ACTION REQUIRED: Check the journal and startup selection before starting Recovery.");
-                }
+                println!("  next step:       Hold power, pick {:?}, then Continue. Finish Installation will enroll Stage 1. Check `upgrade-aura --verify` on return to Linux.", st.stub_name);
             } else if st.policy_committed && st.phase != Phase::Finalized {
                 match st.policy_kind {
                     Some(PolicyKind::FullMainAndRecovery) => println!(
@@ -8002,6 +8036,33 @@ mod tests {
         assert_eq!(staged.input_stage1_sha256, Some(hex(&sha256(&local))));
         assert_eq!(staged.staged_stage1_version.as_deref(), Some("1.0.0b21.1"));
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+        {
+            let mut record = staged.clone();
+            let mut disk = MockStartup::new(SIBLING_VGID, "Aurora", env.vgid);
+            record.original_boot_volume_raw = Some(disk.current_raw.clone());
+            record.switched_default = true;
+            let blocked = |st: &UpgradeState, disk: &MockStartup, markers, checked| {
+                stage1_recovery_blocked(st, markers, checked, &staged.stub_name, env.vgid, disk)
+            };
+            assert!(check_selection(&record, &disk).is_ok());
+            assert!(blocked(&record, &disk, Markers::Armed, true));
+            assert!(!blocked(&record, &disk, Markers::Installed, true));
+            disk.current_raw = record.handoff_boot_volume_raw.clone().unwrap();
+            assert!(!blocked(&record, &disk, Markers::Armed, true));
+            assert!(blocked(&record, &disk, Markers::Armed, false));
+            disk.current_raw = format!("system:boot-volume={}", disk.current_raw.to_ascii_lowercase());
+            assert!(!blocked(&record, &disk, Markers::Armed, true));
+            let saved = disk.current_raw.clone();
+            disk.current_raw = format!("other:partition:{}", staged.vgid);
+            assert!(blocked(&record, &disk, Markers::Armed, true));
+            disk.current_raw = saved;
+            disk.cut = Some("picker");
+            assert!(blocked(&record, &disk, Markers::Armed, true));
+            disk.cut = None;
+            record.handoff_boot_volume_raw = None;
+            assert!(blocked(&record, &disk, Markers::Armed, true));
+            assert!(disk.history.is_empty());
+        }
         status_with_startup(&only, &startup).unwrap();
         {
             let s = Session::open(Options {
