@@ -245,6 +245,12 @@ impl UpgradeState {
         ))
     }
 
+    fn interrupted_preflight(&self) -> bool {
+        self.phase == Phase::Preflight
+            && self.policy_mode != PolicyMode::Stage1Only
+            && self.rollback_permitted()
+    }
+
     /// Whether rolling back this state is safe. Once a SEP nonce commit has
     /// been sent, completed, or left ambiguous, blind pre-commit rollback is
     /// permanently forbidden.
@@ -1380,6 +1386,12 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 println!("  ACTION REQUIRED: {warning}");
             } else if let Some(note) = post_visit {
                 println!("  next step:       {note}");
+            } else if st.interrupted_preflight() {
+                if selection.is_ok() {
+                    println!("  next step:       {PREFLIGHT_RECOVERY}");
+                } else {
+                    println!("  ACTION REQUIRED: Keep the record and backup files. Resolve failed checks before cancellation. Do not start Recovery.");
+                }
             } else if st.phase == Phase::Closing {
                 println!("  next step:       cleanup finished. Check the saved journal with `upgrade-stub --verify`.");
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
@@ -2205,6 +2217,9 @@ where
                 state_path.display()
             );
         }
+        if existing.interrupted_preflight() {
+            refuse!("preflight record retained at {}. {PREFLIGHT_RECOVERY}", state_path.display());
+        }
         if existing.phase != Phase::Finalized {
             refuse!(
                 "an upgrade is already recorded in {} (phase {}); run `--status`, `--rollback`, or `--finalize`",
@@ -2620,7 +2635,8 @@ where
         args.disk.as_deref(),
         &state,
         skip_dev_backup,
-    )?;
+    )
+    .map_err(|err| backup_failure(&backup_dir, &state_path, err))?;
     state.backup_dir = Some(backup_dir.display().to_string());
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
@@ -3744,6 +3760,21 @@ fn write_backup_metadata(path: &Path, bytes: &[u8]) -> Result<()> {
         File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+const PREFLIGHT_RECOVERY: &str = "Keep the record and any backup files. With the original device, state and journal options, check --status and preview --rollback without --commit. If the checks pass and the plan is safe, cancel with --rollback --commit. Retry with a fresh --backup-dir after fixing the failure.";
+
+fn backup_failure(dir: &Path, state: &Path, err: Error) -> Error {
+    let contents = match fs::read_dir(dir).and_then(|mut entries| entries.next().transpose()) {
+        Ok(None) => "The directory is empty.",
+        Ok(Some(_)) => "Files are present and may be incomplete.",
+        Err(_) => "Could not inspect the directory.",
+    };
+    Error::Refused(format!(
+        "backup failed in {} ({err}). {contents} Preflight record retained at {}. {PREFLIGHT_RECOVERY}",
+        dir.display(),
+        state.display()
+    ))
 }
 
 fn create_verified_backups(
@@ -7337,6 +7368,76 @@ mod tests {
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), isc);
         assert_eq!(startup.current_raw, before);
         assert!(startup.history.is_empty());
+    }
+
+    #[test]
+    fn backup_failure_reports_only_observed_contents() {
+        let env = build_env("backup-report", "27.2", false);
+        let dir = env.tmp.0.join("destination");
+        let report = || {
+            backup_failure(&dir, &env.stub_img, Error::Refused("low space".into())).to_string()
+        };
+        assert!(report().contains("Could not inspect"));
+        fs::create_dir(&dir).unwrap();
+        assert!(report().contains("directory is empty"));
+        assert!(report().contains("low space"));
+    }
+
+    #[test]
+    fn interrupted_backup_requires_checked_cancellation() {
+        let env = build_env("partial-backup", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        args.fallback_default = true;
+        args.fallback = Some("Fallback".into());
+        // Fail opening the optional GPT source after the iSC copy and digest.
+        args.disk = Some(env.tmp.0.join("missing-gpt-source"));
+        let mut startup = MockStartup::new(env.vgid, "Fallback", SIBLING_VGID);
+        let dir = args.backup_dir.clone().unwrap();
+        let record = args.state_path.clone().unwrap();
+        let checkpoint = || {
+            Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap().cx.xid()
+        };
+        let xid = checkpoint();
+        let policy = sha256(&fs::read(&env.isc_img).unwrap());
+        let upgrade = |args: &Args, startup: &mut MockStartup| {
+            run_upgrade_with_backends::<_, SimEnclave>(args, startup, None, None)
+        };
+        let error = upgrade(&args, &mut startup).unwrap_err().to_string();
+        assert!(error.contains("may be incomplete"), "{error}");
+        assert!(error.contains(&dir.display().to_string()));
+        assert!(!dir.join("manifest.json").exists());
+        let digest = || {
+            ["iscpreboot.img", "iscpreboot.img.sha256"]
+                .map(|name| sha256(&fs::read(dir.join(name)).unwrap()))
+        };
+        let saved = digest();
+        assert_eq!(saved[0], policy);
+        args.disk = None;
+        let retry = upgrade(&args, &mut startup).unwrap_err().to_string();
+        for message in [error, retry] {
+            assert!(message.contains(&record.display().to_string()));
+            assert!(message.contains("--status") && message.contains("--rollback --commit"));
+            assert!(!message.contains("--finalize"));
+        }
+        args.action = Action::Rollback;
+        args.commit = false;
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(record.exists());
+        args.commit = true;
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(!record.exists());
+        assert_eq!(checkpoint(), xid);
+        assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), policy);
+        assert!(startup.history.is_empty());
+        args.action = Action::Upgrade;
+        assert!(upgrade(&args, &mut startup).unwrap_err().to_string().contains("already exists"));
+        args.backup_dir = Some(env.tmp.0.join("fresh"));
+        upgrade(&args, &mut startup).unwrap();
+        assert!(args.backup_dir.as_ref().unwrap().join("manifest.json").is_file());
+        args.action = Action::Rollback;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(saved, digest());
     }
 
     #[test]
