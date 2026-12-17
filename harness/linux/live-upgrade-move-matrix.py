@@ -27,6 +27,7 @@ import argparse
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -336,14 +337,21 @@ def run_refusal_case(base, aurora_stub: Path, apfuse_bin: Path, initrd: Path, ke
         p_root = f"/dev/vda{fix.root_part}"
         first_boot_file = next(iter(fix.boot_sums.keys()))
 
+        # Separate persistent virtio-blk disk (/dev/vdb) for independent recovery media.
+        rec_disk_img = case_dir / "independent-recovery.img"
+        with open(rec_disk_img, "wb") as rf:
+            rf.truncate(4 * MIB)
+        subprocess.run(["mkfs.ext4", "-F", "-q", str(rec_disk_img)], check=True)
+
         vm_script = f"""set -euo pipefail
 for m in virtio_pci virtio_blk dm_mod dm_crypt dm_mirror dm_log dm_region_hash loop btrfs ext4 vfat fat nls_cp437 nls_iso8859-1; do
     modprobe "$m" 2>/dev/null || true
 done
 for i in $(seq 1 50); do
-    if test -b {p_root}; then break; fi
+    if test -b {p_root} && test -b /dev/vdb; then break; fi
     sleep 0.1
 done
+test -b /dev/vdb
 
 echo -n "{base.TEST_PASSPHRASE}" | cryptsetup open --batch-mode {p_root} root -
 mkdir -p /mnt/root /mnt/boot /mnt/efi
@@ -378,18 +386,71 @@ for bad_rec in /mnt/root/fake-rec.img "/mnt/boot/{first_boot_file}" /tmp/volatil
 done
 rm -f /mnt/root/fake-rec.img /tmp/volatile-rec.img
 
-# 5. Independent persistent ext4 recovery filesystem (mounted at /mnt/aurora-recovery) -> ACCEPTED (explicit AND auto-detected)!
+# 5a. Loop-mounted ext4 backed by volatile /tmp -> REFUSE (explicit file, explicit dir, AND auto-detect)!
 dd if=/dev/zero of=/tmp/rec-disk.img bs=1M count=2 status=none
 mkfs.ext4 -F -q /tmp/rec-disk.img
 REC_LOOP=$(losetup --find --show /tmp/rec-disk.img)
 mkdir -p /mnt/aurora-recovery
 mount "$REC_LOOP" /mnt/aurora-recovery
 cp /usr/bin/aurora-relocate-initramfs.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
-aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
-aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+for bad_args in "--recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh" "--recovery-image /mnt/aurora-recovery" ""; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} $bad_args --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_VOLATILE_LOOP: $bad_args"; exit 1
+    fi
+done
 umount /mnt/aurora-recovery
 losetup -d "$REC_LOOP"
 rm -f /tmp/rec-disk.img
+
+# 5b. Loop-mounted ext4 backed by the moving encrypted root -> REFUSE (explicit file, explicit dir, AND auto-detect)!
+dd if=/dev/zero of=/mnt/root/rec-disk.img bs=1M count=2 status=none
+mkfs.ext4 -F -q /mnt/root/rec-disk.img
+REC_LOOP=$(losetup --find --show /mnt/root/rec-disk.img)
+mount "$REC_LOOP" /mnt/aurora-recovery
+cp /usr/bin/aurora-relocate-initramfs.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+for bad_args in "--recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh" "--recovery-image /mnt/aurora-recovery" ""; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} $bad_args --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_MOVING_LOOP: $bad_args"; exit 1
+    fi
+done
+umount /mnt/aurora-recovery
+losetup -d "$REC_LOOP"
+rm -f /mnt/root/rec-disk.img
+
+# 5c. Separate persistent guest disk (/dev/vdb) mounted at /mnt/aurora-recovery with redirected symlink markers -> REFUSE!
+mount /dev/vdb /mnt/aurora-recovery
+cp /usr/bin/aurora-relocate-initramfs.sh /mnt/root/moving-hook.sh
+cp /usr/bin/aurora-relocate-initramfs.sh /tmp/volatile-hook.sh
+ln -s /mnt/root/moving-hook.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+for bad_args in "--recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh" "--recovery-image /mnt/aurora-recovery" ""; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} $bad_args --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_SYMLINK_TO_MOVING: $bad_args"; exit 1
+    fi
+done
+rm -f /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+ln -s /tmp/volatile-hook.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+for bad_args in "--recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh" "--recovery-image /mnt/aurora-recovery" ""; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} $bad_args --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_SYMLINK_TO_TMP: $bad_args"; exit 1
+    fi
+done
+rm -f /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+mkdir -p /mnt/root/fake-usr/bin
+cp /usr/bin/aurora-relocate-initramfs.sh /mnt/root/fake-usr/bin/aurora-relocate-initramfs.sh
+ln -s /mnt/root/fake-usr /mnt/aurora-recovery/usr
+for bad_args in "--recovery-image /mnt/aurora-recovery" ""; do
+    if aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} $bad_args --power-supply-root /tmp/pwr --chassis-type laptop --dry-run 2>&1; then
+        echo "FAIL_ACCEPTED_SYMLINK_DIR_TO_MOVING: $bad_args"; exit 1
+    fi
+done
+rm -rf /mnt/aurora-recovery/usr /mnt/root/moving-hook.sh /mnt/root/fake-usr /tmp/volatile-hook.sh
+
+# 5d. Separate persistent guest disk (/dev/vdb) with REAL payload -> ACCEPTED (explicit file, explicit dir, AND auto-detect)!
+cp /usr/bin/aurora-relocate-initramfs.sh /mnt/aurora-recovery/aurora-relocate-initramfs.sh
+aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --recovery-image /mnt/aurora-recovery/aurora-relocate-initramfs.sh --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --recovery-image /mnt/aurora-recovery --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+aurora-stub relocate-grow --live --disk /dev/vda --device {p_stub} --target-mb {fix.stub_target_mib} --power-supply-root /tmp/pwr --chassis-type laptop --dry-run | grep -q "verified independent image"
+umount /mnt/aurora-recovery
 
 # 6. Busy /mnt/boot -> REFUSE cleanly before touching Btrfs or GPT
 exec 9< "/mnt/boot/{first_boot_file}"
@@ -407,7 +468,9 @@ umount /mnt/efi /mnt/boot /mnt/root
 cryptsetup close root
 echo "VM_REFUSALS_ALL_OK"
 """
-        rc, out, _ = base.run_kvm_guest(initrd, kernel, fix.img, 4096, vm_script, timeout=180)
+        rc, out, _ = base.run_kvm_guest(
+            initrd, kernel, fix.img, 4096, vm_script, extra_disks=[rec_disk_img], timeout=180
+        )
         if rc != 0 or "VM_REFUSALS_ALL_OK" not in out:
             raise AssertionError(f"refusal VM failed (rc={rc}):\n{out[-1200:]}")
         gpt_parts = base.verify_dual_gpt_entries(fix.img, 4096)
@@ -418,7 +481,7 @@ echo "VM_REFUSALS_ALL_OK"
         return base.CaseResult(
             name, "kvm", "j616s-4k", 4096, "refusals+skip", "refuse-clean",
             "PASS", time.monotonic() - t0,
-            "50% bat, AC offline, busy /boot all refused cleanly; >=target skipped cleanly",
+            "50% bat, AC offline, volatile/moving loop, symlinked recovery markers, busy /boot all refused; separate /dev/vdb recovery accepted; >=target skipped",
         )
     except Exception as e:
         return base.CaseResult(

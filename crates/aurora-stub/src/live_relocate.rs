@@ -38,6 +38,7 @@
 //!    mid-move, `aurora-relocate-initramfs.sh` / `relocate-grow --resume` (or
 //!    `--rollback`) recovers cleanly on the cold boot before LUKS unlocks.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -1904,6 +1905,17 @@ const DEFAULT_RECOVERY_MOUNT_CANDIDATES: &[&str] = &[
     "/var/lib/aurora-recovery",
 ];
 
+const RECOVERY_PAYLOAD_MARKERS: &[&str] = &[
+    "aurora-relocate-initramfs.sh",
+    "aurora-relocate.service",
+    "usr/bin/aurora-relocate-initramfs.sh",
+    "usr/lib/systemd/system/aurora-relocate.service",
+    "initramfs-aurora-relocate.img",
+];
+
+const LOOP_GET_STATUS64_REQ: libc::Ioctl = 0x4c05;
+const MAX_STORAGE_BACKING_DEPTH: usize = 8;
+
 /// Mountinfo entry used to resolve which backing device and filesystem type a
 /// recovery image path resides on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1950,34 +1962,556 @@ fn find_mount_for_path<'a>(canon: &Path, entries: &'a [MountInfoEntry]) -> Optio
         .max_by_key(|e| e.mountpoint.as_os_str().len())
 }
 
-fn is_volatile_fstype(fstype: &str) -> bool {
-    matches!(
-        fstype,
-        "tmpfs" | "ramfs" | "devtmpfs" | "proc" | "sysfs" | "cgroup" | "cgroup2" | "debugfs"
-            | "tracefs" | "securityfs" | "pstore" | "efivarfs" | "rootfs" | "overlay"
-            | "fuse.overlayfs"
-    )
+fn is_non_persistent_fstype(fstype: &str) -> bool {
+    fstype.starts_with("fuse.")
+        || matches!(
+            fstype,
+            "tmpfs"
+                | "ramfs"
+                | "devtmpfs"
+                | "proc"
+                | "sysfs"
+                | "cgroup"
+                | "cgroup2"
+                | "debugfs"
+                | "tracefs"
+                | "securityfs"
+                | "pstore"
+                | "efivarfs"
+                | "rootfs"
+                | "overlay"
+                | "autofs"
+                | "hugetlbfs"
+                | "mqueue"
+                | "configfs"
+                | "bpf"
+                | "binfmt_misc"
+                | "nsfs"
+                | "rpc_pipefs"
+                | "nfs"
+                | "nfs4"
+                | "cifs"
+                | "smb3"
+                | "9p"
+                | "virtiofs"
+                | "fuse"
+                | "fuseblk"
+                | "fusectl"
+        )
 }
 
-fn directory_has_relocate_recovery_payload(dir: &Path) -> bool {
-    const MARKERS: &[&str] = &[
-        "aurora-relocate-initramfs.sh",
-        "aurora-relocate.service",
-        "usr/bin/aurora-relocate-initramfs.sh",
-        "usr/lib/systemd/system/aurora-relocate.service",
-        "initramfs-aurora-relocate.img",
+fn is_non_persistent_block_name(name: &str) -> bool {
+    name.starts_with("ram")
+        || name.starts_with("zram")
+        || name.starts_with("nullb")
+        || name.starts_with("nbd")
+        || name.starts_with("rbd")
+        || name.starts_with("drbd")
+        || name.starts_with("aoe")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoopBackingInfo {
+    backing_file: String,
+    expected_ino: Option<u64>,
+    expected_sb_dev: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockDeviceInfo {
+    name: String,
+    slaves: Vec<(u32, u32)>,
+    parent_disk: Option<(u32, u32)>,
+    loop_backing: Option<std::result::Result<LoopBackingInfo, String>>,
+    fs_extra_devs: Vec<(u32, u32)>,
+}
+
+trait BlockBackingProbe {
+    fn inspect_block_device(
+        &self,
+        major: u32,
+        minor: u32,
+        fstype: Option<&str>,
+    ) -> std::result::Result<BlockDeviceInfo, String>;
+
+    fn resolve_block_source(&self, source: &str) -> std::result::Result<(u32, u32), String>;
+}
+
+struct SysfsBlockProbe;
+
+fn parse_sysfs_dev_pair(path: &Path) -> std::result::Result<(u32, u32), String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    let Some((maj_s, min_s)) = trimmed.split_once(':') else {
+        return Err(format!("malformed dev string '{trimmed}' in {}", path.display()));
+    };
+    let maj = maj_s
+        .parse::<u32>()
+        .map_err(|_| format!("invalid major '{maj_s}' in {}", path.display()))?;
+    let min = min_s
+        .parse::<u32>()
+        .map_err(|_| format!("invalid minor '{min_s}' in {}", path.display()))?;
+    Ok((maj, min))
+}
+
+fn query_loop_status64(
+    name: &str,
+    major: u32,
+    minor: u32,
+) -> std::result::Result<(u64, (u32, u32)), String> {
+    let candidates = [
+        PathBuf::from(format!("/dev/{name}")),
+        PathBuf::from(format!("/dev/block/{major}:{minor}")),
     ];
-    MARKERS.iter().any(|m| {
-        let p = dir.join(m);
-        fs::metadata(&p).is_ok_and(|md| md.is_file() && md.len() > 0)
-    })
+    let mut last_err = String::new();
+    for dev_path in &candidates {
+        let file = match OpenOptions::new().read(true).open(dev_path) {
+            Ok(f) => f,
+            Err(e) => {
+                last_err = format!("open {}: {e}", dev_path.display());
+                continue;
+            }
+        };
+        let md = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                last_err = format!("fstat {}: {e}", dev_path.display());
+                continue;
+            }
+        };
+        if !md.file_type().is_block_device()
+            || (
+                stub_relocate::libc_major(md.rdev()),
+                stub_relocate::libc_minor(md.rdev()),
+            ) != (major, minor)
+        {
+            last_err = format!(
+                "{} does not match expected block device {major}:{minor}",
+                dev_path.display()
+            );
+            continue;
+        }
+        let mut buf = [0u8; 232];
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), LOOP_GET_STATUS64_REQ, buf.as_mut_ptr()) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            last_err = format!("LOOP_GET_STATUS64 on {}: {e}", dev_path.display());
+            continue;
+        }
+        let lo_device = u64::from_ne_bytes(buf[0..8].try_into().unwrap());
+        let lo_inode = u64::from_ne_bytes(buf[8..16].try_into().unwrap());
+        let sb_dev = (
+            stub_relocate::libc_major(lo_device),
+            stub_relocate::libc_minor(lo_device),
+        );
+        return Ok((lo_inode, sb_dev));
+    }
+    Err(format!(
+        "cannot verify loop status for {name} ({major}:{minor}): {last_err}"
+    ))
 }
 
-fn validate_recovery_candidate(
+fn read_btrfs_sibling_devs(dev_name: &str) -> std::result::Result<Vec<(u32, u32)>, String> {
+    let btrfs_root = Path::new("/sys/fs/btrfs");
+    if !btrfs_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(btrfs_root)
+        .map_err(|e| format!("cannot read /sys/fs/btrfs: {e}"))?;
+    let mut out = Vec::new();
+    for ent in entries {
+        let ent = ent.map_err(|e| format!("cannot iterate /sys/fs/btrfs: {e}"))?;
+        let devs_dir = ent.path().join("devices");
+        if !devs_dir.join(dev_name).exists() {
+            continue;
+        }
+        let dev_entries = fs::read_dir(&devs_dir)
+            .map_err(|e| format!("cannot read {}: {e}", devs_dir.display()))?;
+        for dent in dev_entries {
+            let dent = dent.map_err(|e| format!("cannot iterate {}: {e}", devs_dir.display()))?;
+            let pair = parse_sysfs_dev_pair(&dent.path().join("dev"))?;
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl BlockBackingProbe for SysfsBlockProbe {
+    fn inspect_block_device(
+        &self,
+        major: u32,
+        minor: u32,
+        fstype: Option<&str>,
+    ) -> std::result::Result<BlockDeviceInfo, String> {
+        let sys_link = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let sys = fs::canonicalize(&sys_link)
+            .map_err(|e| format!("cannot inspect {}: {e}", sys_link.display()))?;
+        let name = sys
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("non-UTF8 block device name at {}", sys.display()))?
+            .to_string();
+
+        let mut slaves = Vec::new();
+        let slaves_dir = sys.join("slaves");
+        if slaves_dir.is_dir() {
+            let entries = fs::read_dir(&slaves_dir)
+                .map_err(|e| format!("cannot read {}: {e}", slaves_dir.display()))?;
+            for ent in entries {
+                let ent = ent.map_err(|e| format!("cannot iterate {}: {e}", slaves_dir.display()))?;
+                let pair = parse_sysfs_dev_pair(&ent.path().join("dev"))?;
+                if !slaves.contains(&pair) {
+                    slaves.push(pair);
+                }
+            }
+        }
+
+        let parent_disk = if sys.join("partition").exists() {
+            let parent = sys
+                .parent()
+                .ok_or_else(|| format!("partition {} has no sysfs parent disk", sys.display()))?;
+            Some(parse_sysfs_dev_pair(&parent.join("dev"))?)
+        } else {
+            None
+        };
+
+        let is_loop = major == 7 || name.starts_with("loop") || sys.join("loop").exists();
+        let loop_backing = if is_loop {
+            let bf_path = sys.join("loop/backing_file");
+            match fs::read_to_string(&bf_path) {
+                Err(e) => Some(Err(format!("cannot read {}: {e}", bf_path.display()))),
+                Ok(raw) => {
+                    let trimmed = raw.trim_end_matches(['\n', '\r']).to_string();
+                    if trimmed.is_empty() || trimmed.ends_with(" (deleted)") {
+                        Some(Err(format!(
+                            "loop device {name} has empty or deleted backing file '{trimmed}'"
+                        )))
+                    } else {
+                        match query_loop_status64(&name, major, minor) {
+                            Ok((ino, sb_dev)) => Some(Ok(LoopBackingInfo {
+                                backing_file: trimmed,
+                                expected_ino: Some(ino),
+                                expected_sb_dev: Some(sb_dev),
+                            })),
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        let fs_extra_devs = if fstype == Some("btrfs") {
+            read_btrfs_sibling_devs(&name)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(BlockDeviceInfo {
+            name,
+            slaves,
+            parent_disk,
+            loop_backing,
+            fs_extra_devs,
+        })
+    }
+
+    fn resolve_block_source(&self, source: &str) -> std::result::Result<(u32, u32), String> {
+        let smeta = fs::metadata(source)
+            .map_err(|e| format!("cannot stat mount source {source}: {e}"))?;
+        if !smeta.file_type().is_block_device() {
+            return Err(format!("mount source {source} is not a block device"));
+        }
+        Ok((
+            stub_relocate::libc_major(smeta.rdev()),
+            stub_relocate::libc_minor(smeta.rdev()),
+        ))
+    }
+}
+
+struct StorageValidationCtx<'a, P: BlockBackingProbe> {
+    forbidden_st_devs: &'a [u64],
+    /// Moving partitions, stub partition, and active LUKS mapper device.
+    forbidden_rdevs: &'a [(u32, u32)],
+    /// Moving whole disk (forbidden as a direct mount/slave/loop backing, while
+    /// still allowing unrelated non-moving partitions on the same disk).
+    forbidden_whole_disk_rdevs: &'a [(u32, u32)],
+    mountinfo: &'a [MountInfoEntry],
+    probe: &'a P,
+}
+
+#[derive(Default)]
+struct StorageVisitState {
+    in_progress_devs: HashSet<(u32, u32)>,
+    validated_devs: HashSet<(u32, u32)>,
+    in_progress_paths: HashSet<PathBuf>,
+}
+
+fn validate_block_device<P: BlockBackingProbe>(
+    major: u32,
+    minor: u32,
+    fstype: Option<&str>,
+    is_partition_parent: bool,
+    ctx: &StorageValidationCtx<'_, P>,
+    state: &mut StorageVisitState,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_STORAGE_BACKING_DEPTH {
+        refuse!(
+            "storage backing chain exceeded depth {MAX_STORAGE_BACKING_DEPTH} at block device {major}:{minor}; refusing unverifiable recovery path"
+        );
+    }
+    if ctx.forbidden_rdevs.contains(&(major, minor)) {
+        refuse!(
+            "recovery image is backed by moving/stub block device {major}:{minor}; it must live on an independent persistent device"
+        );
+    }
+    if !is_partition_parent && ctx.forbidden_whole_disk_rdevs.contains(&(major, minor)) {
+        refuse!(
+            "recovery image is backed by moving disk {major}:{minor}; it must live on an independent persistent device"
+        );
+    }
+    if major == 0 {
+        refuse!(
+            "recovery image is backed by non-block anonymous device 0:{minor}; it must live on an independent persistent block device"
+        );
+    }
+    if major == 1 {
+        refuse!(
+            "recovery image is backed by volatile RAM block device 1:{minor}; it would not survive a power cut"
+        );
+    }
+    if major == 43 {
+        refuse!(
+            "recovery image is backed by network block device (nbd) 43:{minor}; it must live on an independent persistent local block device"
+        );
+    }
+    if state.validated_devs.contains(&(major, minor)) {
+        return Ok(());
+    }
+    if !state.in_progress_devs.insert((major, minor)) {
+        refuse!(
+            "cycle detected while resolving backing storage for block device {major}:{minor}; refusing unverifiable recovery path"
+        );
+    }
+
+    let res = (|| -> Result<()> {
+        let info = ctx
+            .probe
+            .inspect_block_device(major, minor, fstype)
+            .map_err(|reason| {
+                Error::Refused(format!(
+                    "cannot verify backing block device {major}:{minor}: {reason}"
+                ))
+            })?;
+
+        if is_non_persistent_block_name(&info.name) {
+            refuse!(
+                "recovery image is backed by non-persistent/non-local block device {} ({major}:{minor}); it would not survive a power cut",
+                info.name
+            );
+        }
+
+        if let Some(loop_res) = &info.loop_backing {
+            let loop_info = loop_res.as_ref().map_err(|reason| {
+                Error::Refused(format!(
+                    "recovery image is backed by unverifiable loop device {} ({major}:{minor}): {reason}",
+                    info.name
+                ))
+            })?;
+            if loop_info.backing_file.is_empty() || loop_info.backing_file.ends_with(" (deleted)") {
+                refuse!(
+                    "recovery image loop device {} ({major}:{minor}) has empty or deleted backing file '{}'",
+                    info.name,
+                    loop_info.backing_file
+                );
+            }
+            let backing_canon = fs::canonicalize(&loop_info.backing_file).map_err(|e| {
+                Error::Refused(format!(
+                    "recovery image loop device {} backing file {} is not accessible ({e}); refusing unverifiable recovery path",
+                    info.name, loop_info.backing_file
+                ))
+            })?;
+            let backing_meta = fs::metadata(&backing_canon).map_err(|e| {
+                Error::Refused(format!(
+                    "cannot stat loop backing file {} ({e}); refusing unverifiable recovery path",
+                    backing_canon.display()
+                ))
+            })?;
+            if let Some(exp_ino) = loop_info.expected_ino {
+                if backing_meta.ino() != exp_ino {
+                    refuse!(
+                        "loop device {} backing file {} inode mismatch (expected {exp_ino}, found {}); refusing unverifiable recovery path",
+                        info.name,
+                        backing_canon.display(),
+                        backing_meta.ino()
+                    );
+                }
+            }
+            if backing_meta.file_type().is_block_device() {
+                let brdev = (
+                    stub_relocate::libc_major(backing_meta.rdev()),
+                    stub_relocate::libc_minor(backing_meta.rdev()),
+                );
+                validate_block_device(brdev.0, brdev.1, None, false, ctx, state, depth + 1)?;
+            } else if backing_meta.is_file() {
+                if let Some((exp_sb_maj, exp_sb_min)) = loop_info.expected_sb_dev {
+                    let Some(bm) = find_mount_for_path(&backing_canon, ctx.mountinfo) else {
+                        refuse!(
+                            "cannot determine backing mount for loop backing file {}; refusing unverifiable recovery path",
+                            backing_canon.display()
+                        );
+                    };
+                    if bm.dev_major != 0 {
+                        if (bm.dev_major, bm.dev_minor) != (exp_sb_maj, exp_sb_min) {
+                            refuse!(
+                                "loop device {} backing file {} mount device {}:{} does not match kernel loop backing superblock {}:{}; refusing unverifiable recovery path",
+                                info.name,
+                                backing_canon.display(),
+                                bm.dev_major,
+                                bm.dev_minor,
+                                exp_sb_maj,
+                                exp_sb_min
+                            );
+                        }
+                    } else if exp_sb_maj != 0 {
+                        refuse!(
+                            "loop device {} backing file {} mount is anonymous while kernel loop backing superblock is {}:{}; refusing unverifiable recovery path",
+                            info.name,
+                            backing_canon.display(),
+                            exp_sb_maj,
+                            exp_sb_min
+                        );
+                    }
+                }
+                validate_storage_path(&backing_canon, &backing_meta, ctx, state, depth + 1)?;
+            } else {
+                refuse!(
+                    "loop device {} backing path {} is neither a regular file nor a block device",
+                    info.name,
+                    backing_canon.display()
+                );
+            }
+        }
+
+        if (info.name.starts_with("dm-") || info.name.starts_with("md")) && info.slaves.is_empty() {
+            refuse!(
+                "stacked block device {} ({major}:{minor}) has no verifiable underlying block slaves; refusing unverifiable recovery path",
+                info.name
+            );
+        }
+        for &(smaj, smin) in &info.slaves {
+            validate_block_device(smaj, smin, None, false, ctx, state, depth + 1)?;
+        }
+        for &(emaj, emin) in &info.fs_extra_devs {
+            if (emaj, emin) != (major, minor) {
+                validate_block_device(emaj, emin, None, false, ctx, state, depth + 1)?;
+            }
+        }
+        if let Some((pmaj, pmin)) = info.parent_disk {
+            validate_block_device(pmaj, pmin, None, true, ctx, state, depth + 1)?;
+        }
+        Ok(())
+    })();
+
+    state.in_progress_devs.remove(&(major, minor));
+    if res.is_ok() {
+        state.validated_devs.insert((major, minor));
+    }
+    res
+}
+
+fn validate_storage_path<P: BlockBackingProbe>(
+    canon: &Path,
+    meta: &fs::Metadata,
+    ctx: &StorageValidationCtx<'_, P>,
+    state: &mut StorageVisitState,
+    depth: usize,
+) -> Result<()> {
+    if depth > MAX_STORAGE_BACKING_DEPTH {
+        refuse!(
+            "storage backing chain exceeded depth {MAX_STORAGE_BACKING_DEPTH} at {}; refusing unverifiable recovery path",
+            canon.display()
+        );
+    }
+    if ctx.forbidden_st_devs.contains(&meta.dev()) {
+        refuse!(
+            "recovery image {} resides on a moving filesystem; it must live on an independent persistent device",
+            canon.display()
+        );
+    }
+    let Some(m) = find_mount_for_path(canon, ctx.mountinfo) else {
+        refuse!(
+            "cannot determine backing mount for recovery image {}; refusing unverified recovery path",
+            canon.display()
+        );
+    };
+    if is_non_persistent_fstype(&m.fstype) {
+        refuse!(
+            "recovery image {} resides on non-persistent/non-local filesystem {} ({}); it would not survive a power cut",
+            canon.display(),
+            m.fstype,
+            m.mountpoint.display()
+        );
+    }
+
+    if !state.in_progress_paths.insert(canon.to_path_buf()) {
+        refuse!(
+            "cycle detected while resolving backing storage for {}; refusing unverifiable recovery path",
+            canon.display()
+        );
+    }
+
+    let res = (|| -> Result<()> {
+        let mut devs_to_check = Vec::new();
+        if m.dev_major != 0 {
+            devs_to_check.push((m.dev_major, m.dev_minor));
+        }
+        if m.source.starts_with('/') {
+            match ctx.probe.resolve_block_source(&m.source) {
+                Ok(srdev) => {
+                    if !devs_to_check.contains(&srdev) {
+                        devs_to_check.push(srdev);
+                    }
+                }
+                Err(reason) => {
+                    if m.dev_major == 0 {
+                        refuse!(
+                            "recovery image {} mount {} ({}) does not resolve to a verifiable persistent block device ({reason})",
+                            canon.display(),
+                            m.mountpoint.display(),
+                            m.fstype
+                        );
+                    }
+                }
+            }
+        }
+        if devs_to_check.is_empty() {
+            refuse!(
+                "recovery image {} mount {} ({}, source {}) has no verifiable local persistent block device",
+                canon.display(),
+                m.mountpoint.display(),
+                m.fstype,
+                m.source
+            );
+        }
+        for (dmaj, dmin) in devs_to_check {
+            validate_block_device(dmaj, dmin, Some(&m.fstype), false, ctx, state, depth + 1)?;
+        }
+        Ok(())
+    })();
+
+    state.in_progress_paths.remove(canon);
+    res
+}
+
+fn validate_recovery_candidate_with_probe<P: BlockBackingProbe>(
     candidate: &Path,
-    forbidden_st_devs: &[u64],
-    forbidden_rdevs: &[(u32, u32)],
-    mountinfo: &[MountInfoEntry],
+    ctx: &StorageValidationCtx<'_, P>,
 ) -> Result<PathBuf> {
     let canon = fs::canonicalize(candidate).map_err(|e| {
         Error::Refused(format!(
@@ -1986,73 +2520,92 @@ fn validate_recovery_candidate(
         ))
     })?;
     let meta = fs::metadata(&canon)?;
+    let mut state = StorageVisitState::default();
+
     if meta.is_file() {
         if meta.len() == 0 {
             refuse!("recovery image {} is empty", canon.display());
         }
-    } else if meta.is_dir() {
-        if !directory_has_relocate_recovery_payload(&canon) {
+        validate_storage_path(&canon, &meta, ctx, &mut state, 0)?;
+        return Ok(canon);
+    }
+
+    if meta.is_dir() {
+        validate_storage_path(&canon, &meta, ctx, &mut state, 0)?;
+        let mut rejected = Vec::new();
+        for marker in RECOVERY_PAYLOAD_MARKERS {
+            let raw_path = canon.join(marker);
+            match fs::symlink_metadata(&raw_path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    rejected.push(format!("{marker}: cannot inspect ({e})"));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let payload_canon = match fs::canonicalize(&raw_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    rejected.push(format!("{marker}: broken or inaccessible symlink ({e})"));
+                    continue;
+                }
+            };
+            let payload_meta = match fs::metadata(&payload_canon) {
+                Ok(m) => m,
+                Err(e) => {
+                    rejected.push(format!(
+                        "{marker}: cannot stat resolved path {} ({e})",
+                        payload_canon.display()
+                    ));
+                    continue;
+                }
+            };
+            if !payload_meta.is_file() || payload_meta.len() == 0 {
+                rejected.push(format!(
+                    "{marker}: resolved path {} is not a non-empty regular file",
+                    payload_canon.display()
+                ));
+                continue;
+            }
+            if !payload_canon.starts_with(&canon) {
+                rejected.push(format!(
+                    "{marker}: resolves to {} outside recovery directory {}",
+                    payload_canon.display(),
+                    canon.display()
+                ));
+                continue;
+            }
+            if payload_meta.dev() != meta.dev() {
+                rejected.push(format!(
+                    "{marker}: resolved path {} resides on a different filesystem/mount than recovery directory {}",
+                    payload_canon.display(),
+                    canon.display()
+                ));
+                continue;
+            }
+            if let Err(e) = validate_storage_path(&payload_canon, &payload_meta, ctx, &mut state, 0) {
+                rejected.push(format!("{marker}: {e}"));
+                continue;
+            }
+            return Ok(payload_canon);
+        }
+        if !rejected.is_empty() {
             refuse!(
-                "recovery directory {} does not contain an aurora-relocate recovery hook/service/image",
-                canon.display()
+                "recovery directory {} has no verified independent aurora-relocate payload ({})",
+                canon.display(),
+                rejected.join("; ")
             );
         }
-    } else {
         refuse!(
-            "recovery image {} must be a regular file or recovery directory",
+            "recovery directory {} does not contain an aurora-relocate recovery hook/service/image",
             canon.display()
         );
     }
 
-    if forbidden_st_devs.contains(&meta.dev()) {
-        refuse!(
-            "recovery image {} resides on a moving filesystem; it must live on an independent persistent device",
-            canon.display()
-        );
-    }
-    let Some(m) = find_mount_for_path(&canon, mountinfo) else {
-        refuse!(
-            "cannot determine backing mount for recovery image {}; refusing unverified recovery path",
-            canon.display()
-        );
-    };
-    if is_volatile_fstype(&m.fstype) {
-        refuse!(
-            "recovery image {} resides on non-persistent filesystem {} ({}); it would not survive a power cut",
-            canon.display(),
-            m.fstype,
-            m.mountpoint.display()
-        );
-    }
-    if forbidden_rdevs.contains(&(m.dev_major, m.dev_minor)) {
-        refuse!(
-            "recovery image {} resides on moving device {}:{} ({}); it must live on an independent persistent device",
-            canon.display(),
-            m.dev_major,
-            m.dev_minor,
-            m.mountpoint.display()
-        );
-    }
-    if m.source.starts_with('/') {
-        if let Ok(smeta) = fs::metadata(&m.source) {
-            if smeta.file_type().is_block_device() {
-                let srdev = (
-                    stub_relocate::libc_major(smeta.rdev()),
-                    stub_relocate::libc_minor(smeta.rdev()),
-                );
-                if forbidden_rdevs.contains(&srdev) {
-                    refuse!(
-                        "recovery image {} is backed by moving/stub block device {} ({}:{}); it must live on an independent persistent device",
-                        canon.display(),
-                        m.source,
-                        srdev.0,
-                        srdev.1
-                    );
-                }
-            }
-        }
-    }
-    Ok(canon)
+    refuse!(
+        "recovery image {} must be a regular file or recovery directory",
+        canon.display()
+    )
 }
 
 /// Verify that a separately bootable `aurora-relocate` recovery image resides on
@@ -2073,22 +2626,31 @@ fn verify_live_recovery_readiness(
     }
 
     let mut forbidden_rdevs = Vec::new();
-    let mut push_rdev = |p: &Path| {
+    let push_rdev = |dst: &mut Vec<(u32, u32)>, p: &Path| {
         if let Ok(md) = fs::metadata(p) {
             if md.file_type().is_block_device() {
-                forbidden_rdevs.push((
+                let pair = (
                     stub_relocate::libc_major(md.rdev()),
                     stub_relocate::libc_minor(md.rdev()),
-                ));
+                );
+                if !dst.contains(&pair) {
+                    dst.push(pair);
+                }
             }
         }
     };
-    push_rdev(&plan.mapper_dev);
-    push_rdev(&plan.root_part_path);
-    push_rdev(&plan.stub_partition);
+    push_rdev(&mut forbidden_rdevs, &plan.mapper_dev);
+    push_rdev(&mut forbidden_rdevs, &plan.root_part_path);
+    push_rdev(&mut forbidden_rdevs, &plan.stub_partition);
     for &pnum in &plan.moving_part_nums {
-        push_rdev(&stub_relocate::partition_node_path(&plan.disk, pnum as usize));
+        push_rdev(
+            &mut forbidden_rdevs,
+            &stub_relocate::partition_node_path(&plan.disk, pnum as usize),
+        );
     }
+
+    let mut forbidden_whole_disk_rdevs = Vec::new();
+    push_rdev(&mut forbidden_whole_disk_rdevs, &plan.disk);
 
     let mountinfo_raw = fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
         Error::Refused(format!(
@@ -2096,24 +2658,27 @@ fn verify_live_recovery_readiness(
         ))
     })?;
     let mountinfo = parse_mountinfo_entries(&mountinfo_raw);
+    let probe = SysfsBlockProbe;
+    let ctx = StorageValidationCtx {
+        forbidden_st_devs: &forbidden_st_devs,
+        forbidden_rdevs: &forbidden_rdevs,
+        forbidden_whole_disk_rdevs: &forbidden_whole_disk_rdevs,
+        mountinfo: &mountinfo,
+        probe: &probe,
+    };
 
     if let Some(explicit) = &opts.recovery_image {
-        let verified = validate_recovery_candidate(
-            explicit,
-            &forbidden_st_devs,
-            &forbidden_rdevs,
-            &mountinfo,
-        )?;
+        let verified = validate_recovery_candidate_with_probe(explicit, &ctx)?;
         return Ok(Some(verified));
     }
 
+    let mut auto_rejections = Vec::new();
     for candidate in DEFAULT_RECOVERY_MOUNT_CANDIDATES {
         let p = Path::new(candidate);
         if p.exists() {
-            if let Ok(verified) =
-                validate_recovery_candidate(p, &forbidden_st_devs, &forbidden_rdevs, &mountinfo)
-            {
-                return Ok(Some(verified));
+            match validate_recovery_candidate_with_probe(p, &ctx) {
+                Ok(verified) => return Ok(Some(verified)),
+                Err(e) => auto_rejections.push(format!("{candidate}: {e}")),
             }
         }
     }
@@ -2122,8 +2687,14 @@ fn verify_live_recovery_readiness(
         return Ok(None);
     }
 
+    let detail = if auto_rejections.is_empty() {
+        String::new()
+    } else {
+        format!(" Rejected candidates: {}.", auto_rejections.join("; "))
+    };
+
     refuse!(
-        "refusing live encrypted root move: no separately bootable aurora-relocate recovery image was verified on an independent persistent device outside the moving ESP, /boot, and encrypted root. \
+        "refusing live encrypted root move: no separately bootable aurora-relocate recovery image was verified on an independent persistent device outside the moving ESP, /boot, and encrypted root.{detail} \
          A power cut mid-move requires independent recovery media to replay the on-disk relocation journal. \
          Pass --recovery-image <path> pointing to a verified independent recovery image/directory, \
          pass --allow-no-recovery-image if you have external recovery media ready and accept the risk, \
@@ -3490,58 +4061,367 @@ mod tests {
 
     #[test]
     fn validate_recovery_candidate_rejects_moving_and_volatile_and_accepts_independent() {
+        use std::collections::HashMap;
+        use std::os::unix::fs::symlink;
+
+        #[derive(Default)]
+        struct MockProbe {
+            devs: HashMap<(u32, u32), BlockDeviceInfo>,
+            sources: HashMap<String, (u32, u32)>,
+        }
+        impl MockProbe {
+            fn add_plain(&mut self, maj: u32, min: u32, name: &str, source: Option<&str>) {
+                self.devs.insert(
+                    (maj, min),
+                    BlockDeviceInfo {
+                        name: name.to_string(),
+                        slaves: Vec::new(),
+                        parent_disk: None,
+                        loop_backing: None,
+                        fs_extra_devs: Vec::new(),
+                    },
+                );
+                if let Some(s) = source {
+                    self.sources.insert(s.to_string(), (maj, min));
+                }
+            }
+        }
+        impl BlockBackingProbe for MockProbe {
+            fn inspect_block_device(
+                &self,
+                major: u32,
+                minor: u32,
+                _fstype: Option<&str>,
+            ) -> std::result::Result<BlockDeviceInfo, String> {
+                self.devs
+                    .get(&(major, minor))
+                    .cloned()
+                    .ok_or_else(|| format!("unknown mock block device {major}:{minor}"))
+            }
+
+            fn resolve_block_source(&self, source: &str) -> std::result::Result<(u32, u32), String> {
+                self.sources
+                    .get(source)
+                    .copied()
+                    .ok_or_else(|| format!("unknown mock block source {source}"))
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!(
             "aurora-live-recovery-check-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let img = dir.join("initramfs-aurora-relocate.img");
+
+        let rec_mount = dir.join("rec");
+        let tmp_mount = dir.join("tmpvol");
+        let moving_mount = dir.join("movingroot");
+        let other_indep_mount = dir.join("otherindep");
+        for d in [&rec_mount, &tmp_mount, &moving_mount, &other_indep_mount] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let img = rec_mount.join("initramfs-aurora-relocate.img");
         fs::write(&img, b"non-empty-recovery-image").unwrap();
-        let empty = dir.join("empty.img");
+        let empty = rec_mount.join("empty.img");
         fs::write(&empty, b"").unwrap();
-        let empty_dir = dir.join("empty-dir");
+        let empty_dir = rec_mount.join("empty-dir");
         fs::create_dir(&empty_dir).unwrap();
-        let hook_dir = dir.join("hook-dir");
+
+        let hook_dir = rec_mount.join("hook-dir");
         fs::create_dir(&hook_dir).unwrap();
         fs::write(hook_dir.join("aurora-relocate-initramfs.sh"), b"#!/bin/sh\n").unwrap();
 
-        let canon_dir = fs::canonicalize(&dir).unwrap();
+        // Internal relative symlink staying inside recovery directory -> valid
+        let internal_link_dir = rec_mount.join("internal-link-dir");
+        fs::create_dir_all(internal_link_dir.join("usr/bin")).unwrap();
+        fs::write(
+            internal_link_dir.join("usr/bin/aurora-relocate-initramfs.sh"),
+            b"#!/bin/sh\n",
+        )
+        .unwrap();
+        symlink(
+            "usr/bin/aurora-relocate-initramfs.sh",
+            internal_link_dir.join("aurora-relocate-initramfs.sh"),
+        )
+        .unwrap();
+
+        // Redirected symlink marker pointing to moving root -> MUST refuse
+        let moving_hook = moving_mount.join("moving-hook.sh");
+        fs::write(&moving_hook, b"#!/bin/sh\n").unwrap();
+        let symlink_to_moving_dir = rec_mount.join("symlink-moving-dir");
+        fs::create_dir(&symlink_to_moving_dir).unwrap();
+        symlink(
+            &moving_hook,
+            symlink_to_moving_dir.join("aurora-relocate-initramfs.sh"),
+        )
+        .unwrap();
+
+        // Symlinked intermediate dir pointing to moving root -> MUST refuse
+        fs::create_dir_all(moving_mount.join("usr/bin")).unwrap();
+        fs::write(
+            moving_mount.join("usr/bin/aurora-relocate-initramfs.sh"),
+            b"#!/bin/sh\n",
+        )
+        .unwrap();
+        let symlink_usr_dir = rec_mount.join("symlink-usr-dir");
+        fs::create_dir(&symlink_usr_dir).unwrap();
+        symlink(moving_mount.join("usr"), symlink_usr_dir.join("usr")).unwrap();
+
+        // Redirected symlink marker pointing to volatile tmpfs -> MUST refuse
+        let tmp_hook = tmp_mount.join("volatile-hook.sh");
+        fs::write(&tmp_hook, b"#!/bin/sh\n").unwrap();
+        let symlink_to_tmp_dir = rec_mount.join("symlink-tmp-dir");
+        fs::create_dir(&symlink_to_tmp_dir).unwrap();
+        symlink(
+            &tmp_hook,
+            symlink_to_tmp_dir.join("aurora-relocate-initramfs.sh"),
+        )
+        .unwrap();
+
+        // Redirected symlink marker escaping outside recovery dir even onto another persistent mount -> MUST refuse
+        let other_hook = other_indep_mount.join("other-hook.sh");
+        fs::write(&other_hook, b"#!/bin/sh\n").unwrap();
+        let symlink_outside_dir = rec_mount.join("symlink-outside-dir");
+        fs::create_dir(&symlink_outside_dir).unwrap();
+        symlink(
+            &other_hook,
+            symlink_outside_dir.join("aurora-relocate-initramfs.sh"),
+        )
+        .unwrap();
+
+        // Broken symlink marker -> MUST refuse
+        let broken_link_dir = rec_mount.join("broken-link-dir");
+        fs::create_dir(&broken_link_dir).unwrap();
+        symlink(
+            rec_mount.join("does-not-exist.sh"),
+            broken_link_dir.join("aurora-relocate-initramfs.sh"),
+        )
+        .unwrap();
+
+        // Backing files for loop device tests
+        let tmp_loop_backing = tmp_mount.join("rec-disk.img");
+        fs::write(&tmp_loop_backing, b"fake-ext4-on-tmpfs").unwrap();
+        let moving_loop_backing = moving_mount.join("rec-disk.img");
+        fs::write(&moving_loop_backing, b"fake-ext4-on-moving").unwrap();
+        let indep_loop_backing = other_indep_mount.join("rec-disk.img");
+        fs::write(&indep_loop_backing, b"fake-ext4-on-indep").unwrap();
+
+        let canon_rec = fs::canonicalize(&rec_mount).unwrap();
+        let canon_tmp = fs::canonicalize(&tmp_mount).unwrap();
+        let canon_moving = fs::canonicalize(&moving_mount).unwrap();
+        let canon_other = fs::canonicalize(&other_indep_mount).unwrap();
         let img_dev = fs::metadata(&img).unwrap().dev();
+
+        let base_mounts = format!(
+            "101 1 0:42 / {} rw,nosuid - tmpfs tmpfs rw\n\
+             102 1 0:44 / {} rw,relatime - btrfs /dev/mapper/root rw\n\
+             103 1 8:17 / {} rw,relatime - ext4 /dev/sdb1 rw\n",
+            canon_tmp.display(),
+            canon_moving.display(),
+            canon_other.display(),
+        );
         let mi_persistent = parse_mountinfo_entries(&format!(
-            "100 1 8:1 / {} rw,relatime - ext4 /dev/sda1 rw\n",
-            canon_dir.display()
+            "{base_mounts}100 1 8:1 / {} rw,relatime - ext4 /dev/sda1 rw\n",
+            canon_rec.display()
         ));
         let mi_volatile = parse_mountinfo_entries(&format!(
-            "101 1 0:42 / {} rw,nosuid - tmpfs tmpfs rw\n",
-            canon_dir.display()
+            "{base_mounts}100 1 0:45 / {} rw,nosuid - tmpfs tmpfs rw\n",
+            canon_rec.display()
         ));
         let mi_overlay = parse_mountinfo_entries(&format!(
-            "102 1 0:43 / {} rw,relatime - overlay overlay rw\n",
-            canon_dir.display()
+            "{base_mounts}100 1 0:46 / {} rw,relatime - overlay overlay rw\n",
+            canon_rec.display()
+        ));
+        let mi_nfs = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 0:47 / {} rw,relatime - nfs4 server:/rec rw\n",
+            canon_rec.display()
+        ));
+        let mi_loop = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 7:0 / {} rw,relatime - ext4 /dev/loop0 rw\n",
+            canon_rec.display()
+        ));
+        let mi_loop_part = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 259:99 / {} rw,relatime - ext4 /dev/loop0p1 rw\n",
+            canon_rec.display()
+        ));
+        let mi_dm = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 253:2 / {} rw,relatime - ext4 /dev/dm-2 rw\n",
+            canon_rec.display()
+        ));
+        let mi_zram = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 252:0 / {} rw,relatime - ext4 /dev/zram0 rw\n",
+            canon_rec.display()
+        ));
+        let mi_btrfs = parse_mountinfo_entries(&format!(
+            "{base_mounts}100 1 0:55 / {} rw,relatime - btrfs /dev/sda1 rw\n",
+            canon_rec.display()
         ));
 
+        let mut probe = MockProbe::default();
+        probe.add_plain(8, 1, "sda1", Some("/dev/sda1"));
+        probe.add_plain(8, 17, "sdb1", Some("/dev/sdb1"));
+        probe.add_plain(259, 0, "nvme0n1", Some("/dev/nvme0n1"));
+        probe.add_plain(259, 13, "nvme0n1p13", Some("/dev/nvme0n1p13"));
+        probe.add_plain(253, 0, "dm-0", Some("/dev/mapper/root"));
+        probe.add_plain(252, 0, "zram0", Some("/dev/zram0"));
+
+        let forbidden_rdevs = &[(253, 0), (259, 13)];
+        let forbidden_whole = &[(259, 0)];
+
+        let run_check = |path: &Path,
+                         fst: &[u64],
+                         fr: &[(u32, u32)],
+                         fw: &[(u32, u32)],
+                         mi: &[MountInfoEntry],
+                         p: &MockProbe| {
+            let ctx = StorageValidationCtx {
+                forbidden_st_devs: fst,
+                forbidden_rdevs: fr,
+                forbidden_whole_disk_rdevs: fw,
+                mountinfo: mi,
+                probe: p,
+            };
+            validate_recovery_candidate_with_probe(path, &ctx)
+        };
+
         // Missing, empty file, empty dir -> rejected
-        assert!(validate_recovery_candidate(&dir.join("missing"), &[], &[], &mi_persistent).is_err());
-        assert!(validate_recovery_candidate(&empty, &[], &[], &mi_persistent).is_err());
-        assert!(validate_recovery_candidate(&empty_dir, &[], &[], &mi_persistent).is_err());
+        assert!(run_check(&rec_mount.join("missing"), &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&empty, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&empty_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
 
         // Unknown mount (empty mountinfo) -> fail-closed rejected
-        assert!(validate_recovery_candidate(&img, &[], &[], &[]).is_err());
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &[], &probe).is_err());
+
+        // Unknown block device in sysfs -> fail-closed rejected
+        let empty_probe = MockProbe::default();
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &empty_probe).is_err());
 
         // Forbidden st_dev -> rejected
-        assert!(validate_recovery_candidate(&img, &[img_dev], &[], &mi_persistent).is_err());
+        assert!(run_check(&img, &[img_dev], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
 
         // Forbidden device major:minor -> rejected
-        assert!(validate_recovery_candidate(&img, &[], &[(8, 1)], &mi_persistent).is_err());
+        assert!(run_check(&img, &[], &[(8, 1)], forbidden_whole, &mi_persistent, &probe).is_err());
 
-        // Volatile tmpfs or overlayfs -> rejected
-        assert!(validate_recovery_candidate(&img, &[], &[], &mi_volatile).is_err());
-        assert!(validate_recovery_candidate(&img, &[], &[], &mi_overlay).is_err());
+        // Volatile tmpfs, overlayfs, nfs4, zram -> rejected
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_volatile, &probe).is_err());
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_overlay, &probe).is_err());
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_nfs, &probe).is_err());
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_zram, &probe).is_err());
 
-        // Independent persistent regular file and marker directory -> accepted
-        assert!(validate_recovery_candidate(&img, &[], &[(259, 13)], &mi_persistent).is_ok());
-        assert!(validate_recovery_candidate(&hook_dir, &[], &[(259, 13)], &mi_persistent).is_ok());
+        // Redirected symlink markers inside independent directory -> ALL rejected!
+        assert!(run_check(&symlink_to_moving_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&symlink_usr_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&symlink_to_tmp_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&symlink_outside_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+        assert!(run_check(&broken_link_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_err());
+
+        // Loop device backed by volatile tmpfs -> rejected
+        let tmp_ino = fs::metadata(&tmp_loop_backing).unwrap().ino();
+        probe.devs.insert(
+            (7, 0),
+            BlockDeviceInfo {
+                name: "loop0".into(),
+                slaves: Vec::new(),
+                parent_disk: None,
+                loop_backing: Some(Ok(LoopBackingInfo {
+                    backing_file: tmp_loop_backing.to_string_lossy().into_owned(),
+                    expected_ino: Some(tmp_ino),
+                    expected_sb_dev: Some((0, 42)),
+                })),
+                fs_extra_devs: Vec::new(),
+            },
+        );
+        probe.sources.insert("/dev/loop0".into(), (7, 0));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+        assert!(run_check(&hook_dir, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+
+        // Partitioned loop device (loop0p1 -> parent loop0 -> tmpfs) -> rejected
+        probe.devs.insert(
+            (259, 99),
+            BlockDeviceInfo {
+                name: "loop0p1".into(),
+                slaves: Vec::new(),
+                parent_disk: Some((7, 0)),
+                loop_backing: None,
+                fs_extra_devs: Vec::new(),
+            },
+        );
+        probe.sources.insert("/dev/loop0p1".into(), (259, 99));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop_part, &probe).is_err());
+
+        // Loop device backed by moving encrypted root -> rejected
+        let moving_ino = fs::metadata(&moving_loop_backing).unwrap().ino();
+        probe.devs.get_mut(&(7, 0)).unwrap().loop_backing = Some(Ok(LoopBackingInfo {
+            backing_file: moving_loop_backing.to_string_lossy().into_owned(),
+            expected_ino: Some(moving_ino),
+            expected_sb_dev: Some((0, 44)),
+        }));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+
+        // Loop device with deleted backing file -> rejected
+        probe.devs.get_mut(&(7, 0)).unwrap().loop_backing = Some(Ok(LoopBackingInfo {
+            backing_file: format!("{} (deleted)", indep_loop_backing.display()),
+            expected_ino: None,
+            expected_sb_dev: None,
+        }));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+
+        // Loop device with inode mismatch (spoofed/overmounted) -> rejected
+        let indep_ino = fs::metadata(&indep_loop_backing).unwrap().ino();
+        probe.devs.get_mut(&(7, 0)).unwrap().loop_backing = Some(Ok(LoopBackingInfo {
+            backing_file: indep_loop_backing.to_string_lossy().into_owned(),
+            expected_ino: Some(indep_ino.wrapping_add(1)),
+            expected_sb_dev: Some((8, 17)),
+        }));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+
+        // Loop device with superblock dev mismatch (tmpfs overmounted by ext4) -> rejected
+        probe.devs.get_mut(&(7, 0)).unwrap().loop_backing = Some(Ok(LoopBackingInfo {
+            backing_file: indep_loop_backing.to_string_lossy().into_owned(),
+            expected_ino: Some(indep_ino),
+            expected_sb_dev: Some((0, 42)),
+        }));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_loop, &probe).is_err());
+
+        // Stacked dm-2 with empty slaves -> rejected
+        probe.devs.insert(
+            (253, 2),
+            BlockDeviceInfo {
+                name: "dm-2".into(),
+                slaves: Vec::new(),
+                parent_disk: None,
+                loop_backing: None,
+                fs_extra_devs: Vec::new(),
+            },
+        );
+        probe.sources.insert("/dev/dm-2".into(), (253, 2));
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_dm, &probe).is_err());
+
+        // Stacked dm-2 with moving partition slave -> rejected
+        probe.devs.get_mut(&(253, 2)).unwrap().slaves = vec![(259, 13)];
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_dm, &probe).is_err());
+
+        // Stacked dm-2 with whole moving disk slave -> rejected
+        probe.devs.get_mut(&(253, 2)).unwrap().slaves = vec![(259, 0)];
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_dm, &probe).is_err());
+
+        // Stacked dm-2 with independent persistent slave -> accepted
+        probe.devs.get_mut(&(253, 2)).unwrap().slaves = vec![(8, 17)];
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_dm, &probe).is_ok());
+
+        // Multi-device Btrfs with moving sibling -> rejected; independent sibling -> accepted
+        probe.devs.get_mut(&(8, 1)).unwrap().fs_extra_devs = vec![(8, 1), (259, 13)];
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_btrfs, &probe).is_err());
+        probe.devs.get_mut(&(8, 1)).unwrap().fs_extra_devs = vec![(8, 1), (8, 17)];
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_btrfs, &probe).is_ok());
+        probe.devs.get_mut(&(8, 1)).unwrap().fs_extra_devs.clear();
+
+        // Independent persistent regular file, marker directory, and internal relative symlink -> accepted
+        assert!(run_check(&img, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_ok());
+        assert!(run_check(&hook_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_ok());
+        assert!(run_check(&internal_link_dir, &[], forbidden_rdevs, forbidden_whole, &mi_persistent, &probe).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
     }
