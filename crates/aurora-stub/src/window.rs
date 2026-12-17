@@ -439,6 +439,10 @@ mod tests {
         // The shipped launcher passes and is what users get by default.
         assert!(compressed_launcher(EXECUTE_WINDOW_STEP2));
         assert!(EXECUTE_WINDOW_STEP2.contains("bputil -nc -v \"$VGID\""));
+        // Pairing is read like the installer's enrolment gate, never by substring.
+        assert!(EXECUTE_WINDOW_STEP2.contains(r#"if (pairing == "Paired" && env == "one true recoveryos") print "paired""#));
+        assert!(EXECUTE_WINDOW_STEP2.contains("if (current > 1 || count != 1) exit 1"));
+        assert!(!EXECUTE_WINDOW_STEP2.contains("/: Paired/"));
         use crate::m1n1::Format;
         assert_eq!(default_step2("0x6040", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
         assert_eq!(default_step2("0x8132", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
