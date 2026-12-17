@@ -844,7 +844,7 @@ pub fn build_backing_targets(
 /// RAII wrapper for a volume key linked into the root session keyring.
 struct LinkedVolumeKey {
     key_spec: String,
-    temp_desc: Option<String>,
+    temp_key_id: Option<i32>,
 }
 
 impl LinkedVolumeKey {
@@ -859,10 +859,12 @@ impl LinkedVolumeKey {
         if let Some(rest) = crypt_table.key_spec.strip_prefix(':') {
             let parts: Vec<&str> = rest.splitn(3, ':').collect();
             if parts.len() == 3 && matches!(parts[1], "logon" | "user") {
-                if keyctl_has_key(parts[1], parts[2]) {
+                if search_key_in_keyring(KEY_SPEC_SESSION_KEYRING, parts[1], parts[2]).is_some()
+                    || keyctl_has_key(parts[1], parts[2])
+                {
                     return Ok(Self {
                         key_spec: crypt_table.key_spec.clone(),
-                        temp_desc: None,
+                        temp_key_id: None,
                     });
                 }
             }
@@ -872,11 +874,14 @@ impl LinkedVolumeKey {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let desc = format!("aurora-live-vk-{}-{:x}", std::process::id(), ts);
-        // Ensure this process has an instantiated session keyring BEFORE spawning
-        // `cryptsetup`, so child `cryptsetup` and parent `DM_TABLE_LOAD` share `@s`
-        // even outside a PAM session (e.g. minimal initramfs or non-PAM root shells).
-        ensure_session_keyring()?;
-        let link_arg = format!("@s::{desc}");
+        // Join a fresh anonymous session keyring attached directly to `current->cred`
+        // BEFORE spawning `cryptsetup`. Unlike `KEYCTL_GET_KEYRING_ID(@s, 1)` (which
+        // can fall back to `@us` without attaching a session keyring on non-PAM /
+        // initramfs shells), `KEYCTL_JOIN_SESSION_KEYRING(NULL)` guarantees parent
+        // `DM_TABLE_LOAD` and child `cryptsetup` share the exact same `@s` keyring
+        // with full possessor permissions across all Linux kernels.
+        let session_keyring_id = join_anonymous_session_keyring()?;
+        let link_arg = format!("@s::%user:{desc}");
         let part_s = part_path.to_string_lossy().to_string();
 
         // 2. Try enrolled token non-interactively if requested or available.
@@ -896,10 +901,7 @@ impl LinkedVolumeKey {
                 .stderr(Stdio::piped())
                 .output()?;
             if st.status.success() {
-                return Ok(Self {
-                    key_spec: format!(":{}:user:{desc}", crypt_table.key_bytes),
-                    temp_desc: Some(desc),
-                });
+                return Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes);
             }
             refuse!(
                 "cryptsetup --token-only volume-key link failed ({})",
@@ -923,10 +925,7 @@ impl LinkedVolumeKey {
                 .stderr(Stdio::piped())
                 .output()?;
             if st.status.success() {
-                return Ok(Self {
-                    key_spec: format!(":{}:user:{desc}", crypt_table.key_bytes),
-                    temp_desc: Some(desc),
-                });
+                return Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes);
             }
         }
 
@@ -967,46 +966,114 @@ impl LinkedVolumeKey {
         if !st.success() {
             refuse!("cryptsetup volume-key authentication failed or was cancelled");
         }
-        Ok(Self {
-            key_spec: format!(":{}:user:{desc}", crypt_table.key_bytes),
-            temp_desc: Some(desc),
-        })
+        Self::finish_linked(session_keyring_id, &desc, crypt_table.key_bytes)
+    }
+
+    fn finish_linked(session_keyring_id: i32, desc: &str, key_bytes: usize) -> Result<Self> {
+        // Verify the linked key is searchable BEFORE shrinking Btrfs or calling DM_TABLE_LOAD.
+        // Check both `user` and `logon` across `@s`, `@us`, and `@u` to handle every
+        // cryptsetup version (2.7.0+); if found in `@us`/`@u`, link it into `@s`.
+        for ktype in ["user", "logon"] {
+            if let Some(kid) = search_key_in_keyring(session_keyring_id, ktype, desc) {
+                return Ok(Self {
+                    key_spec: format!(":{key_bytes}:{ktype}:{desc}"),
+                    temp_key_id: Some(kid),
+                });
+            }
+            for fallback_ring in [KEY_SPEC_USER_SESSION_KEYRING, KEY_SPEC_USER_KEYRING] {
+                if let Some(kid) = search_key_in_keyring(fallback_ring, ktype, desc) {
+                    let _ = link_key_to_keyring(kid, session_keyring_id);
+                    return Ok(Self {
+                        key_spec: format!(":{key_bytes}:{ktype}:{desc}"),
+                        temp_key_id: Some(kid),
+                    });
+                }
+            }
+        }
+        refuse!(
+            "cryptsetup succeeded but linked volume key {desc:?} is not searchable in session keyring {session_keyring_id}"
+        )
     }
 }
 
 impl Drop for LinkedVolumeKey {
     fn drop(&mut self) {
-        if let Some(desc) = &self.temp_desc {
-            let _ = Command::new("keyctl")
-                .args(["purge", "user", desc])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if let Some(kid) = self.temp_key_id.take() {
+            revoke_and_unlink_key(kid);
         }
     }
 }
 
-fn ensure_session_keyring() -> Result<()> {
-    const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
-    const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
-    // SAFETY: `keyctl(KEYCTL_GET_KEYRING_ID, KEY_SPEC_SESSION_KEYRING, 1)` takes
-    // scalar arguments only and instantiates the process's session keyring if unset.
+const KEYCTL_JOIN_SESSION_KEYRING: libc::c_long = 1;
+const KEYCTL_REVOKE: libc::c_long = 3;
+const KEYCTL_LINK: libc::c_long = 8;
+const KEYCTL_UNLINK: libc::c_long = 9;
+const KEYCTL_SEARCH: libc::c_long = 10;
+
+const KEY_SPEC_SESSION_KEYRING: i32 = -3;
+const KEY_SPEC_USER_KEYRING: i32 = -4;
+const KEY_SPEC_USER_SESSION_KEYRING: i32 = -5;
+
+fn join_anonymous_session_keyring() -> Result<i32> {
+    // SAFETY: `keyctl(KEYCTL_JOIN_SESSION_KEYRING, NULL)` allocates and attaches
+    // a new anonymous session keyring to the current process credentials.
     let rc = unsafe {
         libc::syscall(
             libc::SYS_keyctl,
-            KEYCTL_GET_KEYRING_ID,
-            KEY_SPEC_SESSION_KEYRING,
-            1 as libc::c_long,
+            KEYCTL_JOIN_SESSION_KEYRING,
+            std::ptr::null::<libc::c_char>(),
         )
     };
     if rc < 0 {
         return Err(Error::Refused(format!(
-            "cannot instantiate session keyring for live LUKS2 move: {}",
+            "cannot join anonymous session keyring for live LUKS2 move: {}",
             io::Error::last_os_error()
         )));
     }
-    Ok(())
+    Ok(rc as i32)
+}
+
+fn search_key_in_keyring(keyring: i32, key_type: &str, desc: &str) -> Option<i32> {
+    let c_type = CString::new(key_type).ok()?;
+    let c_desc = CString::new(desc).ok()?;
+    // SAFETY: valid NUL-terminated C strings passed to `keyctl(KEYCTL_SEARCH, ...)`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_SEARCH,
+            keyring as libc::c_long,
+            c_type.as_ptr(),
+            c_desc.as_ptr(),
+            0 as libc::c_long,
+        )
+    };
+    if rc < 0 { None } else { Some(rc as i32) }
+}
+
+fn link_key_to_keyring(key_id: i32, keyring: i32) -> bool {
+    // SAFETY: scalar key serial IDs passed to `keyctl(KEYCTL_LINK, ...)`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_LINK,
+            key_id as libc::c_long,
+            keyring as libc::c_long,
+        )
+    };
+    rc >= 0
+}
+
+fn revoke_and_unlink_key(key_id: i32) {
+    // SAFETY: scalar key serial IDs passed to `keyctl(KEYCTL_UNLINK / KEYCTL_REVOKE)`.
+    unsafe {
+        let _ = libc::syscall(
+            libc::SYS_keyctl,
+            KEYCTL_UNLINK,
+            key_id as libc::c_long,
+            KEY_SPEC_SESSION_KEYRING as libc::c_long,
+        );
+        let _ = libc::syscall(libc::SYS_keyctl, KEYCTL_REVOKE, key_id as libc::c_long);
+    }
 }
 
 fn keyctl_has_key(key_type: &str, desc: &str) -> bool {
