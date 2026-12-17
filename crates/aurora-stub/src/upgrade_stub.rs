@@ -1065,12 +1065,36 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     run_aura_with_plan(args, startup, None)
 }
 
-// Delegated upgrades already asked about Stage 1. Keep interactive handoff
-// behavior and reject a channel change between the plan and the second lookup.
+// The Stage 1 path reopens the stub, sometimes after growing it. Keep the
+// identity and startup choice that the user saw before confirmation.
+struct Stage1Plan<'a> {
+    digest: &'a str,
+    original: &'a str,
+    group: [u8; 16],
+    name: &'a str,
+    source: String,
+    selection: Option<&'a crate::upgrade_host::Selection>,
+}
+
+impl Stage1Plan<'_> {
+    fn recheck(&self, stub: &Stub, original: &str) -> Result<()> {
+        if self.original != original {
+            refuse!("startup selection changed since the Stage 1 plan. Keeping the current default.");
+        }
+        if self.group != stub.vgid || self.name != stub.vol(Role::System).name {
+            refuse!("the selected stub changed since the Stage 1 plan");
+        }
+        if let Some(selection) = self.selection {
+            selection.recheck(stub)?;
+        }
+        Ok(())
+    }
+}
+
 fn run_aura_with_plan<S: StartupControl>(
     args: &Args,
     startup: &mut S,
-    planned_digest: Option<&str>,
+    plan: Option<&Stage1Plan<'_>>,
 ) -> Result<()> {
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
@@ -1133,13 +1157,19 @@ fn run_aura_with_plan<S: StartupControl>(
     if boot::startup_group(&original).is_none() {
         refuse!("cannot identify the original startup volume");
     }
-    if planned_digest.is_none() && args.interactive && !crate::upgrade_host::confirm(&format!(
+    if let Some(plan) = plan {
+        plan.recheck(&ro.stub, &original)?;
+        if source != plan.source {
+            refuse!("the installed startup files changed since the Stage 1 plan");
+        }
+    }
+    if plan.is_none() && args.interactive && !crate::upgrade_host::confirm(&format!(
         "Replace Stage 1 on {name:?} and select it for Finish Installation?"
     ))? {
         refuse!("Stage 1 upgrade cancelled");
     }
     let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro, &sys, args)?;
-    if planned_digest.is_some_and(|expected| expected != digest) {
+    if plan.is_some_and(|p| p.digest != digest) {
         refuse!("Stage 1 changed after planning. Check the release and retry. Any completed growth remains in place.");
     }
     if &incoming.boot_bin == current {
@@ -1181,6 +1211,9 @@ fn run_aura_with_plan<S: StartupControl>(
     // again under the exclusive open, before saving any recovery state.
     if !args.skip_power_check || !s.is_image {
         check_upgrade_power(false)?;
+    }
+    if let Some(plan) = plan {
+        plan.recheck(&s.stub, &startup.read_boot_volume_raw()?)?;
     }
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
@@ -2633,6 +2666,18 @@ where
         );
         return Ok(());
     }
+    let delegation = if fw_already_current && !stage1_already_current {
+        Some(Stage1Plan {
+            digest: &staged_sha,
+            original: &original_boot_raw,
+            group: vgid,
+            name: &stub_name,
+            source: source_digest(&ro)?,
+            selection: args.selection.as_ref(),
+        })
+    } else {
+        None
+    };
     if args.interactive && args.commit {
         if args.dev_allow_unqualified && (!fw_already_current || !stage1_already_current) {
             println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
@@ -2654,7 +2699,7 @@ where
             installed_rel.version
         );
         drop(ro);
-        return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
+        return run_aura_with_plan(&build_stage1_only_args(), startup, delegation.as_ref());
     }
     if fw_already_current && needs_grow && !args.commit {
         if stage1_already_current {
@@ -2672,7 +2717,7 @@ where
             args.grow_target_mb
         );
         drop(ro);
-        return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
+        return run_aura_with_plan(&build_stage1_only_args(), startup, delegation.as_ref());
     }
 
     let backup_dir = args.backup_dir.clone().unwrap_or_else(|| {
@@ -2876,7 +2921,7 @@ where
                 installed_rel.version,
                 args.grow_target_mb
             );
-            return run_aura_with_plan(&build_stage1_only_args(), startup, Some(&staged_sha));
+            return run_aura_with_plan(&build_stage1_only_args(), startup, delegation.as_ref());
         }
     }
 
@@ -8444,9 +8489,49 @@ mod tests {
         let error = run_aura(&only, &mut startup).unwrap_err().to_string();
         assert!(error.contains("CRC-32"), "{error}");
         fs::write(&incoming, &local).unwrap();
-        let error = run_aura_with_plan(&only, &mut startup, Some(&"0".repeat(64)))
+        let (source, expected) = {
+            let s = Session::open(Options {
+                device: only.device.clone(),
+                container: only.container,
+                journal: only.journal.clone(),
+                isc: Some(only.isc.clone()),
+                commit: false,
+            }, false).unwrap();
+            let sys = SystemState::read(&s.stub).unwrap();
+            let (_, digest, _, _) = prepare_stage1_replacement(&s, &sys, &only).unwrap();
+            (source_digest(&s).unwrap(), digest)
+        };
+        let original = startup.current_raw.clone();
+        let plan = Stage1Plan {
+            digest: &expected,
+            original: &original,
+            group: env.vgid,
+            name: &final_st.stub_name,
+            source,
+            selection: None,
+        };
+        let mut changed = MockStartup::new(SIBLING_VGID, &final_st.stub_name, env.vgid);
+        let chosen = changed.current_raw.clone();
+        only.commit = true;
+        let error = run_aura_with_plan(&only, &mut changed, Some(&plan))
             .unwrap_err().to_string();
-        assert!(error.contains("Stage 1 changed after planning"), "{error}");
+        assert!(error.contains("startup selection changed"), "{error}");
+        assert_eq!(changed.current_raw, chosen);
+        assert!(changed.history.is_empty());
+        for (group, name, source, digest, reason) in [
+            (SIBLING_VGID, plan.name, &plan.source, plan.digest, "selected stub changed"),
+            (plan.group, "Renamed", &plan.source, plan.digest, "selected stub changed"),
+            (plan.group, plan.name, &String::new(), plan.digest, "installed startup files changed"),
+            (plan.group, plan.name, &plan.source, "different", "Stage 1 changed after planning"),
+        ] {
+            let mismatch = Stage1Plan { group, name, source: source.clone(), digest, ..plan };
+            let error = run_aura_with_plan(&only, &mut startup, Some(&mismatch))
+                .unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(startup.current_raw, original);
+            assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
+        }
+        only.commit = false;
         run_aura(&only, &mut startup).unwrap();
         assert_eq!(UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap(), final_st);
         only.commit = true;
@@ -8483,7 +8568,7 @@ mod tests {
             }
             only.skip_power_check = true;
         }
-        run_aura(&only, &mut startup).unwrap();
+        run_aura_with_plan(&only, &mut startup, Some(&plan)).unwrap();
         assert!(run_aura(&only, &mut startup).is_err());
         assert!(run_verify(&verify_args).is_err());
         let staged = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
