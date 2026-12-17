@@ -159,6 +159,23 @@ impl Identity {
             &crate::journal::default_path(&self.container),
             self.container,
         )?;
+        let journal_path = crate::journal::default_path(&self.container);
+        if state.is_none() && !journal.is_empty() {
+            // A journal without an upgrade record is left over from an older,
+            // manually finalized upgrade. Keep it, out of the way.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut kept = journal_path.clone().into_os_string();
+            kept.push(format!(".stale-{stamp}"));
+            std::fs::rename(&journal_path, &kept)?;
+            println!(
+                "  note: archived a stale journal with no upgrade record to {}",
+                std::path::Path::new(&kept).display()
+            );
+            return Ok(());
+        }
         if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
             || !journal.is_empty()
         {
@@ -306,11 +323,8 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.owner_container.is_some()
         || args.owner_mount.is_some()
         || args.allow_stub_owner
-        || args.step2.is_some()
-        || !args.launcher_files.is_empty()
         || args.poweroff
         || args.fallback_default
-        || args.two_trip
         || args.qualified_data.is_some()
         || args.apticket.is_some()
         || args.tss_url.is_some()
