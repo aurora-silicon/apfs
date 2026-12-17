@@ -149,27 +149,10 @@ fn mounted_esp(uuid: &str) -> Result<Option<PathBuf>> {
 /// stage, which is not on disk yet.
 pub fn arm_ops(sys: &SystemState, staged: &[&str], stage1: (bool, bool)) -> Result<Vec<Op>> {
     let build = sys.build().unwrap_or("unknown");
-    let mut ops = Vec::new();
+    let mut ops = swap_ops(sys, stage1)?;
     let mut swap = |path: &str, suffix: &str, into: &str| {
-        ops.push(Op::Rename {
-            from: path.into(),
-            to: format!("{path}.prev-{suffix}"),
-        });
-        ops.push(Op::Rename {
-            from: format!("{path}{NEXT}"),
-            to: into.into(),
-        });
+        ops.extend(swap_pair(path, suffix, into));
     };
-    if stage1.0 {
-        let Some(current) = &sys.boot_bin else {
-            refuse!("{BOOT_BIN} is missing");
-        };
-        swap(BOOT_BIN, &sha8(current), BOOT_BIN);
-    }
-    if stage1.1 {
-        let current = sys.step2.as_deref().unwrap_or_default();
-        swap(STEP2, &sha8(current.as_bytes()), STEP2);
-    }
     for file in [PLATFORM, BOOTCACHES] {
         if staged.contains(&file) {
             swap(file, build, file);
@@ -187,6 +170,39 @@ pub fn arm_ops(sys: &SystemState, staged: &[&str], stage1: (bool, bool)) -> Resu
         from: IAPM_OFF.into(),
         to: IAPM.into(),
     });
+    Ok(ops)
+}
+
+/// Set `path` aside as `<path>.prev-<suffix>` and move its staged `.next`
+/// copy to `into`.
+pub fn swap_pair(path: &str, suffix: &str, into: &str) -> [Op; 2] {
+    [
+        Op::Rename {
+            from: path.into(),
+            to: format!("{path}.prev-{suffix}"),
+        },
+        Op::Rename {
+            from: format!("{path}{NEXT}"),
+            to: into.into(),
+        },
+    ]
+}
+
+/// The renames that swap a staged boot.bin (and step2.sh) into place, without
+/// touching the installation markers. `arm_ops` adds those; a re-stage of an
+/// already armed stub uses this alone.
+pub fn swap_ops(sys: &SystemState, stage1: (bool, bool)) -> Result<Vec<Op>> {
+    let mut ops = Vec::new();
+    if stage1.0 {
+        let Some(current) = &sys.boot_bin else {
+            refuse!("{BOOT_BIN} is missing");
+        };
+        ops.extend(swap_pair(BOOT_BIN, &sha8(current), BOOT_BIN));
+    }
+    if stage1.1 {
+        let current = sys.step2.as_deref().unwrap_or_default();
+        ops.extend(swap_pair(STEP2, &sha8(current.as_bytes()), STEP2));
+    }
     Ok(ops)
 }
 

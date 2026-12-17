@@ -346,7 +346,8 @@ pub fn configure(args: &mut Args) -> Result<()> {
         }
     }
     if staging {
-        if args.command == "upgrade-stub" {
+        // A re-stage replaces Stage 1 only: no firmware media or fallback peers.
+        if args.command == "upgrade-stub" && !args.upgrade_restage {
             args.from_this_stub = args.selection.is_none();
             args.disk = Some(target.disk);
             args.peers = Some(target.peers);
