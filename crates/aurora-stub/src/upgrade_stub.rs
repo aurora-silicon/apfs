@@ -4326,17 +4326,7 @@ mod tests {
 
     fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![tag];
-        let len = body.len();
-        if len < 0x80 {
-            out.push(len as u8);
-        } else if len < 0x100 {
-            out.push(0x81);
-            out.push(len as u8);
-        } else {
-            out.push(0x82);
-            out.push((len >> 8) as u8);
-            out.push(len as u8);
-        }
+        crate::image4::push_der_len(&mut out, body.len());
         out.extend_from_slice(body);
         out
     }
@@ -4414,6 +4404,16 @@ mod tests {
             der_ia5(b"synthetic-desc"),
             der_oct(payload),
         ])
+    }
+
+    #[test]
+    fn upgrade_fixture_round_trips_large_payloads() {
+        for len in [65_535, 65_536] {
+            let payload = vec![0xa5; len];
+            let encoded = im4p(b"fuos", &payload);
+            let parsed = crate::image4::Im4p::parse(&encoded).unwrap();
+            assert_eq!(parsed.payload, payload.as_slice());
+        }
     }
 
     fn im4m(props: &[(&[u8; 4], Vec<u8>)], objs: &[(&[u8; 4], [u8; 48])]) -> Vec<u8> {

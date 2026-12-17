@@ -240,7 +240,7 @@ impl<'a> Im4p<'a> {
     }
 }
 
-fn push_der_len(out: &mut Vec<u8>, len: usize) {
+pub(crate) fn push_der_len(out: &mut Vec<u8>, len: usize) {
     if len < 0x80 {
         out.push(len as u8);
     } else {
