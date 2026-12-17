@@ -2197,7 +2197,7 @@ where
     let state_path = state_path_for(args, &container_uuid);
 
     if let Some(selection) = &args.selection {
-        selection.recheck(&ro.stub)?;
+        selection.recheck(&ro.stub, false)?;
     }
     // Check existing state file (refuse running a new upgrade over an active/ambiguous one).
     if let Some(existing) = UpgradeState::load(&state_path, &container_uuid, &vgid)? {
@@ -2610,7 +2610,7 @@ where
         source_digest(&ro)?, staged_sha, staged_version,
     );
     if let Some(selection) = &args.selection {
-        selection.recheck(&ro.stub)?;
+        selection.recheck(&ro.stub, true)?;
     }
     drop(ro);
     if let Some(plan) = &automatic {
