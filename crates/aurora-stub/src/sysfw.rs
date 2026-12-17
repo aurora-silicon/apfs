@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
-//! `sysfw status` and `sysfw plan`: what system firmware a Mac runs, whether
-//! it is new enough for a stub of a given macOS, and the steps that would
-//! raise it. Both only read; this module has no write path.
+//! `sysfw status`, `sysfw plan`, and `sysfw stage`: what system firmware a Mac
+//! runs, whether it is new enough for a stub of a given macOS, the routes that
+//! raise it, and offline/fixture staging of a newer IPSW's system firmware.
+//! `status` and `plan` only read; `stage` verifies inputs, builds staged
+//! artifacts and fixture images, and refuses live hardware writes.
 //!
 //! System firmware is what the Mac boots before any OS: LLB and the system
 //! iBoot (iBoot1) on SPI NOR or PCIe NAND (ANS namespace type `0x0e`),
@@ -50,6 +52,8 @@ pub struct Args {
     pub disk: Option<PathBuf>,
     /// Apple Device Tree binary (defaults to `/sys/firmware/apple/adt`).
     pub adt: Option<PathBuf>,
+    /// Offline EAN (`0x0d`) regular-file image (read only for `status`/`plan`/`stage`).
+    pub ean: Option<PathBuf>,
 }
 
 /// Default read-only ADT path exported by `drivers/soc/apple/adt-sysfs.c`.
@@ -93,10 +97,17 @@ pub enum BootBackend {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NorFirmware {
-    regions: usize,
-    bytes: u64,
-    has_syscfg: bool,
-    has_anvram: bool,
+    pub regions: usize,
+    pub bytes: u64,
+    pub has_syscfg: bool,
+    pub has_anvram: bool,
+}
+
+/// One validated `(start, size)` byte extent from ADT `spinor/firmware`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NorRegion {
+    pub start: u32,
+    pub size: u32,
 }
 
 /// Boot-firmware storage facts parsed from a binary Apple Device Tree.
@@ -106,6 +117,7 @@ pub struct AdtStorage {
     pub snap_has_combined_images: bool,
     pub ean_storage_present: bool,
     pub nor_firmware: Option<NorFirmware>,
+    pub nor_regions: Vec<NorRegion>,
     pub ans_namespaces: Vec<AnsNamespace>,
 }
 
@@ -137,6 +149,7 @@ pub struct EanEntry {
     pub offset: u32,
     pub size: u32,
     pub generation: u32,
+    pub payload_crc: u32,
 }
 
 /// Read-only summary of an ANS EAN (`0x0d`) superblock and key directory.
@@ -146,6 +159,10 @@ pub struct EanSummary {
     pub total_bytes: u32,
     pub used_bytes: u32,
     pub entries: Vec<EanEntry>,
+    /// Stored CRC-32/ISO-HDLC at header offset `0xffc` when a full 4 KiB block was parsed.
+    pub header_crc: Option<u32>,
+    /// Whether `header_crc` matches `crc32(header[..0xffc])`.
+    pub header_crc_valid: Option<bool>,
 }
 
 /// A release record: `ProductVersion` and `ProductBuildVersion`.
@@ -172,9 +189,17 @@ pub struct Facts {
     pub chosen_os_fw: Option<String>,
     pub chosen_iboot2: Option<String>,
     pub sfr: Option<Release>,
+    /// Prior system firmware fallback record (`SFR/fallback/SystemVersion.plist`).
+    pub sfr_fallback: Option<Release>,
+    /// Entries present under `SFR/proposed/` (indicates pending or interrupted staging).
+    pub sfr_proposed: Vec<String>,
     pub system_recovery: Vec<Release>,
     /// `(board, chip)` from `SFR/current/apticket.der`.
     pub identity: Option<(u64, u64)>,
+    /// Full hardware identity from `SFR/current/apticket.der`.
+    pub isc_identity: Option<crate::tss::IscIdentity>,
+    /// SHA-384 digest of `SFR/current/apticket.der` (the currently booted SFR boot-manifest hash).
+    pub sfr_ticket_sha384: Option<[u8; 48]>,
     pub nor: Vec<Mtd>,
     /// Why iSCPreboot could not be read, when it was named but failed.
     pub isc_error: Option<String>,
@@ -310,7 +335,14 @@ impl Facts {
             .or(self.chosen_system_fw.as_deref().filter(|v| is_version(v)))
     }
 
+    pub fn has_pending_sfr_proposed(&self) -> bool {
+        !self.sfr_proposed.is_empty()
+    }
+
     pub fn verdict(&self, target: &str) -> Verdict {
+        if self.has_pending_sfr_proposed() {
+            return Verdict::Inconsistent;
+        }
         match self.system_firmware() {
             None => Verdict::Unknown,
             Some(_) if self.sources_disagree() => Verdict::Inconsistent,
@@ -414,7 +446,7 @@ impl<'a> NorMap<'a> {
         Ok(())
     }
 
-    fn finish(self, nand: bool) -> Result<Option<NorFirmware>> {
+    fn finish(self, nand: bool) -> Result<Option<(NorFirmware, Vec<NorRegion>)>> {
         let Some(fw) = self.firmware.filter(|b| !b.is_empty()) else {
             return Ok(None);
         };
@@ -422,6 +454,7 @@ impl<'a> NorMap<'a> {
             refuse!("both PCIe NAND and SPI NOR describe boot firmware");
         }
         let mut ranges = Vec::new();
+        let mut fw_regions = Vec::new();
         let mut bytes = 0u64;
         for (role, data) in [
             ("firmware", fw),
@@ -441,6 +474,7 @@ impl<'a> NorMap<'a> {
                 ranges.push((start, last));
                 if role == "firmware" {
                     bytes += u64::from(size);
+                    fw_regions.push(NorRegion { start, size });
                 }
             }
         }
@@ -448,12 +482,16 @@ impl<'a> NorMap<'a> {
         if ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
             refuse!("overlapping SPI NOR regions");
         }
-        Ok(Some(NorFirmware {
-            regions: fw.len() / 8,
-            bytes,
-            has_syscfg: self.syscfg.is_some_and(|v| !v.is_empty()),
-            has_anvram: self.anvram.is_some_and(|v| !v.is_empty()),
-        }))
+        fw_regions.sort_by_key(|r| r.start);
+        Ok(Some((
+            NorFirmware {
+                regions: fw.len() / 8,
+                bytes,
+                has_syscfg: self.syscfg.is_some_and(|v| !v.is_empty()),
+                has_anvram: self.anvram.is_some_and(|v| !v.is_empty()),
+            },
+            fw_regions,
+        )))
     }
 }
 
@@ -606,7 +644,10 @@ pub fn parse_adt_storage(data: &[u8]) -> Result<AdtStorage> {
     let mut visited = 0usize;
     let mut nor = NorMap::default();
     walk_adt_node(data, 0, ("", 0), 0, &mut visited, &mut out, &mut nor)?;
-    out.nor_firmware = nor.finish(out.pcie_nand_boot)?;
+    if let Some((fw, regions)) = nor.finish(out.pcie_nand_boot)? {
+        out.nor_firmware = Some(fw);
+        out.nor_regions = regions;
+    }
     Ok(out)
 }
 
@@ -706,10 +747,12 @@ fn probe_ans(storage: &AdtStorage, sys_block: &Path, dev_root: &Path, facts: &mu
     }
 }
 
-const EAN_MAGIC: u32 = 0xeaea_eaea;
-const EAN_DIR_OFFSET: usize = 0x1ec;
-const EAN_ENTRY_LEN: usize = 24;
-const EAN_MAX_ENTRIES: usize = 64;
+pub(crate) const EAN_MAGIC: u32 = 0xeaea_eaea;
+pub(crate) const EAN_DIR_OFFSET: usize = 0x1ec;
+pub(crate) const EAN_ENTRY_LEN: usize = 24;
+pub(crate) const EAN_MAX_ENTRIES: usize = 64;
+pub(crate) const EAN_HEADER_LEN: usize = 4096;
+pub(crate) const EAN_CRC_OFFSET: usize = 0xffc;
 
 /// Parse an ANS EAN (`0x0d`) superblock and key directory from its first
 /// 4 KiB block (read only).
@@ -743,6 +786,7 @@ pub fn parse_ean_header(buf: &[u8]) -> Option<EanSummary> {
         let offset = read_u32_le(buf, off + 4)?;
         let size = read_u32_le(buf, off + 8)?;
         let generation = read_u32_le(buf, off + 12)?;
+        let payload_crc = read_u32_le(buf, off + 16)?;
         if u64::from(offset) + u64::from(size) > u64::from(total_bytes) {
             return None;
         }
@@ -751,13 +795,23 @@ pub fn parse_ean_header(buf: &[u8]) -> Option<EanSummary> {
             offset,
             size,
             generation,
+            payload_crc,
         });
     }
+    let (header_crc, header_crc_valid) = if buf.len() >= EAN_HEADER_LEN {
+        let stored = read_u32_le(buf, EAN_CRC_OFFSET)?;
+        let computed = apfuse_core::gpt::crc32(0, &buf[..EAN_CRC_OFFSET]);
+        (Some(stored), Some(stored == computed))
+    } else {
+        (None, None)
+    };
     Some(EanSummary {
         version,
         total_bytes,
         used_bytes,
         entries,
+        header_crc,
+        header_crc_valid,
     })
 }
 
@@ -822,8 +876,9 @@ fn release_of(bytes: &[u8]) -> Result<Release> {
     })
 }
 
-/// Read `SFR/current` and every `SystemRecovery/<nsih>` record from the
-/// iSCPreboot container at `isc` (opened read only).
+/// Read `SFR/current`, optional `SFR/fallback` and `SFR/proposed`, and every
+/// `SystemRecovery/<nsih>` record from the iSCPreboot container at `isc`
+/// (opened read only).
 pub fn read_isc(facts: &mut Facts, isc: &Path) -> Result<()> {
     let dev = stub::open_device(isc, false)?;
     let cx = Arc::new(Container::open(dev)?);
@@ -835,9 +890,25 @@ pub fn read_isc(facts: &mut Facts, isc: &Path) -> Result<()> {
             continue;
         };
         facts.sfr = Some(release_of(&stub::read(&vol, &sv, 1 << 20)?)?);
+        if let Some(fb) = stub::find(&vol, "SFR/fallback/SystemVersion.plist")? {
+            facts.sfr_fallback = Some(release_of(&stub::read(&vol, &fb, 1 << 20)?)?);
+        }
+        if let Some(prop) = stub::find(&vol, "SFR/proposed")?
+            && prop.is_dir()
+        {
+            let mut names: Vec<String> = stub::list(&vol, &prop)?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            facts.sfr_proposed = names;
+        }
         if let Some(t) = stub::find(&vol, "SFR/current/apticket.der")? {
-            let id = crate::tss::identity_from_apticket(&stub::read(&vol, &t, 1 << 20)?)?;
+            let ticket_bytes = stub::read(&vol, &t, 1 << 20)?;
+            facts.sfr_ticket_sha384 = Some(crate::hash::sha384(&ticket_bytes));
+            let id = crate::tss::identity_from_apticket(&ticket_bytes)?;
             facts.identity = Some((id.board_id, id.chip_id));
+            facts.isc_identity = Some(id);
         }
         if let Some(dir) = stub::find(&vol, "SystemRecovery")? {
             for (name, node) in stub::list(&vol, &dir)? {
@@ -888,6 +959,19 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
             Some(e) => println!("  iSCPreboot: unreadable: {e}"),
             None => println!("  iSCPreboot: not given (--isc)"),
         },
+    }
+    if let Some(fb) = &f.sfr_fallback {
+        println!(
+            "  iSCPreboot SFR/fallback: macOS {} ({})",
+            fb.version, fb.build
+        );
+    }
+    if !f.sfr_proposed.is_empty() {
+        println!(
+            "  iSCPreboot SFR/proposed: PENDING ({} entries: {})",
+            f.sfr_proposed.len(),
+            f.sfr_proposed.join(", ")
+        );
     }
     println!(
         "  running (/chosen): system-fw {}  iBoot1 {}",
@@ -973,8 +1057,13 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
             match (&f.ean_summary, &f.ean_error) {
                 (Some(ean), _) => {
                     let keys: Vec<&str> = ean.entries.iter().map(|e| e.key.as_str()).collect();
+                    let crc_note = match ean.header_crc_valid {
+                        Some(true) => ", header CRC ok",
+                        Some(false) => ", header CRC MISMATCH",
+                        None => "",
+                    };
                     println!(
-                        "  EAN storage (ADT): {dev_str} ({:.0} MiB, {} keys, {:.1} MiB used: {})",
+                        "  EAN storage (ADT): {dev_str} ({:.0} MiB, {} keys, {:.1} MiB used{crc_note}: {})",
                         ean.total_bytes as f64 / (1024.0 * 1024.0),
                         ean.entries.len(),
                         ean.used_bytes as f64 / (1024.0 * 1024.0),
@@ -990,6 +1079,31 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
         }
     } else if let Some(e) = &f.adt_error {
         println!("  boot firmware storage (ADT): unreadable: {e}");
+    }
+    if f.adt_storage.is_none() {
+        match (&f.ean_summary, &f.ean_error, &f.ean_block_dev) {
+            (Some(ean), _, dev) => {
+                let keys: Vec<&str> = ean.entries.iter().map(|e| e.key.as_str()).collect();
+                let crc_note = match ean.header_crc_valid {
+                    Some(true) => ", header CRC ok",
+                    Some(false) => ", header CRC MISMATCH",
+                    None => "",
+                };
+                let label = dev.as_deref().unwrap_or("(image)");
+                println!(
+                    "  EAN storage: {label} ({:.0} MiB, {} keys, {:.1} MiB used{crc_note}: {})",
+                    ean.total_bytes as f64 / (1024.0 * 1024.0),
+                    ean.entries.len(),
+                    ean.used_bytes as f64 / (1024.0 * 1024.0),
+                    keys.join(", ")
+                );
+            }
+            (None, Some(e), dev) => {
+                let label = dev.as_deref().unwrap_or("(image)");
+                println!("  EAN storage: {label} (unreadable: {e})");
+            }
+            _ => {}
+        }
     }
     match f.nor_firmware_writable() {
         Some(true) => println!("  NOR firmware partition: WRITABLE from Linux (unexpected)"),
@@ -1015,13 +1129,23 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
             "verdict: BELOW: system firmware {} < target {target}; `aurora-stub sysfw plan` lists the ways to raise it",
             f.system_firmware().unwrap_or("?")
         ),
-        Verdict::Inconsistent => println!(
-            "verdict: INCONSISTENT: iSCPreboot SFR/current says {} but this boot's system firmware is {}: \
-             the last firmware update did not finish. `create` and `policy` go by iSCPreboot; \
-             finish the update (`sysfw plan`) before relying on either",
-            f.sfr.as_ref().map(|r| r.version.as_str()).unwrap_or("?"),
-            opt(&f.chosen_system_fw)
-        ),
+        Verdict::Inconsistent => {
+            if f.has_pending_sfr_proposed() {
+                println!(
+                    "verdict: INCONSISTENT: iSCPreboot SFR/proposed has {} pending entries; \
+                     an update was staged or interrupted and must be resolved before starting another",
+                    f.sfr_proposed.len()
+                );
+            } else {
+                println!(
+                    "verdict: INCONSISTENT: iSCPreboot SFR/current says {} but this boot's system firmware is {}: \
+                     the last firmware update did not finish. `create` and `policy` go by iSCPreboot; \
+                     finish the update (`sysfw plan`) before relying on either",
+                    f.sfr.as_ref().map(|r| r.version.as_str()).unwrap_or("?"),
+                    opt(&f.chosen_system_fw)
+                );
+            }
+        }
         Verdict::Unknown => println!(
             "verdict: UNKNOWN: no source names the system firmware (give --isc <iSCPreboot partition>)"
         ),
@@ -1187,9 +1311,10 @@ pub fn route_steps(route: Route, target: &str) -> Result<Vec<String>> {
              2026-12-07, with and without a Data volume); use macos-update, recovery-install or dfu-update"
         ),
         Route::LinuxNative => refuse!(
-            "linux-native is not implemented and stays refused: while ADT exposes SPI NOR vs PCIe NAND (0x0e) \
-             and EAN (0x0d) storage, the ANS/NOR write contracts, TSS nonce slot acquisition, and SEP/SFR commit \
-             semantics are not yet closed and verified (DESIGN.md)"
+            "linux-native live writes are not implemented and stay refused: while ADT exposes SPI NOR vs PCIe NAND (0x0e) \
+             and EAN (0x0d) storage, the kernel ANS/NOR write interfaces, TSS AP/SEP nonce slot acquisition, and \
+             post-reboot SFR/SEP commit semantics are not yet closed on hardware; use `aurora-stub sysfw stage --ipsw <path> \
+             --dry-run` (or `--output <dir>`) for offline staging verification and fixture builds"
         ),
     })
 }
@@ -1247,18 +1372,21 @@ fn check_ipsw(location: &str, facts: &Facts, target: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn run(a: &Args) -> Result<Verdict> {
-    let target = a.target.as_deref().unwrap_or(DEFAULT_TARGET);
-    if parse_version_parts(target).is_none() {
-        refuse!("--target {target:?} is not a version such as 27.2");
-    }
+/// Collect system firmware facts from the host (or explicitly named offline
+/// `--isc`, `--adt`, `--disk`, `--ean` paths).
+pub fn collect_facts(
+    isc: Option<&Path>,
+    adt: Option<&Path>,
+    disk: Option<&Path>,
+    ean: Option<&Path>,
+) -> Facts {
     let mut facts = gather(
-        a.isc.as_deref(),
+        isc,
         Path::new("/proc/device-tree/chosen"),
         Path::new("/sys/class/mtd"),
     );
     let default_adt = Path::new(DEFAULT_ADT_PATH);
-    let adt_source = match a.adt.as_deref() {
+    let adt_source = match adt {
         Some(p) => Some((p, true)),
         None if default_adt.exists() => Some((default_adt, false)),
         None => None,
@@ -1268,7 +1396,7 @@ pub fn run(a: &Args) -> Result<Verdict> {
             Ok(storage) => {
                 // Only probe live Linux NVMe block devices when reading the live
                 // host ADT (never probe host /dev when inspecting an offline --adt).
-                if !explicit {
+                if !explicit && ean.is_none() {
                     probe_ans(
                         &storage,
                         Path::new("/sys/class/block"),
@@ -1281,12 +1409,35 @@ pub fn run(a: &Args) -> Result<Verdict> {
             Err(e) => facts.adt_error = Some(e.to_string()),
         }
     }
-    if let Some(disk) = a.disk.as_deref() {
+    if let Some(ean_path) = ean {
+        match read_ean_summary(ean_path) {
+            Ok(summary) => {
+                facts.ean_block_dev = Some(ean_path.display().to_string());
+                facts.ean_summary = Some(summary);
+            }
+            Err(e) => facts.ean_error = Some(e.to_string()),
+        }
+    }
+    if let Some(disk) = disk {
         match read_recovery_container(disk) {
             Ok(rc) => facts.recovery_container = Some(rc),
             Err(e) => facts.disk_error = Some(e.to_string()),
         }
     }
+    facts
+}
+
+pub fn run(a: &Args) -> Result<Verdict> {
+    let target = a.target.as_deref().unwrap_or(DEFAULT_TARGET);
+    if parse_version_parts(target).is_none() {
+        refuse!("--target {target:?} is not a version such as 27.2");
+    }
+    let facts = collect_facts(
+        a.isc.as_deref(),
+        a.adt.as_deref(),
+        a.disk.as_deref(),
+        a.ean.as_deref(),
+    );
     let verdict = print_status(&facts, target);
     if a.action == "status" {
         return Ok(verdict);
@@ -2087,5 +2238,36 @@ mod tests {
         let got = update_identities(&m, 0x0a, 0x6000);
         assert_eq!(got, vec![("macOS Customer".into(), "j316sap".into())]);
         assert!(update_identities(&m, 0x0b, 0x6000).is_empty());
+    }
+
+    #[test]
+    fn ean_header_crc32_and_sfr_proposed_inconsistent() {
+        let mut buf = vec![0u8; EAN_HEADER_LEN];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&EAN_MAGIC.to_le_bytes());
+        buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+        buf[16..20].copy_from_slice(&(4096u32).to_le_bytes());
+        let crc = apfuse_core::gpt::crc32(0, &buf[..EAN_CRC_OFFSET]);
+        buf[EAN_CRC_OFFSET..EAN_CRC_OFFSET + 4].copy_from_slice(&crc.to_le_bytes());
+        let good = parse_ean_header(&buf).unwrap();
+        assert_eq!(good.header_crc, Some(crc));
+        assert_eq!(good.header_crc_valid, Some(true));
+
+        buf[EAN_CRC_OFFSET] ^= 1;
+        let bad = parse_ean_header(&buf).unwrap();
+        assert_eq!(bad.header_crc_valid, Some(false));
+
+        let mut f = Facts {
+            sfr: Some(Release {
+                version: "27.2.1".into(),
+                build: "26B131".into(),
+            }),
+            chosen_system_fw: Some("27.2".into()),
+            ..Default::default()
+        };
+        assert_eq!(f.verdict("27.2"), Verdict::Meets);
+        f.sfr_proposed = vec!["sep-firmware.img4".into()];
+        assert_eq!(f.verdict("27.2"), Verdict::Inconsistent);
     }
 }

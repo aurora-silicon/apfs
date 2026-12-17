@@ -83,6 +83,10 @@ unreadable. The firmware version verdict remains separate. Linux can expose
 factory data inside a partition named `firmware`. Never use the partition
 label or its size as a firmware update boundary.
 
+For the full `aurora-stub sysfw status|plan|stage` design, fixture staging
+prototype, and remaining gates before live system firmware writes, see
+[docs/sysfw-upgrade.md](sysfw-upgrade.md).
+
 ## Staging a new Stage 1
 
 1. Check the plan, then write it:
