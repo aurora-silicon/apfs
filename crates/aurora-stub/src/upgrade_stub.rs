@@ -5906,10 +5906,15 @@ mod tests {
 
     #[test]
     fn preflight_refusals_cover_qualification_sysfw_and_repeat_upgrade() {
-        // 1. Built-in qualification refuses J316s T6000 27.2 (missing GPU fwabi).
+        // 1. Without the 27.2 release approval, the built-in rows refuse
+        // J316s T6000 27.2 (missing GPU fwabi).
         let env = build_env("refuse-qual", "27.2", false);
         let mut args = base_upgrade_args(&env);
-        args.qualified_data = None; // use built-in table
+        let unapproved = env.qual_file.with_file_name("qualified-unapproved.json");
+        let table = crate::qualify::BUILTIN_TABLE_JSON
+            .replacen("\"release_approvals\"", "\"unused_release_approvals\"", 1);
+        fs::write(&unapproved, table).unwrap();
+        args.qualified_data = Some(unapproved);
         args.soc = Some("t6000".into());
         args.board = Some("j316s".into());
         args.commit = false;
