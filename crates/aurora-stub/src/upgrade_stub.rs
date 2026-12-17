@@ -2376,7 +2376,7 @@ where
             .collect())
     };
     let other_complete = paired_groups()?;
-    if other_complete.is_empty() {
+    if other_complete.is_empty() && args.policy_mode != PolicyMode::TwoTrip {
         refuse!(
             "iSCPreboot has no other volume group with a complete LocalPolicy (Main + Recovery) \
              to serve as a bootable fallback during upgrade"
@@ -2408,8 +2408,21 @@ where
             if need_default_swap { "temporary startup selection" } else { "current default" });
         Ok::<_, Error>(plan)
     }).transpose();
-    let automatic = resolve(&other_complete)?;
+    // Two trips need no owner records from Linux: Recovery authorizes the
+    // stub itself. Never read another install (macOS or a sibling stub) then.
+    let automatic = if args.policy_mode == PolicyMode::TwoTrip && args.fallback.is_none() {
+        None
+    } else {
+        resolve(&other_complete)?
+    };
     let fallback = automatic.as_ref().map(|p| p.fallback.as_str()).or(args.fallback.as_deref());
+    let keep_default = need_default_swap && fallback.is_none() && args.policy_mode == PolicyMode::TwoTrip;
+    let need_default_swap = need_default_swap && !keep_default;
+    if keep_default {
+        println!(
+            "  fallback:        none; the startup default stays on {stub_name:?}. Use Startup Options for both Recovery visits"
+        );
+    }
     if need_default_swap && fallback.is_none() {
         refuse!(
             "stub {stub_name:?} is the current startup default; pass --fallback <volume-name> \
@@ -2792,6 +2805,10 @@ where
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
+    } else if keep_default {
+        // No fallback install: the target stays the startup default.
+        state.fallback_vgid = None;
+        state.save(&state_path)?;
     } else {
         // Record and verify the current non-target default as complete fallback.
         state.fallback_vgid = Some(uuid_text(&current_default));
