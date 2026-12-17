@@ -421,12 +421,17 @@ fn fetch(channel: &str) -> Result<Catalog> {
             .map_err(|_| invalid())?
             .as_secs() as i64)
     };
-    let pair = hybrid::load(dir, channel, now()?)?;
+    // Refuse incomplete packages before making any network request.
+    hybrid::load(dir, channel, now()?)?;
     let url = format!(
         "https://aurorasilicon.org/aurora-distributions/stage1/channels/{channel}/manifest.signed.json"
     );
     let raw = download(&url, 1_500_000)?;
-    let catalog = Catalog::verify(&raw, channel, &pair, now()?)?;
+    // The certificate can expire or be revoked during the download.
+    // Authenticate the installed pair and envelope at one instant.
+    let verified_at = now()?;
+    let pair = hybrid::load(dir, channel, verified_at)?;
+    let catalog = Catalog::verify(&raw, channel, &pair, verified_at)?;
     catalog.sequence_guard(channel, false)?;
     Ok(catalog)
 }
