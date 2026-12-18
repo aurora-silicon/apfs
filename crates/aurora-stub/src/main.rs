@@ -74,6 +74,7 @@ mod stub;
 mod stub_relocate;
 mod system;
 mod sysfw;
+mod sysfw_stage;
 mod tss;
 mod upgrade_host;
 mod upgrade_source;
@@ -89,7 +90,7 @@ use session::{Options, Session};
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
        aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
-       aurora-stub sysfw status|plan [--isc <path>] [options]
+       aurora-stub sysfw status|plan|stage [--isc <path>] [options]
 
 commands:
   create            create a new stub container from nothing (format + personalize + populate)
@@ -178,6 +179,28 @@ commands:
                                refuses a disk without one
       --adt <path>             Apple Device Tree binary (default
                                /sys/firmware/apple/adt when present)
+      --ean <file>             offline EAN (0x0d) regular-file image (read only)
+  sysfw stage       verify an IPSW/OTA Update identity and stage system firmware
+                    artifacts for offline/fixture proofs (refuses live writes)
+      --ipsw <file|https URL>  matching IPSW or SFR OTA archive (required)
+      --isc <path>             iSCPreboot partition or APFS image (read only)
+      --disk <path>            whole disk or GPT image (checks RecoveryOSContainer)
+      --adt <path>             Apple Device Tree binary (selects NOR vs PCIe NAND)
+      --ean <file>             offline EAN (0x0d) image for A/B slot planning
+      --target <version>       target macOS floor (default 27.2)
+      --device-class <class>   offline BuildManifest DeviceClass (when --isc absent)
+      --board-id <hex>         offline BuildManifest ApBoardID (with --chip-id)
+      --chip-id <hex>          offline BuildManifest ApChipID (with --board-id)
+      --apticket <file>        pre-fetched personalized SFR IM4M (enables IMG4 stitching)
+      --allow-same-version     allow staging a same-version reapply
+      --dry-run                verify inputs and print the staging plan (default)
+      --output <dir>           write verified staged bundle + stage-plan.json
+      --stage-isc-image <file> stage SFR/proposed/ into an APFS image fixture
+                               (refuses block devices)
+      --stage-ean-image <file> stage inactive EAN slot into a regular-file EAN
+                               fixture (refuses block devices)
+      --swap-ean               with --stage-ean-image, perform the atomic
+                               ifw1/ifw2 directory key swap
   policy            create the stub's first LocalPolicy from Linux, through the
                     Secure Enclave (/dev/sep-pnon); needs --isc
       --phase plan|txn|write|commit  how far to go (default plan; past plan
@@ -353,6 +376,12 @@ struct Args {
     route: Option<String>,
     disk: Option<PathBuf>,
     adt: Option<PathBuf>,
+    ean: Option<PathBuf>,
+    allow_same_version: bool,
+    output: Option<PathBuf>,
+    stage_isc_image: Option<PathBuf>,
+    stage_ean_image: Option<PathBuf>,
+    swap_ean: bool,
     // upgrade-stub options
     upgrade_status: bool,
     upgrade_rollback: bool,
@@ -408,8 +437,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     };
     if a.command == "sysfw" {
         match argv.next().as_deref() {
-            Some(act @ ("status" | "plan")) => a.sysfw_action = Some(act.into()),
-            _ => return Err(usage("sysfw needs status or plan".into())),
+            Some(act @ ("status" | "plan" | "stage")) => a.sysfw_action = Some(act.into()),
+            _ => return Err(usage("sysfw needs status, plan or stage".into())),
         }
     }
     let command = a.command.clone();
@@ -420,7 +449,24 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             }
             return Ok(a);
         }
-        "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
+        "sysfw" => &[
+            "--target",
+            "--route",
+            "--ipsw",
+            "--disk",
+            "--adt",
+            "--ean",
+            "--device-class",
+            "--board-id",
+            "--chip-id",
+            "--apticket",
+            "--allow-same-version",
+            "--dry-run",
+            "--output",
+            "--stage-isc-image",
+            "--stage-ean-image",
+            "--swap-ean",
+        ],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -626,6 +672,8 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--non-interactive"
                 | "--no-grow-apfs"
                 | "--resume"
+                | "--allow-same-version"
+                | "--swap-ean"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -758,6 +806,18 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--allow-same-version" => {
+                    if std::mem::replace(&mut a.allow_same_version, true) {
+                        return Err(usage("--allow-same-version given twice".into()));
+                    }
+                    continue;
+                }
+                "--swap-ean" => {
+                    if std::mem::replace(&mut a.swap_ean, true) {
+                        return Err(usage("--swap-ean given twice".into()));
+                    }
+                    continue;
+                }
                 "--probe-main-full" => {
                     if std::mem::replace(&mut a.probe_main_full, true) {
                         return Err(usage("--probe-main-full given twice".into()));
@@ -835,6 +895,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--route" => a.route.replace(value).map(drop),
             "--disk" => a.disk.replace(value.into()).map(drop),
             "--adt" => a.adt.replace(value.into()).map(drop),
+            "--ean" => a.ean.replace(value.into()).map(drop),
+            "--output" => a.output.replace(value.into()).map(drop),
+            "--stage-isc-image" => a.stage_isc_image.replace(value.into()).map(drop),
+            "--stage-ean-image" => a.stage_ean_image.replace(value.into()).map(drop),
             "--firmware" => a.firmware.replace(value).map(drop),
             "--build" => a.build.replace(value).map(drop),
             "--qualified-data" => a.qualified_data.replace(value.into()).map(drop),
@@ -1087,11 +1151,61 @@ fn run(mut a: Args) -> Result<(), Error> {
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
             return Err(usage(
-                "sysfw takes only --isc, --disk, --adt, --target, --route and --ipsw",
+                "sysfw refuses --device, --container-uuid, --journal and --commit (live writes are disabled)",
             ));
         }
-        if a.sysfw_action.as_deref() == Some("status") && (a.route.is_some() || a.ipsw.is_some()) {
-            return Err(usage("--route and --ipsw belong to sysfw plan"));
+        let action = a.sysfw_action.as_deref().unwrap_or_default();
+        let stage_only = a.device_class.is_some()
+            || a.board_id.is_some()
+            || a.chip_id.is_some()
+            || a.apticket.is_some()
+            || a.allow_same_version
+            || a.output.is_some()
+            || a.stage_isc_image.is_some()
+            || a.stage_ean_image.is_some()
+            || a.swap_ean
+            || a.mode.is_some();
+        if action != "stage" && stage_only {
+            return Err(usage(
+                "--device-class, --board-id, --chip-id, --apticket, --allow-same-version, --dry-run, --output, --stage-isc-image, --stage-ean-image and --swap-ean belong to sysfw stage",
+            ));
+        }
+        if action == "status" && (a.route.is_some() || a.ipsw.is_some()) {
+            return Err(usage("--route and --ipsw belong to sysfw plan/stage"));
+        }
+        if action == "stage" {
+            if a.route.is_some() {
+                return Err(usage("--route belongs to sysfw plan, not sysfw stage"));
+            }
+            if a.swap_ean && a.stage_ean_image.is_none() {
+                return Err(usage("--swap-ean requires --stage-ean-image"));
+            }
+            let Some(ipsw) = a.ipsw else {
+                return Err(usage("sysfw stage requires --ipsw <file|https URL>"));
+            };
+            let verdict = sysfw_stage::run(&sysfw_stage::StageArgs {
+                isc: a.isc,
+                disk: a.disk,
+                adt: a.adt,
+                ean: a.ean,
+                target: a.target,
+                ipsw,
+                device_class: a.device_class,
+                board_id: a.board_id,
+                chip_id: a.chip_id,
+                apticket: a.apticket,
+                allow_same_version: a.allow_same_version,
+                output: a.output,
+                stage_isc_image: a.stage_isc_image,
+                stage_ean_image: a.stage_ean_image,
+                swap_ean: a.swap_ean,
+            })?;
+            return Err(Error::Exit(match verdict {
+                sysfw::Verdict::Meets => 0,
+                sysfw::Verdict::Below => sysfw::EXIT_BELOW,
+                sysfw::Verdict::Unknown => sysfw::EXIT_UNKNOWN,
+                sysfw::Verdict::Inconsistent => sysfw::EXIT_INCONSISTENT,
+            }));
         }
         let verdict = sysfw::run(&sysfw::Args {
             action: a.sysfw_action.unwrap_or_default(),
@@ -1101,6 +1215,7 @@ fn run(mut a: Args) -> Result<(), Error> {
             ipsw: a.ipsw,
             disk: a.disk,
             adt: a.adt,
+            ean: a.ean,
         })?;
         return Err(Error::Exit(match verdict {
             sysfw::Verdict::Meets => 0,
@@ -2099,5 +2214,43 @@ mod tests {
 
         // Reject --firmware on unrelated commands.
         assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--firmware=27.2"]).is_err());
+    }
+
+    #[test]
+    fn sysfw_stage_cli_flags_and_safety_refusals() {
+        let parsed = parse_args(&[
+            "sysfw",
+            "stage",
+            "--ipsw=/tmp/test.ipsw",
+            "--adt=/tmp/mac.adt",
+            "--ean=/tmp/ean.img",
+            "--board-id=0x0a",
+            "--chip-id=0x8140",
+            "--apticket=/tmp/ticket.im4m",
+            "--allow-same-version",
+            "--dry-run",
+            "--output=/tmp/out",
+            "--stage-isc-image=/tmp/isc.img",
+            "--stage-ean-image=/tmp/ean.img",
+            "--swap-ean",
+        ])
+        .unwrap();
+        assert_eq!(parsed.sysfw_action.as_deref(), Some("stage"));
+        assert!(parsed.allow_same_version);
+        assert!(parsed.swap_ean);
+
+        // Live write flags (--commit, --device) are refused on sysfw stage.
+        for bad in [
+            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--commit"],
+            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--device=/dev/nvme0n1p1"],
+            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--route=linux-native"],
+            vec!["sysfw", "stage", "--ipsw=/tmp/test.ipsw", "--swap-ean"],
+            vec!["sysfw", "stage", "--dry-run"],
+            vec!["sysfw", "status", "--output=/tmp/out"],
+            vec!["sysfw", "plan", "--stage-isc-image=/tmp/isc.img"],
+        ] {
+            let a = parse_args(&bad).unwrap();
+            assert!(run(a).is_err(), "expected refusal for {bad:?}");
+        }
     }
 }
