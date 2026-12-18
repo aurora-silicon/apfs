@@ -58,6 +58,7 @@ mod json;
 mod keys;
 mod luks_shrink;
 mod m1n1;
+mod offer;
 mod owner;
 mod plist;
 mod policy;
@@ -89,6 +90,7 @@ use session::{Options, Session};
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
        aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
+       aurora-stub offer [--status] [--quiet] [--defer | --defer-days <N> | --clear-defer]
        aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
@@ -373,7 +375,16 @@ struct Args {
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
     stage1_manifest: Option<PathBuf>,
+    stage2_bin: Option<PathBuf>,
     launcher_files: Vec<PathBuf>,
+    // offer options
+    offer_quiet: bool,
+    offer_defer: bool,
+    offer_defer_days: Option<String>,
+    offer_clear_defer: bool,
+    offer_chosen_dir: Option<PathBuf>,
+    offer_channel_file: Option<PathBuf>,
+    offer_state_dir: Option<PathBuf>,
     two_trip: bool,
     full_main_policy: bool,
     allow_downgrade: bool,
@@ -421,6 +432,17 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             return Ok(a);
         }
         "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
+        "offer" => &[
+            "--status",
+            "--quiet",
+            "--defer",
+            "--defer-days",
+            "--clear-defer",
+            "--esp",
+            "--chosen-dir",
+            "--channel-file",
+            "--state-dir",
+        ],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -498,7 +520,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         ],
         "upgrade-aura" => &[
             "--dry-run",
-            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
+            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp", "--stage2-bin",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
@@ -523,6 +545,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--stage1",
             "--stage1-format",
             "--stage1-sha256",
+            "--stage2-bin",
             "--stage1-manifest",
             "--step2",
             "--launcher-file",
@@ -626,6 +649,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--non-interactive"
                 | "--no-grow-apfs"
                 | "--resume"
+                | "--quiet"
+                | "--defer"
+                | "--clear-defer"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -776,6 +802,24 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--quiet" => {
+                    if std::mem::replace(&mut a.offer_quiet, true) {
+                        return Err(usage("--quiet given twice".into()));
+                    }
+                    continue;
+                }
+                "--defer" => {
+                    if std::mem::replace(&mut a.offer_defer, true) {
+                        return Err(usage("--defer given twice".into()));
+                    }
+                    continue;
+                }
+                "--clear-defer" => {
+                    if std::mem::replace(&mut a.offer_clear_defer, true) {
+                        return Err(usage("--clear-defer given twice".into()));
+                    }
+                    continue;
+                }
                 "--dry-run" => firmware::Mode::DryRun,
                 "--stage" => firmware::Mode::Stage,
                 _ => firmware::Mode::Finalize,
@@ -845,6 +889,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--stage1-format" => a.stage1_format.replace(value).map(drop),
             "--stage1-sha256" => a.stage1_sha256.replace(value).map(drop),
             "--stage1-manifest" => a.stage1_manifest.replace(value.into()).map(drop),
+            "--stage2-bin" => a.stage2_bin.replace(value.into()).map(drop),
+            "--defer-days" => a.offer_defer_days.replace(value).map(drop),
+            "--chosen-dir" => a.offer_chosen_dir.replace(value.into()).map(drop),
+            "--channel-file" => a.offer_channel_file.replace(value.into()).map(drop),
+            "--state-dir" => a.offer_state_dir.replace(value.into()).map(drop),
             "--launcher-file" => {
                 a.launcher_files.push(value.into());
                 None
@@ -1083,6 +1132,36 @@ fn run(mut a: Args) -> Result<(), Error> {
     }
     if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
         upgrade_host::configure(&mut a)?;
+    }
+    if a.command == "offer" {
+        if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() || a.isc.is_some() {
+            return Err(usage(
+                "offer takes no --device, --isc, --commit, --journal or --container-uuid",
+            ));
+        }
+        if a.offer_defer && a.offer_defer_days.is_some() {
+            return Err(usage("give either --defer or --defer-days, not both"));
+        }
+        let defer_days = if let Some(raw) = a.offer_defer_days {
+            let days = raw
+                .parse::<u64>()
+                .map_err(|_| usage("--defer-days must be a positive integer"))?;
+            Some(Some(days))
+        } else if a.offer_defer {
+            Some(None)
+        } else {
+            None
+        };
+        return offer::run(&offer::Args {
+            status: a.upgrade_status,
+            quiet: a.offer_quiet,
+            defer_days,
+            clear_defer: a.offer_clear_defer,
+            chosen_dir: a.offer_chosen_dir,
+            esp: a.esp,
+            channel_file: a.offer_channel_file,
+            state_dir: a.offer_state_dir,
+        });
     }
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
@@ -1404,6 +1483,7 @@ fn upgrade_stub_command(
         step2: a.step2,
         launcher_files: a.launcher_files,
         esp: a.esp,
+        stage2_bin: a.stage2_bin,
         policy_mode: if a.command == "upgrade-aura" {
             upgrade_stub::PolicyMode::Stage1Only
         } else {

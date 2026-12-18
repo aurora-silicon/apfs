@@ -107,12 +107,66 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
     s.step(Role::System, "stage-stage1", ops)
 }
 
-/// Refuse a Stage 1 whose Stage 2 is not there to chainload.
-pub fn check_stage2(vars: &[String], esp: Option<&Path>) -> Result<()> {
+/// Constraints for verifying the ESP Stage 2 paired with an incoming Stage 1.
+#[derive(Default)]
+pub struct Stage2Check<'a> {
+    pub esp: Option<&'a Path>,
+    pub expected_version: Option<&'a str>,
+    pub installed_stage2: Option<&'a Path>,
+    pub allow_downgrade: bool,
+}
+
+const DEFAULT_INSTALLED_STAGE2: &[&str] = &[
+    "/usr/lib/aurora-boot/aura.bin",
+    "/usr/lib/aura/stage2/aura.bin",
+];
+
+fn read_bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        refuse!("{} is not a regular file", path.display());
+    }
+    if meta.len() > limit as u64 {
+        refuse!("{} exceeds {} bytes", path.display(), limit);
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        refuse!("{} exceeds {} bytes", path.display(), limit);
+    }
+    Ok(buf)
+}
+
+fn check_no_pending_stage2_trial(root: &Path, rel_path: &str) -> Result<()> {
+    let mut candidates = vec![root.join(format!("{rel_path}.next"))];
+    if rel_path.starts_with("m1n1/") {
+        for slot in ["m1n1/boot.bin.next", "m1n1/boot-ctxr.bin.next"] {
+            let p = root.join(slot);
+            if !candidates.contains(&p) {
+                candidates.push(p);
+            }
+        }
+    }
+    for pending in candidates {
+        if pending.exists() {
+            refuse!(
+                "Stage 2 trial {} is pending and not committed yet; reboot to commit the Stage 2 update before upgrading Stage 1",
+                pending.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a Stage 1 whose Stage 2 is missing, uncommitted, stale, or mismatched
+/// with the installed Stage 2 package.
+pub fn check_stage2_pair(vars: &[String], check: &Stage2Check<'_>) -> Result<()> {
     let Some((uuid, path)) = m1n1::chainload(vars) else {
         refuse!("the variables name no chainload target");
     };
-    let root = match esp {
+    let root = match check.esp {
         Some(dir) => dir.to_path_buf(),
         None => match mounted_esp(&uuid)? {
             Some(dir) => dir,
@@ -123,8 +177,88 @@ pub fn check_stage2(vars: &[String], esp: Option<&Path>) -> Result<()> {
     if !stage2.is_file() {
         refuse!("Stage 2 {} does not exist", stage2.display());
     }
-    println!("  chainloads {} ({uuid})", stage2.display());
+    check_no_pending_stage2_trial(&root, &path)?;
+
+    let raw = read_bounded_file(&stage2, OBJECT_LIMIT)?;
+    let body = m1n1::strip_aura_sig_trailer(&raw);
+    let body_sha = crate::hash::sha256(body);
+
+    let aura_ver = m1n1::aura_stage2_version(body);
+    let any_ver = aura_ver.clone().or_else(|| m1n1::stage2_version(body));
+    if let Some(want_str) = check.expected_version
+        && let Some(want_ver) = crate::stage1_release::parse_aura_version(want_str)
+    {
+        let Some(got_str) = aura_ver.as_deref() else {
+            let found = any_ver.as_deref().unwrap_or("unknown");
+            refuse!(
+                "Stage 2 {} carries no Aura version (found {found}); update the Stage 2 package (update-aura) and commit any pending Stage 2 trial before upgrading Stage 1 to {want_str}",
+                stage2.display()
+            );
+        };
+        let Some(got_ver) = crate::stage1_release::parse_aura_version(got_str) else {
+            refuse!(
+                "Stage 2 {} has an unparseable Aura version {got_str:?}; update the Stage 2 package before upgrading Stage 1 to {want_str}",
+                stage2.display()
+            );
+        };
+        if !check.allow_downgrade && got_ver < want_ver {
+            refuse!(
+                "Stage 2 {} is {got_str}, older than the offered Stage 1 {want_str}; update the Stage 2 package (update-aura) and commit any pending Stage 2 trial first",
+                stage2.display()
+            );
+        }
+    }
+
+    let installed_path = check.installed_stage2.map(Path::to_path_buf).or_else(|| {
+        if check.esp.is_some() {
+            return None;
+        }
+        DEFAULT_INSTALLED_STAGE2
+            .iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .map(Path::to_path_buf)
+    });
+    if let Some(inst_path) = installed_path {
+        let inst = read_bounded_file(&inst_path, OBJECT_LIMIT)?;
+        if inst.is_empty() {
+            refuse!("installed Stage 2 {} is empty", inst_path.display());
+        }
+        let inst_sha = crate::hash::sha256(&inst);
+        if body.len() < inst.len() || crate::hash::sha256(&body[..inst.len()]) != inst_sha {
+            let got_prefix = if body.len() >= inst.len() {
+                crate::hash::hex(&crate::hash::sha256(&body[..inst.len()]))
+            } else {
+                format!("truncated ({} < {} bytes)", body.len(), inst.len())
+            };
+            refuse!(
+                "Stage 2 {} does not match installed {} (ESP prefix sha256 {}, installed sha256 {}); run update-aura and commit the Stage 2 trial before upgrading Stage 1",
+                stage2.display(),
+                inst_path.display(),
+                got_prefix,
+                crate::hash::hex(&inst_sha)
+            );
+        }
+    }
+
+    let ver_label = any_ver.as_deref().unwrap_or("unversioned");
+    println!(
+        "  chainloads {} ({uuid}, stage2 {ver_label}, sha256 {})",
+        stage2.display(),
+        sha8(&body_sha)
+    );
     Ok(())
+}
+
+/// Refuse a Stage 1 whose Stage 2 is missing or has an uncommitted trial.
+pub fn check_stage2(vars: &[String], esp: Option<&Path>) -> Result<()> {
+    check_stage2_pair(
+        vars,
+        &Stage2Check {
+            esp,
+            ..Stage2Check::default()
+        },
+    )
 }
 
 /// Where the partition with this GPT UUID is mounted.
@@ -325,4 +459,160 @@ pub fn rollback(s: &mut Session) -> Result<()> {
         undo_last(s)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stage2_pair_tests {
+    use super::*;
+    use std::fs;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(label: &str) -> Self {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "aurora-s2-test-{}-{}-{id}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn vars_for(rel: &str) -> Vec<String> {
+        vec![format!(
+            "chainload=11111111-2222-3333-4444-555555555555;{rel}"
+        )]
+    }
+
+    fn make_stage2(prefix: &[u8], trailing: &[u8], with_sig_trailer: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(trailing);
+        if with_sig_trailer {
+            let sig_off = out.len() as u64;
+            out.extend_from_slice(b"aura_sig-dummy-signature-bytes");
+            out.extend_from_slice(&sig_off.to_le_bytes());
+            out.extend_from_slice(b"AURSIGT1");
+        }
+        out
+    }
+
+    #[test]
+    fn accepts_matching_stage2_version_and_installed_prefix_with_and_without_sig() {
+        let tmp = Tmp::new("ok");
+        let esp = tmp.0.join("esp");
+        fs::create_dir_all(esp.join("m1n1")).unwrap();
+        let inst_bin = b"AURA_BIN##aura_ver##v1.0.0b23\0payload";
+        let inst_path = tmp.0.join("aura.bin");
+        fs::write(&inst_path, inst_bin).unwrap();
+
+        for (rel, signed) in [("m1n1/boot.bin", false), ("m1n1/boot-ctxr.bin", true)] {
+            fs::write(esp.join(rel), make_stage2(inst_bin, b"DTB+UBOOT", signed)).unwrap();
+            check_stage2_pair(
+                &vars_for(rel),
+                &Stage2Check {
+                    esp: Some(&esp),
+                    expected_version: Some("v1.0.0b23"),
+                    installed_stage2: Some(&inst_path),
+                    allow_downgrade: false,
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn refuses_stale_legacy_unversioned_mismatched_and_pending_stage2() {
+        let tmp = Tmp::new("neg");
+        let esp = tmp.0.join("esp");
+        fs::create_dir_all(esp.join("m1n1")).unwrap();
+        let inst_bin = b"AURA_BIN##aura_ver##v1.0.0b23\0new-bytes";
+        let inst_path = tmp.0.join("aura.bin");
+        fs::write(&inst_path, inst_bin).unwrap();
+        let vars = vars_for("m1n1/boot.bin");
+
+        // 1. Stale Aura Stage 2 (v1.0.0b21 < v1.0.0b23)
+        fs::write(esp.join("m1n1/boot.bin"), b"AURA_BIN##aura_ver##v1.0.0b21\0").unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("older than the offered Stage 1"), "{e}");
+
+        // 2. Legacy Asahi m1n1 Stage 2 (no ##aura_ver##)
+        fs::write(esp.join("m1n1/boot.bin"), b"M1N1##m1n1_ver##v1.4.14\0").unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("carries no Aura version"), "{e}");
+
+        // 3. Unversioned placeholder
+        fs::write(esp.join("m1n1/boot.bin"), b"stage2-payload").unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: None,
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("carries no Aura version"), "{e}");
+
+        // 4. Same version tag but stale ESP bytes vs installed aura.bin (silent update-aura skip)
+        fs::write(
+            esp.join("m1n1/boot.bin"),
+            make_stage2(b"AURA_BIN##aura_ver##v1.0.0b23\0old-bytes", b"DTB", false),
+        )
+        .unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: Some(&inst_path),
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("does not match installed"), "{e}");
+
+        // 5. Pending Stage 2 trial (.next) on either slot -> REFUSED
+        fs::write(esp.join("m1n1/boot.bin"), make_stage2(inst_bin, b"DTB", false)).unwrap();
+        fs::write(esp.join("m1n1/boot-ctxr.bin.next"), b"trial").unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: Some(&inst_path),
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("pending and not committed yet"), "{e}");
+    }
 }
