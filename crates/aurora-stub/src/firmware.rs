@@ -1295,8 +1295,46 @@ pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
 pub fn run(s: &mut Session, args: &Args) -> Result<()> {
     match args.mode {
         Mode::Finalize => finalize(s),
-        Mode::DryRun | Mode::Stage => stage(s, args, None, None),
+        Mode::DryRun | Mode::Stage => stage(s, args, None, None, None),
     }
+}
+
+fn require_release(plan: &Plan, (version, build): (&str, &str)) -> Result<()> {
+    let release = &plan.release;
+    if release.version != version || release.build != build {
+        refuse!(
+            "restore image is macOS {} ({}), expected {version} ({build})",
+            release.version, release.build
+        );
+    }
+    Ok(())
+}
+
+/// Check the installed board's media before growth or disarm. Use strict
+/// staging gates, but never personalize, open a writer or stage any files.
+pub fn check_media(
+    s: &Session,
+    ipsw: Option<String>,
+    basesystem: Option<PathBuf>,
+    expected: (&str, &str),
+) -> Result<()> {
+    let current = installed(&s.stub)?;
+    let args = Args { ipsw, basesystem, mode: Mode::Stage, personalize: None };
+    let checked = plan(s, &current, &args, false)?;
+    require_release(&checked, expected)?;
+    check_live_plan(s, &checked)?;
+    check_restore_path(&current, &checked)?;
+    println!("Restore media checked. No personalization or disk changes.");
+    Ok(())
+}
+
+/// Check the actual staging inputs again even if the caller checked media
+/// earlier. A file or URL can change while waiting for confirmation.
+pub fn stage_release(s: &mut Session, args: &Args, expected: (&str, &str)) -> Result<()> {
+    if args.mode == Mode::Finalize {
+        refuse!("cannot select a restore release during finalization");
+    }
+    stage(s, args, None, None, Some(expected))
 }
 
 /// Retain the verified Restore members for this invocation only. BaseSystem
@@ -1340,7 +1378,7 @@ impl UpgradeMedia {
         {
             refuse!("upgrade mode or system firmware changed after preflight");
         }
-        stage(s, &args, Some((installed, plan)), Some(incoming))
+        stage(s, &args, Some((installed, plan)), Some(incoming), None)
     }
 }
 
@@ -1395,11 +1433,24 @@ pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
     Ok(ops)
 }
 
+fn check_restore_path(current: &Installed, plan: &Plan) -> Result<()> {
+    if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
+        refuse!(
+            "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
+             in-place update-firmware does not migrate Restore bundle layout",
+            current.bundle,
+            plan.restore_path
+        );
+    }
+    Ok(())
+}
+
 fn stage(
     s: &mut Session,
     args: &Args,
     prepared: Option<(Installed, Plan)>,
     stage1_override: Option<StagedBootObject>,
+    expected: Option<(&str, &str)>,
 ) -> Result<()> {
     let sys = SystemState::read(&s.stub)?;
     let current = installed(&s.stub)?;
@@ -1466,14 +1517,10 @@ fn stage(
         None => plan(s, &current, args, false)?,
     };
     check_live_plan(s, &plan)?;
-    if !plan.restore_path.eq_ignore_ascii_case(&current.bundle) {
-        refuse!(
-            "incoming IPSW changes bless2.RestoreBundlePath from {:?} to {:?}; \
-             in-place update-firmware does not migrate Restore bundle layout",
-            current.bundle,
-            plan.restore_path
-        );
+    if let Some(expected) = expected {
+        require_release(&plan, expected)?;
     }
+    check_restore_path(&current, &plan)?;
     if let Some(s1) = &stage1_override {
         check_fuos_alignment(
             s1.boot_bin.len(),

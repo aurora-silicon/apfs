@@ -133,6 +133,18 @@ interfaces for 12.3 and 13.5 only, so this machine cannot move to a 27.x OS
 firmware until the kernel can. The tool refuses both, and refuses unless at
 least 1 GiB stays free in the stub container.
 
+An installer that knows the required release can run `check-firmware`
+before growing the container or disarming Finish Installation. Supply
+`--device`, `--isc`, `--ipsw`, `--firmware <version>` and `--build <build>`.
+Pass the same `--basesystem` override if staging will use one. This read-only
+check selects the board identity and checks the restore plan and firmware
+requirements. It skips personalization, space checks and staging.
+
+Pass the same version and build to `update-firmware --dry-run` and
+`update-firmware --stage` so each operation checks the selected manifest
+again. Release matching does not verify the contents of a separate disk
+image or replace hardware qualification. Finalization takes neither option.
+
 1. Dry run, reading only what it needs from the IPSW (a file, or an https
    URL read with range requests through `curl`):
 

@@ -148,8 +148,12 @@ commands:
       --esp <directory>        the mounted ESP, to check the Stage 2 it chainloads
   arm-finish        arm Finish Installation, swapping in what is staged
   disarm            undo arm-finish
+  check-firmware    check restore media before disarming or growing a stub
+      --ipsw <file|https URL> [--basesystem <dmg>]
+      --firmware <version> --build <build>   require this exact release
   update-firmware   replace the stub's OS firmware from a restore image
       --dry-run | --stage | --finalize
+      --firmware <version> --build <build>   optional release check for plan or stage
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
       --personalize            have Apple's signing server personalize the new
@@ -354,6 +358,7 @@ struct Args {
     upgrade_rollback: bool,
     upgrade_verify: bool,
     firmware: Option<String>,
+    build: Option<String>,
     qualified_data: Option<PathBuf>,
     dev_allow_unqualified: bool,
     soc: Option<String>,
@@ -477,7 +482,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "restitch-boot" => &["--apticket"],
+        "check-firmware" => &["--ipsw", "--basesystem", "--firmware", "--build"],
         "update-firmware" => &[
+            "--firmware",
+            "--build",
             "--ipsw",
             "--basesystem",
             "--dry-run",
@@ -828,6 +836,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--disk" => a.disk.replace(value.into()).map(drop),
             "--adt" => a.adt.replace(value.into()).map(drop),
             "--firmware" => a.firmware.replace(value).map(drop),
+            "--build" => a.build.replace(value).map(drop),
             "--qualified-data" => a.qualified_data.replace(value.into()).map(drop),
             "--soc" => a.soc.replace(value).map(drop),
             "--board" => a.board.replace(value).map(drop),
@@ -863,6 +872,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
     {
         return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
+    if a.command == "check-firmware" || (a.command == "update-firmware"
+        && (a.firmware.is_some() || a.build.is_some()))
+    {
+        if a.mode == Some(firmware::Mode::Finalize)
+            || a.firmware.as_deref().is_none_or(|v| v.trim().is_empty())
+            || a.build.as_deref().is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(usage("give --firmware and --build together for a restore plan or stage".into()));
+        }
     }
     if a.command == "upgrade-stub" && let Some(target) = &a.target {
         if a.device.is_some() || a.container.is_some() || a.from_this_stub || a.isc.is_some() {
@@ -1173,7 +1192,7 @@ fn run(mut a: Args) -> Result<(), Error> {
         return rename_policies(a, device, container);
     }
     let writes = match a.command.as_str() {
-        "inspect" => false,
+        "inspect" | "check-firmware" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
         _ => true,
     };
@@ -1245,6 +1264,12 @@ fn run(mut a: Args) -> Result<(), Error> {
             };
             firmware::restitch_boot(&mut s, &isc, &apticket)
         }
+        "check-firmware" => firmware::check_media(
+            &s,
+            a.ipsw,
+            a.basesystem,
+            a.firmware.as_deref().zip(a.build.as_deref()).expect("required by parse"),
+        ),
         "update-firmware" => {
             let Some(mode) = a.mode else {
                 return Err(usage(
@@ -1258,19 +1283,20 @@ fn run(mut a: Args) -> Result<(), Error> {
                     "--apticket, --tss-url and --tss-cacert go with --personalize",
                 ));
             }
-            firmware::run(
-                &mut s,
-                &firmware::Args {
-                    ipsw: a.ipsw,
-                    basesystem: a.basesystem,
-                    mode,
-                    personalize: a.personalize.then_some(firmware::Personalize {
-                        apticket: a.apticket,
-                        tss_url: a.tss_url,
-                        tss_cacert: a.tss_cacert,
-                    }),
-                },
-            )
+            let args = firmware::Args {
+                ipsw: a.ipsw,
+                basesystem: a.basesystem,
+                mode,
+                personalize: a.personalize.then_some(firmware::Personalize {
+                    apticket: a.apticket,
+                    tss_url: a.tss_url,
+                    tss_cacert: a.tss_cacert,
+                }),
+            };
+            match a.firmware.as_deref().zip(a.build.as_deref()) {
+                Some(expected) => firmware::stage_release(&mut s, &args, expected),
+                None => firmware::run(&mut s, &args),
+            }
         }
         _ => unreachable!("command checked by parse"),
     }
@@ -1719,6 +1745,20 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Args, Error> {
         parse(args.iter().map(|s| (*s).to_string()))
+    }
+
+    #[test]
+    fn release_checks_need_both_fields_and_never_apply_to_finalize() {
+        for cmd in ["check-firmware", "update-firmware"] {
+            assert!(parse_args(&[cmd, "--firmware=27.2"]).is_err());
+            assert!(parse_args(&[cmd, "--build=26B123"]).is_err());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build="]).is_err());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build=26B123"]).is_ok());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build=26B123", "--finalize"]).is_err());
+        }
+        assert!(parse_args(&["check-firmware"]).is_err());
+        assert!(parse_args(&["check-firmware", "--firmware=27.2", "--build=26B123", "--personalize"]).is_err());
+        assert!(parse_args(&["update-firmware", "--finalize"]).is_ok());
     }
 
     #[test]
