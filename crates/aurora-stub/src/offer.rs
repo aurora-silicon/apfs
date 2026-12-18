@@ -462,20 +462,28 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
             Some(msg)
         }
         OfferState::AvailableStage2Only => {
-            let mut msg = format!(
-                "Aurora Linux Stage 2 update needed (Stage 1 is {}, but Stage 2 is {} — expected Aura {OFFERED_AURA} beta pair).\n\
-                 Update your distro's Stage 2 package (run `sudo update-aura` or `sudo nixos-rebuild switch`) and reboot once to commit Stage 2.\n\
-                 To defer this reminder: aurora-stub offer --defer",
-                r.stage1_ver.as_deref().unwrap_or(OFFERED_AURA),
-                r.stage2_ver.as_deref().unwrap_or("unknown")
-            );
+            let s1 = r.stage1_ver.as_deref().unwrap_or(OFFERED_AURA);
+            let mut msg = match r.stage2_ver.as_deref() {
+                None if !r.stage2_trial_pending && !r.stage2_trial_spent => format!(
+                    "Aurora Linux Stage 2 version is unavailable (Stage 1 is {s1}; expected Aura {OFFERED_AURA} beta pair).\n\
+                     The running Stage 2 version cannot be determined. Inspect your boot configuration.\n\
+                     To defer this reminder: aurora-stub offer --defer"
+                ),
+                s2_opt => format!(
+                    "Aurora Linux Stage 2 update needed (Stage 1 is {s1}, Stage 2 is {} — expected Aura {OFFERED_AURA} beta pair).\n\
+                     update-aura refreshes Stage 2 from installed packages (on NixOS, use `sudo aurora-update` on managed systems or update your custom flake input before switching).\n\
+                     Only restart after the updater confirms it armed a next-boot trial; let any running trial finish and check `journalctl -u aurora-stage2-commit.service`.\n\
+                     To defer this reminder: aurora-stub offer --defer",
+                    s2_opt.unwrap_or("unavailable")
+                ),
+            };
             if r.stage2_trial_spent {
                 msg.push_str(
-                    "\nNote: the previous Stage 2 trial failed (m1n1/aura-try is spent); inspect and re-run update-aura.",
+                    "\nNote: the previous Stage 2 trial failed (m1n1/aura-try is spent); check journalctl -u aurora-stage2-commit.service before re-running update-aura.",
                 );
             } else if r.stage2_trial_pending {
                 msg.push_str(
-                    "\nNote: a Stage 2 trial is already staged on the ESP; reboot once to commit it.",
+                    "\nNote: a next-boot Stage 2 trial is already staged on the ESP; let it finish and check journalctl -u aurora-stage2-commit.service.",
                 );
             }
             Some(msg)
@@ -650,8 +658,24 @@ mod tests {
         let r = evaluate(&args, 1_800_000_000);
         assert_eq!(r.state, OfferState::AvailableStage2Only);
         let msg = format_offer(&r, false).unwrap();
-        assert!(msg.contains("update-aura"), "{msg}");
+        assert!(msg.contains("update-aura refreshes Stage 2"), "{msg}");
+        assert!(msg.contains("next-boot trial"), "{msg}");
+        assert!(msg.contains("aurora-stage2-commit.service"), "{msg}");
         assert!(!msg.contains("upgrade-aura"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("reboot"), "{msg}");
+
+        // 1b. Missing Stage 2 tag reports unavailable + boot configuration, no update/reboot command
+        fs::remove_file(chosen.join("aurora,aura-stage2-version")).unwrap();
+        let r_missing = evaluate(&args, 1_800_000_000);
+        assert_eq!(r_missing.state, OfferState::AvailableStage2Only);
+        let msg_missing = format_offer(&r_missing, false).unwrap();
+        let low = msg_missing.to_ascii_lowercase();
+        assert!(low.contains("unavailable"), "{msg_missing}");
+        assert!(low.contains("cannot be determined"), "{msg_missing}");
+        assert!(low.contains("boot configuration"), "{msg_missing}");
+        for forbidden in ["sudo", "update-aura", "upgrade-aura", "reboot", "restart"] {
+            assert!(!low.contains(forbidden), "unexpected {forbidden}: {msg_missing}");
+        }
 
         // 2. Matched b23 + b23 -> UpToDate (silent)
         write_chosen(&chosen, &[("aurora,aura-stage2-version", "1.0.0b23")]);
