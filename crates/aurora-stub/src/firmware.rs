@@ -82,7 +82,7 @@ pub enum Mode {
     Finalize,
 }
 
-/// A companion script or resource placed in `Finish Installation.app/Contents/Resources/`
+/// A companion script or resource placed in the marked recovery app’s resources
 /// alongside `boot.bin` and `step2.sh` (for example `aurora-stage1-enrol.sh`).
 pub struct LauncherFile {
     pub name: String,
@@ -2222,20 +2222,21 @@ pub(crate) fn stage1_operations(
     let mut companion_swaps = Vec::new();
     let stage1_ops = match stage1_override {
         Some(s1) => {
+            let app = sys.app_name()?;
             let mut ops = vec![Op::Write {
-                path: format!("{}{NEXT}", crate::system::BOOT_BIN),
+                path: format!("{}{NEXT}", crate::system::boot_bin_path(app)),
                 content: Content::Bytes(s1.boot_bin.clone()),
                 mode: 0o644,
             }];
             if let Some(text) = &s1.step2 {
                 ops.push(Op::Write {
-                    path: format!("{}{NEXT}", crate::system::STEP2),
+                    path: format!("{}{NEXT}", crate::system::step2_path(app)),
                     content: Content::Bytes(text.as_bytes().to_vec()),
                     mode: 0o755,
                 });
             }
             for comp in &s1.companions {
-                let rel = format!("Finish Installation.app/Contents/Resources/{}", comp.name);
+                let rel = format!("{app}/Contents/Resources/{}", comp.name);
                 if let Some(existing) = s.stub.read_optional(Role::System, &rel, 8 << 20)? {
                     ops.push(Op::Write {
                         path: format!("{rel}{NEXT}"),

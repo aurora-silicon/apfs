@@ -11,6 +11,7 @@ use crate::plist;
 use crate::stub::{Role, Stub};
 
 pub const BOOT_BIN: &str = "Finish Installation.app/Contents/Resources/boot.bin";
+#[cfg(test)]
 pub const STEP2: &str = "Finish Installation.app/Contents/Resources/step2.sh";
 pub const IAPM: &str = ".IAPhysicalMedia";
 pub const IAPM_OFF: &str = "IAPhysicalMedia-disabled.plist";
@@ -23,7 +24,21 @@ pub const BOOTCACHES: &str = "usr/standalone/bootcaches.plist";
 pub const NEXT: &str = ".next";
 
 /// Apps a stub's recovery marker may launch.
-pub const APPS: [&str; 2] = ["Finish Installation.app", "Aurora Installer.app"];
+pub const APPS: [&str; 3] = [
+    "Finish Installation.app",
+    "Aurora Installer.app",
+    "Omarchy Installer.app",
+];
+
+/// Path to `boot.bin` inside a stub app bundle (`app_name`).
+pub fn boot_bin_path(app_name: &str) -> String {
+    format!("{app_name}/Contents/Resources/boot.bin")
+}
+
+/// Path to `step2.sh` inside a stub app bundle (`app_name`).
+pub fn step2_path(app_name: &str) -> String {
+    format!("{app_name}/Contents/Resources/step2.sh")
+}
 
 /// Which of a marker pair is present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,24 +105,44 @@ fn markers_of(iapm: Pair, sv: Pair) -> Markers {
     }
 }
 
+fn marker_app(stub: &Stub, iapm: Pair) -> Result<Option<String>> {
+    let path = match iapm {
+        Pair::On => IAPM,
+        Pair::Off => IAPM_OFF,
+        _ => return Ok(None),
+    };
+    let bytes = stub.read(Role::System, path, 16 << 20)?;
+    Ok(plist::parse(&bytes)?.string_at(&["AppName"]).map(str::to_string))
+}
+
+/// Recheck the marker on a new device open without loading a padded object again.
+pub fn check_marker_app(stub: &Stub, expected: Option<&str>) -> Result<()> {
+    let Some(expected) = expected else { return Ok(()) };
+    let pair = Pair::of(
+        stub.find(Role::System, IAPM)?.is_some(),
+        stub.find(Role::System, IAPM_OFF)?.is_some(),
+    );
+    let actual = marker_app(stub, pair)?;
+    check_expected_name(actual.as_deref(), expected)
+}
+
+fn check_expected_name(actual: Option<&str>, expected: &str) -> Result<()> {
+    if !APPS.contains(&expected) || actual != Some(expected) {
+        refuse!("--app-name {expected:?} disagrees with the recovery marker {actual:?}");
+    }
+    Ok(())
+}
+
 impl SystemState {
     pub fn read(stub: &Stub) -> Result<Self> {
         let exists = |p: &str| -> Result<bool> { Ok(stub.find(Role::System, p)?.is_some()) };
         let read = |p: &str| stub.read_optional(Role::System, p, 16 << 20);
         let iapm = Pair::of(exists(IAPM)?, exists(IAPM_OFF)?);
         let sv = Pair::of(exists(SV)?, exists(SV_OFF)?);
-        let marker = match iapm {
-            Pair::On => read(IAPM)?,
-            Pair::Off => read(IAPM_OFF)?,
-            _ => None,
-        };
-        let app = match marker {
-            Some(bytes) => plist::parse(&bytes)?
-                .string_at(&["AppName"])
-                .map(str::to_string),
-            None => None,
-        };
-        let app_exists = match &app {
+        let app = marker_app(stub, iapm)?;
+        // Unknown markers remain visible in inspect, but never supply a path.
+        let known = app.as_deref().filter(|name| APPS.contains(name));
+        let app_exists = match known {
             Some(name) => stub.find(Role::System, name)?.is_some_and(|n| n.is_dir()),
             None => false,
         };
@@ -131,24 +166,40 @@ impl SystemState {
                 staged.push(f);
             }
         }
+        let resource = |file: &str, limit| match known {
+            Some(name) => stub.read_optional(
+                Role::System, &format!("{name}/Contents/Resources/{file}"), limit,
+            ),
+            None => Ok(None),
+        };
         Ok(Self {
             iapm,
             sv,
-            app,
             app_exists,
-            // Execute-window padded Mach-O objects can exceed the metadata
-            // limit. Read them without trimming their padding or variables.
-            boot_bin: stub.read_optional(Role::System, BOOT_BIN, crate::boot::OBJECT_LIMIT)?,
-            boot_bin_next: stub.read_optional(
-                Role::System,
-                &format!("{BOOT_BIN}{NEXT}"),
-                crate::boot::OBJECT_LIMIT,
-            )?,
-            step2: text(read(STEP2)?),
-            step2_next: text(read(&format!("{STEP2}{NEXT}"))?),
+            // Padded Mach-O objects can exceed the metadata limit.
+            boot_bin: resource("boot.bin", crate::boot::OBJECT_LIMIT)?,
+            boot_bin_next: resource(&format!("boot.bin{NEXT}"), crate::boot::OBJECT_LIMIT)?,
+            step2: text(resource("step2.sh", 16 << 20)?),
+            step2_next: text(resource(&format!("step2.sh{NEXT}"), 16 << 20)?),
+            app,
             version,
             staged,
         })
+    }
+
+    pub fn app_name(&self) -> Result<&str> {
+        match self.app.as_deref() {
+            Some(app) if APPS.contains(&app) && self.app_exists => Ok(app),
+            Some(app) => refuse!("the recovery marker names {app:?}, which is not a stub app here"),
+            None => refuse!("no readable recovery marker (.IAPhysicalMedia)"),
+        }
+    }
+
+    pub fn expect_app(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected {
+            check_expected_name(self.app.as_deref(), expected)?;
+        }
+        Ok(())
     }
 
     pub fn markers(&self) -> Markers {
@@ -159,15 +210,11 @@ impl SystemState {
         self.version.as_ref().map(|(_, b)| b.as_str())
     }
 
-    /// Refuse unless Finish Installation is intact and belongs to this stub.
+    /// Refuse unless the recovery app is intact and belongs to this stub.
     pub fn check_app(&self, stub: &Stub) -> Result<()> {
-        match &self.app {
-            Some(app) if APPS.contains(&app.as_str()) && self.app_exists => {}
-            Some(app) => refuse!("the recovery marker names {app:?}, which is not a stub app here"),
-            None => refuse!("no readable recovery marker (.IAPhysicalMedia)"),
-        }
+        let app = self.app_name()?;
         let Some(step2) = &self.step2 else {
-            refuse!("{STEP2} is missing");
+            refuse!("{} is missing", step2_path(app));
         };
         if let Some(vgid) = step2_value(step2, "VGID")
             && !vgid.eq_ignore_ascii_case(&stub.vgid_text())
@@ -241,5 +288,19 @@ mod tests {
         assert!(e.contains("arm-finish"), "{e}");
         assert!(check_bootable(Markers::Inconsistent, true).is_err());
         assert!(check_bootable(Markers::Inconsistent, false).is_err());
+    }
+
+    #[test]
+    fn app_paths_follow_configured_stub_app_name() {
+        assert_eq!(boot_bin_path("Finish Installation.app"), BOOT_BIN);
+        assert_eq!(step2_path("Finish Installation.app"), STEP2);
+        assert_eq!(
+            boot_bin_path("Aurora Installer.app"),
+            "Aurora Installer.app/Contents/Resources/boot.bin"
+        );
+        assert_eq!(
+            step2_path("Aurora Installer.app"),
+            "Aurora Installer.app/Contents/Resources/step2.sh"
+        );
     }
 }

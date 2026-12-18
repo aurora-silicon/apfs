@@ -837,6 +837,7 @@ pub struct Args {
     pub apticket: Option<PathBuf>,
     pub tss_url: Option<String>,
     pub tss_cacert: Option<PathBuf>,
+    pub app_name: Option<String>,
     pub qualified_data: Option<PathBuf>,
     pub dev_allow_unqualified: bool,
     pub soc: Option<String>,
@@ -901,6 +902,7 @@ impl Default for Args {
             apticket: None,
             tss_url: None,
             tss_cacert: None,
+            app_name: None,
             qualified_data: None,
             dev_allow_unqualified: false,
             soc: None,
@@ -1053,6 +1055,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     let source = source_digest(&ro)?;
     let sys = SystemState::read(&ro.stub)?;
     sys.check_app(&ro.stub)?;
+    sys.expect_app(args.app_name.as_deref())?;
+    let app = sys.app_name()?;
     let Some(current) = &sys.boot_bin else {
         refuse!("no installed Stage 1 to back up");
     };
@@ -1084,7 +1088,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         refuse!("cannot identify the original startup volume");
     }
     if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "Replace Stage 1 on {name:?} and select it for Finish Installation?"
+        "Replace Stage 1 on {name:?} and select it for Recovery?"
     ))? {
         refuse!("Stage 1 upgrade cancelled");
     }
@@ -1102,7 +1106,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     }
     let (stage, arm) = firmware::stage1_operations(&ro, &sys, Some(&incoming), &[])?;
     let stage = stage.ok_or_else(|| Error::Refused("missing Stage 1 operations".into()))?;
-    let backup = format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(current));
+    let backup = format!("{}.prev-{}", crate::system::boot_bin_path(app), boot::sha8(current));
     if ro.stub.find(Role::System, &backup)?.is_some() {
         refuse!("the previous Stage 1 backup is still present");
     }
@@ -1118,6 +1122,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     drop(ro.stub);
     // Recheck under the exclusive device open, before publishing any intent.
     let mut s = Session::open_matching(options(true), true, Some(&planned))?;
+    crate::system::check_marker_app(&s.stub, Some(app))?;
     if Some(source_digest(&s)?) != state.source_sha256
         || UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)? != previous
         || !s.journal.is_empty()
@@ -1267,6 +1272,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
     let state_path = state_path_for(args, &s.stub.uuid);
     let state = UpgradeState::load(&state_path, &s.stub.uuid, &s.stub.vgid)?;
     let sys = SystemState::read(&s.stub)?;
+    sys.expect_app(args.app_name.as_deref())?;
     let inst = firmware::installed_release(&s.stub).ok();
     let sfr = firmware::system_firmware_from_isc(Some(&args.isc))?;
     let isc_ro = Isc::open(&args.isc, false)?;
@@ -1385,7 +1391,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 println!("                   Retry `--finalize --commit` with the original arguments to save completion.");
             } else if st.policy_mode == PolicyMode::Stage1Only && st.phase == Phase::ReadyForRecovery {
                 if selection.is_ok() {
-                    println!("  next step:       Hold power, pick {:?}, then Continue. Finish Installation will enroll Stage 1. Check `upgrade-aura --verify` on return to Linux.", st.stub_name);
+                    println!("  next step:       Hold power, pick {:?}, then Continue. The recovery app will enroll Stage 1. Check `upgrade-aura --verify` on return to Linux.", st.stub_name);
                 } else {
                     println!("  ACTION REQUIRED: Check the journal and startup selection before starting Recovery.");
                 }
@@ -1641,6 +1647,7 @@ pub fn run_verify(args: &Args) -> Result<()> {
         },
         false,
     )?;
+    crate::system::check_marker_app(&s.stub, args.app_name.as_deref())?;
     let state_path = state_path_for(args, &s.stub.uuid);
     let st = postboot_record(&state_path, &s.stub)?;
     if st.phase == Phase::Closing && !s.journal.is_empty()
@@ -1714,6 +1721,7 @@ pub fn run_finalize(args: &Args) -> Result<()> {
         },
         true,
         |stub, journal| {
+            crate::system::check_marker_app(stub, args.app_name.as_deref())?;
             let path = state_path_for(args, &stub.uuid);
             let st = postboot_record(&path, stub)?;
             if st.phase == Phase::Finalized {
@@ -1969,6 +1977,7 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         },
         false,
     )?;
+    crate::system::check_marker_app(&ro.stub, args.app_name.as_deref())?;
     let container_uuid = ro.stub.uuid;
     let vgid = ro.stub.vgid;
     let vgid_str = ro.stub.vgid_text();
@@ -2240,6 +2249,8 @@ where
         );
     }
     sys.check_app(&ro.stub)?;
+    sys.expect_app(args.app_name.as_deref())?;
+    let app = sys.app_name()?;
     if sys.boot_bin_next.is_some() || sys.step2_next.is_some() || !sys.staged.is_empty() {
         refuse!("staged .next files already exist on this stub; run `--rollback` first");
     }
@@ -2546,6 +2557,7 @@ where
             },
             false,
         )?;
+        crate::system::check_marker_app(&dry_session.stub, Some(app))?;
         media.stage(&mut dry_session, staged_boot_obj)?;
         println!("plan only: nothing was written without --commit.");
         return Ok(());
@@ -2676,6 +2688,7 @@ where
             None,
             Some((&state_path, &state)),
         )?;
+        crate::system::check_marker_app(&sync_sess.stub, Some(app))?;
         owner::sync(&mut sync_sess, &files)?;
         if owner_refresh_needed(&sync_sess.stub, &files.user)? {
             refuse!("could not verify the selected owner on stub Preboot after synchronization");
@@ -2699,6 +2712,7 @@ where
             None,
             Some((&state_path, &state)),
         )?;
+        crate::system::check_marker_app(&stage_sess.stub, Some(app))?;
         media.stage(&mut stage_sess, staged_boot_obj)?;
         // Verify staged personalized boot objects before touching iSCPreboot.
         firmware::check_staged_for_retire(&stage_sess)?;
@@ -3210,7 +3224,7 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
                  1. Shut down and wait for the Mac to power off.\n  \
                  2. Hold the power button until Startup Options loads.\n  \
                  3. Select {:?}, then Continue. Leave the Options icon alone.\n  \
-                 4. Enter the Mac owner's password when Finish Installation asks. It will enroll Stage 1 and restart.\n  \
+                 4. Enter the Mac owner's password when the recovery app asks. It will enroll Stage 1 and restart.\n  \
                  If you see \"not paired\", power off and repeat the same selection once.\n  \
                  If it happens again, stop and keep the upgrade records. Do not restore old policies.",
                 state.stub_name
@@ -3223,7 +3237,7 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
                  2. Press and hold the power button until \"Loading startup options...\" appears,\n     \
                     then select {:?}.\n  \
                  3. Enter the Mac owner's password in the paired macOS {} 1TR window.\n     \
-                    Finish Installation will create the main LocalPolicy, enroll Stage 1,\n     \
+                    The recovery app will create the main LocalPolicy, enroll Stage 1,\n     \
                     and restart directly into Linux on macOS {} firmware.\n  \
                  4. Back in Linux, run:\n     \
                     sudo aurora-stub upgrade-stub --verify --device <stub> --isc <isc>\n     \
@@ -3242,7 +3256,7 @@ fn print_user_steps(state: &UpgradeState, args: &Args) {
                     In Fallback Recovery, authorize {:?} in Apple Startup Disk (owner password once)\n     \
                     to create its macOS {} LocalPolicy, then shut down.\n  \
                  3. Hold the power button again and select {:?} to enter paired macOS {} 1TR.\n     \
-                    Finish Installation will enroll Stage 1 and restart into Linux.\n  \
+                    The recovery app will enroll Stage 1 and restart into Linux.\n  \
                  4. To undo before entering Recovery (while still in Linux):\n     \
                     sudo aurora-stub upgrade-stub --rollback --commit --device <stub> --container-uuid {} --isc <isc>",
                 state.stub_name,
@@ -3315,7 +3329,7 @@ fn prepare_stage1_replacement(
         })?
     };
     let Some(current_boot_bin) = &sys.boot_bin else {
-        refuse!("current Finish Installation boot.bin is missing");
+        refuse!("current recovery app boot.bin is missing");
     };
     let chosen_ver = boot::chosen(&stub.vgid_text()).and_then(|props| {
         props
@@ -3368,7 +3382,7 @@ fn prepare_stage1_replacement(
     };
 
     // Load optional companion launcher files (e.g. aurora-stage1-enrol.sh,
-    // aurora-auth-pty.sh) placed beside step2.sh in Finish Installation.app.
+    // aurora-auth-pty.sh) placed beside step2.sh in the recovery app.
     let mut companions = Vec::with_capacity(args.launcher_files.len());
     let mut seen_names = std::collections::BTreeSet::new();
     for path in &args.launcher_files {
@@ -3415,7 +3429,7 @@ fn prepare_stage1_replacement(
         .or(sys.step2.as_deref())
         .unwrap_or_default();
     crate::window::check(&installed.chip, &prepared, enrolling)?;
-    validate_launcher_bundle(stub, enrolling, &companions, resolved.format, &prepared)?;
+    validate_launcher_bundle(stub, sys.app_name()?, enrolling, &companions, resolved.format, &prepared)?;
     let prepared_sha = hex(&sha256(&prepared));
     println!(
         "  Stage 1:         {} ({:?}, {} bytes, version {}, digest verified={}{})",
@@ -3487,12 +3501,13 @@ fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::
 ///    companion script that enrolls `format`.
 /// 2. Every local helper script (`*.sh`, `*.py`, `*.exp`, `*.pl`, `*.rb`)
 ///    referenced by `step2.sh` or any staged companion exists either in
-///    `companions` or already in `Finish Installation.app/Contents/Resources/`.
+///    `companions` or already in the marked app’s resources.
 /// 3. The enrolling launcher references `boot.bin` OR references a companion
 ///    Stage 1 object file (`*.macho` / `*.bin`) whose bytes match `prepared`
 ///    byte-for-byte.
 fn validate_launcher_bundle(
     stub: &Stub,
+    app: &str,
     enrolling: &str,
     companions: &[firmware::LauncherFile],
     format: Format,
@@ -3531,11 +3546,11 @@ fn validate_launcher_bundle(
             if dep == "step2.sh" || companion_names.contains(dep.as_str()) {
                 continue;
             }
-            let rel = format!("Finish Installation.app/Contents/Resources/{dep}");
+            let rel = format!("{app}/Contents/Resources/{dep}");
             if stub.find(Role::System, &rel)?.is_none() {
                 refuse!(
                     "launcher script references helper {dep:?}, which is neither passed via \
-                     --launcher-file nor present in Finish Installation.app/Contents/Resources"
+                     --launcher-file nor present in {app}/Contents/Resources"
                 );
             }
         }
@@ -5101,6 +5116,10 @@ mod tests {
     }
 
     fn build_env(label: &str, sfr_ver: &str, add_retired_dir: bool) -> Env {
+        build_env_for_app(label, sfr_ver, add_retired_dir, "Finish Installation.app")
+    }
+
+    fn build_env_for_app(label: &str, sfr_ver: &str, add_retired_dir: bool, app: &str) -> Env {
         let tmp = TestDir::new(label);
         let ipsw_old = tmp.0.join("old-13.5.ipsw");
         let ticket_old_bytes = write_test_ipsw(&ipsw_old, "13.5", "22G74", 0x35, b"135");
@@ -5125,7 +5144,7 @@ mod tests {
             "#!/bin/sh\nDISTRO=\"##DISTRO##\"\nVGID=\"##VGID##\"\nPREBOOT=\"##PREBOOT##\"\nkmutil configure-boot --raw -c boot.bin -v /Volumes/System\n",
         )
         .unwrap();
-        let app_dir = tmp.0.join("Finish Installation.app");
+        let app_dir = tmp.0.join(app);
         fs::create_dir_all(app_dir.join("Contents/MacOS")).unwrap();
         fs::write(app_dir.join("Contents/MacOS/run"), b"#!/bin/sh\n").unwrap();
 
@@ -5169,7 +5188,7 @@ mod tests {
             chainload: Some("m1n1/boot.bin".into()),
             esp: Some(esp_dir.clone()),
             step2: Some(step2),
-            app_name: "Finish Installation.app".into(),
+            app_name: app.into(),
             app_dir: Some(app_dir),
             force: true,
             commit: true,
@@ -6037,6 +6056,70 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn omarchy_marker_selects_the_upgrade_bundle_and_rollback_restores_it() {
+        let app = "Omarchy Installer.app";
+        let env = build_env_for_app("omarchy", "27.2", false, app);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let open = || Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        let read = || SystemState::read(&open()).unwrap();
+        let original = read();
+        assert_eq!(original.app_name().unwrap(), app);
+        assert_eq!(original.markers(), Markers::Installed);
+        assert!(original.boot_bin.is_some() && original.step2.is_some());
+        let xid = open().cx.xid();
+
+        args.app_name = Some("Finish Installation.app".into());
+        let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+            .unwrap_err().to_string();
+        assert!(err.contains("--app-name") && err.contains(app), "{err}");
+        assert_eq!(open().cx.xid(), xid);
+        assert!(!args.state_path.as_ref().unwrap().exists());
+
+        let launcher = env.tmp.0.join("launcher.sh");
+        fs::write(&launcher, "#!/bin/sh\nexec ./enrol.sh\n").unwrap();
+        let helper = env.tmp.0.join("enrol.sh");
+        fs::write(&helper, "#!/bin/sh\nkmutil configure-boot --raw -c boot.bin -v /Volumes/System\n").unwrap();
+        args.step2 = Some(launcher);
+        args.launcher_files = vec![helper];
+        args.app_name = Some(app.into());
+        args.commit = false;
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+        assert_eq!(open().cx.xid(), xid);
+
+        args.commit = true;
+        args.app_name = None;
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+        let armed = read();
+        assert_eq!(armed.markers(), Markers::Armed);
+        assert_eq!(armed.app_name().unwrap(), app);
+        assert_ne!(armed.boot_bin, original.boot_bin);
+        assert!(armed.step2.unwrap().contains("./enrol.sh"));
+        let resource = "Omarchy Installer.app/Contents/Resources/enrol.sh";
+        assert!(open().find(Role::System, resource).unwrap().is_some());
+        // The launcher may also depend on a helper already on the stub.
+        validate_launcher_bundle(
+            &open(), app, "sh ./enrol.sh\nkmutil configure-boot --raw -c boot.bin -v /Volumes/System",
+            &[], Format::Raw, armed.boot_bin.as_ref().unwrap(),
+        ).unwrap();
+        assert!(open().find(Role::System, "Finish Installation.app").unwrap().is_none());
+
+        args.action = Action::Rollback;
+        args.app_name = Some("Aurora Installer.app".into());
+        assert!(run_rollback(&args, &mut startup).unwrap_err().to_string().contains("--app-name"));
+        assert_eq!(read().markers(), Markers::Armed);
+        args.app_name = Some(app.into());
+        run_rollback(&args, &mut startup).unwrap();
+        let restored = read();
+        assert_eq!(restored.markers(), Markers::Installed);
+        assert_eq!(restored.app_name().unwrap(), app);
+        assert_eq!(restored.boot_bin, original.boot_bin);
+        assert_eq!(restored.step2, original.step2);
+        assert!(open().find(Role::System, resource).unwrap().is_none());
     }
 
     #[test]

@@ -117,7 +117,7 @@ commands:
                                (image files only: iBoot will not boot a stub
                                whose Data volume is unencrypted or missing, so
                                a partition always gets an encrypted one)
-      --object <file>          Stage 1 m1n1.bin to place in Finish Installation.app
+      --object <file>          Stage 1 m1n1.bin to place in the recovery app
       --format raw|macho       how step2.sh enrolls Stage 1 (default raw)
       --esp-uuid <uuid>        ESP partition UUID for Stage 1 STACKBOT variables
       --chainload <path>       relative path on ESP for Stage 2 (default m1n1/boot.bin)
@@ -238,7 +238,8 @@ commands:
       --stage1-sha256 <hex>    expected SHA-256 of the Stage 1 artifact
       --stage1-manifest <path> release manifest JSON for tag / \"latest\" lookup
       --step2 <template>       optional updated step2.sh template
-      --launcher-file <path>   companion launcher script/file for Finish Installation.app
+      --app-name <name>        require this exact recovery app in the stub marker
+      --launcher-file <path>   companion file for the marked recovery app
                                (may be repeated)
       --esp <directory>        the mounted ESP, to check the Stage 2 target
       --two-trip               skip Linux SEP commit (two-visit Recovery fallback)
@@ -489,11 +490,13 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--tss-cacert",
         ],
         "upgrade-aura" => &[
+            "--app-name",
             "--dry-run",
             "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
+            "--app-name",
             "--target",
             "--dry-run",
             "--version", "--i-know-this-is-custom",
@@ -873,7 +876,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             return Err(usage("--target needs an exact volume name or volume group UUID".into()));
         }
     }
-    if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
+    if let Some(name) = a.app_name.as_deref()
+        && !system::APPS.contains(&name)
+    {
+        return Err(usage(format!("--app-name must be one of {}", system::APPS.join(", "))));
+    }
+    if a.list_releases && (a.app_name.is_some() || a.commit || a.device.is_some() || a.container.is_some()
         || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
         || a.aura_version.is_some() || a.allow_downgrade || a.custom || a.upgrade_status
         || a.upgrade_verify || a.upgrade_rollback || a.mode.is_some())
@@ -1367,6 +1375,7 @@ fn upgrade_stub_command(
         apticket: a.apticket,
         tss_url: a.tss_url,
         tss_cacert: a.tss_cacert,
+        app_name: a.app_name,
         qualified_data: a.qualified_data,
         dev_allow_unqualified: a.dev_allow_unqualified,
         soc: a.soc,
@@ -1915,6 +1924,20 @@ mod tests {
         .expect("no such install")
         .to_string();
         assert!(e.contains("no macOS install in volume group"), "{e}");
+    }
+
+    #[test]
+    fn upgrade_app_name_requires_a_known_bundle() {
+        for cmd in ["upgrade-stub", "upgrade-aura"] {
+            for app in system::APPS {
+                let args = parse_args(&[cmd, "--app-name", app, "--dry-run"]).unwrap();
+                assert_eq!(args.app_name.as_deref(), Some(app));
+            }
+            for bad in ["", "../Omarchy Installer.app", "Other.app"] {
+                assert!(parse_args(&[cmd, "--app-name", bad]).is_err());
+            }
+        }
+        assert!(parse_args(&["upgrade-aura", "--list", "--app-name=Omarchy Installer.app"]).is_err());
     }
 
     #[test]
