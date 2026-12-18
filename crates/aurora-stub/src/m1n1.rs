@@ -61,12 +61,16 @@ pub fn version(object: &[u8]) -> Option<String> {
 /// Strip an optional `AURSIGT1` signature trailer from a composed Stage 2 image.
 pub fn strip_aura_sig_trailer(image: &[u8]) -> &[u8] {
     if image.len() >= 16 && &image[image.len() - 8..] == AURA_SIG_TRAILER_MAGIC {
-        let off = u64::from_le_bytes(
+        let raw_off = u64::from_le_bytes(
             image[image.len() - 16..image.len() - 8]
                 .try_into()
                 .unwrap_or([0; 8]),
-        ) as usize;
-        if off + 8 <= image.len() - 16 && &image[off..off + 8] == AURA_SIG_HEADER_MAGIC {
+        );
+        if let Some(end_u64) = raw_off.checked_add(8)
+            && let (Ok(off), Ok(end)) = (usize::try_from(raw_off), usize::try_from(end_u64))
+            && end <= image.len() - 16
+            && &image[off..end] == AURA_SIG_HEADER_MAGIC
+        {
             return &image[..off];
         }
     }

@@ -149,8 +149,17 @@ fn check_no_pending_stage2_trial(root: &Path, rel_path: &str) -> Result<()> {
             }
         }
     }
+    let marker = std::fs::read_to_string(root.join("m1n1/aura-try"))
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_ascii_lowercase()));
     for pending in candidates {
         if pending.exists() {
+            if marker.as_deref() == Some("spent") {
+                refuse!(
+                    "Stage 2 trial {} failed/was spent (m1n1/aura-try is spent); inspect and run update-aura to stage and commit a working Stage 2 before upgrading Stage 1",
+                    pending.display()
+                );
+            }
             refuse!(
                 "Stage 2 trial {} is pending and not committed yet; reboot to commit the Stage 2 update before upgrading Stage 1",
                 pending.display()
@@ -614,5 +623,33 @@ mod stage2_pair_tests {
         )
         .unwrap_err();
         assert!(e.to_string().contains("pending and not committed yet"), "{e}");
+
+        // 6. Spent Stage 2 trial marker -> reports failed/spent instead of "reboot to commit"
+        fs::write(esp.join("m1n1/aura-try"), b"spent\n").unwrap();
+        let e = check_stage2_pair(
+            &vars,
+            &Stage2Check {
+                esp: Some(&esp),
+                expected_version: Some("v1.0.0b23"),
+                installed_stage2: Some(&inst_path),
+                allow_downgrade: false,
+            },
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("failed/was spent"), "{e}");
+    }
+
+    #[test]
+    fn corrupt_sig_trailer_offsets_never_overflow_or_panic() {
+        for bad_off in [u64::MAX, u64::MAX - 7, u64::MAX - 1, 1024] {
+            let mut img = b"AURA_BIN##aura_ver##v1.0.0b23\0payload".to_vec();
+            img.extend_from_slice(&bad_off.to_le_bytes());
+            img.extend_from_slice(b"AURSIGT1");
+            assert_eq!(m1n1::strip_aura_sig_trailer(&img), img.as_slice());
+            assert_eq!(
+                m1n1::aura_stage2_version(&img).as_deref(),
+                Some("v1.0.0b23")
+            );
+        }
     }
 }

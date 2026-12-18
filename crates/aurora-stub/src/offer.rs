@@ -2,11 +2,12 @@
 //! Read-only, deferrable boot-stub and Aura Stage 1/Stage 2 upgrade offer.
 //!
 //! `aurora-stub offer` inspects the running Mac's device-tree firmware
-//! properties, optional ESP Stage 2 state, and deferral stamp to tell the user
-//! whether a one-shot upgrade (`sudo aurora-stub upgrade-stub` or
-//! `sudo aurora-stub upgrade-aura`) is available. Nothing is staged or modified
-//! unless the user explicitly runs an upgrade command (or `--defer` /
-//! `--clear-defer` to manage the reminder stamp).
+//! properties (canonical `aurora,*` and legacy `asahi,*` / bare keys),
+//! optional ESP Stage 2 state, and deferral stamp to tell the user whether a
+//! one-shot upgrade (`sudo aurora-stub upgrade-stub`, `upgrade-aura`, or a
+//! distro Stage 2 update) is needed. Nothing is staged or modified unless the
+//! user explicitly runs an upgrade command (or `--defer` / `--clear-defer` to
+//! manage the reminder stamp).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ pub enum OfferState {
     Deferred,
     AvailableFull,
     AvailableStage1Only,
+    AvailableStage2Only,
 }
 
 impl OfferState {
@@ -56,6 +58,7 @@ impl OfferState {
             Self::Deferred => "deferred",
             Self::AvailableFull => "available",
             Self::AvailableStage1Only => "available-stage1",
+            Self::AvailableStage2Only => "available-stage2",
         }
     }
 }
@@ -68,6 +71,7 @@ pub struct Report {
     pub stage1_ver: Option<String>,
     pub stage2_ver: Option<String>,
     pub stage2_trial_pending: bool,
+    pub stage2_trial_spent: bool,
     pub channel: String,
     pub layout: &'static str,
     pub defer_until: Option<u64>,
@@ -76,10 +80,7 @@ pub struct Report {
 fn read_dt_string(dir: &Path, names: &[&str]) -> Option<String> {
     for name in names {
         if let Ok(raw) = fs::read(dir.join(name)) {
-            let trimmed = raw
-                .split(|&b| b == 0)
-                .next()
-                .unwrap_or(&raw);
+            let trimmed = raw.split(|&b| b == 0).next().unwrap_or(&raw);
             let s = String::from_utf8_lossy(trimmed).trim().to_string();
             if !s.is_empty() {
                 return Some(s);
@@ -148,7 +149,7 @@ fn active_deferral(state_dir: Option<&Path>, now: u64) -> Option<u64> {
             continue;
         };
         let t = text.trim();
-        if t == "forever" || t == "deferred" {
+        if t.is_empty() || t == "forever" || t == "deferred" {
             return Some(u64::MAX);
         }
         if let Ok(until) = t.parse::<u64>()
@@ -160,19 +161,31 @@ fn active_deferral(state_dir: Option<&Path>, now: u64) -> Option<u64> {
     None
 }
 
-fn inspect_esp(esp: &Path) -> (Option<String>, bool) {
-    let pending = ["m1n1/boot.bin.next", "m1n1/boot-ctxr.bin.next"]
+fn inspect_esp(esp: &Path) -> (Option<String>, Option<String>, bool, bool) {
+    let has_next = ["m1n1/boot.bin.next", "m1n1/boot-ctxr.bin.next"]
         .iter()
         .any(|rel| esp.join(rel).exists());
+    let spent = has_next
+        && fs::read_to_string(esp.join("m1n1/aura-try"))
+            .ok()
+            .and_then(|s| s.lines().next().map(|l| l.trim().eq_ignore_ascii_case("spent")))
+            .unwrap_or(false);
+    let pending = has_next && !spent;
     for rel in ["m1n1/boot-ctxr.bin", "m1n1/boot.bin"] {
         let path = esp.join(rel);
         if let Ok(bytes) = fs::read(&path) {
-            if let Some(ver) = m1n1::stage2_version(&bytes) {
-                return (Some(ver), pending);
+            let aura = m1n1::aura_stage2_version(&bytes);
+            let legacy = if aura.is_none() {
+                m1n1::stage2_version(&bytes)
+            } else {
+                None
+            };
+            if aura.is_some() || legacy.is_some() {
+                return (aura, legacy, pending, spent);
             }
         }
     }
-    (None, pending)
+    (None, None, pending, spent)
 }
 
 fn detect_layout(
@@ -196,6 +209,14 @@ fn detect_layout(
     "Aurora"
 }
 
+fn is_aura_at_least_offered(ver: Option<&str>) -> bool {
+    let Some(want) = parse_aura_version(OFFERED_AURA) else {
+        return false;
+    };
+    ver.and_then(parse_aura_version)
+        .is_some_and(|got| got >= want)
+}
+
 pub fn evaluate(args: &Args, now: u64) -> Report {
     let chosen = args
         .chosen_dir
@@ -215,14 +236,43 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "stable".to_string());
 
-    let preboot = read_dt_string(chosen, &["apfs-preboot-uuid", "asahi,apfs-preboot-uuid"]);
-    let os_fw = read_dt_string(chosen, &["asahi,os-fw-version", "os-fw-version"]);
-    let system_fw = read_dt_string(chosen, &["asahi,system-fw-version", "system-fw-version"]);
+    let preboot = read_dt_string(
+        chosen,
+        &[
+            "aurora,apfs-preboot-uuid",
+            "asahi,apfs-preboot-uuid",
+            "apfs-preboot-uuid",
+        ],
+    );
+    let os_fw = read_dt_string(
+        chosen,
+        &["aurora,os-fw-version", "asahi,os-fw-version", "os-fw-version"],
+    );
+    let system_fw = read_dt_string(
+        chosen,
+        &[
+            "aurora,system-fw-version",
+            "asahi,system-fw-version",
+            "system-fw-version",
+        ],
+    );
     let aurora_s1 = read_dt_string(chosen, &["aurora,aura-stage1-version", "aura-stage1-version"]);
-    let m1n1_s1 = read_dt_string(chosen, &["m1n1-stage1-version", "asahi,m1n1-stage1-version"]);
+    let m1n1_s1 = read_dt_string(
+        chosen,
+        &["asahi,m1n1-stage1-version", "m1n1-stage1-version"],
+    );
     let stage1_ver = aurora_s1.clone().or_else(|| m1n1_s1.clone());
 
-    let (stage2_ver, stage2_trial_pending) = inspect_esp(esp);
+    let dt_aurora_s2 =
+        read_dt_string(chosen, &["aurora,aura-stage2-version", "aura-stage2-version"]);
+    let dt_m1n1_s2 = read_dt_string(
+        chosen,
+        &["asahi,m1n1-stage2-version", "m1n1-stage2-version"],
+    );
+    let (esp_aurora_s2, esp_legacy_s2, stage2_trial_pending, stage2_trial_spent) = inspect_esp(esp);
+    let aura_s2 = dt_aurora_s2.or(esp_aurora_s2);
+    let stage2_ver = aura_s2.clone().or(dt_m1n1_s2).or(esp_legacy_s2);
+
     let layout = detect_layout(aurora_s1.is_some(), m1n1_s1.is_some(), os_fw.as_deref(), esp);
 
     if preboot.is_none() && os_fw.is_none() {
@@ -233,28 +283,22 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             stage1_ver,
             stage2_ver,
             stage2_trial_pending,
+            stage2_trial_spent,
             channel,
             layout,
             defer_until: None,
         };
     }
 
-    let want_aura = parse_aura_version(OFFERED_AURA);
     let os_ok = os_fw
         .as_deref()
         .is_some_and(|v| fw_at_least(v, OFFERED_FIRMWARE));
-    let s1_ok = aurora_s1
-        .as_deref()
-        .and_then(parse_aura_version)
-        .zip(want_aura.clone())
-        .is_some_and(|(got, want)| got >= want);
-    let s2_ok = stage2_ver
-        .as_deref()
-        .and_then(parse_aura_version)
-        .zip(want_aura)
-        .is_some_and(|(got, want)| got >= want);
+    // Only Aura Stage 1/2 tags satisfy the b23 pair; stock Asahi m1n1 versions
+    // (such as v1.4.14) are never treated as newer Aura releases.
+    let s1_ok = is_aura_at_least_offered(aurora_s1.as_deref());
+    let s2_ok = is_aura_at_least_offered(aura_s2.as_deref());
 
-    if os_ok && s1_ok && !stage2_trial_pending && (stage2_ver.is_none() || s2_ok) {
+    if os_ok && s1_ok && s2_ok && !stage2_trial_pending && !stage2_trial_spent {
         return Report {
             state: OfferState::UpToDate,
             os_fw,
@@ -262,9 +306,28 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             stage1_ver,
             stage2_ver,
             stage2_trial_pending,
+            stage2_trial_spent,
             channel,
             layout,
             defer_until: None,
+        };
+    }
+
+    // Check deferral before BlockedSysfw and Available* so every reminder can be
+    // silenced on login (including hosts whose macOS is still below 27.2).
+    let defer_until = active_deferral(args.state_dir.as_deref(), now);
+    if defer_until.is_some() {
+        return Report {
+            state: OfferState::Deferred,
+            os_fw,
+            system_fw,
+            stage1_ver,
+            stage2_ver,
+            stage2_trial_pending,
+            stage2_trial_spent,
+            channel,
+            layout,
+            defer_until,
         };
     }
 
@@ -279,31 +342,19 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             stage1_ver,
             stage2_ver,
             stage2_trial_pending,
+            stage2_trial_spent,
             channel,
             layout,
             defer_until: None,
         };
     }
 
-    let defer_until = active_deferral(args.state_dir.as_deref(), now);
-    if defer_until.is_some() {
-        return Report {
-            state: OfferState::Deferred,
-            os_fw,
-            system_fw,
-            stage1_ver,
-            stage2_ver,
-            stage2_trial_pending,
-            channel,
-            layout,
-            defer_until,
-        };
-    }
-
-    let state = if os_ok {
+    let state = if !os_ok {
+        OfferState::AvailableFull
+    } else if !s1_ok {
         OfferState::AvailableStage1Only
     } else {
-        OfferState::AvailableFull
+        OfferState::AvailableStage2Only
     };
     Report {
         state,
@@ -312,9 +363,18 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         stage1_ver,
         stage2_ver,
         stage2_trial_pending,
+        stage2_trial_spent,
         channel,
         layout,
         defer_until: None,
+    }
+}
+
+fn version_flag(channel: &str) -> &'static str {
+    if channel == "beta" {
+        ""
+    } else {
+        " --version beta"
     }
 }
 
@@ -330,7 +390,13 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
             format!("stage2: {}", r.stage2_ver.as_deref().unwrap_or("unknown")),
             format!(
                 "stage2-trial-pending: {}",
-                if r.stage2_trial_pending { "yes" } else { "no" }
+                if r.stage2_trial_pending {
+                    "yes"
+                } else if r.stage2_trial_spent {
+                    "spent"
+                } else {
+                    "no"
+                }
             ),
             format!("offered: macOS {OFFERED_FIRMWARE} + Aura {OFFERED_AURA} (beta pair)"),
         ];
@@ -344,12 +410,14 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
         return Some(lines.join("\n"));
     }
 
+    let vflag = version_flag(&r.channel);
     match r.state {
         OfferState::Unsupported | OfferState::UpToDate | OfferState::Deferred => None,
         OfferState::BlockedSysfw => Some(format!(
             "Aurora Linux boot upgrade to macOS {OFFERED_FIRMWARE} + Aura {OFFERED_AURA} (beta pair) is waiting on system firmware.\n\
              This Mac's system firmware is {} (needs at least {OFFERED_FIRMWARE}). Update macOS first, then run:\n\
-               sudo aurora-stub upgrade-stub",
+               sudo aurora-stub upgrade-stub{vflag}\n\
+             To defer this reminder: aurora-stub offer --defer",
             r.system_fw.as_deref().unwrap_or("unknown")
         )),
         OfferState::AvailableFull => {
@@ -357,12 +425,16 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
                 "Aurora Linux boot upgrade available ({} stub: macOS {} -> {OFFERED_FIRMWARE} + Aura {OFFERED_AURA} beta Stage 1 & Stage 2).\n\
                  This one-shot upgrade updates your boot stub firmware and Stage 1 in a single Recovery visit.\n\
                  Nothing runs automatically. When ready, run:\n\
-                   sudo aurora-stub upgrade-stub\n\
+                   sudo aurora-stub upgrade-stub{vflag}\n\
                  To defer this reminder: aurora-stub offer --defer",
                 r.layout,
                 r.os_fw.as_deref().unwrap_or("unknown")
             );
-            if r.stage2_trial_pending {
+            if r.stage2_trial_spent {
+                msg.push_str(
+                    "\nNote: a previous Stage 2 trial failed (m1n1/aura-try is spent); run update-aura and commit a working Stage 2 before running the upgrade.",
+                );
+            } else if r.stage2_trial_pending {
                 msg.push_str(
                     "\nNote: a Stage 2 trial is pending on the ESP; reboot once to commit Stage 2 before running the upgrade.",
                 );
@@ -373,14 +445,37 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
             let mut msg = format!(
                 "Aurora Linux Stage 1 upgrade available ({} -> Aura {OFFERED_AURA} beta Stage 1 & Stage 2 pair; stub firmware already {}).\n\
                  Nothing runs automatically. When ready, run:\n\
-                   sudo aurora-stub upgrade-aura\n\
+                   sudo aurora-stub upgrade-aura{vflag}\n\
                  To defer this reminder: aurora-stub offer --defer",
                 r.stage1_ver.as_deref().unwrap_or("unknown"),
                 r.os_fw.as_deref().unwrap_or(OFFERED_FIRMWARE)
             );
-            if r.stage2_trial_pending {
+            if r.stage2_trial_spent {
                 msg.push_str(
-                    "\nNote: a Stage 2 trial is pending on the ESP; reboot once to commit Stage 2 before running the upgrade.",
+                    "\nNote: a previous Stage 2 trial failed (m1n1/aura-try is spent); run update-aura and commit a working Stage 2 first.",
+                );
+            } else if r.stage2_trial_pending {
+                msg.push_str(
+                    "\nNote: a Stage 2 trial is pending on the ESP; reboot once to commit Stage 2 first.",
+                );
+            }
+            Some(msg)
+        }
+        OfferState::AvailableStage2Only => {
+            let mut msg = format!(
+                "Aurora Linux Stage 2 update needed (Stage 1 is {}, but Stage 2 is {} — expected Aura {OFFERED_AURA} beta pair).\n\
+                 Update your distro's Stage 2 package (run `sudo update-aura` or `sudo nixos-rebuild switch`) and reboot once to commit Stage 2.\n\
+                 To defer this reminder: aurora-stub offer --defer",
+                r.stage1_ver.as_deref().unwrap_or(OFFERED_AURA),
+                r.stage2_ver.as_deref().unwrap_or("unknown")
+            );
+            if r.stage2_trial_spent {
+                msg.push_str(
+                    "\nNote: the previous Stage 2 trial failed (m1n1/aura-try is spent); inspect and re-run update-aura.",
+                );
+            } else if r.stage2_trial_pending {
+                msg.push_str(
+                    "\nNote: a Stage 2 trial is already staged on the ESP; reboot once to commit it.",
                 );
             }
             Some(msg)
@@ -399,7 +494,7 @@ pub fn run(args: &Args) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
         let content = match days_opt {
-            Some(0) => refuse!("--defer days must be at least 1"),
+            Some(0) => refuse!("--defer-days must be at least 1"),
             Some(days) => format!("{}\n", now.saturating_add(days.saturating_mul(86_400))),
             None => "deferred\n".to_string(),
         };
@@ -444,9 +539,10 @@ pub fn run(args: &Args) -> Result<()> {
         match report.state {
             OfferState::Unsupported => println!("No Apple Silicon boot stub detected."),
             OfferState::UpToDate => println!(
-                "Aurora boot stub ({}) and Aura Stage 1 ({}) are up to date for {}.",
+                "Aurora boot stub ({}), Stage 1 ({}), and Stage 2 ({}) are up to date for {}.",
                 report.os_fw.as_deref().unwrap_or(OFFERED_FIRMWARE),
                 report.stage1_ver.as_deref().unwrap_or(OFFERED_AURA),
+                report.stage2_ver.as_deref().unwrap_or(OFFERED_AURA),
                 OFFERED_AURA
             ),
             OfferState::Deferred => println!(
@@ -505,7 +601,7 @@ mod tests {
                 ("apfs-preboot-uuid", "11111111-2222-3333-4444-555555555555"),
                 ("asahi,os-fw-version", "13.5"),
                 ("asahi,system-fw-version", "27.2"),
-                ("m1n1-stage1-version", "v1.4.14"),
+                ("asahi,m1n1-stage1-version", "v1.4.14"),
             ],
         );
         let chan = tmp.0.join("channel");
@@ -528,82 +624,75 @@ mod tests {
     }
 
     #[test]
-    fn offers_full_upgrade_for_gravity_26_6_2_and_notes_pending_stage2_trial() {
-        let tmp = Tmp::new("gravity");
+    fn canonical_keys_mismatched_stage2_and_asahi_v1414_on_27_2() {
+        let tmp = Tmp::new("canon");
         let chosen = tmp.0.join("chosen");
-        let esp = tmp.0.join("esp");
-        fs::create_dir_all(esp.join("m1n1")).unwrap();
-        fs::write(esp.join("m1n1/boot.bin"), b"##aura_ver##v1.0.0b21\0").unwrap();
-        fs::write(esp.join("m1n1/boot.bin.next"), b"##aura_ver##v1.0.0b23\0").unwrap();
-        write_chosen(
-            &chosen,
-            &[
-                ("apfs-preboot-uuid", "11111111-2222-3333-4444-555555555555"),
-                ("asahi,os-fw-version", "26.6.2"),
-                ("asahi,system-fw-version", "27.2.1"),
-            ],
-        );
-        let args = Args {
-            chosen_dir: Some(chosen),
-            esp: Some(esp),
-            channel_file: Some(tmp.0.join("missing-chan")),
-            state_dir: Some(tmp.0.join("state")),
-            ..Default::default()
-        };
-        let r = evaluate(&args, 1_800_000_000);
-        assert_eq!(r.state, OfferState::AvailableFull);
-        assert_eq!(r.layout, "Aurora/Gravity");
-        assert!(r.stage2_trial_pending);
-        let text = format_offer(&r, false).unwrap();
-        assert!(text.contains("Stage 2 trial is pending"), "{text}");
-        assert!(!text.to_ascii_lowercase().contains("convert"), "{text}");
-    }
+        let chan = tmp.0.join("channel");
+        fs::write(&chan, "beta\n").unwrap();
 
-    #[test]
-    fn offers_stage1_only_when_os_fw_already_27_2_and_up_to_date_on_b23() {
-        let tmp = Tmp::new("stage1");
-        let chosen = tmp.0.join("chosen");
-        let esp = tmp.0.join("esp");
-        fs::create_dir_all(esp.join("m1n1")).unwrap();
-        fs::write(esp.join("m1n1/boot.bin"), b"##aura_ver##v1.0.0b23\0").unwrap();
+        // 1. Canonical-only 27.2 + Stage 1 b23 + Stage 2 b22.1 -> AvailableStage2Only (NOT silent)
         write_chosen(
             &chosen,
             &[
-                ("apfs-preboot-uuid", "11111111-2222-3333-4444-555555555555"),
-                ("asahi,os-fw-version", "27.2"),
-                ("asahi,system-fw-version", "27.2"),
-                ("aurora,aura-stage1-version", "v1.0.0b21"),
+                ("aurora,os-fw-version", "27.2"),
+                ("aurora,system-fw-version", "27.2"),
+                ("aurora,aura-stage1-version", "1.0.0b23"),
+                ("aurora,aura-stage2-version", "1.0.0b22.1"),
             ],
         );
         let args = Args {
             chosen_dir: Some(chosen.clone()),
-            esp: Some(esp.clone()),
-            channel_file: Some(tmp.0.join("missing-chan")),
+            esp: Some(tmp.0.join("no-esp")),
+            channel_file: Some(chan.clone()),
             state_dir: Some(tmp.0.join("state")),
             ..Default::default()
         };
         let r = evaluate(&args, 1_800_000_000);
-        assert_eq!(r.state, OfferState::AvailableStage1Only);
-        let text = format_offer(&r, false).unwrap();
-        assert!(text.contains("sudo aurora-stub upgrade-aura"), "{text}");
+        assert_eq!(r.state, OfferState::AvailableStage2Only);
+        let msg = format_offer(&r, false).unwrap();
+        assert!(msg.contains("update-aura"), "{msg}");
+        assert!(!msg.contains("upgrade-aura"), "{msg}");
 
-        write_chosen(&chosen, &[("aurora,aura-stage1-version", "v1.0.0b23")]);
+        // 2. Matched b23 + b23 -> UpToDate (silent)
+        write_chosen(&chosen, &[("aurora,aura-stage2-version", "1.0.0b23")]);
         let r2 = evaluate(&args, 1_800_000_000);
         assert_eq!(r2.state, OfferState::UpToDate);
         assert!(format_offer(&r2, false).is_none());
+
+        // 3. Legacy Asahi v1.4.14 Stage 1 on 27.2 -> AvailableStage1Only (never UpToDate!)
+        let chosen_asahi = tmp.0.join("chosen-asahi");
+        write_chosen(
+            &chosen_asahi,
+            &[
+                ("aurora,os-fw-version", "27.2"),
+                ("asahi,m1n1-stage1-version", "v1.4.14"),
+                ("asahi,m1n1-stage2-version", "v1.4.14"),
+            ],
+        );
+        let args_asahi = Args {
+            chosen_dir: Some(chosen_asahi),
+            esp: Some(tmp.0.join("no-esp")),
+            channel_file: Some(chan),
+            state_dir: Some(tmp.0.join("state")),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate(&args_asahi, 1_800_000_000).state,
+            OfferState::AvailableStage1Only
+        );
     }
 
     #[test]
-    fn blocks_below_27_2_system_firmware_and_supports_deferral_roundtrip() {
-        let tmp = Tmp::new("defer");
+    fn blocked_sysfw_is_deferrable_and_non_beta_channel_passes_version_beta() {
+        let tmp = Tmp::new("defer-sysfw");
         let chosen = tmp.0.join("chosen");
         let state = tmp.0.join("state");
         write_chosen(
             &chosen,
             &[
                 ("apfs-preboot-uuid", "11111111-2222-3333-4444-555555555555"),
-                ("asahi,os-fw-version", "26.6.2"),
-                ("asahi,system-fw-version", "26.6.2"),
+                ("aurora,os-fw-version", "13.5"),
+                ("aurora,system-fw-version", "26.6.2"),
             ],
         );
         let mut args = Args {
@@ -617,26 +706,30 @@ mod tests {
         assert_eq!(r.state, OfferState::BlockedSysfw);
         let msg = format_offer(&r, false).unwrap();
         assert!(msg.contains("Update macOS first"), "{msg}");
+        assert!(msg.contains("--version beta"), "{msg}");
 
-        // Now raise system-fw to 27.2, defer for 7 days, verify suppressed then expired, then clear.
-        write_chosen(&chosen, &[("asahi,system-fw-version", "27.2")]);
-        args.defer_days = Some(Some(7));
+        // Deferral MUST silence BlockedSysfw too!
+        args.defer_days = Some(None);
         args.quiet = true;
         run(&args).unwrap();
         args.defer_days = None;
+        assert_eq!(evaluate(&args, now_secs() + 10).state, OfferState::Deferred);
+        assert!(format_offer(&evaluate(&args, now_secs() + 10), false).is_none());
 
-        let now = now_secs();
-        assert_eq!(evaluate(&args, now + 10).state, OfferState::Deferred);
-        assert!(format_offer(&evaluate(&args, now + 10), false).is_none());
-        assert_eq!(
-            evaluate(&args, now + 8 * 86_400).state,
-            OfferState::AvailableFull
-        );
-
+        // Clear deferral -> returns to BlockedSysfw; then raise sysfw -> AvailableFull.
         args.clear_defer = true;
         run(&args).unwrap();
         args.clear_defer = false;
-        assert_eq!(evaluate(&args, now + 10).state, OfferState::AvailableFull);
+        assert_eq!(
+            evaluate(&args, now_secs() + 10).state,
+            OfferState::BlockedSysfw
+        );
+
+        write_chosen(&chosen, &[("aurora,system-fw-version", "27.2")]);
+        assert_eq!(
+            evaluate(&args, now_secs() + 10).state,
+            OfferState::AvailableFull
+        );
     }
 
     #[test]
