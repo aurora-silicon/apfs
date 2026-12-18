@@ -1,0 +1,53 @@
+#!/bin/sh
+# Finish Installation launcher for an execute-window (padded) Aura Stage 1.
+# Runs in this stub's own paired recoveryOS (1TR). aurora-stub fills in
+# ##VGID##, ##PREBOOT## and ##DISTRO##.
+VGID="##VGID##"
+PREBOOT="##PREBOOT##"
+DISTRO="##DISTRO##"
+cd "$(dirname "$0")" || exit 1
+SYS_VOL="$(cd ../../.. && pwd)"
+printf '\033[2J\033[H'
+echo "$DISTRO: finishing the upgrade of this startup disk ($SYS_VOL)"
+echo
+# Same rule as the installer's enrolment gate: exactly one pairing line,
+# it says Paired, and the current environment is One True recoveryOS.
+# A current environment line overrides the older OS Type line.
+PAIRED="$(LC_ALL=C bputil -d -v "$VGID" </dev/null 2>/dev/null | awk -F: '
+    NF == 2 {
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+        if ($1 == "Current OS environment") { current++; env = tolower($2) }
+        if ($1 == "OS Type") { legacy++; kind = tolower($2) }
+        if ($1 == "OS Pairing Status") { count++; pairing = $2 }
+    }
+    END {
+        if (current == 0 && legacy == 1) env = kind
+        if (current > 1 || count != 1) exit 1
+        if (pairing == "Paired" && env == "one true recoveryos") print "paired"
+    }')"
+if [ "$PAIRED" != "paired" ]; then
+    echo "This is not this disk's own recoveryOS."
+    echo "Shut down, hold the power button until Startup Options appears,"
+    echo "select this disk again and press Continue."
+    echo "Press enter to shut down."
+    read x
+    shutdown -h now
+    exit 1
+fi
+echo "Enter the Mac owner's password when asked."
+while ! bputil -nc -v "$VGID"; do
+    echo "Security policy change failed. Press enter to try again."
+    read x
+done
+while ! kmutil configure-boot --compress -v "$SYS_VOL" -c boot.bin; do
+    echo "Boot object enrollment failed. Press enter to try again."
+    read x
+done
+# Leave the installing state, as the Finish Installation app does.
+mv -f "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
+mv -f "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+echo
+echo "Done. Restarting into $DISTRO."
+sleep 3
+reboot
