@@ -1577,11 +1577,34 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     println!("  System   {}", uuid_text(&stub.vol(Role::System).uuid));
     println!("  Preboot  {}", uuid_text(&stub.vol(Role::Preboot).uuid));
     println!("  Recovery {}", uuid_text(&stub.vol(Role::Recovery).uuid));
-    print_handoff_steps(&args.name, &vgid_text, personalized.is_some(), args.owner.is_some());
+    println!(
+        "{}",
+        handoff_steps_text(
+            &args.name,
+            &vgid_text,
+            personalized.is_some(),
+            args.owner.is_some(),
+            sys_state.check_launcher(&stub),
+        )
+    );
     Ok(())
 }
 
-fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written: bool) -> String {
+fn handoff_steps_text(
+    name: &str,
+    vgid: &str,
+    personalized: bool,
+    owner_written: bool,
+    launcher: Result<()>,
+) -> String {
+    // Creating just the skeleton is supported. It cannot launch the installer yet.
+    if personalized && let Err(error) = launcher {
+        return format!(
+            "\nIncomplete recovery app on {name} ({error}). The container was created. \
+             Do not select it as a startup disk or proceed to enrollment. \
+             Supply the complete recovery app and verify it with `aurora-stub inspect`."
+        );
+    }
     let owner = if owner_written {
         format!(
             "\n  Owner files written from the macOS install (Preboot/{vgid}/var/db). If the macOS owner\n  \
@@ -1622,10 +1645,6 @@ fn handoff_steps_text(name: &str, vgid: &str, personalized: bool, owner_written:
         )
     };
     steps + &owner
-}
-
-fn print_handoff_steps(name: &str, vgid: &str, personalized: bool, owner_written: bool) {
-    println!("{}", handoff_steps_text(name, vgid, personalized, owner_written));
 }
 
 #[cfg(test)]
@@ -4083,6 +4102,84 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn inspect_checks_the_armed_bundle_even_with_personalized_boot_directories() {
+        let tmp = TempDir::new("inspect-launcher");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let info = "Finish Installation.app/Contents/Info.plist";
+        let launcher = "Finish Installation.app/Contents/MacOS/launch";
+        let write = |path: &str, bytes: &[u8], mode| Op::Write {
+            path: path.into(),
+            content: crate::edit::Content::Bytes(bytes.to_vec()),
+            mode,
+        };
+        let metadata = |name: &str| {
+            let xml = format!(
+                "<plist><dict><key>CFBundleExecutable</key><string>{name}</string></dict></plist>"
+            );
+            write(info, xml.as_bytes(), 0o644)
+        };
+        let remove = |path: &str| Op::Remove { path: path.into() };
+        let change = |s: &mut Session, ops: &[Op]| {
+            crate::edit::apply(&mut s.stub, Role::System, ops, |_| Ok(())).unwrap();
+        };
+        let refused = |s: &Session, reason: &str| {
+            let error = inspect::run(s, true).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        };
+        // The marker, directory, boot.bin, script and active tickets all exist.
+        inspect::run(&s, false).expect("an image rehearsal still reports diagnostics");
+        refused(&s, info);
+        let handoff = handoff_steps_text(
+            "Aurora Linux",
+            &s.stub.vgid_text(),
+            true,
+            true,
+            SystemState::read(&s.stub).unwrap().check_launcher(&s.stub),
+        );
+        assert!(handoff.contains(info) && handoff.contains("Do not select"));
+        assert!(!handoff.contains("aurora-stub policy") && !handoff.contains("kmutil"));
+        change(&mut s, &[metadata("../run")]);
+        refused(&s, "invalid CFBundleExecutable");
+        change(&mut s, &[remove(info), metadata("launch")]);
+        refused(&s, launcher);
+        change(&mut s, &[write(launcher, b"#!/bin/sh", 0o644)]);
+        refused(&s, launcher);
+        change(&mut s, &[remove(launcher), write(launcher, b"", 0o755)]);
+        refused(&s, launcher);
+        change(
+            &mut s,
+            &[remove(launcher), write(launcher, b"#!/bin/sh", 0o755)],
+        );
+        SystemState::read(&s.stub)
+            .unwrap()
+            .check_launcher(&s.stub)
+            .unwrap();
+        change(&mut s, &[remove(BOOT_BIN)]);
+        refused(&s, BOOT_BIN);
+        change(&mut s, &[remove(STEP2)]);
+        refused(&s, STEP2);
+
+        // A standalone installer can launch without the Finish Installation resources.
+        let standalone = "Aurora Installer.app";
+        change(
+            &mut s,
+            &[
+                Op::Rename {
+                    from: "Finish Installation.app".into(),
+                    to: standalone.into(),
+                },
+                remove(IAPM),
+                write(IAPM, &iaphysicalmedia_plist(standalone), 0o644),
+            ],
+        );
+        SystemState::read(&s.stub)
+            .unwrap()
+            .check_launcher(&s.stub)
+            .unwrap();
+    }
+
     fn snapshot_image(path: &Path) -> PathBuf {
         let before = path.with_extension("before");
         fs::copy(path, &before).unwrap();
@@ -5179,11 +5276,12 @@ mod tests {
 
         // Handoff text keeps paired-recovery LocalPolicy creation as its own
         // Linux command, distinct from 1TR enrollment.
-        let handoff = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, false);
+        let vgid = "11111111-2222-3333-4444-555555555555";
+        let handoff = handoff_steps_text("Aurora Linux", vgid, true, false, Ok(()));
         assert!(handoff.contains("separate") && handoff.contains("aurora-stub policy"));
         assert!(!handoff.contains("Until that lands"));
         assert!(handoff.contains("Owner files NOT written") && handoff.contains("aurora-stub owner-sync"));
-        let written = handoff_steps_text("Aurora Linux", "11111111-2222-3333-4444-555555555555", true, true);
+        let written = handoff_steps_text("Aurora Linux", vgid, true, true, Ok(()));
         assert!(written.contains("Owner files written from the macOS install"));
         assert!(written.contains("Preboot/11111111-2222-3333-4444-555555555555/var/db"));
         assert!(written.contains("re-run `aurora-stub owner-sync`"));

@@ -8,7 +8,7 @@
 
 use crate::error::{Result, refuse};
 use crate::plist;
-use crate::stub::{Role, Stub};
+use crate::stub::{Kind, Role, Stub};
 
 pub const BOOT_BIN: &str = "Finish Installation.app/Contents/Resources/boot.bin";
 pub const STEP2: &str = "Finish Installation.app/Contents/Resources/step2.sh";
@@ -159,13 +159,55 @@ impl SystemState {
         self.version.as_ref().map(|(_, b)| b.as_str())
     }
 
-    /// Refuse unless Finish Installation is intact and belongs to this stub.
-    pub fn check_app(&self, stub: &Stub) -> Result<()> {
-        match &self.app {
-            Some(app) if APPS.contains(&app.as_str()) && self.app_exists => {}
+    fn recovery_app(&self) -> Result<&str> {
+        match self.app.as_deref() {
+            Some(app) if APPS.contains(&app) && self.app_exists => Ok(app),
             Some(app) => refuse!("the recovery marker names {app:?}, which is not a stub app here"),
             None => refuse!("no readable recovery marker (.IAPhysicalMedia)"),
         }
+    }
+
+    /// Check the on-disk launch path without executing any bundle content.
+    /// Staging boot.bin alone also creates the app directory.
+    pub fn check_launcher(&self, stub: &Stub) -> Result<()> {
+        let app = self.recovery_app()?;
+        let info = format!("{app}/Contents/Info.plist");
+        let Some(bytes) = stub.read_optional(Role::System, &info, 1 << 20)? else {
+            refuse!("{info} is missing");
+        };
+        let plist = plist::parse_any(&bytes)?;
+        let Some(name) = plist.string_at(&["CFBundleExecutable"]) else {
+            refuse!("{info} has no CFBundleExecutable");
+        };
+        if matches!(name, "" | "." | "..")
+            || name.contains('/')
+            || name.chars().any(char::is_control)
+        {
+            refuse!("{info} has an invalid CFBundleExecutable");
+        }
+        let path = format!("{app}/Contents/MacOS/{name}");
+        if !stub
+            .find(Role::System, &path)?
+            .is_some_and(|node| node.kind == Kind::File && node.size > 0 && node.mode & 0o111 != 0)
+        {
+            refuse!("{path} must be a nonempty executable file");
+        }
+        // The standalone Aurora Installer does not use Finish Installation's script.
+        if app == "Finish Installation.app" {
+            self.check_app(stub)?;
+            if self.step2.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                refuse!("{STEP2} is empty");
+            }
+            if self.boot_bin.as_ref().is_none_or(Vec::is_empty) {
+                refuse!("{BOOT_BIN} is missing or empty");
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the app and the volume bindings used by step2.sh.
+    pub fn check_app(&self, stub: &Stub) -> Result<()> {
+        self.recovery_app()?;
         let Some(step2) = &self.step2 else {
             refuse!("{STEP2} is missing");
         };
