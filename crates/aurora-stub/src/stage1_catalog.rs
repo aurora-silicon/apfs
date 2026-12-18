@@ -300,10 +300,20 @@ impl Catalog {
         Ok(release)
     }
 
-    fn check_sequence(&self, saved: &str) -> Result<()> {
-        let (n, hash) = saved.trim_end().split_once(' ').ok_or_else(invalid)?;
-        let n = n.parse::<u64>().map_err(|_| invalid())?;
-        if !digest(hash, 64) || self.sequence < n || (self.sequence == n && self.hash != hash) {
+    fn check_sequence(&self, path: &Path, saved: &[u8]) -> Result<()> {
+        let malformed = || {
+            Error::Refused(format!(
+                "invalid local Stage 1 sequence record at {}",
+                path.display()
+            ))
+        };
+        let saved = std::str::from_utf8(saved).map_err(|_| malformed())?;
+        let (n, hash) = saved.trim_end().split_once(' ').ok_or_else(malformed)?;
+        let n = n.parse::<u64>().map_err(|_| malformed())?;
+        if !digest(hash, 64) {
+            return Err(malformed());
+        }
+        if self.sequence < n || (self.sequence == n && self.hash != hash) {
             refuse!("stale or conflicting Stage 1 release metadata");
         }
         Ok(())
@@ -325,8 +335,8 @@ impl Catalog {
         } else {
             None
         };
-        match fs::read_to_string(&path) {
-            Ok(saved) => self.check_sequence(&saved)?,
+        match fs::read(&path) {
+            Ok(saved) => self.check_sequence(&path, &saved)?,
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
@@ -620,18 +630,21 @@ mod tests {
             ] {
                 assert!(catalog.select(Some(bad), "t6000", "27.2").is_err());
             }
-            assert!(
-                catalog
-                    .check_sequence(&format!("8 {}", catalog.hash))
-                    .is_err()
-            );
-            assert!(
-                catalog
-                    .check_sequence(&format!("7 {}", "a".repeat(64)))
-                    .is_err()
-            );
+            let path = Path::new("/var/lib/aurora-stub/stage1/beta");
+            for bad in [b"oops".as_slice(), b"x bad", b"7 bad", b"\xff"] {
+                let err = catalog.check_sequence(path, bad).unwrap_err().to_string();
+                assert!(err.contains("invalid local Stage 1 sequence record"));
+                assert!(err.contains(path.to_str().unwrap()));
+            }
+            for saved in [
+                format!("8 {}", catalog.hash),
+                format!("7 {}", "a".repeat(64)),
+            ] {
+                let err = catalog.check_sequence(path, saved.as_bytes()).unwrap_err();
+                assert!(err.to_string().contains("stale or conflicting"));
+            }
             catalog
-                .check_sequence(&format!("7 {}", catalog.hash))
+                .check_sequence(path, format!("7 {}", catalog.hash).as_bytes())
                 .unwrap();
             let mut other = archive.clone();
             other[0] ^= 1;
@@ -643,8 +656,8 @@ mod tests {
     fn beta_delegation_at_issue_and_lifetime() {
         let (_, doc) = fixture("1.0.0b21.1");
         let (signer, mut pair) = test_keys();
-        pair.validity = timestamp("2026-12-10T00:00:00Z").unwrap()
-            ..timestamp("2027-02-01T00:00:00Z").unwrap();
+        pair.validity =
+            timestamp("2026-12-10T00:00:00Z").unwrap()..timestamp("2027-02-01T00:00:00Z").unwrap();
         let now = timestamp("2026-12-18T00:00:00Z").unwrap();
         for (issued, expires, accepted) in [
             ("2026-12-09", "2027-01-05T00:00:00Z", false),
