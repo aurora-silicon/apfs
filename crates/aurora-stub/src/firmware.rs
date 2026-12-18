@@ -36,21 +36,53 @@ use crate::zip::{Archive, Entry};
 /// any other firmware would leave Linux without a working GPU.
 const KERNEL_OS_FIRMWARE: [&str; 3] = ["12.3", "12.3.1", "13.5"];
 
-/// Newer OS firmware the Aurora kernel has been run on, by chip: the GPU,
-/// display and codec drivers for that chip speak it. A chip is added here
-/// with a hardware row, never by analogy.
-const CHIP_OS_FIRMWARE: [(u64, &str); 1] = [
-    // M4 Pro (J616s): GPU, display, HDCP, s2idle and deep sleep on 27.2.
-    (0x6040, "27.2"),
-];
+/// Restore compatibility is independent of hardware qualification for
+/// upgrade-stub. Only use the shipped inventory, never a caller override.
+fn kernel_supports(release: &Release) -> Result<bool> {
+    if KERNEL_OS_FIRMWARE.contains(&release.version.as_str()) {
+        return Ok(true);
+    }
+    if release.version != crate::qualify::DEFAULT_TARGET_FIRMWARE {
+        return Ok(false);
+    }
+    let soc = crate::qualify::soc_from_chip_id(&release.chip)?;
+    let board = crate::qualify::board_from_device_class(&release.device_class);
+    let table = crate::qualify::QualificationTable::builtin()?;
+    Ok(table.rows.iter().any(|row| {
+        row.soc == soc && row.board == board
+            && row.firmware == release.version && row.build == release.build
+    }))
+}
 
-fn kernel_supports(release: &Release) -> bool {
-    KERNEL_OS_FIRMWARE.contains(&release.version.as_str())
-        || crate::tss::parse_u64(&release.chip, "ApChipID").is_ok_and(|chip| {
-            CHIP_OS_FIRMWARE
-                .iter()
-                .any(|(c, v)| *c == chip && *v == release.version)
-        })
+#[test]
+fn restore_support_tracks_exact_board_builds() {
+    let table = crate::qualify::QualificationTable::builtin().unwrap();
+    for row in &table.rows {
+        let mut release = Release {
+            version: row.firmware.clone(),
+            build: row.build.clone(),
+            board: String::new(),
+            chip: format!("0x{}", &row.soc[1..]),
+            device_class: format!("{}ap", row.board),
+        };
+        assert!(kernel_supports(&release).unwrap(), "{}", row.board);
+        release.build = "26B999".into();
+        assert!(!kernel_supports(&release).unwrap());
+    }
+    let mut m3 = Release {
+        version: "27.2".into(),
+        build: "26B123".into(),
+        board: "0x06".into(),
+        chip: "0x6030".into(),
+        device_class: "J516sAP".into(),
+    };
+    assert!(kernel_supports(&m3).unwrap());
+    m3.chip = "0x6040".into();
+    assert!(!kernel_supports(&m3).unwrap());
+    m3.device_class = "unknownap".into();
+    assert!(!kernel_supports(&m3).unwrap());
+    m3.version = "13.5".into();
+    assert!(kernel_supports(&m3).unwrap());
 }
 
 /// Free space that must remain after staging for macOS to personalize into.
@@ -813,11 +845,10 @@ pub(crate) fn plan_ipsw(
         }
         None => println!("  system firmware version unknown (pass --isc or --system-firmware)"),
     }
-    if policy.check_kernel_os_firmware && !kernel_supports(&release) {
+    if policy.check_kernel_os_firmware && !kernel_supports(&release)? {
         let msg = format!(
-            "the kernel's GPU driver supports OS firmware {}, not {}",
-            KERNEL_OS_FIRMWARE.join(", "),
-            release.version
+            "unsupported OS firmware {} ({}) for {} chip {}",
+            release.version, release.build, release.device_class, release.chip
         );
         if policy.strict_gates {
             refuse!("{msg}");
