@@ -853,6 +853,7 @@ pub struct Args {
     pub step2: Option<PathBuf>,
     pub launcher_files: Vec<PathBuf>,
     pub esp: Option<PathBuf>,
+    pub stage2_bin: Option<PathBuf>,
 
     // Owner & one-trip SEP policy
     pub policy_mode: PolicyMode,
@@ -915,6 +916,7 @@ impl Default for Args {
             step2: None,
             launcher_files: Vec::new(),
             esp: None,
+            stage2_bin: None,
             policy_mode: PolicyMode::FullMainAndRecovery,
             owner_container: None,
             owner_mount: None,
@@ -3349,7 +3351,15 @@ fn prepare_stage1_replacement(
         &args.firmware,
         "incoming Stage 1 boot.bin",
     )?;
-    stage1::check_stage2(&vars, args.esp.as_deref())?;
+    stage1::check_stage2_pair(
+        &vars,
+        &stage1::Stage2Check {
+            esp: args.esp.as_deref(),
+            expected_version: resolved.version.as_deref(),
+            installed_stage2: args.stage2_bin.as_deref(),
+            allow_downgrade: args.allow_downgrade,
+        },
+    )?;
 
     let vgid_text = stub.vgid_text();
     let preboot_uuid = uuid_text(&stub.vol(Role::Preboot).uuid);
@@ -5115,7 +5125,11 @@ mod tests {
 
         let esp_dir = tmp.0.join("esp");
         fs::create_dir_all(esp_dir.join("m1n1")).unwrap();
-        fs::write(esp_dir.join("m1n1/boot.bin"), b"stage2-payload").unwrap();
+        fs::write(
+            esp_dir.join("m1n1/boot.bin"),
+            b"stage2-payload##aura_ver##v1.0.0b99\0",
+        )
+        .unwrap();
 
         let old_s1 = tmp.0.join("old-m1n1.bin");
         fs::write(&old_s1, make_legacy_stage1("1.0.0b18")).unwrap();
