@@ -14,6 +14,12 @@ Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
 
+For macOS 27.2, automatic target selection uses the running Mac’s board and
+SoC to look up the restore build in the built-in inventory. A missing or
+ambiguous match stops automatic image selection. Use `--ipsw` to supply
+media explicitly. The usual firmware and upgrade qualification checks still
+apply to both paths.
+
 To preview a different stub on the same disk, run
 `sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
 Use its exact volume name or volume group UUID. An explicit target never
