@@ -1,0 +1,9 @@
+AURORA-SUBKEY-CERT-V1
+purpose=stage1-metadata
+channel=beta
+subkey-ed25519-raw-sha256=bc9f1ff32e153371b769b79f47dee11ca1932a1fe9f7941d44a625c41d071b98
+subkey-mldsa65-der-sha256=0c490c9a4c787e3ed6a58f9035eb7131fbbba7f7e945adec66b25033d642155c
+root=aurora-production-ryan-20261216T081419Z
+root-pins-file-sha384=a83febe7d1cf6dce0c4d53c273d4ceedc8c4ed7d1f159b5655e7cbb6c8db3337fa6bce6d7aeaf5f7c050c8f74067af61
+not-before=2026-12-17T22:16:53Z
+not-after=2027-12-17T22:16:53Z

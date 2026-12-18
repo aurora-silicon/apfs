@@ -5253,8 +5253,12 @@ mod tests {
     }
 
     fn base_upgrade_args(env: &Env) -> Args {
+        upgrade_args_with_stage1(env, "1.0.0b20-179-gb8c198bd")
+    }
+
+    fn upgrade_args_with_stage1(env: &Env, version: &str) -> Args {
         let new_s1_path = env.tmp.0.join("aura-slim.bin");
-        let new_s1_bytes = make_slim_stage1("1.0.0b20-179-gb8c198bd");
+        let new_s1_bytes = make_slim_stage1(version);
         fs::write(&new_s1_path, &new_s1_bytes).unwrap();
         let s1_sha = hex(&sha256(&new_s1_bytes));
 
@@ -5263,9 +5267,9 @@ mod tests {
             &manifest_path,
             format!(
                 r#"{{
-                  "latest": "v1.0.0b20-179-gb8c198bd",
+                  "latest": "v{version}",
                   "releases": [{{
-                    "tag": "v1.0.0b20-179-gb8c198bd",
+                    "tag": "v{version}",
                     "url": "aura-slim.bin",
                     "sha256": "{s1_sha}",
                     "size": {}
@@ -5389,10 +5393,12 @@ mod tests {
     }
 
     #[test]
-    fn default_stage1_requires_channel_before_writes() {
+    fn unpinned_stage1_channel_refuses_before_writes() {
         let env = build_env("channel-preflight", "27.2", false);
         let mut args = base_upgrade_args(&env);
         let manifest = args.stage1_manifest.take();
+        // Do not depend on the build host's configured release channel.
+        args.aura_version = Some("stable".into());
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
         let before = sha256(&fs::read(&env.isc_img).unwrap());
@@ -5409,6 +5415,7 @@ mod tests {
             assert!(!sep.committed);
             assert_eq!(xid(), start);
             assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+            args.aura_version = None;
             args.stage1_manifest = manifest.clone();
             fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
         }
@@ -7684,8 +7691,17 @@ mod tests {
 
     #[test]
     fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
-        let env = build_env("full-main-ok", "27.2", false);
-        let mut args = base_upgrade_args(&env);
+        check_stage1_upgrade("full-main-ok", "1.0.0b20-179-gb8c198bd", "1.0.0b21.1");
+    }
+
+    #[test]
+    fn stage1_only_b21_to_b23() {
+        check_stage1_upgrade("stage1-b21-b23", "1.0.0b21", "1.0.0b23");
+    }
+
+    fn check_stage1_upgrade(label: &str, installed: &str, next: &str) {
+        let env = build_env(label, "27.2", false);
+        let mut args = upgrade_args_with_stage1(&env, installed);
         args.policy_mode = Args::default().policy_mode;
         assert_eq!(args.policy_mode, PolicyMode::FullMainAndRecovery);
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
@@ -7934,13 +7950,14 @@ mod tests {
         assert_eq!(final_st.phase, Phase::Finalized);
         assert_eq!(final_st.policy_kind, Some(PolicyKind::FullMainAndRecovery));
         assert!(final_st.boot_restitched);
+        assert_eq!(final_st.staged_stage1_version.as_deref(), Some(installed));
 
         let mut only = base_upgrade_args(&env);
         only.policy_mode = PolicyMode::Stage1Only;
         only.ipsw = None;
         only.apticket = None;
         let incoming = env.tmp.0.join("next-aura.bin");
-        let mut local = make_slim_stage1("1.0.0b21.1");
+        let mut local = make_slim_stage1(next);
         local[7] = 0x14;
         local[640..649].copy_from_slice(b"mcc,t8112");
         fs::write(&incoming, &local).unwrap();
@@ -8000,7 +8017,7 @@ mod tests {
         assert_eq!(staged.phase, Phase::ReadyForRecovery);
         assert_eq!(staged.target_firmware, "27.2");
         assert_eq!(staged.input_stage1_sha256, Some(hex(&sha256(&local))));
-        assert_eq!(staged.staged_stage1_version.as_deref(), Some("1.0.0b21.1"));
+        assert_eq!(staged.staged_stage1_version.as_deref(), Some(next));
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
         status_with_startup(&only, &startup).unwrap();
         {
@@ -8042,6 +8059,7 @@ mod tests {
         let done = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
         assert_eq!(done.policy_mode, PolicyMode::Stage1Only);
         assert_eq!(done.phase, Phase::Finalized);
+        assert_eq!(done.staged_stage1_version.as_deref(), Some(next));
         assert_eq!(done.target_firmware, "27.2");
         assert!(!boot::has_retired_policy(&env.isc_img, &done.vgid).unwrap());
     }
