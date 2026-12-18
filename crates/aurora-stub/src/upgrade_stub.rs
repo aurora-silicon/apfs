@@ -38,8 +38,9 @@
 //!    - `--two-trip` keeps the proven two-visit Recovery fallback when SEP
 //!      commit is skipped.
 //! 6. **Companion modes**: `--status`, `--rollback` (strictly pre-commit only),
-//!    `--verify` (read-only post-boot check), and `--finalize` (post-boot verify
-//!    + cleanup `.prev-*` + close journal).
+//!    `--verify` (read-only post-boot check), `--finalize` (post-boot verify
+//!    + cleanup `.prev-*` + close journal), and `--restage` (replace the staged
+//!    Stage 1 before the Recovery visit enrols it).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -82,6 +83,9 @@ pub enum Action {
     Rollback,
     Verify,
     Finalize,
+    /// Replace the Stage 1 staged by an upgrade that waits for its Recovery
+    /// visit, keeping its firmware and policies.
+    Restage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +528,31 @@ impl StageProgress {
         Ok(state.staged_journal_sha256.clone())
     }
 
+    // A re-stage continues the sealed journal of an upgrade that waits for its
+    // Recovery visit. A fresh one starts from exactly the sealed journal. An
+    // interrupted one left the file at one of the two digests saved before
+    // its last publish, holding the sealed prefix and re-stage steps only.
+    fn start_restage(
+        state: &UpgradeState,
+        journal: &crate::journal::Journal,
+    ) -> Result<Option<String>> {
+        check_restage_record(state)?;
+        let digest = Self::digest(journal.path())?;
+        let parsed = (!journal.is_empty()).then(|| {
+            hex(&sha256(journal.encode_prefix(journal.steps.len()).as_bytes()))
+        });
+        let resuming = restage_interrupted(state);
+        if digest.is_none()
+            || digest != parsed
+            || (!resuming && digest != state.staged_journal_sha256)
+            || (resuming && digest != state.staging_before && digest != state.staging_after)
+        {
+            refuse!("cannot identify the staged journal for a Stage 1 re-stage, keep the upgrade records");
+        }
+        restage_base(state, journal)?;
+        Ok(digest)
+    }
+
     // Capture the last state issued by this writer, never a replacement
     // read from disk. A failed rename may leave either exact journal.
     fn record_reset(&self, path: &Path) -> Result<()> {
@@ -582,6 +611,8 @@ impl StageProgress {
                 Self::check_reset(state, journal)?
             } else if state.phase == Phase::PolicyRetired {
                 Self::start_restitch(state, journal)?
+            } else if state.phase == Phase::ReadyForRecovery {
+                Self::start_restage(state, journal)?
             } else {
                 Self::check(state, journal)?
             },
@@ -832,6 +863,8 @@ pub struct Args {
 
     // Target firmware & qualification
     pub firmware: String,
+    /// `--firmware` was given explicitly (re-staging refuses a change).
+    pub firmware_given: bool,
     pub ipsw: Option<String>,
     pub basesystem: Option<PathBuf>,
     pub apticket: Option<PathBuf>,
@@ -896,6 +929,7 @@ impl Default for Args {
             selection: None,
             automatic_handoff: None,
             firmware: DEFAULT_TARGET_FIRMWARE.into(),
+            firmware_given: false,
             ipsw: None,
             basesystem: None,
             apticket: None,
@@ -950,6 +984,7 @@ pub fn run(args: &Args) -> Result<()> {
         Action::Verify => run_verify(args),
         Action::Finalize => run_finalize(args),
         Action::Rollback => run_rollback(args, &mut startup),
+        Action::Restage => run_restage(args),
         Action::Upgrade if args.policy_mode == PolicyMode::Stage1Only => run_aura(args, &mut startup),
         Action::Upgrade => {
             if args.commit && args.policy_mode.uses_sep() {
@@ -1088,7 +1123,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     ))? {
         refuse!("Stage 1 upgrade cancelled");
     }
-    let (incoming, digest, version, input_sha) = prepare_stage1_replacement(&ro, &sys, args)?;
+    let (incoming, digest, version, input_sha) =
+        prepare_stage1_replacement(&ro, &sys, args, &args.firmware)?;
     if &incoming.boot_bin == current {
         refuse!("the requested Stage 1 is already installed");
     }
@@ -1207,6 +1243,9 @@ fn interrupted_handoff(
     live: bool,
     retry_checked: bool,
 ) -> Option<&'static str> {
+    if restage_interrupted(st) {
+        return Some(RESTAGE_STOPPED);
+    }
     if st.policy_mode == PolicyMode::Stage1Only {
         return (!live && st.phase == Phase::ReadyForRecovery).then_some(
             "The live policy is missing. Keep the upgrade records and check the policy before rebooting.",
@@ -1534,6 +1573,9 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
 /// An interrupted finalize can append cleanup steps. Only the complete
 /// staging prefix is covered by the original staging receipt.
 fn check_upgrade_journal(st: &UpgradeState, j: &crate::journal::Journal) -> Result<()> {
+    if restage_interrupted(st) {
+        refuse!("{RESTAGE_STOPPED}");
+    }
     let Some(expected) = &st.staged_journal_sha256 else {
         refuse!("missing staging journal digest, keep the upgrade records");
     };
@@ -1693,6 +1735,383 @@ macro_rules! warn_line {
     ($($arg:tt)*) => {{
         emit_line(std::io::stderr().lock(), format_args!($($arg)*));
     }};
+}
+
+/// The journal step that writes a re-staged Stage 1 beside the staged one.
+const RESTAGE_STEP: &str = "restage-stage1";
+const RESTAGE_STOPPED: &str = "A Stage 1 re-stage stopped before it was recorded. Do not start \
+    Recovery. Rerun the same --restage command to complete it, and keep the upgrade records.";
+
+/// A re-stage saved its journal digests but did not reseal the record.
+fn restage_interrupted(st: &UpgradeState) -> bool {
+    st.phase == Phase::ReadyForRecovery
+        && (st.staging_before.is_some() || st.staging_after.is_some())
+}
+
+/// What the upgrade record must show before Stage 1 may be re-staged.
+fn check_restage_record(st: &UpgradeState) -> Result<()> {
+    if st.policy_commit_ambiguous
+        || matches!(st.phase, Phase::PolicyCommitSent | Phase::PolicyCommitAmbiguous)
+        || (st.policy_commit_sent && !st.policy_committed)
+    {
+        refuse!("the policy commit outcome is unknown. Do not reboot or re-stage. Check --status first");
+    }
+    if st.phase != Phase::ReadyForRecovery {
+        refuse!(
+            "re-staging needs an upgrade that waits for its Recovery visit; this one is at {}",
+            st.phase.as_str()
+        );
+    }
+    if st.policy_mode.uses_sep() && !st.policy_committed {
+        refuse!("the upgrade record has no committed policy. Check --status first");
+    }
+    if st.closed_journal_sha256.is_some() {
+        refuse!("cleanup of this upgrade already started. Finish it with --finalize");
+    }
+    if st.staged_journal_sha256.is_none() || st.staged_stage1_sha256.is_none() {
+        refuse!("the upgrade record has no sealed staging journal, keep the upgrade records");
+    }
+    Ok(())
+}
+
+/// The number of steps the record sealed. Only a re-stage write, followed by
+/// its swap, may follow them, and only while the record saved the digests of
+/// an interrupted re-stage. The last of those steps may still be pending.
+fn restage_base(st: &UpgradeState, j: &crate::journal::Journal) -> Result<usize> {
+    use crate::edit::Done;
+    let Some(sealed) = &st.staged_journal_sha256 else {
+        refuse!("missing staging journal digest, keep the upgrade records");
+    };
+    let Some(base) = (1..=j.steps.len())
+        .find(|&n| &hex(&sha256(j.encode_prefix(n).as_bytes())) == sealed)
+    else {
+        refuse!("staging journal does not match this upgrade, keep the upgrade records");
+    };
+    let extra = &j.steps[base..];
+    let names: Vec<&str> = extra.iter().map(|s| s.name.as_str()).collect();
+    let ops_are = |i: usize, write: bool| {
+        extra.get(i).is_none_or(|s| {
+            !s.ops.is_empty()
+                && s.ops.iter().all(|op| match op {
+                    Done::Write { .. } => write,
+                    Done::Rename { .. } => !write,
+                    _ => false,
+                })
+        })
+    };
+    if j.baseline.is_none()
+        || j.steps[..base].iter().any(|s| s.xid.is_none())
+        || !matches!(names.as_slice(), [] | [RESTAGE_STEP] | [RESTAGE_STEP, "arm-finish"])
+        || extra.iter().any(|s| s.role != Role::System)
+        || extra.iter().rev().skip(1).any(|s| s.xid.is_none())
+        || !ops_are(0, true)
+        || !ops_are(1, false)
+        || (!extra.is_empty() && !restage_interrupted(st))
+    {
+        refuse!("unexpected steps after the staged upgrade, keep the upgrade records");
+    }
+    Ok(base)
+}
+
+/// The Finish Installation path of a launcher companion.
+fn companion_path(name: &str) -> String {
+    format!("Finish Installation.app/Contents/Resources/{name}")
+}
+
+/// Whether a recorded re-stage write holds exactly `incoming`: its boot.bin,
+/// step2.sh and every companion, each once, and nothing else.
+fn restage_written_matches(done: &[crate::edit::Done], incoming: &StagedBootObject) -> bool {
+    use crate::system::{BOOT_BIN, NEXT, STEP2};
+    let mut expected: Vec<(Vec<String>, [u8; 32])> =
+        vec![(vec![format!("{BOOT_BIN}{NEXT}")], sha256(&incoming.boot_bin))];
+    if let Some(text) = &incoming.step2 {
+        expected.push((vec![format!("{STEP2}{NEXT}")], sha256(text.as_bytes())));
+    }
+    for comp in &incoming.companions {
+        let rel = companion_path(&comp.name);
+        expected.push((vec![format!("{rel}{NEXT}"), rel], sha256(&comp.bytes)));
+    }
+    done.len() == expected.len()
+        && done.iter().all(|op| match op {
+            crate::edit::Done::Write { path, sha256: digest, .. } => {
+                expected.iter().filter(|(paths, d)| paths.contains(path) && d == digest).count() == 1
+            }
+            _ => false,
+        })
+}
+
+/// The renames that move written `.next` files into place, setting each
+/// current file aside as `.prev-<sha8>`, without touching the installation
+/// markers. Refuses a `.prev-` name that is already taken.
+fn restage_swap_ops(stub: &Stub, sys: &SystemState, written: &[String]) -> Result<Vec<crate::edit::Op>> {
+    use crate::system::{BOOT_BIN, NEXT, STEP2};
+    let boot_next = format!("{BOOT_BIN}{NEXT}");
+    let step2_next = format!("{STEP2}{NEXT}");
+    if !written.contains(&boot_next) {
+        refuse!("the re-stage wrote no Stage 1, keep the upgrade records");
+    }
+    let mut ops = stage1::swap_ops(sys, (true, written.contains(&step2_next)))?;
+    for path in written {
+        if *path == boot_next || *path == step2_next {
+            continue;
+        }
+        if let Some(base) = path.strip_suffix(NEXT) {
+            let current = stub.read(Role::System, base, 8 << 20)?;
+            ops.extend(stage1::swap_pair(base, &boot::sha8(&current), base));
+        }
+    }
+    for op in &ops {
+        if let crate::edit::Op::Rename { to, .. } = op
+            && to.contains(".prev-")
+            && stub.find(Role::System, to)?.is_some()
+        {
+            refuse!("{to} already exists. Keep the upgrade records and check the stub");
+        }
+    }
+    Ok(ops)
+}
+
+/// `--restage`: replace the Stage 1 (and step2.sh and launcher companions)
+/// that an upgrade staged, while it waits for its Recovery visit. The firmware
+/// target, Preboot, Recovery, iSCPreboot, NVRAM and the Secure Enclave are left
+/// alone. The new object is written beside the staged one (`restage-stage1`),
+/// then swapped in (`arm-finish`); the replaced object is kept as `.prev-`
+/// until `--finalize`. Every journal publish first saves both possible digests
+/// in the record, so an interrupted re-stage is recognised and the same
+/// command completes it.
+pub fn run_restage(args: &Args) -> Result<()> {
+    run_restage_with_fault(args, |_| Ok(()))
+}
+
+fn run_restage_with_fault(
+    args: &Args,
+    mut fault: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    use crate::system::{BOOT_BIN, NEXT};
+    if args.commit {
+        if args.container.is_none() {
+            refuse!("name the container with --container-uuid when passing --commit");
+        }
+        ignore_sigpipe();
+    }
+    let options = |commit| Options {
+        device: args.device.clone(),
+        container: args.container,
+        journal: args.journal.clone(),
+        isc: Some(args.isc.clone()),
+        commit,
+    };
+    let ro = Session::open(options(false), false)?;
+    if let Some(selection) = &args.selection {
+        selection.recheck(&ro.stub)?;
+    }
+    let state_path = state_path_for(args, &ro.stub.uuid);
+    let Some(st) = UpgradeState::load(&state_path, &ro.stub.uuid, &ro.stub.vgid)? else {
+        refuse!("no upgrade is recorded at {}. Nothing to re-stage", state_path.display());
+    };
+    check_restage_record(&st)?;
+    if st.policy_mode == PolicyMode::Stage1Only && args.policy_mode != PolicyMode::Stage1Only {
+        refuse!("this upgrade replaces Stage 1 only. Re-stage it with upgrade-aura --restage");
+    }
+    if st.policy_mode != PolicyMode::Stage1Only && args.policy_mode == PolicyMode::Stage1Only {
+        refuse!("this upgrade also replaces firmware. Re-stage it with upgrade-stub --restage");
+    }
+    if args.firmware_given && args.firmware != st.target_firmware {
+        refuse!(
+            "re-staging replaces Stage 1 only; the firmware target stays {}",
+            st.target_firmware
+        );
+    }
+    let resuming = restage_interrupted(&st);
+    if !resuming {
+        check_upgrade_journal(&st, &ro.journal)?;
+    }
+    StageProgress::start_restage(&st, &ro.journal)?;
+    let sys = SystemState::read(&ro.stub)?;
+    match sys.markers() {
+        Markers::Armed => {}
+        Markers::Installed => {
+            refuse!("Finish Installation already ran; use upgrade-aura after finalizing")
+        }
+        Markers::Inconsistent => {
+            refuse!("installation markers disagree. Keep the upgrade records and check the stub")
+        }
+    }
+    sys.check_app(&ro.stub)?;
+    let staged_sha = st.staged_stage1_sha256.clone().unwrap_or_default();
+    let boot_sha = sys.boot_bin.as_deref().map(|b| hex(&sha256(b)));
+    if !resuming
+        && (!boot_sha.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&staged_sha))
+            || sys.boot_bin_next.is_some()
+            || sys.step2_next.is_some())
+    {
+        refuse!("boot.bin is not the Stage 1 this upgrade staged. Keep the upgrade records");
+    }
+    let (incoming, digest, version, input_sha) =
+        prepare_stage1_replacement(&ro, &sys, args, &st.target_firmware)?;
+    let Some(version) = version else {
+        refuse!("the requested Stage 1 does not report a version");
+    };
+    let mut same_companions = true;
+    for comp in &incoming.companions {
+        let current = ro.stub.read_optional(Role::System, &companion_path(&comp.name), 8 << 20)?;
+        same_companions &= current.as_ref() == Some(&comp.bytes);
+    }
+    if !resuming
+        && digest.eq_ignore_ascii_case(&staged_sha)
+        && incoming.step2.as_ref().is_none_or(|text| sys.step2.as_ref() == Some(text))
+        && same_companions
+    {
+        refuse!("the requested Stage 1 is already staged");
+    }
+    let needed = incoming.boot_bin.len()
+        + incoming.step2.as_ref().map_or(0, String::len)
+        + incoming.companions.iter().map(|f| f.bytes.len()).sum::<usize>();
+    if ro.stub.free_bytes()? < needed as u64 + (16 << 20) {
+        refuse!("insufficient free space for Stage 1 and transaction metadata");
+    }
+    let plan = |s: &Session, sys: &SystemState| -> Result<(Vec<crate::edit::Op>, Vec<crate::edit::Op>)> {
+        let (write, _) = firmware::stage1_operations(s, sys, Some(&incoming), &[])?;
+        let write = write.ok_or_else(|| Error::Refused("missing Stage 1 operations".into()))?;
+        let mut written = Vec::new();
+        for op in &write {
+            if let crate::edit::Op::Write { path, .. } = op {
+                if s.stub.find(Role::System, path)?.is_some() {
+                    refuse!("{path} already exists. Keep the upgrade records and check the stub");
+                }
+                written.push(path.clone());
+            }
+        }
+        let swap = restage_swap_ops(&s.stub, sys, &written)?;
+        Ok((write, swap))
+    };
+    println!(
+        "  re-stage:        Stage 1 {version} replaces the staged {}; the firmware target stays {}",
+        st.staged_stage1_version.as_deref().unwrap_or("unknown"),
+        st.target_firmware
+    );
+    if !args.commit {
+        if resuming {
+            say!("An interrupted re-stage is recorded. --commit checks the written files and completes it.");
+        } else {
+            let (write, swap) = plan(&ro, &sys)?;
+            crate::edit::print_plan(Role::System, RESTAGE_STEP, &write);
+            crate::edit::print_plan(Role::System, "arm-finish", &swap);
+        }
+        say!("plan only: nothing was written without --commit.");
+        return Ok(());
+    }
+    if args.interactive
+        && !crate::upgrade_host::confirm(&format!(
+            "Replace the staged Stage 1 on {:?} with {version}? The Recovery visit will enrol it.",
+            st.stub_name
+        ))?
+    {
+        refuse!("Stage 1 re-stage cancelled");
+    }
+    if !args.skip_power_check || !ro.is_image {
+        check_upgrade_power(false)?;
+    }
+    let planned = ro.journal;
+    drop(ro.stub);
+    // Opening with the record attaches its journal digests and settles a step
+    // an interrupted re-stage left pending.
+    let mut s = Session::open_tracked(
+        options(true),
+        true,
+        Some(&planned),
+        Some((&state_path, &st)),
+    )?;
+    let base = restage_base(&st, &s.journal)?;
+    let before = (
+        s.baseline()?,
+        boot::active(&s.stub, Role::Preboot)?,
+        boot::active(&s.stub, Role::Recovery)?,
+    );
+    let sys = SystemState::read(&s.stub)?;
+    if sys.markers() != Markers::Armed {
+        refuse!("the stub is no longer armed for Finish Installation. Keep the upgrade records");
+    }
+    let still_staged = |sys: &SystemState| {
+        sys.boot_bin.as_deref().is_some_and(|b| hex(&sha256(b)).eq_ignore_ascii_case(&staged_sha))
+    };
+    if s.journal.steps.len() == base {
+        if !still_staged(&sys) || sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
+            refuse!("boot.bin is not the Stage 1 this upgrade staged. Keep the upgrade records");
+        }
+        let (write, _) = plan(&s, &sys)?;
+        s.step(Role::System, RESTAGE_STEP, write)?;
+        fault("written")?;
+    } else if !restage_written_matches(&s.journal.steps[base].ops, &incoming) {
+        refuse!(
+            "the interrupted re-stage wrote a different Stage 1. Rerun it with the same \
+             Stage 1, step2.sh and launcher files, and keep the upgrade records"
+        );
+    }
+    let written: Vec<String> = s.journal.steps[base]
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            crate::edit::Done::Write { path, .. } if path.ends_with(NEXT) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    if s.journal.steps.len() == base + 1 {
+        let sys = SystemState::read(&s.stub)?;
+        if !still_staged(&sys) {
+            refuse!("boot.bin changed during the re-stage. Keep the upgrade records");
+        }
+        let swap = restage_swap_ops(&s.stub, &sys, &written)?;
+        s.step(Role::System, "arm-finish", swap)?;
+        fault("swapped")?;
+    }
+    // Check the swap before sealing: the new files are in place, the replaced
+    // Stage 1 is kept, the stub is still armed and the boot files unchanged.
+    let sys = SystemState::read(&s.stub)?;
+    let kept = s.journal.steps[base + 1].ops.iter().find_map(|op| match op {
+        crate::edit::Done::Rename { from, to } if from == BOOT_BIN => Some(to.clone()),
+        _ => None,
+    });
+    let kept_sha = match &kept {
+        Some(path) => s
+            .stub
+            .read_optional(Role::System, path, boot::OBJECT_LIMIT)?
+            .map(|b| hex(&sha256(&b))),
+        None => None,
+    };
+    let mut companions_ok = true;
+    for comp in &incoming.companions {
+        let current = s.stub.read_optional(Role::System, &companion_path(&comp.name), 8 << 20)?;
+        companions_ok &= current.as_ref() == Some(&comp.bytes);
+    }
+    if sys.markers() != Markers::Armed
+        || sys.boot_bin.as_ref() != Some(&incoming.boot_bin)
+        || incoming.step2.as_ref().is_some_and(|text| sys.step2.as_ref() != Some(text))
+        || sys.boot_bin_next.is_some()
+        || sys.step2_next.is_some()
+        || !companions_ok
+        || !kept_sha.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(&staged_sha))
+        || (
+            s.baseline()?,
+            boot::active(&s.stub, Role::Preboot)?,
+            boot::active(&s.stub, Role::Recovery)?,
+        ) != before
+    {
+        refuse!(
+            "the re-staged Stage 1, the installation markers or the boot files failed verification. \
+             Do not start Recovery. Keep the upgrade records"
+        );
+    }
+    let mut state = seal_staging(&s.journal)?;
+    state.staged_stage1_sha256 = Some(digest.clone());
+    state.staged_stage1_version = Some(version.clone());
+    state.input_stage1_sha256 = Some(input_sha);
+    state.phase = Phase::ReadyForRecovery;
+    state.save(&state_path)?;
+    drop(s);
+    say!("Re-staged Stage 1 {version} ({digest}). The Recovery visit will enrol it.");
+    print_user_steps(&state, args);
+    Ok(())
 }
 
 /// `--finalize`: post-boot verification + cleanup of `.prev-*` + close journal
@@ -1877,6 +2296,9 @@ fn check_restore(s: &Session, st: &UpgradeState) -> Result<()> {
 }
 
 fn check_undo(s: &Session, st: &UpgradeState, retired: bool, live: bool) -> Result<()> {
+    if restage_interrupted(st) {
+        refuse!("{RESTAGE_STOPPED}");
+    }
     if st.policy_mode == PolicyMode::Stage1Only && s.journal.steps.iter().any(|step| step.role != Role::System) {
         refuse!("Stage 1 cancellation cannot modify firmware or policy volumes");
     }
@@ -2434,7 +2856,7 @@ where
     }
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
-        prepare_stage1_replacement(&ro, &sys, args)?;
+        prepare_stage1_replacement(&ro, &sys, args, &args.firmware)?;
 
     // Legacy stubs may have a different enrolled object. The new object replaces both.
     let preboot_active = boot::active(&ro.stub, Role::Preboot)?;
@@ -3277,6 +3699,7 @@ fn prepare_stage1_replacement(
     session: &Session,
     sys: &SystemState,
     args: &Args,
+    firmware: &str,
 ) -> Result<(StagedBootObject, String, Option<String>, String)> {
     let stub = &session.stub;
     let installed = firmware::installed_release(stub)?;
@@ -3300,7 +3723,7 @@ fn prepare_stage1_replacement(
                 let target = if args.policy_mode == PolicyMode::Stage1Only {
                     &installed.version
                 } else {
-                    &args.firmware
+                    firmware
                 };
                 crate::stage1_catalog::resolve(selector, &soc, target, args.commit)?
             }
@@ -3346,7 +3769,7 @@ fn prepare_stage1_replacement(
     firmware::check_fuos_alignment(
         prepared.len(),
         None,
-        &args.firmware,
+        firmware,
         "incoming Stage 1 boot.bin",
     )?;
     stage1::check_stage2(&vars, args.esp.as_deref())?;
@@ -7278,7 +7701,7 @@ mod tests {
             commit: false,
         }, false).unwrap();
         let sys = SystemState::read(&s.stub).unwrap();
-        let (incoming, _, _, _) = prepare_stage1_replacement(&s, &sys, &args).unwrap();
+        let (incoming, _, _, _) = prepare_stage1_replacement(&s, &sys, &args, &args.firmware).unwrap();
         let prepare = |version, build| firmware::UpgradeMedia::prepare(
             &s,
             firmware::Args {
@@ -8372,5 +8795,403 @@ mod tests {
             (iscp::path(&env.vgid, &gen_high, Part::Recovery), rec_old),
         ]);
         run_verify(&verify_args).unwrap();
+    }
+
+    /// Write a signed-channel style release of a synthetic Stage 1 with
+    /// version `ver` beside the fixture, returning its manifest.
+    fn write_stage1_release(env: &Env, ver: &str) -> (PathBuf, Vec<u8>) {
+        let bytes = make_slim_stage1(ver);
+        let name = format!("aura-{ver}.bin");
+        fs::write(env.tmp.0.join(&name), &bytes).unwrap();
+        let manifest = env.tmp.0.join(format!("stage1-{ver}.json"));
+        fs::write(
+            &manifest,
+            format!(
+                r#"{{"latest": "v{ver}", "releases": [{{"tag": "v{ver}", "url": "{name}",
+                   "sha256": "{}", "size": {}}}]}}"#,
+                hex(&sha256(&bytes)),
+                bytes.len()
+            ),
+        )
+        .unwrap();
+        (manifest, bytes)
+    }
+
+    /// `--restage` arguments for the fixture with the Stage 1 at `manifest`.
+    fn restage_args(env: &Env, mode: PolicyMode, manifest: &Path) -> Args {
+        let mut args = base_upgrade_args(env);
+        args.action = Action::Restage;
+        args.policy_mode = mode;
+        args.ipsw = None;
+        args.apticket = None;
+        args.stage1_manifest = Some(manifest.to_path_buf());
+        args
+    }
+
+    /// Digest of every path, kind, mode and content of one stub volume.
+    fn volume_digest(stub_img: &Path, role: Role) -> [u8; 32] {
+        let stub = Stub::open(Arc::new(FileDevice::open(stub_img, true).unwrap())).unwrap();
+        let vol = stub.volume(role).unwrap();
+        let root = stub::find(&vol, "").unwrap().unwrap();
+        let mut hash = Sha256::new();
+        for (path, node) in stub::walk(&vol, &root).unwrap() {
+            hash.update(path.as_bytes());
+            hash.update(&[0, node.kind as u8]);
+            hash.update(&node.mode.to_be_bytes());
+            hash.update(&node.size.to_be_bytes());
+            match node.kind {
+                crate::stub::Kind::File => hash.update(&stub::sha256_of(&vol, &node).unwrap()),
+                crate::stub::Kind::Symlink => hash.update(stub::readlink(&vol, &node).unwrap().as_bytes()),
+                _ => {}
+            }
+        }
+        hash.finish()
+    }
+
+    /// Everything a refused or planned re-stage must leave untouched.
+    fn restage_snapshot(env: &Env, args: &Args) -> (Vec<u8>, Vec<u8>, [u8; 32], u64) {
+        (
+            fs::read(args.state_path.as_ref().unwrap()).unwrap(),
+            fs::read(args.journal.as_ref().unwrap()).unwrap(),
+            sha256(&fs::read(&env.isc_img).unwrap()),
+            Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap().cx.xid(),
+        )
+    }
+
+    /// The firmware-side state a re-stage must never change.
+    fn boot_side(env: &Env) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        (
+            sha256(&fs::read(&env.isc_img).unwrap()),
+            volume_digest(&env.stub_img, Role::Preboot),
+            volume_digest(&env.stub_img, Role::Recovery),
+        )
+    }
+
+    /// Simulate Finish Installation enrolling whatever boot.bin holds now
+    /// against the active `nsih`, as the 1TR visit would.
+    fn simulate_enroll(env: &Env, journal: &Path, nsih: &str, repeat: bool) {
+        let nonce2 = hex_upper(&[2u8; 48]);
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: Some(journal.to_path_buf()),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let vgid_s = s.stub.vgid_text();
+        let boot_bin = SystemState::read(&s.stub).unwrap().boot_bin.unwrap();
+        let fuos_im4p = im4p(b"fuos", &boot_bin);
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let kc_dir =
+            format!("{vgid_s}/boot/{nsih}/System/Library/Caches/com.apple.kernelcaches");
+        if !repeat {
+            crate::edit::apply(
+                &mut s.stub, Role::Preboot,
+                &[crate::edit::Op::Mkdir { path: kc_dir.clone() }], |_| Ok(()),
+            ).unwrap();
+        }
+        crate::edit::apply(
+            &mut s.stub, Role::Preboot,
+            &[crate::edit::Op::Write {
+                path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                content: crate::edit::Content::Bytes(img4_wrap(&fuos_im4p, &fuos_im4m)),
+                mode: 0o644,
+            }],
+            |_| Ok(()),
+        ).unwrap();
+        crate::edit::apply(
+            &mut s.stub, Role::System,
+            &[
+                crate::edit::Op::Rename {
+                    from: crate::system::IAPM.into(),
+                    to: crate::system::IAPM_OFF.into(),
+                },
+                crate::edit::Op::Rename {
+                    from: crate::system::SV_OFF.into(),
+                    to: crate::system::SV.into(),
+                },
+            ],
+            |_| Ok(()),
+        ).unwrap();
+        drop(s);
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(nsih).unwrap();
+        let main_pol = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes)), (b"coih", der_oct(&coih_bytes))], &[]),
+        );
+        let rec_pol = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        if repeat {
+            isc.remove(&[iscp::path(&env.vgid, &nonce2, Part::Fuos)]).unwrap();
+        }
+        isc.remove(&[
+            iscp::path(&env.vgid, &nonce2, Part::Main),
+            iscp::path(&env.vgid, &nonce2, Part::Recovery),
+        ]).unwrap();
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &nonce2, Part::Main), main_pol),
+            (iscp::path(&env.vgid, &nonce2, Part::Recovery), rec_pol),
+            (iscp::path(&env.vgid, &nonce2, Part::Fuos), fuos_im4m),
+        ]).unwrap();
+    }
+
+    /// A Full main+recovery upgrade waiting for its Recovery visit, with the
+    /// boot.bin it replaced and the restitched active `nsih`.
+    fn full_ready_for_recovery(label: &str) -> (Env, Args, MockStartup, Vec<u8>, String) {
+        let env = build_env(label, "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let original = {
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            SystemState::read(&stub).unwrap().boot_bin.unwrap()
+        };
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        run_upgrade_with_hooks(
+            &args,
+            &mut startup,
+            Some(&mut sep),
+            Some(auth),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap();
+        let nsih = hex_upper(&sha384(&make_snuf_ticket_for_272([2u8; 48])));
+        (env, args, startup, original, nsih)
+    }
+
+    fn staged_boot_bin(env: &Env) -> Vec<u8> {
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        SystemState::read(&stub).unwrap().boot_bin.unwrap()
+    }
+
+    fn system_has(env: &Env, path: &str) -> bool {
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        stub.find(Role::System, path).unwrap().is_some()
+    }
+
+    fn prev_name(bytes: &[u8]) -> String {
+        format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(bytes))
+    }
+
+    /// The record after a completed re-stage: sealed over the whole journal,
+    /// naming the new object, with everything else as before.
+    fn check_resealed(env: &Env, args: &Args, before: &UpgradeState, raw: &[u8]) -> UpgradeState {
+        let st = UpgradeState::load(args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid)
+            .unwrap().unwrap();
+        let journal = fs::read(args.journal.as_ref().unwrap()).unwrap();
+        let boot_bin = staged_boot_bin(env);
+        assert_eq!(st.phase, Phase::ReadyForRecovery);
+        assert!(st.staging_before.is_none() && st.staging_after.is_none());
+        assert_eq!(st.staged_journal_sha256, Some(hex(&sha256(&journal))));
+        assert_eq!(st.staged_stage1_sha256, Some(hex(&sha256(&boot_bin))));
+        assert_eq!(st.staged_stage1_version, m1n1::version(&boot_bin));
+        assert_eq!(st.input_stage1_sha256, Some(hex(&sha256(raw))));
+        assert_ne!(st.staged_stage1_sha256, before.staged_stage1_sha256);
+        let j = crate::journal::Journal::load(args.journal.as_ref().unwrap(), env.container_uuid).unwrap();
+        assert_eq!(st.rollback_prefixes.len() + 1, j.steps.len());
+        let [.., write, swap] = j.steps.as_slice() else { panic!("short journal") };
+        assert_eq!((write.name.as_str(), write.role), (RESTAGE_STEP, Role::System));
+        assert_eq!((swap.name.as_str(), swap.role), ("arm-finish", Role::System));
+        assert!(swap.ops.iter().all(|op| !matches!(op, crate::edit::Done::Rename { from, to }
+            if [crate::system::IAPM, crate::system::IAPM_OFF, crate::system::SV, crate::system::SV_OFF]
+                .iter().any(|m| from == m || to == m))));
+        let mut same = st.clone();
+        same.staged_journal_sha256 = before.staged_journal_sha256.clone();
+        same.staged_stage1_sha256 = before.staged_stage1_sha256.clone();
+        same.staged_stage1_version = before.staged_stage1_version.clone();
+        same.input_stage1_sha256 = before.input_stage1_sha256.clone();
+        same.rollback_prefixes = before.rollback_prefixes.clone();
+        assert_eq!(&same, before);
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        assert_eq!(SystemState::read(&stub).unwrap().markers(), Markers::Armed);
+        st
+    }
+
+    #[test]
+    fn restage_full_mode_before_recovery_enrols_new_stage1_and_finalizes() {
+        let (env, args, _startup, original, nsih) = full_ready_for_recovery("restage-full");
+        let state_p = args.state_path.clone().unwrap();
+        let load = || UpgradeState::load(&state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        let staged = load();
+        assert_eq!(staged.phase, Phase::ReadyForRecovery);
+        let first = staged_boot_bin(&env);
+        let firmware_side = boot_side(&env);
+        let (newer, newer_raw) = write_stage1_release(&env, "1.0.0b21-3-gabcdef12");
+        let (older, _) = write_stage1_release(&env, "1.0.0b19-1-g12345678");
+        let (other, _) = write_stage1_release(&env, "1.0.0b22-1-g0badc0de");
+        let mut re = restage_args(&env, PolicyMode::FullMainAndRecovery, &newer);
+
+        // A dry run only plans.
+        let untouched = restage_snapshot(&env, &re);
+        re.commit = false;
+        run_restage(&re).unwrap();
+        assert_eq!(restage_snapshot(&env, &re), untouched);
+        re.commit = true;
+
+        // Refusals write nothing.
+        let refused = |args: &Args, expected: &str| {
+            let error = run_restage(args).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert_eq!(restage_snapshot(&env, args), untouched);
+        };
+        let mut firmware = restage_args(&env, PolicyMode::FullMainAndRecovery, &newer);
+        firmware.firmware = "27.3".into();
+        firmware.firmware_given = true;
+        refused(&firmware, "the firmware target stays 27.2");
+        let same = base_upgrade_args(&env).stage1_manifest.unwrap();
+        refused(&restage_args(&env, PolicyMode::FullMainAndRecovery, &same), "already staged");
+        refused(&restage_args(&env, PolicyMode::FullMainAndRecovery, &older), "downgrade");
+        refused(&restage_args(&env, PolicyMode::Stage1Only, &newer), "upgrade-stub --restage");
+        let saved = fs::read(&state_p).unwrap();
+        for (edit, expected) in [
+            (Box::new(|st: &mut UpgradeState| st.policy_commit_ambiguous = true)
+                as Box<dyn Fn(&mut UpgradeState)>, "outcome is unknown"),
+            (Box::new(|st: &mut UpgradeState| st.phase = Phase::BackedUp), "backed-up"),
+            (Box::new(|st: &mut UpgradeState| st.phase = Phase::Finalized), "finalized"),
+        ] {
+            let mut st = staged.clone();
+            edit(&mut st);
+            st.save(&state_p).unwrap();
+            let error = run_restage(&re).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+            fs::write(&state_p, &saved).unwrap();
+        }
+        assert_eq!(restage_snapshot(&env, &re), untouched);
+
+        // Stop after the write: the record explains it, and nothing closes.
+        let mut fin = base_upgrade_args(&env);
+        fin.action = Action::Finalize;
+        let stop_at = |at: &'static str| move |point: &str| {
+            if point == at { Err(Error::Refused(format!("injected stop {at}"))) } else { Ok(()) }
+        };
+        let error = run_restage_with_fault(&re, stop_at("written")).unwrap_err().to_string();
+        assert!(error.contains("injected stop"), "{error}");
+        let stopped = load();
+        assert!(restage_interrupted(&stopped));
+        assert_eq!(stopped.staged_journal_sha256, staged.staged_journal_sha256);
+        assert_eq!(staged_boot_bin(&env), first);
+        assert_eq!(interrupted_handoff(&stopped, Markers::Armed, true, true, true), Some(RESTAGE_STOPPED));
+        let mut status = base_upgrade_args(&env);
+        status.action = Action::Status;
+        status.commit = false;
+        run_status(&status).unwrap();
+        assert!(run_finalize(&fin).unwrap_err().to_string().contains("re-stage stopped"));
+        // A different object cannot complete it.
+        let error = run_restage(&restage_args(&env, PolicyMode::FullMainAndRecovery, &other))
+            .unwrap_err().to_string();
+        assert!(error.contains("different Stage 1"), "{error}");
+        assert_eq!(load(), stopped);
+
+        // Stop after the swap, then complete with the same command.
+        let error = run_restage_with_fault(&re, stop_at("swapped")).unwrap_err().to_string();
+        assert!(error.contains("injected stop"), "{error}");
+        assert!(restage_interrupted(&load()));
+        assert_ne!(staged_boot_bin(&env), first);
+        assert!(run_finalize(&fin).unwrap_err().to_string().contains("re-stage stopped"));
+        run_restage(&re).unwrap();
+        let restaged = check_resealed(&env, &re, &staged, &newer_raw);
+        assert_eq!(boot_side(&env), firmware_side);
+        assert!(system_has(&env, &prev_name(&first)) && system_has(&env, &prev_name(&original)));
+        let next = staged_boot_bin(&env);
+        assert_eq!(m1n1::version(&next).as_deref(), Some("1.0.0b21-3-gabcdef12"));
+        assert_eq!(m1n1::variables(&next), m1n1::variables(&first));
+        refused_after(&re, "already staged");
+        run_status(&status).unwrap();
+
+        // Recovery enrols the new object; cleanup removes both replaced objects.
+        simulate_enroll(&env, args.journal.as_ref().unwrap(), &nsih, false);
+        let error = run_restage(&restage_args(&env, PolicyMode::FullMainAndRecovery, &other))
+            .unwrap_err().to_string();
+        assert!(error.contains("Finish Installation already ran"), "{error}");
+        let mut verify = base_upgrade_args(&env);
+        verify.action = Action::Verify;
+        verify.commit = false;
+        run_verify(&verify).unwrap();
+        fin.automatic_handoff = Some(restaged);
+        run_finalize(&fin).unwrap();
+        assert_eq!(load().phase, Phase::Finalized);
+        assert!(!system_has(&env, &prev_name(&first)) && !system_has(&env, &prev_name(&original)));
+        assert_eq!(staged_boot_bin(&env), next);
+        let error = run_restage(&restage_args(&env, PolicyMode::FullMainAndRecovery, &other))
+            .unwrap_err().to_string();
+        assert!(error.contains("finalized"), "{error}");
+
+        fn refused_after(args: &Args, expected: &str) {
+            let error = run_restage(args).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn restage_stage1_only_mode_swaps_cancels_and_finalizes() {
+        let (env, args, mut startup, _, nsih) = full_ready_for_recovery("restage-aura");
+        let journal = args.journal.clone().unwrap();
+        simulate_enroll(&env, &journal, &nsih, false);
+        let mut fin = base_upgrade_args(&env);
+        fin.action = Action::Finalize;
+        run_finalize(&fin).unwrap();
+        let installed = staged_boot_bin(&env);
+
+        let (first, _) = write_stage1_release(&env, "1.0.0b21-3-gabcdef12");
+        let (newer, newer_raw) = write_stage1_release(&env, "1.0.0b22-1-g0badc0de");
+        let mut only = restage_args(&env, PolicyMode::Stage1Only, &first);
+        only.action = Action::Upgrade;
+        let state_p = args.state_path.clone().unwrap();
+        let load = || UpgradeState::load(&state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        let re = restage_args(&env, PolicyMode::Stage1Only, &newer);
+        let stage = |startup: &mut MockStartup| {
+            run_aura(&only, startup).unwrap();
+            let staged = load();
+            assert_eq!(staged.policy_mode, PolicyMode::Stage1Only);
+            assert_eq!(staged.phase, Phase::ReadyForRecovery);
+            let first_bin = staged_boot_bin(&env);
+            let firmware_side = boot_side(&env);
+            let untouched = restage_snapshot(&env, &re);
+            let mut dry = restage_args(&env, PolicyMode::Stage1Only, &newer);
+            dry.commit = false;
+            run_restage(&dry).unwrap();
+            assert_eq!(restage_snapshot(&env, &re), untouched);
+            let error = run_restage(&restage_args(&env, PolicyMode::FullMainAndRecovery, &newer))
+                .unwrap_err().to_string();
+            assert!(error.contains("upgrade-aura --restage"), "{error}");
+            run_restage(&re).unwrap();
+            check_resealed(&env, &re, &staged, &newer_raw);
+            assert_eq!(boot_side(&env), firmware_side);
+            assert!(system_has(&env, &prev_name(&first_bin)) && system_has(&env, &prev_name(&installed)));
+            first_bin
+        };
+
+        // Cancelling before Recovery undoes the re-stage and the first stage.
+        stage(&mut startup);
+        status_with_startup(&re, &startup).unwrap();
+        run_rollback(&only, &mut startup).unwrap();
+        assert!(!state_p.exists());
+        assert_eq!(staged_boot_bin(&env), installed);
+
+        // Stage again, re-stage, then Recovery enrols the re-staged object.
+        let first_bin = stage(&mut startup);
+        simulate_enroll(&env, &journal, &nsih, true);
+        let error = run_restage(&re).unwrap_err().to_string();
+        assert!(error.contains("Finish Installation already ran"), "{error}");
+        let mut verify = base_upgrade_args(&env);
+        verify.action = Action::Verify;
+        verify.commit = false;
+        run_verify(&verify).unwrap();
+        run_finalize(&fin).unwrap();
+        let done = load();
+        assert_eq!((done.policy_mode, done.phase), (PolicyMode::Stage1Only, Phase::Finalized));
+        assert!(!system_has(&env, &prev_name(&first_bin)) && !system_has(&env, &prev_name(&installed)));
+        assert_eq!(m1n1::version(&staged_boot_bin(&env)).as_deref(), Some("1.0.0b22-1-g0badc0de"));
     }
 }

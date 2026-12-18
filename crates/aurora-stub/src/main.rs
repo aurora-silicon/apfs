@@ -222,6 +222,9 @@ commands:
       --dry-run                preview without staging
       --device <stub>          explicit device mode requires --commit for writes
       --status | --rollback | --verify | --finalize
+      --restage                before the Recovery visit, replace the staged Stage 1
+                               (and step2.sh/launcher files) with a newer one; the
+                               firmware target and policies stay; --dry-run plans it
       --firmware <ver>         target OS firmware (default 27.2, checked against
                                the schema v1 qualification table)
       --ipsw <file|https URL>  the full IPSW for this Mac
@@ -353,6 +356,7 @@ struct Args {
     upgrade_status: bool,
     upgrade_rollback: bool,
     upgrade_verify: bool,
+    upgrade_restage: bool,
     firmware: Option<String>,
     qualified_data: Option<PathBuf>,
     dev_allow_unqualified: bool,
@@ -490,7 +494,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         ],
         "upgrade-aura" => &[
             "--dry-run",
-            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
+            "--status", "--verify", "--finalize", "--rollback", "--restage", "--state", "--esp",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
@@ -501,6 +505,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--rollback",
             "--verify",
             "--finalize",
+            "--restage",
             "--firmware",
             "--ipsw",
             "--basesystem",
@@ -603,6 +608,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--status"
                 | "--rollback"
                 | "--verify"
+                | "--restage"
                 | "--dev-allow-unqualified"
                 | "--allow-missing-fwabi"
                 | "--list"
@@ -668,6 +674,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--verify" => {
                     if std::mem::replace(&mut a.upgrade_verify, true) {
                         return Err(usage("--verify given twice".into()));
+                    }
+                    continue;
+                }
+                "--restage" => {
+                    if std::mem::replace(&mut a.upgrade_restage, true) {
+                        return Err(usage("--restage given twice".into()));
                     }
                     continue;
                 }
@@ -876,7 +888,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
     if a.list_releases && (a.commit || a.device.is_some() || a.container.is_some()
         || a.journal.is_some() || a.isc.is_some() || a.state.is_some() || a.esp.is_some()
         || a.aura_version.is_some() || a.allow_downgrade || a.custom || a.upgrade_status
-        || a.upgrade_verify || a.upgrade_rollback || a.mode.is_some())
+        || a.upgrade_verify || a.upgrade_rollback || a.upgrade_restage || a.mode.is_some())
     {
         return Err(usage("use upgrade-aura --list by itself".into()));
     }
@@ -1299,10 +1311,11 @@ fn upgrade_stub_command(
     let mode_count = usize::from(a.upgrade_status)
         + usize::from(a.upgrade_rollback)
         + usize::from(a.upgrade_verify)
+        + usize::from(a.upgrade_restage)
         + usize::from(finalize);
     if mode_count > 1 {
         return Err(usage(
-            "give at most one of --status, --rollback, --verify and --finalize",
+            "give at most one of --status, --rollback, --verify, --restage and --finalize",
         ));
     }
     let action = if a.upgrade_status {
@@ -1319,6 +1332,8 @@ fn upgrade_stub_command(
         upgrade_stub::Action::Verify
     } else if finalize {
         upgrade_stub::Action::Finalize
+    } else if a.upgrade_restage {
+        upgrade_stub::Action::Restage
     } else {
         upgrade_stub::Action::Upgrade
     };
@@ -1359,6 +1374,7 @@ fn upgrade_stub_command(
         journal: a.journal,
         state_path: a.state,
         commit: a.commit,
+        firmware_given: a.firmware.is_some(),
         firmware: a
             .firmware
             .unwrap_or_else(|| qualify::DEFAULT_TARGET_FIRMWARE.into()),
@@ -1965,6 +1981,23 @@ mod tests {
             let mut a = parse_args(&[cmd, "--isc=/dev/test"]).unwrap();
             assert!(upgrade_host::configure(&mut a).is_err());
         }
+    }
+
+    #[test]
+    fn restage_is_one_mode_of_both_upgrade_commands() {
+        for cmd in ["upgrade-aura", "upgrade-stub"] {
+            assert!(parse_args(&[cmd, "--restage"]).unwrap().upgrade_restage);
+            assert!(parse_args(&[cmd, "--restage", "--dry-run"]).is_ok());
+            assert!(parse_args(&[cmd, "--restage", "--restage"]).is_err());
+            assert!(parse_args(&[cmd, "--restage=yes"]).is_err());
+            for other in ["--status", "--rollback", "--verify", "--finalize"] {
+                let a = parse_args(&[cmd, "--restage", other, "--device=/dev/x", "--isc=/dev/y"]).unwrap();
+                let error = upgrade_stub_command(a, "/dev/x".into(), None).unwrap_err().to_string();
+                assert!(error.contains("at most one"), "{error}");
+            }
+        }
+        assert!(parse_args(&["upgrade-aura", "--list", "--restage"]).is_err());
+        assert!(parse_args(&["upgrade-aura", "--restage", "--firmware=27.2"]).is_err());
     }
 
     #[test]
