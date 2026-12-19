@@ -398,7 +398,7 @@ pub fn run<E: Enclave>(
                 .and_then(|r| body(&r));
             return Err(match (files, reset) {
                 (Ok(()), Ok(_)) => Error::Refused(format!(
-                    "the enclave declined the commit ({why}); nothing changed"
+                    "the enclave declined the commit ({why}). Removed the new policy files and received a nonce reset acknowledgement"
                 )),
                 (f, r) => Error::Verify(format!(
                     "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
@@ -957,7 +957,7 @@ where
                 .and_then(|r| body(&r));
             return Err(match (files, reset) {
                 (Ok(()), Ok(_)) => Error::Refused(format!(
-                    "the enclave declined the commit ({why}); nothing changed"
+                    "the enclave declined the commit ({why}). Removed the new policy files and received a nonce reset acknowledgement"
                 )),
                 (f, r) => Error::Verify(format!(
                     "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",

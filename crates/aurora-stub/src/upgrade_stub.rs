@@ -3110,9 +3110,16 @@ where
                 state.policy_commit_ambiguous = true;
                 state.phase = Phase::PolicyCommitAmbiguous;
                 let _ = state.save(&state_path);
+                let guidance = |message: &str| {
+                    format!(
+                        "{}. The upgrade is unresolved. Do not reboot or restore old policies. \
+                         Keep the fallback selected and retain the upgrade records. Check --status.",
+                        policy::redact(message)
+                    )
+                };
                 let redacted = match e {
-                    Error::Verify(m) => Error::Verify(policy::redact(&m)),
-                    Error::Refused(m) => Error::Refused(policy::redact(&m)),
+                    Error::Verify(m) => Error::Verify(guidance(&m)),
+                    Error::Refused(m) => Error::Refused(guidance(&m)),
                     other => other,
                 };
                 warn_line!(
@@ -8091,6 +8098,55 @@ mod tests {
             assert!(!owner_refresh_needed(&session.stub, &user).unwrap());
             assert!(check_stub_owner_files(&session.stub).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn full_policy_decline_keeps_the_fallback_and_reports_pending_work() {
+        check_declined_commit(false);
+        check_declined_commit(true);
+    }
+
+    fn check_declined_commit(fail_reset: bool) {
+        let env = build_env("full-declined", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = Args::default().policy_mode;
+        assert_eq!(args.policy_mode, PolicyMode::FullMainAndRecovery);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (
+            SecretBytes::from_vec(b"test-owner-pw".to_vec()),
+            vec![1],
+            vec![2],
+        );
+
+        sep.decline_commit = true;
+        sep.fail_reset = fail_reset;
+        let err = run_upgrade_with_hooks(
+            &args,
+            &mut startup,
+            Some(&mut sep),
+            Some(auth),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            None::<fn() -> Result<()>>,
+        )
+        .unwrap_err();
+        assert_eq!(matches!(err, Error::Verify(_)), fail_reset);
+        let err = err.to_string();
+
+        let state = UpgradeState::load(
+            args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid,
+        ).unwrap().unwrap();
+        assert!(!sep.committed);
+        assert_eq!(state.phase, Phase::PolicyCommitAmbiguous);
+        assert!(!state.rollback_permitted());
+        assert!(args.journal.as_ref().unwrap().is_file());
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        assert!(err.contains("declined the commit"), "{err}");
+        assert!(!err.contains("nothing changed"), "{err}");
+        assert!(err.contains("Do not reboot or restore old policies"), "{err}");
+        assert!(err.contains("Keep the fallback selected"), "{err}");
+        assert!(err.contains("upgrade records"), "{err}");
+        assert!(err.contains("--status"), "{err}");
     }
 
     #[test]
