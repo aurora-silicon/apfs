@@ -1073,7 +1073,9 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         }
     }
     if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
-        refuse!("the system firmware is below the required floor");
+        refuse!(
+            "system firmware {sfr} is below 27.2 or the installed stub; update macOS to 27.2 or newer first, then run this again"
+        );
     }
     let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
         refuse!("no active boot directory");
@@ -2280,7 +2282,7 @@ where
     let state_path = state_path_for(args, &container_uuid);
 
     if let Some(selection) = &args.selection {
-        selection.recheck(&ro.stub)?;
+        selection.recheck(&ro.stub, false)?;
     }
     // Check existing state file (refuse running a new upgrade over an active/ambiguous one).
     if let Some(existing) = UpgradeState::load(&state_path, &container_uuid, &vgid)? {
@@ -2357,7 +2359,8 @@ where
     let sfr = firmware::validate_version(&sfr)?;
     if firmware::version_gt(&args.firmware, &sfr) {
         refuse!(
-            "target firmware {} is newer than system firmware {sfr}; update system firmware first",
+            "target firmware {} is newer than system firmware {sfr}; update macOS to {} or newer first (Software Update in macOS, or a macOS reinstall from Recovery), then run this again",
+            args.firmware,
             args.firmware
         );
     }
@@ -2461,7 +2464,7 @@ where
             .collect())
     };
     let other_complete = paired_groups()?;
-    if other_complete.is_empty() {
+    if other_complete.is_empty() && args.policy_mode != PolicyMode::TwoTrip {
         refuse!(
             "iSCPreboot has no other volume group with a complete LocalPolicy (Main + Recovery) \
              to serve as a bootable fallback during upgrade"
@@ -2493,8 +2496,21 @@ where
             if need_default_swap { "temporary startup selection" } else { "current default" });
         Ok::<_, Error>(plan)
     }).transpose();
-    let automatic = resolve(&other_complete)?;
+    // Two trips need no owner records from Linux: Recovery authorizes the
+    // stub itself. Never read another install (macOS or a sibling stub) then.
+    let automatic = if args.policy_mode == PolicyMode::TwoTrip && args.fallback.is_none() {
+        None
+    } else {
+        resolve(&other_complete)?
+    };
     let fallback = automatic.as_ref().map(|p| p.fallback.as_str()).or(args.fallback.as_deref());
+    let keep_default = need_default_swap && fallback.is_none() && args.policy_mode == PolicyMode::TwoTrip;
+    let need_default_swap = need_default_swap && !keep_default;
+    if keep_default {
+        println!(
+            "  fallback:        none; the startup default stays on {stub_name:?}. Use Startup Options for both Recovery visits"
+        );
+    }
     if need_default_swap && fallback.is_none() {
         refuse!(
             "stub {stub_name:?} is the current startup default; pass --fallback <volume-name> \
@@ -2679,7 +2695,7 @@ where
         source_digest(&ro)?, staged_sha, staged_version,
     );
     if let Some(selection) = &args.selection {
-        selection.recheck(&ro.stub)?;
+        selection.recheck(&ro.stub, true)?;
     }
     drop(ro);
     if let Some(plan) = &automatic {
@@ -2877,6 +2893,10 @@ where
             unwind_precommit(args, startup, &mut state, &state_path, &e);
             return Err(e);
         }
+    } else if keep_default {
+        // No fallback install: the target stays the startup default.
+        state.fallback_vgid = None;
+        state.save(&state_path)?;
     } else {
         // Record and verify the current non-target default as complete fallback.
         state.fallback_vgid = Some(uuid_text(&current_default));
@@ -6317,10 +6337,15 @@ mod tests {
 
     #[test]
     fn preflight_refusals_cover_qualification_sysfw_and_repeat_upgrade() {
-        // 1. Built-in qualification refuses J316s T6000 27.2 (missing GPU fwabi).
+        // 1. Without the 27.2 release approval, the built-in rows refuse
+        // J316s T6000 27.2 (missing GPU fwabi).
         let env = build_env("refuse-qual", "27.2", false);
         let mut args = base_upgrade_args(&env);
-        args.qualified_data = None; // use built-in table
+        let unapproved = env.qual_file.with_file_name("qualified-unapproved.json");
+        let table = crate::qualify::BUILTIN_TABLE_JSON
+            .replacen("\"release_approvals\"", "\"unused_release_approvals\"", 1);
+        fs::write(&unapproved, table).unwrap();
+        args.qualified_data = Some(unapproved);
         args.soc = Some("t6000".into());
         args.board = Some("j316s".into());
         args.commit = false;
@@ -6341,6 +6366,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
         assert!(err_sfr.contains("newer than system firmware"), "{err_sfr}");
+        assert!(err_sfr.contains("update macOS to 27.2 or newer first"), "{err_sfr}");
 
         // 3. Issue #419: pre-existing LocalPolicy.before-upgrade (even empty) is refused!
         let env_rep = build_env("refuse-419", "27.2", true);
