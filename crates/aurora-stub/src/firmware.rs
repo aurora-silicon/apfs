@@ -77,6 +77,22 @@ fn restore_support_tracks_exact_board_builds() {
         device_class: "J516sAP".into(),
     };
     assert!(kernel_supports(&m3).unwrap());
+    let point_release = Release {
+        version: "27.2.1".into(),
+        build: "26B131".into(),
+        board: "0x06".into(),
+        chip: "0x6030".into(),
+        device_class: "J516sAP".into(),
+    };
+    assert!(!kernel_supports(&point_release).unwrap());
+    let k114s_point_release = Release {
+        version: "27.2.1".into(),
+        build: "26B8132".into(),
+        board: "0x02".into(),
+        chip: "0x6050".into(),
+        device_class: "K114sAP".into(),
+    };
+    assert!(!kernel_supports(&k114s_point_release).unwrap());
     m3.chip = "0x6040".into();
     assert!(!kernel_supports(&m3).unwrap());
     m3.device_class = "unknownap".into();

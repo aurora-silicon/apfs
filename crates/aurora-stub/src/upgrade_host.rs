@@ -471,12 +471,24 @@ mod tests {
 
     #[test]
     fn default_images_cover_the_shipped_restore_inventory() {
+        assert_eq!(crate::qualify::DEFAULT_TARGET_FIRMWARE, "27.2");
+        for (build, url) in RESTORE_IMAGES {
+            assert_ne!(*build, "26B131");
+            assert!(
+                url.ends_with(&format!("/UniversalMac_27.2_{build}_Restore.ipsw")),
+                "default restore inventory must list 27.2 images only: {url}"
+            );
+        }
         let table = crate::qualify::QualificationTable::builtin().unwrap();
         let mut builds = std::collections::BTreeSet::new();
         for row in &table.rows {
-            if row.firmware != crate::qualify::DEFAULT_TARGET_FIRMWARE {
-                continue;
-            }
+            assert_eq!(
+                row.firmware,
+                crate::qualify::DEFAULT_TARGET_FIRMWARE,
+                "built-in qualification table must target 27.2 only ({})",
+                row.board
+            );
+            assert_ne!(row.build, "26B131", "{}", row.board);
             let dt = format!(
                 "apple,{}\0apple,{}\0apple,arm-platform\0",
                 row.board, row.soc
@@ -484,8 +496,8 @@ mod tests {
             let url = default_ipsw(dt.as_bytes()).unwrap();
             assert!(url.starts_with("https://updates.cdn-apple.com/"));
             assert!(url.ends_with(&format!(
-                "/UniversalMac_{}_{}_Restore.ipsw",
-                row.firmware, row.build
+                "/UniversalMac_27.2_{}_Restore.ipsw",
+                row.build
             )));
             builds.insert(&row.build);
         }
