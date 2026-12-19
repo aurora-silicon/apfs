@@ -574,6 +574,8 @@ pub(crate) enum Item {
 
 /// Everything the restore image provides, checked.
 pub(crate) struct Plan {
+    // Keep the diagnostic plan available even when staging would refuse it.
+    stage_refusals: Vec<String>,
     target_iboot: Option<String>,
     pub release: Release,
     pub identity: Value,
@@ -846,6 +848,7 @@ pub(crate) fn plan_ipsw(
     // Gates. Firmware newer than what is installed in the Mac's system firmware
     // cannot boot; firmware the kernel's drivers do not speak leaves Linux
     // without them.
+    let mut stage_refusals = Vec::new();
     match policy.system_firmware {
         Some(sfr) if version_gt(&release.version, sfr) => {
             refuse!(
@@ -859,7 +862,13 @@ pub(crate) fn plan_ipsw(
                 "cannot determine the target Mac's system firmware version; pass --isc <iSCPreboot partition> on the target Mac, or --system-firmware <version> for an offline build"
             )
         }
-        None => println!("  system firmware version unknown (pass --isc or --system-firmware)"),
+        None => {
+            println!("  system firmware version unknown (pass --isc or --system-firmware)");
+            if policy.require_system_firmware {
+                stage_refusals
+                    .push("cannot determine the target Mac's system firmware version".into());
+            }
+        }
     }
     if policy.check_kernel_os_firmware && !kernel_supports(&release)? {
         let msg = format!(
@@ -870,6 +879,7 @@ pub(crate) fn plan_ipsw(
             refuse!("{msg}");
         }
         println!("  {msg}: --stage would refuse");
+        stage_refusals.push(msg);
     }
 
     // The ticket: the release's global one for this board, which signs every
@@ -1106,6 +1116,7 @@ pub(crate) fn plan_ipsw(
         })
     };
     Ok(Plan {
+        stage_refusals,
         target_iboot,
         release,
         identity,
@@ -1665,6 +1676,8 @@ fn stage(
             refuse!("not enough free space in the stub container");
         }
         println!("  not enough free space: --stage would refuse");
+        plan.stage_refusals
+            .push("not enough free space in the stub container".into());
     }
 
     // Write everything new beside what it replaces, then swap it in.
@@ -1729,6 +1742,11 @@ fn stage(
             crate::edit::print_plan(Role::Preboot, "make it the active one", &swap);
         }
         crate::edit::print_plan(Role::System, "arm-finish", &b);
+        // The standalone command must fit the current container. The
+        // integrated upgrade can preview a resize and has its own checks.
+        if matches!(caller, StageCaller::Standalone) && !plan.stage_refusals.is_empty() {
+            refuse!("cannot stage this plan: {}", plan.stage_refusals.join(", "));
+        }
         if let Some(steps) = caller.finish(personalized.is_some()) {
             println!("{steps}");
         }

@@ -3894,7 +3894,8 @@ mod tests {
         .unwrap();
 
         let img = tmp.path().join("stub.img");
-        blank_image(&img, 32 << 20);
+        // The matching-path control must also have room to stage.
+        blank_image(&img, 1200 << 20);
         let container_uuid = stub::parse_uuid("44444444-5555-6666-7777-888888888888").unwrap();
         let mut create_args = base_args(img.clone(), &ipsw_v1);
         create_args.container_uuid = Some(container_uuid);
@@ -4566,6 +4567,54 @@ mod tests {
         assert_eq!(link(&s, &old), tss::RECOVERY_BASESYSTEM_LINK);
         assert_eq!(read_image(&s, &link(&s, &old)), udif_bytes(16 * 1024));
         assert!(s.journal.is_empty());
+    }
+
+    #[test]
+    fn firmware_dry_run_reports_staging_blockers_without_writes() {
+        // Isolate each failure, then exercise two blockers together.
+        for (version, has_isc, small) in [
+            ("13.5", true, true),
+            ("14.0", true, false),
+            ("13.5", false, false),
+            ("14.0", true, true),
+        ] {
+            let tmp = TempDir::new("firmware-dry-run-status");
+            let size = if small { 64 } else { 1200 };
+            let (img, _, isc) = upgrade_fixture(&tmp, size << 20);
+            let mut setup = upgrade_session(&tmp, &img, &isc, true);
+            stage1::disarm(&mut setup).unwrap();
+            drop(setup);
+            let journal = tmp.path().join("firmware.journal");
+            fs::remove_file(&journal).unwrap();
+            refresh_inode(&img);
+            let before = snapshot_image(&img);
+            let mut dry = upgrade_session(&tmp, &img, &isc, false);
+            let incoming = tmp.path().join(format!("new-{version}.ipsw"));
+            write_synthetic_ipsw(
+                &incoming,
+                &FixtureOpts {
+                    product_version: Some(version),
+                    build_version: Some("22G99"),
+                    iboot_desc: Some(b"iBoot-999.1"),
+                    ..Default::default()
+                },
+            );
+            if !has_isc {
+                dry.isc = None;
+            }
+            let args = firmware::Args {
+                ipsw: Some(incoming.to_string_lossy().into_owned()),
+                basesystem: None,
+                mode: firmware::Mode::DryRun,
+                personalize: None,
+            };
+            let msg = firmware::run(&mut dry, &args).unwrap_err().to_string();
+            assert_eq!(msg.contains("not enough free space"), small, "{msg}");
+            assert_eq!(msg.contains("GPU driver"), version == "14.0", "{msg}");
+            assert_eq!(msg.contains("system firmware version"), !has_isc, "{msg}");
+            assert_image_unchanged(&img, &before);
+            assert!(!journal.exists());
+        }
     }
 
     #[test]
