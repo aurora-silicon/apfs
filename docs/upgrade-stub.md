@@ -224,6 +224,14 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      installation markers, LocalPolicies and enrolled Stage 1. Use the same
      `--state` and `--journal` overrides you used during staging. Resolve
      relative paths from the original working directory.
+   - On a live return boot, the volume group and OS firmware must match the
+     upgrade record. At least one Stage 1 version must be present and every
+     reported version must agree with the staged object. If Stage 1 configures
+     an EFI partition property, Linux must report the same partition UUID.
+     Older chainload-only objects can omit this property. A conflicting value
+     always stops cleanup. Keep the journal and backups and use `--status`
+     to inspect the installation. Verify the Stage 2 file and running version
+     separately.
    - If the record is missing, use `--status` to inspect the installation
      without writing. Keep the journal and backups. Verification and cleanup
      require the matching upgrade record. A standalone firmware operation
