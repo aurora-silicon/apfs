@@ -276,10 +276,19 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 
 | State / failure point | Rollback (`--rollback --commit`) | What happens |
 | --- | --- | --- |
-| Preflight refusal | Not needed | Nothing written to disk or NVRAM. |
+| Refusal before saving state | Not needed | No transaction was recorded. |
+| Backup failure with saved `preflight` state | Allowed after checks | Keep the record and any partial files. Staging has not begun. |
 | Failure or cancel before SEP commit (including `--two-trip` before Recovery, or definite SEP refusal) | Allowed (verified) | Verifies the recorded pre-upgrade digest (`source_sha256`), exact staged journal digest (`staged_journal_sha256`), and current NVRAM startup selection (refusing to overwrite a third-party default change or roll back with a missing/altered journal). Restores `LocalPolicy.before-upgrade` -> `LocalPolicy`, rolls back all journaled stub transactions, re-verifies the restored baseline digest before restoring the original NVRAM default, and removes the state file. Pre-commit unwind uses the exact same checks as `--rollback`. |
 | SEP commit sent or committed (`policy-commit-sent`, `policy-committed`, `ready-for-recovery` in one-trip mode) | **Refused** | The Secure Enclave local-policy nonce moved. Never blindly restore pre-commit `iSCPreboot` backups; complete the single paired Recovery visit instead. |
 | Unknown commit outcome or post-commit verification failure (`policy-commit-ambiguous`) | **Refused** | **Do not reboot** and do not restore old `iSCPreboot` files. Inspect SEP nonces and `iSCPreboot` first; `--status` reports the exact state. |
+
+If backup creation fails after confirmation, the saved `preflight` record
+blocks another upgrade even if the backup directory is empty. Keep any files
+in that directory and treat the set as unverified. Use the original device,
+container, iSC, state and journal options for `--status` and then `--rollback`
+without `--commit`. If the checks pass and the plan matches the expected
+target, run `--rollback --commit` with those same options. Resolve the backup
+failure and retry with a fresh `--backup-dir`.
 
 ## Companion submodes
 
