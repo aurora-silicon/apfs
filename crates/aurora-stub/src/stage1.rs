@@ -18,7 +18,8 @@ use crate::m1n1::{self, Format};
 use crate::session::Session;
 use crate::stub::{Role, uuid_text};
 use crate::system::{
-    BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NEXT, PLATFORM, STEP2, SV, SV_OFF, SystemState,
+    BOOT_BIN, BOOTCACHES, IAPM, IAPM_OFF, Markers, NATIVE_MACHO_STAGE1, NEXT, PLATFORM, STEP2, SV,
+    SV_OFF, SystemState,
 };
 
 /// Ordinary Stage 1 file and download limit. See window for local padded files.
@@ -41,7 +42,7 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         );
     }
     sys.check_app(&s.stub)?;
-    if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
+    if sys.has_staged_stage1() {
         refuse!("a Stage 1 is already staged; run `disarm` or `rollback` first");
     }
     let Some(current) = &sys.boot_bin else {
@@ -391,16 +392,21 @@ pub fn disarm(s: &mut Session) -> Result<()> {
         ];
         return s.step(Role::System, "disarm", ops);
     };
-    // After disarming, boot.bin must again be what the policy enrolled. If
-    // the 1TR step already enrolled the staged object, disarming would undo
-    // half of a finished enrollment.
+    // After disarming, the restored Stage 1 must again be what the policy
+    // enrolled. If the 1TR step already enrolled the staged object, disarming
+    // would undo half of a finished enrollment.
     let restored = step.ops.iter().find_map(|op| match op {
-        Done::Rename { from, to } if from == BOOT_BIN => Some(to.clone()),
+        Done::Rename { from, to } if from == BOOT_BIN => Some((false, to.clone())),
+        Done::Rename { from, to } if from == NATIVE_MACHO_STAGE1 => Some((true, to.clone())),
         _ => None,
     });
-    if let (Some(prev), Some(enrolled)) = (restored, boot::enrolled(&s.stub)?) {
+    if let (Some((is_macho, prev)), Some(enrolled)) = (restored, boot::enrolled(&s.stub)?) {
         let bytes = s.stub.read(Role::System, &prev, boot::OBJECT_LIMIT)?;
-        if crate::hash::sha256(&bytes) != enrolled.payload_sha256 {
+        let matches = crate::hash::sha256(&bytes) == enrolled.payload_sha256
+            || (is_macho
+                && enrolled.effective_payload_len() > bytes.len() as u64
+                && crate::window::expanded_sha256(&bytes) == Some(enrolled.payload_sha256));
+        if !matches {
             refuse!(
                 "the enrolled Stage 1 is not the one disarming would restore: Finish \
                  Installation has enrolled the staged object, so let it finish instead"

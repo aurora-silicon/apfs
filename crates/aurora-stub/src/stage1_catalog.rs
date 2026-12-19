@@ -367,6 +367,7 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
         refuse!("debug artifact in Stage 1 archive");
     }
     let mut raw = None;
+    let mut macho = None;
     let mut remaining = MAX_SIZE;
     for name in MEMBERS {
         let item = release
@@ -386,9 +387,12 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
         check_file(item, Some(&bytes))?;
         if name == "aura.bin" {
             raw = Some(bytes);
+        } else if name == "aura-boot.macho" {
+            macho = Some(bytes);
         }
     }
     let bytes = raw.ok_or_else(invalid)?;
+    let macho_bytes = Some(macho.ok_or_else(invalid)?);
     let version = field(release, "version")?;
     if bytes.len() % m1n1::PAGE != 0
         || !bytes.ends_with(b"STACKBOT")
@@ -403,6 +407,7 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
     Ok(ResolvedStage1 {
         sha256: sha256(&bytes),
         bytes,
+        macho_bytes,
         format: m1n1::Format::Raw,
         version: Some(version.to_owned()),
         source_label: format!("signed Aura {version}"),
@@ -601,6 +606,10 @@ mod tests {
             let entry = catalog.select(requested, "t6000", "27.2").unwrap();
             let image = unpack(entry, archive.clone()).unwrap();
             assert_eq!(image.version.as_deref(), Some("1.0.0b23"));
+            assert_eq!(
+                image.macho_bytes.as_deref(),
+                Some(b"aura-boot.macho".as_slice())
+            );
         }
         assert!(catalog.select(Some("v1.0.0b21"), "t6000", "27.2").is_err());
     }
