@@ -255,6 +255,31 @@ fn check_mount(info: &str, device: &Path, mount: &Path, uuid: Id) -> Result<()> 
 }
 
 #[cfg(target_os = "linux")]
+fn ensure_apfs(
+    registered: impl Fn() -> std::io::Result<String>,
+    load: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
+) -> Result<()> {
+    let available = || -> Result<bool> {
+        Ok(registered()?.lines().any(|line| line.split_whitespace().last() == Some("apfs")))
+    };
+    if available()? {
+        return Ok(());
+    }
+    let result = load();
+    if available()? {
+        return Ok(());
+    }
+    let reason = match result {
+        Ok(status) if status.success() => "succeeded but APFS is still unavailable".to_owned(),
+        Ok(status) => format!("failed ({status})"),
+        Err(error) => format!("could not run ({error})"),
+    };
+    refuse!(
+        "Cannot read the owner's Preboot volume. modprobe apfs {reason}. Install the APFS driver for the running kernel or boot a kernel with APFS support, then retry."
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn with_preboot<T>(device: &Path, uuid: Id, read: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
     use std::{fs, process::Command, ptr};
@@ -281,6 +306,10 @@ fn with_preboot<T>(device: &Path, uuid: Id, read: impl FnOnce(&Path) -> Result<T
     {
         return Err(std::io::Error::last_os_error().into());
     }
+    ensure_apfs(
+        || fs::read_to_string("/proc/filesystems"),
+        || Command::new("modprobe").arg("apfs").status(),
+    )?;
     let mount = PathBuf::from(format!("/run/aurora-stub-preboot-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&mount)?;
     let status = Command::new("mount")
@@ -326,6 +355,34 @@ mod tests {
     const TARGET: Id = [1; 16];
     const MAC: Id = [2; 16];
     const ALT: Id = [3; 16];
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_preboot_checks_driver_registration_before_mounting() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let loaded = || Ok("nodev\tsysfs\n\tapfs\n".to_owned());
+        ensure_apfs(loaded, || panic!("driver already available")).unwrap();
+        let missing = || Ok("\tapfs_other\nnodev\tfuse.apfs\n".to_owned());
+        let ready = std::cell::Cell::new(false);
+        ensure_apfs(
+            || if ready.get() { loaded() } else { missing() },
+            || {
+                ready.set(true);
+                Ok(ExitStatus::from_raw(0))
+            },
+        ).unwrap();
+        for (result, reason) in [
+            (Ok(ExitStatus::from_raw(256)), "failed"),
+            (Ok(ExitStatus::from_raw(0)), "succeeded but APFS is still unavailable"),
+            (Err(std::io::ErrorKind::NotFound.into()), "could not run"),
+        ] {
+            let error = ensure_apfs(missing, || result).unwrap_err().to_string();
+            assert!(error.contains(&format!("modprobe apfs {reason}")), "{error}");
+            assert!(error.contains("running kernel"));
+        }
+    }
 
     #[test]
     fn requires_exact_read_only_preboot_mount() {

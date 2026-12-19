@@ -53,6 +53,11 @@ the password. Missing or stale records on the stub are updated through the
 upgrade journal after backup. An explicit device upgrade still requires
 `--owner-container` and `--owner-mount` for Full policy authorization.
 
+For the automatic Preboot mount, Linux must list `apfs` in
+`/proc/filesystems`. If it is missing, the helper runs `modprobe apfs`
+and checks again. If that fails, install the APFS driver matching the
+running kernel or boot a kernel with APFS support before retrying.
+
 When another volume is already the startup default it must be a verified
 fallback. If the target itself is the default, the command prefers an
 enrolled Linux stub with matching boot directories and paired policies.
