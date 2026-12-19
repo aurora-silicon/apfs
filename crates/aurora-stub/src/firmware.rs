@@ -122,6 +122,21 @@ pub struct LauncherFile {
     pub mode: u16,
 }
 
+/// Staged `Aurora Installer.app` Recovery payload updates for a native macOS
+/// Aurora Installer stub (`AppName = "Aurora Installer.app"`).
+pub struct NativeRecoveryStage1 {
+    /// Filled unpadded Mach-O (`aura-boot.macho`), written to
+    /// `Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho`.
+    pub boot_macho: Vec<u8>,
+    /// Updated `Aurora/Recovery/InstallData/AuraPayloads/manifest.json`.
+    pub manifest_json: Vec<u8>,
+    /// Optional updated `Aurora/Recovery/InstallData/install-config.json`
+    /// (when migrating legacy `"bootMode": "raw"` -> `"macho-standard"`).
+    pub install_config_json: Option<Vec<u8>>,
+    /// Expanded size Recovery needs free on execute-window chips (M4/M5/Neo).
+    pub expanded_bytes: Option<u64>,
+}
+
 /// A replacement Stage 1 object (and optional `step2.sh` + companion launcher
 /// files) staged alongside an OS firmware upgrade in one atomic `arm-finish`
 /// transaction.
@@ -129,6 +144,7 @@ pub struct StagedBootObject {
     pub boot_bin: Vec<u8>,
     pub step2: Option<String>,
     pub companions: Vec<LauncherFile>,
+    pub native_recovery: Option<NativeRecoveryStage1>,
 }
 
 pub struct Args {
@@ -1503,7 +1519,7 @@ fn stage(
             );
         }
         sys.check_app(&s.stub)?;
-        if sys.boot_bin_next.is_some() || sys.step2_next.is_some() {
+        if sys.has_staged_stage1() {
             refuse!(
                 "Stage 1 files are already staged; finish or roll back that update first; \
                  update-firmware preserves the current Stage 1"
@@ -1559,6 +1575,14 @@ fn stage(
             &plan.release.version,
             "incoming Stage 1 boot.bin",
         )?;
+        if let Some(nr) = &s1.native_recovery {
+            check_fuos_alignment(
+                nr.boot_macho.len(),
+                None,
+                &plan.release.version,
+                "incoming Stage 1 boot.macho",
+            )?;
+        }
     } else {
         let active = boot::active(&s.stub, Role::Preboot)?;
         let policy_coih = s
@@ -1581,6 +1605,14 @@ fn stage(
                 "staged Finish Installation boot.bin",
             )?;
         }
+        if let Some(boot_macho) = &sys.boot_macho {
+            check_fuos_alignment(
+                boot_macho.len(),
+                None,
+                &plan.release.version,
+                "staged Finish Installation boot.macho",
+            )?;
+        }
     }
 
     let block = s.stub.cx.block_size() as u64;
@@ -1600,11 +1632,20 @@ fn stage(
             .iter()
             .map(|c| blocks(c.bytes.len() as u64))
             .sum();
+        let native = s1.native_recovery.as_ref().map_or(0, |nr| {
+            blocks(nr.boot_macho.len() as u64)
+                + blocks(nr.manifest_json.len() as u64)
+                + nr.install_config_json
+                    .as_ref()
+                    .map_or(0, |cfg| blocks(cfg.len() as u64))
+                + nr.expanded_bytes.unwrap_or(0)
+        });
         blocks(s1.boot_bin.len() as u64)
             + s1.step2
                 .as_ref()
                 .map_or(0, |text| blocks(text.len() as u64))
             + comp
+            + native
     });
     let free = s.stub.free_bytes()?;
     let need = needed(&plan, block)
@@ -1995,6 +2036,13 @@ fn upgrade_payload_plan(incoming: Option<&StagedBootObject>) -> String {
     let Some(payload) = incoming else {
         return "Keep the installed boot.bin, step2.sh and Stage 2.".into();
     };
+    if let Some(nr) = &payload.native_recovery {
+        return format!(
+            "Stage native Aurora Installer Stage 1 (raw {} bytes, Mach-O {} bytes) in Aurora/Recovery/InstallData. Keep Stage 2.",
+            payload.boot_bin.len(),
+            nr.boot_macho.len()
+        );
+    }
     let script = if payload.step2.is_some() {
         "Replace step2.sh."
     } else {
@@ -2029,6 +2077,7 @@ mod upgrade_message_tests {
             boot_bin: vec![0; 917504],
             step2: None,
             companions: Vec::new(),
+            native_recovery: None,
         };
         let object_only = upgrade_payload_plan(Some(&incoming));
         assert!(object_only.contains("917504 bytes"));
@@ -2116,7 +2165,7 @@ pub(crate) fn recipe_report(stub: &Stub, sys: &SystemState) -> Result<String> {
             missing.join(", ")
         )
     };
-    let object = match &sys.boot_bin {
+    let object = match sys.active_stage1() {
         Some(b) => format!(
             "{} bytes, 16 KiB aligned: {}; preserved byte-for-byte (padding and variables included)",
             b.len(),
@@ -2243,12 +2292,13 @@ pub(crate) fn verify_paired_stage1(
             last_reason = "the enrolled object does not match its own manifest".into();
             continue;
         }
-        match &sys.boot_bin {
-            Some(b) if crate::hash::sha256(b) == enrolled.payload_sha256 => {}
-            _ => {
-                last_reason = "the enrolled Stage 1 is not boot.bin".into();
-                continue;
-            }
+        if !sys.matches_enrolled(&enrolled) {
+            last_reason = if sys.boot_macho.is_some() {
+                "the enrolled Stage 1 matches neither boot.bin nor boot.macho".into()
+            } else {
+                "the enrolled Stage 1 is not boot.bin".into()
+            };
+            continue;
         }
         if boot::policy_hash(policy, "nsih").as_deref() != Some(active) {
             last_reason = "the LocalPolicy's nsih is not Preboot's active boot directory".into();
@@ -2297,6 +2347,54 @@ pub(crate) fn stage1_operations(
     stage1_override: Option<&StagedBootObject>,
     staged: &[&str],
 ) -> Result<(Option<Vec<Op>>, Vec<Op>)> {
+    if let Some(s1) = stage1_override
+        && let Some(nr) = &s1.native_recovery
+    {
+        let mut ops = Vec::new();
+        let mut swaps = Vec::new();
+        let mut queue_swap = |path: &str, new_bytes: Vec<u8>, limit: u64| -> Result<()> {
+            let Some(existing) = s.stub.read_optional(Role::System, path, limit)? else {
+                refuse!("{path} is missing on the stub System volume");
+            };
+            ops.push(Op::Write {
+                path: format!("{path}{NEXT}"),
+                content: Content::Bytes(new_bytes),
+                mode: 0o600,
+            });
+            swaps.push(Op::Rename {
+                from: path.into(),
+                to: format!("{path}.prev-{}", crate::boot::sha8(&existing)),
+            });
+            swaps.push(Op::Rename {
+                from: format!("{path}{NEXT}"),
+                to: path.into(),
+            });
+            Ok(())
+        };
+        queue_swap(
+            crate::system::NATIVE_RAW_STAGE1,
+            s1.boot_bin.clone(),
+            crate::boot::OBJECT_LIMIT,
+        )?;
+        queue_swap(
+            crate::system::NATIVE_MACHO_STAGE1,
+            nr.boot_macho.clone(),
+            crate::boot::OBJECT_LIMIT,
+        )?;
+        queue_swap(
+            crate::system::NATIVE_MANIFEST,
+            nr.manifest_json.clone(),
+            1 << 20,
+        )?;
+        if let Some(cfg) = &nr.install_config_json {
+            queue_swap(crate::system::NATIVE_INSTALL_CONFIG, cfg.clone(), 65_536)?;
+        }
+        let mut b = stage1::arm_ops(sys, staged, (false, false))?;
+        swaps.extend(b);
+        b = swaps;
+        return Ok((Some(ops), b));
+    }
+
     let mut companion_swaps = Vec::new();
     let stage1_ops = match stage1_override {
         Some(s1) => {

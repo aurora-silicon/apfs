@@ -32,6 +32,9 @@ const ARCHIVE_LIMIT: u64 = 64 << 20;
 #[derive(Clone, Debug)]
 pub struct ResolvedStage1 {
     pub bytes: Vec<u8>,
+    /// Paired Mach-O boot object (`aura-boot.macho`) when the resolved release
+    /// archive or directory provides one alongside raw `aura.bin`.
+    pub macho_bytes: Option<Vec<u8>>,
     pub format: Format,
     #[allow(dead_code)]
     pub sha256: [u8; 32],
@@ -168,11 +171,27 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
         refuse!("use an explicit path such as ./build/ for a custom Stage 1");
     }
     let mut path = Path::new(value).to_owned();
-    if path.is_dir() {
+    let is_dir = path.is_dir();
+    if is_dir {
         path.push("aura.bin");
     }
     let bytes = crate::window::read_local(&path)?;
     let (format, version) = check_custom_image(&bytes, soc)?;
+    let macho_bytes = if is_dir && format == Format::Raw {
+        let sibling = Path::new(value).join("aura-boot.macho");
+        if sibling.is_file() {
+            let m = crate::window::read_local(&sibling)?;
+            let (m_fmt, m_ver) = check_custom_image(&m, soc)?;
+            if m_fmt != Format::MachO || m_ver != version {
+                refuse!("custom aura-boot.macho does not match aura.bin");
+            }
+            Some(m)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let digest = sha256(&bytes);
     eprintln!("UNSIGNED custom Stage 1 {version} for {soc} from {}", path.display());
     eprintln!("SHA-256 {}", hex(&digest));
@@ -190,7 +209,7 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
     }
     Ok(ResolvedStage1 {
         source_label: format!("UNSIGNED custom {}", path.display()),
-        bytes, format, sha256: digest, version: Some(version), verified_digest: false,
+        bytes, macho_bytes, format, sha256: digest, version: Some(version), verified_digest: false,
     })
 }
 
@@ -322,6 +341,7 @@ fn resolve_zip_or_raw_with_member(
         let version = m1n1::version(&raw);
         Ok(ResolvedStage1 {
             bytes: raw,
+            macho_bytes: None,
             format,
             sha256: got,
             version,
@@ -386,6 +406,7 @@ fn resolve_remote_url(
         let version = m1n1::version(&raw);
         Ok(ResolvedStage1 {
             bytes: raw,
+            macho_bytes: None,
             format,
             sha256: got,
             version,
@@ -444,8 +465,20 @@ fn extract_from_archive(
     }
     let format = resolve_format(&bytes, format_override)?;
     let version = m1n1::version(&bytes);
+    let macho_bytes = if format == Format::Raw
+        && (outer_verified || expected_member.is_none())
+        && let Some(m_entry) = zip.entry("aura-boot.macho")
+        && !m_entry.is_dir()
+        && !m_entry.is_symlink()
+        && m_entry.size <= OBJECT_LIMIT as u64
+    {
+        Some(zip.read(m_entry)?)
+    } else {
+        None
+    };
     Ok(ResolvedStage1 {
         bytes,
+        macho_bytes,
         format,
         sha256: got,
         version,
