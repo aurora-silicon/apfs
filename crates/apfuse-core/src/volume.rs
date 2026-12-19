@@ -123,6 +123,8 @@ pub mod fs_flag {
     pub const ALWAYS_CHECK_EXTENTREF: u64 = 0x40;
     pub const RESERVED_80: u64 = 0x80;
     pub const RESERVED_100: u64 = 0x100;
+    /// System volume is marked bootable by APFSIOC_VOL_BOOTABLE.
+    pub const BOOTABLE: u64 = 0x200;
     pub const CRYPTO_FLAGS: u64 = UNENCRYPTED | ONEKEY;
 }
 
