@@ -150,7 +150,11 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      rehearsals).
    - Verifies the Mac's system firmware (`SFR/current/SystemVersion.plist` on
      `iSCPreboot`) is at least as new as the target OS firmware. This check is
-     never overridable.
+     never overridable. On a live firmware upgrade the helper also checks the running
+     system firmware and iBoot1 against the restore image. It reads `system-fw-version`
+     and `iboot1-version` from the device tree with the `aurora,` prefix, the legacy
+     `asahi,` prefix or no prefix. Each property must be present and all its spellings
+     must agree. Use `aurora-stub sysfw status` to inspect conflicting readings.
    - Evaluates `(soc, board, firmware, build)` against the schema v1
      qualification table (`crates/aurora-stub/data/qualified-firmware.json`,
      overridable via `--qualified-data`). Refuses unqualified firmware unless
