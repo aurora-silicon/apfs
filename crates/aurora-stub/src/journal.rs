@@ -277,17 +277,35 @@ impl Journal {
     }
 
     /// End the update: keep the record beside the journal under a dated name
-    /// and start the next update afresh.
+    /// and start the next update afresh. On a same-second collision use the
+    /// nanosecond timestamp. A third close at the exact same timestamp
+    /// deliberately fails with both archives and the active journal intact.
     pub fn close(&mut self) -> Result<PathBuf> {
-        let stamp = std::time::SystemTime::now()
+        let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let done = self.path.with_extension(format!("journal.done-{stamp}"));
+            .unwrap_or_default();
+        self.close_at(time)
+    }
+
+    fn close_at(&mut self, time: std::time::Duration) -> Result<PathBuf> {
+        let mut done = self
+            .path
+            .with_extension(format!("journal.done-{}", time.as_secs()));
         let bytes = fs::read(&self.path)?;
         if bytes != self.encode_prefix(self.steps.len()).as_bytes() {
             refuse!("journal changed before closing the update");
         }
-        archive_exclusive(&self.path, &done)?;
+        if let Err(error) = archive_exclusive(&self.path, &done) {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error.into());
+            }
+            // Keep the numeric suffix required by matching_archive. Two
+            // upgrades may finish in the same second. Never replace either.
+            done = self
+                .path
+                .with_extension(format!("journal.done-{}", time.as_nanos()));
+            archive_exclusive(&self.path, &done)?;
+        }
         sync_dir(&self.path)?;
         self.closed_sha256 = Some(hex(&crate::hash::sha256(&bytes)));
         self.steps.clear();
@@ -450,6 +468,47 @@ mod tests {
             Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_second_closes_keep_both_archives_and_refuse_an_exact_collision() {
+        let dir = std::env::temp_dir().join(format!("journal-close-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("upgrade.journal");
+        let container = [7; 16];
+        let prepare = |xid| {
+            let mut j = Journal::load(&path, container).unwrap();
+            j.steps.push(Step {
+                name: "arm-finish".into(),
+                role: Role::System,
+                volume: [9; 16],
+                xid: Some(xid),
+                ops: vec![],
+            });
+            j.save().unwrap();
+            j
+        };
+        let time = std::time::Duration::new(1700000000, 42);
+        let a = prepare(1).close_at(time).unwrap();
+        let b = prepare(2).close_at(time).unwrap();
+        assert_eq!(a, dir.join("upgrade.journal.done-1700000000"));
+        assert_eq!(b, dir.join("upgrade.journal.done-1700000000000000042"));
+        let mut last = prepare(3);
+        assert!(matches!(
+            last.close_at(time),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(last.closed_sha256.is_none());
+        // A retry with a later timestamp in the same second can still finish.
+        let c = last
+            .close_at(std::time::Duration::new(1700000000, 43))
+            .unwrap();
+        assert!(!path.exists());
+        for (p, xid) in [(&a, 1), (&b, 2), (&c, 3)] {
+            let j = Journal::load(p, container).unwrap();
+            assert_eq!(j.steps[0].xid, Some(xid));
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
