@@ -986,6 +986,99 @@ fn check_streams(create_key: bool) {
 }
 
 #[test]
+fn keyed_orphan_recovery_keeps_the_last_reflink_alive() {
+    use apfuse_fs::allocator::Allocator;
+
+    const RUNS: u64 = 144;
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let id = session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, t| {
+            Ok(
+                w.create_absent_with_file_key(t, ROOT_DIR, b"fragmented", FILE)?
+                    .id,
+            )
+        })
+        .unwrap();
+    let survivor = session
+        .change(Edit::Namespace, |w, t| {
+            w.create(t, ROOT_DIR, b"survivor", FILE)
+        })
+        .unwrap();
+
+    // Alternate data and holes to exceed one 128-step orphan batch.
+    let bs = BS as u64;
+    let last = 2 * (RUNS - 1) * bs;
+    for i in 0..RUNS {
+        let offset = 2 * i * bs;
+        session
+            .change(Edit::Write { offset, len: BS }, |w, t| {
+                w.write_at(t, id, offset, &[i as u8 + 1; BS])
+            })
+            .unwrap();
+    }
+    session
+        .change(Edit::Data, |w, t| {
+            w.clone_range(t, id, last, survivor, last, bs)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    let parked = session
+        .change(Edit::Unlink, |w, t| {
+            w.unlink_keeping(t, ROOT_DIR, b"fragmented", true)
+        })
+        .unwrap();
+    assert_eq!(parked, Some(id));
+    assert_eq!(session.reap_step(id).unwrap(), None);
+    session.sync().unwrap();
+    drop(session);
+
+    // Reopen the intermediate checkpoint with no cached key material.
+    Allocator::check_allocation(&Container::open(dev.clone()).unwrap()).unwrap();
+    let (recovered, _) = mount_keys(dev.clone());
+    {
+        let held = recovered.read();
+        let vol = held.volume();
+        assert!(vol.lookup(ROOT_DIR, b"fragmented").unwrap().is_none());
+        let inode = vol.inode(id).unwrap().unwrap();
+        assert!(inode.size() > 0 && inode.size() <= last);
+        let remaining = vol
+            .extent_map(inode.val().private_id)
+            .unwrap()
+            .into_iter()
+            .filter(|e| !e.is_hole())
+            .count();
+        assert!((1..RUNS as usize).contains(&remaining));
+        // One stream descriptor and one surviving reflink also hold the key.
+        assert_eq!(vol.crypto_state(id).unwrap().refcnt as usize, remaining + 2);
+    }
+    assert_eq!(recovered.reap_orphans().unwrap(), 1);
+    assert_eq!(recovered.reap_orphans().unwrap(), 0);
+    drop(recovered);
+    let (cold, _) = mount_keys(dev.clone());
+    {
+        let held = cold.read();
+        let vol = held.volume();
+        assert!(vol.inode(id).unwrap().is_none());
+        assert_eq!(vol.crypto_state(id).unwrap().refcnt, 1);
+        let inode = vol.inode(survivor).unwrap().unwrap();
+        let mut got = [0u8; BS];
+        assert_eq!(vol.read(&inode, last, &mut got).unwrap(), BS);
+        assert!(got.iter().all(|&byte| byte == RUNS as u8));
+    }
+    cold.unlink(ROOT_DIR, b"survivor").unwrap();
+    cold.sync().unwrap();
+    drop(cold);
+    Allocator::check_allocation(&Container::open(dev.clone()).unwrap()).unwrap();
+    let (final_view, _) = mount_keys(dev);
+    assert!(matches!(
+        final_view.read().volume().crypto_state(id),
+        Err(Error::NoMapping { .. })
+    ));
+}
+
+#[test]
 fn reserved_40_never_admits_writes_or_orphan_reaping() {
     struct Probe {
         dev: Arc<MemDevice>,
