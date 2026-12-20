@@ -1175,6 +1175,26 @@ fn require_live_floor(
     Ok(())
 }
 
+/// A grow-only run skips the IPSW planner. Check the boot object the
+/// machine will retain, using the same running floor as a replacement.
+pub(crate) fn check_growth_floor(stub: &Stub, target: &str, chosen: &Path) -> Result<()> {
+    let Some(active) = boot::active(stub, Role::Preboot)? else {
+        refuse!("cannot identify active Preboot firmware before growth");
+    };
+    let check = boot::check_dir(stub, Role::Preboot, &active)?;
+    let [iboot] = check.iboot_versions.as_slice() else {
+        refuse!("cannot identify a unique ticket-bound iBoot before growth");
+    };
+    if !check.named_by_ticket || !check.mismatched.is_empty() {
+        refuse!("active Preboot firmware does not match its ticket");
+    }
+    let mut facts = crate::sysfw::Facts::default();
+    crate::sysfw::read_chosen(&mut facts, chosen);
+    require_live_floor(
+        target, Some(iboot), facts.chosen_system_fw.as_deref(), facts.chosen_iboot1.as_deref(),
+    )
+}
+
 fn check_live_plan(s: &Session, plan: &Plan) -> Result<()> {
     if !s.is_image {
         require_live_floor(

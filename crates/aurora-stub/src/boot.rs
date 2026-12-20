@@ -180,6 +180,8 @@ impl Enrolled {
 
 /// What a boot directory holds, checked against its own ticket.
 pub struct DirCheck {
+    /// Versions from iBoot objects bound to this directory's ticket.
+    pub iboot_versions: Vec<String>,
     pub objects: usize,
     /// Number of verified unstitched (`ManifestRule == 0`) BootObjects present
     /// in the boot directory (for example `Ap,ExclaveOS.dmg` or `ftab.bin`).
@@ -241,6 +243,7 @@ pub(crate) fn check_dir_with_layout(
     )?;
     let manifest = Manifest::parse(&ticket)?;
     let mut check = DirCheck {
+        iboot_versions: Vec::new(),
         objects: 0,
         raw_objects: 0,
         named_by_ticket: hex_upper(&sha384(&ticket)) == name,
@@ -270,9 +273,13 @@ pub(crate) fn check_dir_with_layout(
         check.objects += 1;
         let bytes = stub::read(&vol, &node, OBJECT_LIMIT)?;
         let ok = Img4::parse(&bytes).is_ok_and(|img| {
-            img.im4m == check.ticket.as_slice()
+            let matches = img.im4m == check.ticket.as_slice()
                 && manifest.digest(&String::from_utf8_lossy(&img.im4p.kind))
-                    == Some(&sha384(img.im4p.raw)[..])
+                    == Some(&sha384(img.im4p.raw)[..]);
+            if matches && img.im4p.kind == *b"ibot" {
+                check.iboot_versions.push(String::from_utf8_lossy(img.im4p.description).into_owned());
+            }
+            matches
         });
         if !ok {
             check.mismatched.push(path);
