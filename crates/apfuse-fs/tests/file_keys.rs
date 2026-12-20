@@ -1261,3 +1261,105 @@ fn keyed_create_refuses_orphan_attributes_and_extents_before_mint() {
         );
     }
 }
+
+#[test]
+fn compressed_stream_keeps_its_file_key_on_expansion() {
+    check_compressed_key(false);
+}
+
+#[test]
+fn compressed_stream_keeps_its_file_key_on_whole_file_punch() {
+    check_compressed_key(true);
+}
+
+fn check_compressed_key(punch: bool) {
+    use apfuse_core::jrec::FEXT_CRYPTO_FLAG;
+    use apfuse_fs::decmpfs::{UF_COMPRESSED, XATTR};
+    use apfuse_fs::ops::SetAttr;
+
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let id = session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+            Ok(
+                w.create_absent_with_file_key(txn, ROOT_DIR, b"compressed", FILE)?
+                    .id,
+            )
+        })
+        .unwrap();
+    let original_key = session.read().volume().crypto_state(id).unwrap();
+
+    // An empty data stream with a key, and the file's bytes stored inline
+    // in a kind-1 decmpfs attribute.
+    let mut attr = b"fpmc".to_vec();
+    attr.extend_from_slice(&1u32.to_le_bytes());
+    attr.extend_from_slice(&5u64.to_le_bytes());
+    attr.extend_from_slice(b"hello");
+    session
+        .change(
+            Edit::Attribute {
+                len: attr.len() as u64,
+            },
+            |w, txn| {
+                w.set_xattr(txn, id, XATTR, &attr, 0)?;
+                w.setattr(
+                    txn,
+                    id,
+                    &SetAttr {
+                        bsd_flags: Some(UF_COMPRESSED),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .unwrap();
+    session.sync().unwrap();
+
+    session
+        .change(Edit::Data, |w, txn| {
+            if punch {
+                w.punch_hole(txn, id, 0, BS as u64)
+            } else {
+                w.make_writable(txn, id)
+            }
+        })
+        .unwrap();
+    let converted = session.read().volume().inode(id).unwrap().unwrap();
+    assert_eq!(converted.dstream().unwrap().default_crypto_id.get(), id);
+    let after = session.read().volume().crypto_state(id).unwrap();
+    assert_eq!(after.refcnt, if punch { 1 } else { 2 });
+    assert_eq!(after.wrapped_ekwk, original_key.wrapped_ekwk);
+    session
+        .change(Edit::Write { offset: 1, len: 1 }, |w, txn| {
+            w.write_at(txn, id, 1, b"X")
+        })
+        .unwrap();
+    session.sync().unwrap();
+    assert_eq!(enclave.made.lock().unwrap()[&id].0, 1);
+    drop(session);
+
+    let (session, _) = mount_keys(dev);
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().unwrap();
+        let key = vol.crypto_state(id).unwrap();
+        assert_eq!(key.wrapped_ekwk, original_key.wrapped_ekwk);
+        assert_eq!(key.refcnt, 2);
+        let extents = vol.extent_map(ino.val().private_id).unwrap();
+        assert_eq!(extents.len(), 1);
+        assert_eq!(extents[0].crypto_id, id);
+        assert_eq!(extents[0].flags & FEXT_CRYPTO_FLAG, 0);
+        let mut buf = [0; 5];
+        assert_eq!(vol.read(&ino, 0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, if punch { b"\0X\0\0\0" } else { b"hXllo" });
+    }
+    session.unlink(ROOT_DIR, b"compressed").unwrap();
+    session.sync().unwrap();
+    assert!(matches!(
+        session.read().volume().crypto_state(id),
+        Err(Error::NoMapping { .. })
+    ));
+}
