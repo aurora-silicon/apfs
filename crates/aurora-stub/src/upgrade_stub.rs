@@ -72,7 +72,12 @@ const STATE_SCHEMA_VERSION: u64 = 1;
 const RECORD_HINT: &str = "Keep the upgrade record and journal. Use the helper that started \
     this upgrade or a compatible newer version to check --status. Do not restart the upgrade \
     or retry a write.";
-const DEFAULT_GROW_TARGET_MB: u64 = 8192;
+/// In-place grow target for the stub container: 5722 MiB is 5,999,951,872
+/// bytes, the 6 GB stub aurora-installer creates for macOS 26 and later, so
+/// fresh installs and upgraded stubs end up the same size and a fresh stub is
+/// never grown. A 27.2 stub uses about 1.9 GB and an upgrade peaks near
+/// 2.85 GB with both Recovery generations staged. Larger stubs are never shrunk.
+pub(crate) const DEFAULT_GROW_TARGET_MB: u64 = 5722;
 const BACKUP_CHUNK: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5654,6 +5659,14 @@ mod tests {
             vgid,
             old_active,
         }
+    }
+
+    #[test]
+    fn default_grow_target_matches_installer_6gb_stub() {
+        // Ryan's 20 Dec decision: one 6 GB stub size for upgrades and fresh
+        // installs, matching aurora-installer's 5,999,951,872-byte stub.
+        assert_eq!(DEFAULT_GROW_TARGET_MB << 20, 5_999_951_872);
+        assert_eq!(Args::default().grow_target_mb, DEFAULT_GROW_TARGET_MB);
     }
 
     fn base_upgrade_args(env: &Env) -> Args {
