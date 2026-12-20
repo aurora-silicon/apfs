@@ -1201,3 +1201,63 @@ fn own_key_rejects_ineligible_streams_and_catalog_collisions_before_mint() {
     );
     assert!(enclave.made.lock().unwrap().is_empty());
 }
+
+#[test]
+fn keyed_create_refuses_orphan_attributes_and_extents_before_mint() {
+    use apfuse_core::jrec::{
+        JFileExtentKey, JFileExtentVal, JKey, RecType, XattrKey, XattrVal, xattr_flag,
+    };
+    use apfuse_core::le::U64;
+    use apfuse_core::pod::as_bytes;
+    use apfuse_fs::btree_write::Edit::Put;
+    use apfuse_fs::keys;
+
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev);
+    let edit = Edit::CreateKeyed { attributes: 0 };
+    for kind in [RecType::XATTR, RecType::FILE_EXTENT] {
+        // Model a stale next_obj_id. Only a record with a variable-length
+        // or numbered key remains, with no inode, stream count or key.
+        let create = session.change(edit, |w, txn| {
+            let id = w.sb.next_obj_id.get();
+            if kind == RecType::XATTR {
+                let name = b"user.stale";
+                let key = XattrKey::encode(id, name);
+                let value = XattrVal::encode(xattr_flag::DATA_EMBEDDED, b"old");
+                w.edit_fs_tree(txn, &key, Put(&value), keys::xattr(id, name))?;
+            } else {
+                let key = JFileExtentKey {
+                    hdr: JKey::new(id, kind),
+                    logical_addr: U64::new(BS as u64),
+                };
+                let value = JFileExtentVal {
+                    len_and_flags: U64::new(BS as u64),
+                    phys_block_num: U64::new(0),
+                    crypto_id: U64::new(0),
+                };
+                w.edit_fs_tree(
+                    txn,
+                    as_bytes(&key),
+                    Put(as_bytes(&value)),
+                    keys::file_extent(id, BS as u64),
+                )?;
+            }
+            w.create_absent_with_file_key(txn, ROOT_DIR, b"fresh", FILE)
+        });
+        assert!(
+            matches!(create, Err(Error::Malformed("file key id already in use"))),
+            "{kind:?}: {:?}",
+            create.map(|ino| ino.id)
+        );
+        assert!(enclave.made.lock().unwrap().is_empty());
+        assert!(
+            session
+                .read()
+                .volume()
+                .lookup(ROOT_DIR, b"fresh")
+                .unwrap()
+                .is_none()
+        );
+    }
+}
