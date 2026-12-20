@@ -744,25 +744,11 @@ fn mount_keyed_view(dev: Arc<dyn Device>, name: Option<&[u8]>) -> (Session, Arc<
     (session, enclave)
 }
 
-// Seed an empty stream independently of the default create policy. Its
-// descriptor owns one reference and each non-hole extent adds another.
-fn seed_own_key(
-    w: &mut VolumeWriter,
-    txn: &mut apfuse_fs::txn::Transaction,
-    enclave: &Enclave,
-    name: &[u8],
-) -> apfuse_core::Result<u64> {
-    use apfuse_core::jrec::{JCryptoStateVal, JDstream, JDstreamIdVal, JKey, RecType};
-    use apfuse_core::le::{U32, U64};
-    use apfuse_core::pod::as_bytes;
-    use apfuse_core::xfield::{XFieldWriter, ino_ext, xf_flag};
-    use apfuse_fs::btree_write::Edit::Put;
+fn synthetic_key_record(w: &VolumeWriter, enclave: &Enclave, id: u64, class: u32) -> Vec<u8> {
+    use apfuse_core::jrec::JCryptoStateVal;
 
-    let id = w.create(txn, ROOT_DIR, name, FILE)?;
-    let ino = w.reader(txn).inode(id)?.unwrap();
-    let class = ino.val().default_protection_class;
     let key = enclave.new_file_key(class, id).unwrap();
-    let record = JCryptoStateVal {
+    JCryptoStateVal {
         refcnt: 1,
         major_version: 6,
         minor_version: 0,
@@ -774,7 +760,27 @@ fn seed_own_key(
         wrapped_ek: &key.wrapped_ek,
     }
     .encode()
-    .unwrap();
+    .unwrap()
+}
+
+// Seed an empty stream independently of the default create policy. Its
+// descriptor owns one reference and each non-hole extent adds another.
+fn seed_own_key(
+    w: &mut VolumeWriter,
+    txn: &mut apfuse_fs::txn::Transaction,
+    enclave: &Enclave,
+    name: &[u8],
+) -> apfuse_core::Result<u64> {
+    use apfuse_core::jrec::{JDstream, JDstreamIdVal, JKey, RecType};
+    use apfuse_core::le::{U32, U64};
+    use apfuse_core::pod::as_bytes;
+    use apfuse_core::xfield::{XFieldWriter, ino_ext, xf_flag};
+    use apfuse_fs::btree_write::Edit::Put;
+
+    let id = w.create(txn, ROOT_DIR, name, FILE)?;
+    let ino = w.reader(txn).inode(id)?.unwrap();
+    let class = ino.val().default_protection_class;
+    let record = synthetic_key_record(w, enclave, id, class);
     let stream = JDstream {
         default_crypto_id: U64::new(id),
         ..JDstream::default()
@@ -1796,4 +1802,98 @@ fn refused_sparse_extension_preserves_the_pending_keyed_write() {
 
     let (cold, _) = mount_keys(dev);
     check_keyed_bytes(&cold, id, &original);
+}
+
+#[test]
+fn replacing_keyed_resource_fork_preserves_its_key() {
+    use apfuse_core::jrec::{FEXT_CRYPTO_FLAG, JKey, RecType, XattrKey, XattrVal};
+    use apfuse_core::pod::as_bytes;
+    use apfuse_core::xattr_stream::{DATA_STREAM, descriptor};
+    use apfuse_fs::btree_write::Edit::Put;
+    use apfuse_fs::keys;
+
+    const FORK: &[u8] = b"com.apple.ResourceFork";
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let id = keyed_file(&session, b"fork");
+    // Give the empty resource fork its own key, distinct from the data fork.
+    let key = session
+        .change(Edit::Attribute { len: 0 }, |w, txn| {
+            w.set_xattr(txn, id, FORK, &[], 0)?;
+            let attr = w.reader(txn).xattr(id, FORK)?.unwrap();
+            let (sid, _) = attr.stream().unwrap();
+            let record = synthetic_key_record(w, &enclave, sid, 4);
+            w.edit_fs_tree(
+                txn,
+                as_bytes(&JKey::new(sid, RecType::CRYPTO_STATE)),
+                Put(&record),
+                keys::fs_head(sid, RecType::CRYPTO_STATE),
+            )?;
+            let value = XattrVal::encode(DATA_STREAM, &descriptor(sid, 0, 0, sid));
+            w.edit_fs_tree(
+                txn,
+                &XattrKey::encode(id, FORK),
+                Put(&value),
+                keys::xattr(id, FORK),
+            )?;
+            Ok(sid)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    let original = session.read().volume().crypto_state(key).unwrap();
+    assert_eq!(original.refcnt, 1);
+    let replace = |s: &Session, data: &[u8]| {
+        s.change(
+            Edit::Attribute {
+                len: data.len() as u64,
+            },
+            |w, txn| w.set_xattr(txn, id, FORK, data, 0),
+        )
+    };
+    let check = |s: &Session, data: &[u8]| {
+        let held = s.read();
+        let vol = held.volume();
+        let (sid, ds) = vol.xattr(id, FORK).unwrap().unwrap().stream().unwrap();
+        assert_eq!(ds.default_crypto_id.get(), key);
+        let extents = vol.extent_map(sid).unwrap();
+        for e in &extents {
+            assert_eq!(e.crypto_id, key);
+            assert_eq!(e.flags & FEXT_CRYPTO_FLAG, 0);
+        }
+        let state = vol.crypto_state(key).unwrap();
+        assert_eq!(state.wrapped_ekwk, original.wrapped_ekwk);
+        assert_eq!(state.refcnt as usize, 1 + extents.len());
+        let mut got = Vec::new();
+        assert!(vol.xattr_read(id, FORK, &mut got).unwrap());
+        assert_eq!(got, data);
+    };
+
+    let first = [0x35; BS + 17];
+    replace(&session, &first).unwrap();
+    session.sync().unwrap();
+    check(&session, &first);
+    enclave.fail_second_block.store(true, Ordering::Relaxed);
+    assert!(matches!(replace(&session, &[0xaa; 2 * BS]), Err(Error::Io)));
+    drop(session);
+
+    let (session, _) = mount_keys(dev.clone());
+    check(&session, &first);
+    let second = [0x83; 2 * BS + 3];
+    replace(&session, &second).unwrap();
+    session.sync().unwrap();
+    drop(session);
+
+    let (session, _) = mount_keys(dev);
+    check(&session, &second);
+    session
+        .change(Edit::Release, |w, txn| w.remove_xattr(txn, id, FORK))
+        .unwrap();
+    session.sync().unwrap();
+    let held = session.read();
+    assert!(matches!(
+        held.volume().crypto_state(key),
+        Err(Error::NoMapping { .. })
+    ));
+    assert_eq!(held.volume().crypto_state(id).unwrap().refcnt, 1);
 }
