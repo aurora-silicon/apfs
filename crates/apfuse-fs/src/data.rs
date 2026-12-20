@@ -2208,9 +2208,8 @@ impl VolumeWriter {
         use crate::decmpfs;
 
         let (val, blob) = self.read_inode(txn, id)?;
-        if Fields::parse(&blob)?
-            .stream()
-            .is_some_and(|st| st.size != 0)
+        let previous = Fields::parse(&blob)?.stream();
+        if previous.is_some_and(|st| st.size != 0)
             || !val.is_reg()
             || val.bsd_flags & UF_COMPRESSED == 0
         {
@@ -2240,11 +2239,16 @@ impl VolumeWriter {
         };
         let bs = txn.block_size();
         let stream = self.take_catalog_ids(1, false)?;
+        // Compression moves the bytes out of the data stream, but the
+        // empty descriptor can still own a file key. Carry just its key
+        // into the replacement, including when it starts as a hole.
+        let mut replacement = Stream::default();
+        if self.file_keys() {
+            replacement.crypto = previous.map_or(0, |st| st.crypto);
+        }
         let st = if make_hole {
-            let mut st = Stream {
-                size: header.size,
-                ..Stream::default()
-            };
+            let mut st = replacement;
+            st.size = header.size;
             self.name_key_state(&mut st);
             self.put_hole(
                 txn,
@@ -2257,15 +2261,11 @@ impl VolumeWriter {
         } else {
             let mut pieces = decmpfs::Pieces::default();
             let mut block = vec![0u8; decmpfs::CHUNK];
-            // The expanded file is written with what any new stream of the
-            // file's would be: on a volume with a key for each file, a key of
-            // its own, in the class the file has.
             let class = match val.default_protection_class {
                 0 => NEW_FILE_PROTECTION_CLASS,
                 class => class,
             };
-            let mut keyed = Stream::default();
-            let cipher = self.stream_cipher(txn, &mut keyed, class)?;
+            let cipher = self.stream_cipher(txn, &mut replacement, class)?;
             self.allocate_stream(txn, stream, header.size, &cipher, |w, txn, first, phys, blocks| {
                 let mut off = first * bs as u64;
                 let mut paddr = phys;
