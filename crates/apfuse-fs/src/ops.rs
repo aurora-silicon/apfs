@@ -1482,7 +1482,8 @@ impl VolumeWriter {
         let flags = apfuse_core::xattr_stream::storage_flags(previous_flags | storage_flags, streamed);
         let record = if streamed {
             let stream_id = self.take_catalog_ids(1, false)?;
-            let stream = self.write_stream(txn, stream_id, value)?;
+            let crypto = old_stream.map_or(0, |(_, crypto)| crypto);
+            let stream = self.write_stream(txn, stream_id, value, crypto)?;
             let descriptor = apfuse_core::xattr_stream::descriptor(
                 stream_id,
                 stream.size,
@@ -1496,7 +1497,13 @@ impl VolumeWriter {
         let key = XattrKey::encode(id, name);
         self.edit_fs_tree(txn, &key, Edit::Put(&record), keys::xattr(id, name))?;
         if let Some((old, old_crypto)) = old_stream {
-            self.drop_xattr_stream(txn, old, old_crypto)?;
+            // A replacement stream inherits the descriptor's key reference.
+            // Its extents have their own references, as did the old ones.
+            if streamed {
+                self.drop_stream(txn, old)?;
+            } else {
+                self.drop_xattr_stream(txn, old, old_crypto)?;
+            }
         }
         let fork = (name == crate::decmpfs::RESOURCE_FORK).then_some(true);
         self.update_xattr_inode(txn, id, inode, fork)

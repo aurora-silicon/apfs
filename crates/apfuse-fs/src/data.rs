@@ -945,13 +945,14 @@ impl VolumeWriter {
         txn: &mut Transaction,
         id: u64,
         data: &[u8],
+        crypto: u64,
     ) -> Result<Stream> {
         let bs = txn.block_size() as u64;
-        let cipher = if self.sb.is_encrypted() {
-            DataCipher::Volume
-        } else {
-            DataCipher::Plain
+        let mut replacement = Stream {
+            crypto,
+            ..Stream::default()
         };
+        let cipher = self.stream_cipher(txn, &mut replacement, NEW_FILE_PROTECTION_CLASS)?;
         self.allocate_stream(
             txn,
             id,
