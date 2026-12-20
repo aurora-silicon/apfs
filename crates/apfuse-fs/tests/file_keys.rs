@@ -81,6 +81,7 @@ struct Enclave {
     /// Generation and class of the last key made under each id.
     made: Mutex<HashMap<u64, (u64, u32)>>,
     fail_next: AtomicBool,
+    fail_second_block: AtomicBool,
 }
 
 impl Enclave {
@@ -170,6 +171,9 @@ impl KeyedIo for Enclave {
     ) -> std::io::Result<()> {
         let key = self.check(&crypto)?;
         for (i, chunk) in buf.chunks(BS).enumerate() {
+            if dun + i as u64 == 1 && self.fail_second_block.swap(false, Ordering::Relaxed) {
+                return Err(std::io::Error::other("second block write refused"));
+            }
             let mut block = chunk.to_vec();
             cipher(key, dun + i as u64, &mut block);
             self.dev.write_at((paddr + i as u64) * BS as u64, &block)?;
@@ -243,6 +247,7 @@ fn ordinary_files_on_per_file_volumes_use_volume_key_like_macos() {
         dev: Arc::clone(&dev),
         made: Mutex::new(HashMap::new()),
         fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
     });
     let mut cx = Container::open(Arc::clone(&dev)).expect("the image opens");
     cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
@@ -614,6 +619,7 @@ fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
             dev: Arc::clone(&dev),
             made: Mutex::new(HashMap::new()),
             fail_next: AtomicBool::new(false),
+            fail_second_block: AtomicBool::new(false),
         });
         let mut cx = Container::open(Arc::clone(&dev)).expect("open");
         cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
@@ -725,6 +731,7 @@ fn mount_keys(dev: Arc<dyn Device>) -> (Session, Arc<Enclave>) {
         dev,
         made: Mutex::default(),
         fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
     });
     cx.unlock_external(enclave.clone());
     let oid = cx.volume_slots()[0].1;
@@ -853,11 +860,7 @@ fn check_streams(create_key: bool) {
     let (session, enclave) = mount_keys(dev.clone());
     let create = |name: &[u8]| {
         if create_key {
-            return session
-                .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
-                    Ok(w.create_absent_with_file_key(txn, ROOT_DIR, name, FILE)?.id)
-                })
-                .unwrap();
+            return keyed_file(&session, name);
         }
         session
             .change(Edit::Namespace, |w, txn| {
@@ -1362,4 +1365,231 @@ fn check_compressed_key(punch: bool) {
         session.read().volume().crypto_state(id),
         Err(Error::NoMapping { .. })
     ));
+}
+
+fn keyed_file(session: &Session, name: &[u8]) -> u64 {
+    session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+            Ok(w.create_absent_with_file_key(txn, ROOT_DIR, name, FILE)?.id)
+        })
+        .unwrap()
+}
+
+fn write_keyed(session: &Session, id: u64, offset: u64, bytes: &[u8]) -> Result<usize, Error> {
+    session.change(
+        Edit::WriteInode {
+            inode: id,
+            offset,
+            len: bytes.len(),
+        },
+        |w, t| w.write_at(t, id, offset, bytes),
+    )
+}
+
+fn check_keyed_bytes(session: &Session, id: u64, expected: &[u8]) {
+    use apfuse_core::jrec::FEXT_CRYPTO_FLAG;
+    let held = session.read();
+    let vol = held.volume();
+    let inode = vol.inode(id).unwrap().unwrap();
+    assert_eq!(inode.size(), expected.len() as u64);
+    assert_eq!(inode.dstream().unwrap().default_crypto_id.get(), id);
+    // The stream itself and each allocated extent own one reference.
+    let mut refs = 1;
+    for extent in vol.extent_map(inode.val().private_id).unwrap() {
+        if !extent.is_hole() {
+            assert_eq!(extent.crypto_id, id);
+            assert_eq!(extent.flags & FEXT_CRYPTO_FLAG, 0);
+            refs += 1;
+        }
+    }
+    assert_eq!(vol.crypto_state(id).unwrap().refcnt, refs);
+    let mut got = vec![0xff; expected.len()];
+    assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), expected.len());
+    assert!(
+        got == expected,
+        "first mismatch at {:?}",
+        got.iter().zip(expected).position(|(a, b)| a != b)
+    );
+}
+
+#[test]
+fn keyed_sparse_ranges_keep_the_file_key_across_reopen() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let id = keyed_file(&session, b"sparse");
+    let bs = BS as u64;
+    let mut expected = vec![0x51; 5 * BS];
+    write_keyed(&session, id, 0, &expected).unwrap();
+    session.sync().unwrap();
+    session.truncate(id, bs + 17).unwrap();
+    expected.truncate(BS + 17);
+    check_keyed_bytes(&session, id, &expected);
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 3 * bs,
+                len: 2 * bs,
+                keep_size: true,
+                zero: false,
+            },
+            |w, t| w.allocate(t, id, 3 * bs, 2 * bs, true),
+        )
+        .unwrap();
+    check_keyed_bytes(&session, id, &expected);
+    session.truncate(id, 5 * bs).unwrap();
+    expected.resize(5 * BS, 0);
+    check_keyed_bytes(&session, id, &expected);
+    write_keyed(&session, id, bs, &[0x77; 4 * BS]).unwrap();
+    expected[BS..].fill(0x77);
+    session
+        .change(Edit::Punch { inode: id }, |w, t| {
+            w.punch_hole(t, id, bs + 19, 2 * bs)
+        })
+        .unwrap();
+    expected[BS + 19..3 * BS + 19].fill(0);
+    check_keyed_bytes(&session, id, &expected);
+    session
+        .change(
+            Edit::Fallocate {
+                inode: id,
+                offset: 2 * bs + 9,
+                len: 2 * bs,
+                keep_size: false,
+                zero: true,
+            },
+            |w, t| w.zero_range(t, id, 2 * bs + 9, 2 * bs, false),
+        )
+        .unwrap();
+    expected[2 * BS + 9..4 * BS + 9].fill(0);
+    session.sync().unwrap();
+    assert_eq!(enclave.made.lock().unwrap()[&id].0, 1);
+    drop(session);
+    let (cold, _) = mount_keys(dev);
+    check_keyed_bytes(&cold, id, &expected);
+}
+
+#[test]
+fn replacing_keyed_inode_preserves_the_key_of_a_surviving_reflink() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let victim = keyed_file(&session, b"target");
+    let survivor = session
+        .change(Edit::Namespace, |w, t| {
+            w.create(t, ROOT_DIR, b"shared", FILE)
+        })
+        .unwrap();
+    let replacement = session
+        .change(Edit::Namespace, |w, t| w.create(t, ROOT_DIR, b"new", FILE))
+        .unwrap();
+    let bs = BS as u64;
+    write_keyed(&session, victim, 0, &[0x39; 2 * BS]).unwrap();
+    session
+        .change(Edit::Attribute { len: 2 * bs }, |w, t| {
+            w.set_xattr(t, victim, b"user.large", &[0x13; 2 * BS], 0)
+        })
+        .unwrap();
+    session
+        .change(Edit::Data, |w, t| {
+            w.clone_range(t, victim, bs, survivor, bs, bs)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    assert!(
+        session
+            .read()
+            .volume()
+            .xattr(victim, b"user.large")
+            .unwrap()
+            .is_some()
+    );
+    session
+        .change(Edit::Namespace, |w, t| {
+            w.rename(t, ROOT_DIR, b"new", ROOT_DIR, b"target")
+        })
+        .unwrap();
+    session.sync().unwrap();
+    drop(session);
+    let (cold, _) = mount_keys(dev);
+    {
+        let held = cold.read();
+        let vol = held.volume();
+        assert_eq!(
+            vol.lookup(ROOT_DIR, b"target").unwrap().unwrap().file_id(),
+            replacement
+        );
+        assert!(vol.inode(victim).unwrap().is_none());
+        assert!(vol.xattr(victim, b"user.large").unwrap().is_none());
+        assert_eq!(vol.crypto_state(victim).unwrap().refcnt, 1);
+        let src = vol.inode(survivor).unwrap().unwrap();
+        let mut buf = vec![0; BS];
+        assert_eq!(vol.read(&src, bs, &mut buf).unwrap(), BS);
+        assert!(buf.iter().all(|b| *b == 0x39));
+    }
+    cold.unlink(ROOT_DIR, b"shared").unwrap();
+    cold.sync().unwrap();
+    assert!(matches!(
+        cold.read().volume().crypto_state(victim),
+        Err(Error::NoMapping { .. })
+    ));
+}
+
+#[test]
+fn failed_keyed_overwrite_reopens_the_committed_extents() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let id = keyed_file(&session, b"overwrite");
+    let original = [0x57; 2 * BS];
+    write_keyed(&session, id, 0, &original).unwrap();
+    session.sync().unwrap();
+
+    // The first replacement block reaches the device before the second fails.
+    enclave.fail_second_block.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        write_keyed(&session, id, 0, &[0x86; 2 * BS]),
+        Err(Error::Io)
+    ));
+    assert!(!enclave.fail_second_block.load(Ordering::Relaxed));
+    drop(session);
+
+    let (cold, _) = mount_keys(dev.clone());
+    check_keyed_bytes(&cold, id, &original);
+    write_keyed(&cold, id, 0, &[0x86; 2 * BS]).unwrap();
+    cold.sync().unwrap();
+    drop(cold);
+    let (retry, _) = mount_keys(dev);
+    check_keyed_bytes(&retry, id, &[0x86; 2 * BS]);
+}
+
+#[test]
+fn refused_sparse_extension_preserves_the_pending_keyed_write() {
+    // A quota-limited session branches the batch for the next edit.
+    let dev = formatted_with_quota(2048);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let id = keyed_file(&session, b"pending");
+    let original = [0x23; BS];
+    write_keyed(&session, id, 0, &original).unwrap();
+
+    // Inject ENOSPC after the new extent and its reference have been staged.
+    let offset = 3 * BS as u64;
+    let edit = Edit::WriteInode {
+        inode: id,
+        offset,
+        len: BS,
+    };
+    let result = session.change(edit, |w, t| {
+        assert_eq!(w.write_at(t, id, offset, &[0x85; BS]).unwrap(), BS);
+        Err::<(), _>(Error::NoSpace)
+    });
+    assert!(matches!(result, Err(Error::NoSpace)));
+    check_keyed_bytes(&session, id, &original);
+    session.sync().unwrap();
+    drop(session);
+
+    let (cold, _) = mount_keys(dev);
+    check_keyed_bytes(&cold, id, &original);
 }
