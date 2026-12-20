@@ -86,7 +86,10 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
     // Reserve the channel selector even if the working directory has a file
     // named latest. An explicit ./latest remains a local path.
     let latest = target.eq_ignore_ascii_case("latest");
-    if !latest && !target.contains("://") && local_path.exists() {
+    // Likewise a release tag (v1.0.0b20) names a release, never a file in
+    // the working directory; ./v1.0.0b20 does.
+    let tag = !custom_path(target) && parse_aura_version(target).is_some();
+    if !latest && !tag && !target.contains("://") && local_path.exists() {
         return resolve_local_path(local_path, spec.format, expected_override);
     }
 
@@ -823,6 +826,7 @@ impl source::Source for MemSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_and_orders_aura_versions_for_anti_downgrade() {
@@ -959,6 +963,62 @@ mod tests {
         assert!(from_manifest.verified_digest);
         assert_eq!(from_manifest.bytes, raw);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removes a file in the working directory when the test ends.
+    struct CwdFile(PathBuf);
+
+    impl Drop for CwdFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_release_tag_is_resolved_from_the_manifest_not_the_working_directory() {
+        let dir = std::env::temp_dir().join(format!("aurora-stage1-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = vec![0u8; m1n1::PAGE];
+        raw[..12].copy_from_slice(b"##m1n1_ver##");
+        raw[12..34].copy_from_slice(b"1.0.0b20-179-gb8c198bd");
+        std::fs::write(dir.join("aura.bin"), &raw).unwrap();
+        let digest = hex(&sha256(&raw));
+
+        // A tag no other test uses, and a different file under that name in
+        // the working directory.
+        let tag = format!("v9.9.9b{}", std::process::id());
+        let other = CwdFile(PathBuf::from(&tag));
+        let mut different = raw.clone();
+        different[m1n1::PAGE - 1] = 1;
+        std::fs::write(&other.0, &different).unwrap();
+
+        let manifest_path = dir.join("stage1-manifest.json");
+        let manifest = format!(
+            r#"{{"releases":[{{"tag":"{tag}","url":"aura.bin","sha256":"{digest}","size":{}}}]}}"#,
+            raw.len()
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let spec = |spec: String, manifest: Option<PathBuf>| Stage1Spec {
+            spec,
+            format: None,
+            expected_sha256: None,
+            manifest,
+            allow_unqualified: false,
+        };
+
+        let got = resolve(&spec(tag.clone(), Some(manifest_path))).unwrap();
+        assert!(got.verified_digest);
+        assert_eq!(got.bytes, raw);
+        // Without a manifest the tag names no release, and no local file.
+        assert!(resolve(&spec(tag.clone(), None)).is_err());
+        // An explicit path still names the local file.
+        let local = resolve(&spec(format!("./{tag}"), None)).unwrap();
+        assert_eq!(local.bytes, different);
+
+        drop(other);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
