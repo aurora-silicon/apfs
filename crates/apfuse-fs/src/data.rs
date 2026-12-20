@@ -762,10 +762,16 @@ impl VolumeWriter {
         if !self.file_keys() || !Self::is_file_crypto_id(id) {
             return Err(Error::Invalid("per-file crypto state"));
         }
-        for kind in [RecType::CRYPTO_STATE, RecType::DSTREAM_ID, RecType::INODE] {
-            if self.inspect_record(txn, crate::keys::fs_head(id, kind), |_| Ok(()))?.is_some() {
-                return Err(Error::Malformed("file key id already in use"));
-            }
+        // The new inode and stream share this ID. A stale catalog counter
+        // could attach an old xattr or extent even without an inode, stream
+        // count or key record. Stop at the first record in the staged tree.
+        let mut occupied = false;
+        self.walk_object(txn, id, |_, _| {
+            occupied = true;
+            false
+        })?;
+        if occupied {
+            return Err(Error::Malformed("file key id already in use"));
         }
         let key = txn.container().new_file_key(class, id)?;
         let record = apfuse_core::jrec::JCryptoStateVal {
