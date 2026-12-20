@@ -840,6 +840,7 @@ fn create_volume_with(
         if peer_sb.volume_group_id != [0u8; 16] {
             peer_sb.volume_group_id
         } else {
+            crate::write::check_volume_write_features(&peer_sb)?;
             let gid = peer_sb.vol_uuid;
             if gid == [0u8; 16] {
                 return Err(Error::Malformed("peer volume has zero UUID"));
@@ -1363,6 +1364,7 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
     let (slot, vol_oid) = resolve_slot(cx, selector)?;
     let vol_sb_paddr = cx.resolve(cx.omap(), vol_oid)?;
     let sb = Volume::superblock_in_slot(cx, slot)?;
+    crate::write::check_volume_write_features(&sb)?;
 
     if sb.num_snapshots.get() != 0 {
         return Err(Error::NotPermitted);
@@ -3239,6 +3241,74 @@ mod tests {
         assert!(is_block_allocated(&cx, fext_root));
         assert!(is_block_allocated(&cx, data_paddr));
         assert!(is_block_allocated(&cx, data_paddr + 1));
+    }
+
+    fn unsupported_volume(
+        incompat: u64,
+        rocompat: u64,
+        locked: bool,
+    ) -> (Arc<MemDev>, Arc<Container>) {
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone(),
+            FormatOptions {
+                max_file_systems: Some(3),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .unwrap();
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Target")).unwrap();
+        let bs = cx.block_size() as usize;
+        let offset = cx.resolve(cx.omap(), oid).unwrap() as usize * bs;
+        let mut image = dev.snapshot();
+        let block = &mut image[offset..offset + bs];
+        let sb = pod::read_mut::<ApfsSuperblock>(block).unwrap();
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | incompat);
+        sb.readonly_compatible_features = U64::new(rocompat);
+        if locked {
+            // Authoritative extentrefs allow deletion without opening the catalog.
+            sb.fs_flags = U64::new(
+                (sb.fs_flags.get() & !fs_flag::UNENCRYPTED) | fs_flag::ALWAYS_CHECK_EXTENTREF,
+            );
+        }
+        checksum::seal(block);
+        let dev = MemDev::from_bytes(image);
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        (dev, cx)
+    }
+
+    #[test]
+    fn delete_volume_refuses_unsupported_features() {
+        for (incompat, rocompat, locked) in [
+            (vol_incompat::RESERVED_40, 0, true),
+            (0x80, 0, true),
+            (0, 1, false),
+        ] {
+            let (dev, cx) = unsupported_volume(incompat, rocompat, locked);
+            let before = dev.snapshot();
+            assert_eq!(delete_volume(&cx, slot_sel(1)).unwrap_err(), Error::ReadOnly);
+            assert!(dev.snapshot() == before);
+        }
+    }
+
+    #[test]
+    fn group_with_refuses_to_rewrite_unsupported_peer() {
+        for (incompat, rocompat) in [(vol_incompat::RESERVED_40, 0), (0, 1)] {
+            let (dev, cx) = unsupported_volume(incompat, rocompat, false);
+            let mut opts = VolumeOptions::new("New");
+            opts.group_with = Some(slot_sel(1));
+            let before = dev.snapshot();
+            assert_eq!(create_volume(&cx, opts).unwrap_err(), Error::ReadOnly);
+            assert!(dev.snapshot() == before);
+
+            // An unrelated volume can still join a group with the supported peer.
+            let mut opts = VolumeOptions::new("New");
+            opts.group_with = Some(slot_sel(0));
+            let (_, next) = create_volume(&cx, opts).unwrap();
+            let target = Volume::superblock_in_slot(&next, 1).unwrap();
+            assert_eq!(target.volume_group_id, [0; 16]);
+        }
     }
 
     #[test]
