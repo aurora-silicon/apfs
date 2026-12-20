@@ -105,6 +105,9 @@ pub struct QualificationTable {
     pub expected_blocks: Vec<String>,
     pub expected_checks: Vec<String>,
     pub rows: Vec<QualificationRow>,
+    /// Firmware releases approved for every Mac regardless of per-board rows
+    /// (`release_approvals`, optional): `(firmware, approved_by)`.
+    pub release_approvals: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,11 +181,28 @@ impl QualificationTable {
             }
             rows.push(row);
         }
+        let mut release_approvals = Vec::new();
+        if let Some(list) = doc.get("release_approvals") {
+            let Some(items) = list.as_array() else {
+                refuse!("qualification table release_approvals must be an array");
+            };
+            for (idx, item) in items.iter().enumerate() {
+                let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
+                let (Some(firmware), Some(by)) = (field("firmware"), field("approved_by")) else {
+                    refuse!("release_approvals entry {idx} needs string firmware and approved_by");
+                };
+                if firmware.trim().is_empty() || by.trim().is_empty() {
+                    refuse!("release_approvals entry {idx} has an empty field");
+                }
+                release_approvals.push((firmware.trim().to_owned(), by));
+            }
+        }
         Ok(Self {
             schema_version,
             expected_blocks,
             expected_checks,
             rows,
+            release_approvals,
         })
     }
 
@@ -190,6 +210,29 @@ impl QualificationTable {
     /// production upgrade. Partial fwabi or partial hardware data never
     /// qualifies, even if a row sets `"qualified": true`.
     pub fn evaluate(
+        &self,
+        soc: &str,
+        board: &str,
+        firmware: &str,
+        build: Option<&str>,
+    ) -> Evaluation {
+        let mut eval = self.evaluate_rows(soc, board, firmware, build);
+        if !eval.qualified
+            && let Some((_, by)) = self
+                .release_approvals
+                .iter()
+                .find(|(fw, _)| *fw == eval.firmware)
+        {
+            eval.reasons.push(format!(
+                "firmware {} is release-approved for every Mac ({by}); the board evidence above is informational",
+                eval.firmware
+            ));
+            eval.qualified = true;
+        }
+        eval
+    }
+
+    fn evaluate_rows(
         &self,
         soc: &str,
         board: &str,
@@ -538,26 +581,34 @@ mod tests {
         assert!(!table.evaluate("t6030", "j516s", "27.2", Some("26B999")).row_found);
 
         // J316s T6000 27.2 lacks merged GPU fwabi and has unknown AVE/ANE.
-        let j316s = table.evaluate("t6000", "j316s", "27.2", Some("26B123"));
+        let j316s = table.evaluate_rows("t6000", "j316s", "27.2", Some("26B123"));
         assert!(j316s.row_found);
         assert!(!j316s.fwabi_ok);
         assert!(!j316s.qualified);
         assert!(j316s.missing_blocks.iter().any(|b| b == "gpu=missing"));
 
         // K114s uses 26B8125 and must never inherit 26B123.
-        let k114s_wrong_build = table.evaluate("t6050", "k114s", "27.2", Some("26B123"));
+        let k114s_wrong_build = table.evaluate_rows("t6050", "k114s", "27.2", Some("26B123"));
         assert!(!k114s_wrong_build.row_found);
         assert!(!k114s_wrong_build.qualified);
         assert!(k114s_wrong_build.reasons[0].contains("26B8125"));
 
-        // Built-in v1 has zero qualified rows until exact-pin hardware receipts land.
+        // Built-in v1 has zero qualified rows until exact-pin hardware receipts land,
+        // but 27.2 is release-approved for every Mac.
         for row in &table.rows {
             assert!(
                 !table
+                    .evaluate_rows(&row.soc, &row.board, &row.firmware, Some(&row.build))
+                    .qualified
+            );
+            assert!(
+                table
                     .evaluate(&row.soc, &row.board, &row.firmware, Some(&row.build))
                     .qualified
             );
         }
+        assert!(table.evaluate("t6000", "j314s", "27.2", None).qualified);
+        assert!(!table.evaluate("t6000", "j314s", "27.3", None).qualified);
     }
 
     #[test]

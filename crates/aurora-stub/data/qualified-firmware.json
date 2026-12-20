@@ -20,6 +20,12 @@
     "s2idle",
     "deep-sleep"
   ],
+  "release_approvals": [
+    {
+      "firmware": "27.2",
+      "approved_by": "Ryan, 2026-12-17: 27.2 is qualified for every Mac"
+    }
+  ],
   "rows": [
     {
       "soc": "t6000",

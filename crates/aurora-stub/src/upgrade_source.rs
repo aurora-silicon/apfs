@@ -150,6 +150,9 @@ impl Inventory {
             .filter_map(|s| s.install.as_ref())
             .filter(|i| requested_owner.is_none_or(|id| i.group == id))
             .collect();
+        if owners.is_empty() {
+            refuse!("no machine owner found; this Mac can't be upgraded without one");
+        }
         let [owner] = owners.as_slice() else {
             refuse!(
                 "expected one sealed macOS install with paired policies. Use --owner-volume-group to select one of several"
