@@ -275,7 +275,7 @@ impl VolumeWriter {
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
-        self.create_with_key(txn, parent, name, key, attrs, None)
+        self.create_with_key(txn, parent, name, key, attrs, false, None)
     }
 
     /// As [`create`](Self::create), for a caller that holds the directory and
@@ -293,12 +293,41 @@ impl VolumeWriter {
         name: &[u8],
         attrs: NewFile,
     ) -> Result<crate::inode::Inode> {
+        self.create_absent_inner(txn, parent, name, attrs, false)
+    }
+
+    /// Like create_absent, but require a fresh key for a regular file.
+    /// Use Edit::CreateKeyed so any error rolls back the entire creation,
+    /// including initial attributes and the catalog ID reservation.
+    #[cfg(feature = "encryption")]
+    pub fn create_absent_with_file_key(
+        &mut self,
+        txn: &mut Transaction,
+        parent: u64,
+        name: &[u8],
+        attrs: NewFile,
+    ) -> Result<crate::inode::Inode> {
+        if !self.file_keys() || attrs.mode & 0xf000 != 0x8000 {
+            return Err(Error::Invalid("own key requires a regular file on a per-file-key volume"));
+        }
+        self.create_absent_inner(txn, parent, name, attrs, true)
+    }
+
+    fn create_absent_inner(
+        &mut self,
+        txn: &mut Transaction,
+        parent: u64,
+        name: &[u8],
+        attrs: NewFile,
+        own_key: bool,
+    ) -> Result<crate::inode::Inode> {
         let key = self.new_drec_key(parent, name)?;
         let mut record = Vec::new();
-        let id = self.create_with_key(txn, parent, name, key, attrs, Some(&mut record))?;
+        let id = self.create_with_key(txn, parent, name, key, attrs, own_key, Some(&mut record))?;
         crate::inode::Inode::detached(id, &record)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_key(
         &mut self,
         txn: &mut Transaction,
@@ -306,6 +335,7 @@ impl VolumeWriter {
         name: &[u8],
         key: Vec<u8>,
         attrs: NewFile,
+        own_key: bool,
         written: Option<&mut Vec<u8>>,
     ) -> Result<u64> {
         let device = matches!(attrs.mode & 0xf000, 0x2000 | 0x6000);
@@ -336,6 +366,20 @@ impl VolumeWriter {
         // `CRYPTO_SW_ID`), without `PROT_CLASS_EXPLICIT` or a per-file key.
         if self.file_keys() && attrs.mode & 0xF000 == 0x8000 {
             val.default_protection_class = crate::data::VOLUME_FILE_PROTECTION_CLASS;
+        }
+        if own_key {
+            #[cfg(not(feature = "encryption"))]
+            return Err(Error::NeedsKey);
+            #[cfg(feature = "encryption")]
+            {
+                self.new_crypto_state_at(txn, val.default_protection_class, id)?;
+                self.put_dstream_id(txn, id, 1)?;
+                let stream = apfuse_core::jrec::JDstream {
+                    default_crypto_id: U64::new(id),
+                    ..Default::default()
+                };
+                xf.push(ino_ext::DSTREAM, xf_flag::SYSTEM_FIELD, pod::as_bytes(&stream));
+            }
         }
         let fields = xf.try_finish().map_err(|_| Error::Invalid("inode fields"))?;
         let record = val.encode(&fields);
