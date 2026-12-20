@@ -1070,10 +1070,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     let sfr = firmware::validate_version(&sfr)?;
     if !ro.is_image {
         let facts = crate::sysfw::gather(Some(&args.isc), Path::new("/proc/device-tree/chosen"), Path::new("/sys/class/mtd"));
-        if facts.chosen_system_fw.as_deref().and_then(firmware::parse_version_parts).is_none_or(|v| v.len() < 2)
-            || facts.chosen_iboot1.as_deref().and_then(firmware::parse_iboot_version).is_none_or(|v| v.len() < 3)
-            || !matches!(facts.verdict("27.2"), crate::sysfw::Verdict::Meets)
-        {
+        if !facts.running_firmware_meets("27.2") {
             refuse!("cannot confirm running system firmware and iBoot1 for Stage 1");
         }
     }
