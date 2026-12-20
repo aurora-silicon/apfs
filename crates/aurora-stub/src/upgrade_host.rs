@@ -229,6 +229,12 @@ fn journal_is_stale(device: &std::path::Path, isc: &std::path::Path, container: 
         },
         false,
     )?;
+    session_journal_is_stale(&s)
+}
+
+/// [`journal_is_stale`] for a session that is already open, with whatever
+/// journal path it was opened with.
+pub(crate) fn session_journal_is_stale(s: &crate::session::Session) -> Result<bool> {
     let sys = crate::system::SystemState::read(&s.stub)?;
     Ok(stale_verdict(
         sys.markers() == crate::system::Markers::Installed,

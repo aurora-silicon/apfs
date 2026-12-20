@@ -1025,6 +1025,54 @@ fn seal_staging(journal: &crate::journal::Journal) -> Result<UpgradeState> {
 
 // A Stage 1-only update owns the same journal and startup handoff, but never
 // opens a policy transport or writes Preboot, Recovery or iSCPreboot.
+/// Whether the target's own non-empty journal is a leftover that must not
+/// block a new upgrade (Ryan, 17 Dec: a stale journal never blocks). With no
+/// unfinished upgrade record, it is stale when the stub is installed with
+/// nothing staged, its last step landed and the stub no longer boots the
+/// journal's recorded baseline: its undo steps can no longer apply.
+fn stale_own_journal(ro: &Session, previous: Option<&UpgradeState>) -> Result<bool> {
+    if ro.journal.is_empty()
+        || previous.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+    {
+        return Ok(false);
+    }
+    crate::upgrade_host::session_journal_is_stale(ro)
+}
+
+/// Keep a stale journal beside its path as `<journal>.stale-<seconds>`. Only
+/// called on a commit, after the preflight checks, just before the first write.
+fn archive_stale_journal(path: &Path) -> Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut kept = path.as_os_str().to_owned();
+    kept.push(format!(".stale-{stamp}"));
+    fs::rename(path, &kept)?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        File::open(dir)?.sync_all()?;
+    }
+    println!(
+        "  note: archived a stale journal from an earlier finished update to {}",
+        Path::new(&kept).display()
+    );
+    Ok(())
+}
+
+/// A path that holds no journal, to plan around a stale one without moving it.
+fn preview_journal(path: &Path) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(".stale-preview");
+    PathBuf::from(p)
+}
+
+fn note_stale_journal(path: &Path) {
+    println!(
+        "  note: journal {} is left over from an earlier finished update; it will be archived when the upgrade is committed",
+        path.display()
+    );
+}
+
 fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
@@ -1039,13 +1087,20 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         isc: Some(args.isc.clone()),
         commit,
     };
-    let ro = Session::open(options(false), false)?;
+    let mut ro = Session::open(options(false), false)?;
     let state_path = state_path_for(args, &ro.stub.uuid);
     let previous = UpgradeState::load(&state_path, &ro.stub.uuid, &ro.stub.vgid)?;
+    let stale = stale_own_journal(&ro, previous.as_ref())?;
+    let stale_path = stale.then(|| ro.journal.path().to_path_buf());
     if previous.as_ref().is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
-        || !ro.journal.is_empty()
+        || (!ro.journal.is_empty() && !stale)
     {
         refuse!("an upgrade is already in progress. Check --status before staging Stage 1");
+    }
+    if let Some(path) = &stale_path {
+        note_stale_journal(path);
+        // Plan as if it were archived; it is moved only on the commit.
+        ro.journal = crate::journal::Journal::load(&preview_journal(path), ro.stub.uuid)?;
     }
     if !args.skip_power_check || !ro.is_image {
         check_upgrade_power(false)?;
@@ -1116,7 +1171,13 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     let mut state = new_upgrade_state(args, &ro.stub, installed.version, original, source, digest, version);
     state.input_stage1_sha256 = Some(input_sha);
     state.policy_mode = PolicyMode::Stage1Only;
-    let planned = ro.journal;
+    let planned = match &stale_path {
+        Some(path) => {
+            archive_stale_journal(path)?;
+            crate::journal::Journal::load(path, ro.stub.uuid)?
+        }
+        None => ro.journal,
+    };
     drop(ro.stub);
     // Recheck under the exclusive device open, before publishing any intent.
     let mut s = Session::open_matching(options(true), true, Some(&planned))?;
@@ -2180,7 +2241,7 @@ where
     let is_partition = is_block_device(&args.device);
 
     // ---- 1. Read-only preflight ----
-    let ro = Session::open(
+    let mut ro = Session::open(
         Options {
             device: args.device.clone(),
             container: args.container,
@@ -2227,7 +2288,17 @@ where
     }
 
     // Refuse open journal, armed markers, or boot.bin != enrolled Stage 1.
-    if !ro.journal.is_empty() {
+    // A provably stale journal from an earlier finished update never blocks.
+    let stale_journal = stale_own_journal(
+        &ro,
+        UpgradeState::load(&state_path, &container_uuid, &vgid)?.as_ref(),
+    )?
+    .then(|| ro.journal.path().to_path_buf());
+    if let Some(path) = &stale_journal {
+        note_stale_journal(path);
+        // Plan as if it were archived; it is moved only on the commit.
+        ro.journal = crate::journal::Journal::load(&preview_journal(path), ro.stub.uuid)?;
+    } else if !ro.journal.is_empty() {
         refuse!(
             "journal {} is not empty ({} step(s)); run `--rollback` or `--finalize` first",
             ro.journal.path().display(),
@@ -2556,7 +2627,10 @@ where
             Options {
                 device: args.device.clone(),
                 container: Some(container_uuid),
-                journal: args.journal.clone(),
+                journal: match &stale_journal {
+                    Some(path) => Some(preview_journal(path)),
+                    None => args.journal.clone(),
+                },
                 isc: Some(args.isc.clone()),
                 commit: false,
             },
@@ -2611,6 +2685,9 @@ where
     );
     if let Some(selection) = &args.selection {
         selection.recheck(&ro.stub, true)?;
+    }
+    if let Some(path) = &stale_journal {
+        archive_stale_journal(path)?;
     }
     drop(ro);
     if let Some(plan) = &automatic {
@@ -5432,6 +5509,85 @@ mod tests {
             args.stage1_manifest = manifest.clone();
             fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
         }
+    }
+
+    #[test]
+    fn stale_own_journal_never_blocks_and_is_archived_only_on_commit() {
+        let env = build_env("stale-own-journal", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        let journal = args.journal.clone().unwrap();
+        let system = {
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            stub.vol(Role::System).uuid
+        };
+        // Left over from an earlier, manually finished update: every step
+        // landed and the recorded boot directory is no longer the active one.
+        let stale = format!(
+            "aurora-stub journal 1\ncontainer\t{}\nbaseline\t{}\t\nstep\tstage-stage1\tSystem\t{}\t42\n",
+            uuid_text(&env.container_uuid),
+            "00".repeat(48),
+            uuid_text(&system),
+        );
+        // Not stale: the recorded baseline is what the stub boots now.
+        let live = stale.replace(&"00".repeat(48), &env.old_active);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let archived = || {
+            fs::read_dir(journal.parent().unwrap()).unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("upgrade.journal.stale-"))
+                .count()
+        };
+
+        fs::write(&journal, &live).unwrap();
+        args.commit = false;
+        let err = run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap_err();
+        assert!(err.to_string().contains("is not empty"), "{err}");
+        let mut aura = base_upgrade_args(&env);
+        aura.policy_mode = PolicyMode::Stage1Only;
+        aura.commit = false;
+        let err = run_aura(&aura, &mut startup).unwrap_err();
+        assert!(err.to_string().contains("already in progress"), "{err}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), live);
+
+        // A dry run of either command accepts the stale journal and moves nothing.
+        fs::write(&journal, &stale).unwrap();
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), None).unwrap();
+        assert_eq!(fs::read_to_string(&journal).unwrap(), stale);
+        assert_eq!(archived(), 0);
+        assert!(startup.history.is_empty());
+
+        // The commit archives it beside its path and completes the upgrade.
+        args.commit = true;
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1, 2, 3], vec![4, 5, 6]);
+        run_upgrade_with_backends(&args, &mut startup, Some(&mut sep), Some(auth)).unwrap();
+        assert_eq!(archived(), 1);
+        let st = UpgradeState::load(args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(st.phase, Phase::ReadyForRecovery);
+        assert!(!fs::read_to_string(&journal).unwrap_or_default().contains(&"00".repeat(48)));
+
+        // upgrade-aura: a dry run plans around a stale journal and keeps it.
+        let env = build_env("stale-own-journal-aura", "27.2", false);
+        let mut aura = base_upgrade_args(&env);
+        aura.policy_mode = PolicyMode::Stage1Only;
+        aura.ipsw = None;
+        aura.apticket = None;
+        aura.commit = false;
+        let journal = aura.journal.clone().unwrap();
+        let stale = stale.replace(&uuid_text(&system), &uuid_text(&{
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            stub.vol(Role::System).uuid
+        })).replace(&uuid_text(&{
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            stub.uuid
+        }), &uuid_text(&env.container_uuid));
+        fs::write(&journal, &stale).unwrap();
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let err = run_aura(&aura, &mut startup).map_err(|e| e.to_string());
+        assert!(!err.as_ref().is_err_and(|e| e.contains("already in progress")), "{err:?}");
+        assert_eq!(fs::read_to_string(&journal).unwrap(), stale);
     }
 
     #[test]
