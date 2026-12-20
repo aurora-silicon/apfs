@@ -264,7 +264,7 @@ commands:
       --state <path>           upgrade state file (default /var/lib/aurora-stub/<uuid>.upgrade-state.json)
       --disk <path>            whole internal disk (GPT backup and in-place grow)
       --grow-stub              grow stub container in place if free space is short
-      --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
+      --grow-target-mb <mb>    in-place grow target in MiB (default 6144)
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
       --poweroff               power off automatically after ReadyForRecovery
   shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
@@ -1448,7 +1448,7 @@ fn upgrade_stub_command(
             .ok()
             .filter(|&n| n >= 512)
             .ok_or_else(|| usage("--grow-target-mb must be an integer >= 512"))?,
-        None => 8192,
+        None => upgrade_stub::DEFAULT_GROW_TARGET_MB,
     };
     let owner = uuid_arg("--owner", a.owner.as_deref())?;
     let owner_volume_group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
@@ -2120,7 +2120,7 @@ mod tests {
             "--fallback=Macintosh HD",
             "--from-this-stub",
             "--grow-stub",
-            "--grow-target-mb=8192",
+            "--grow-target-mb=6144",
             "--dev-allow-unqualified",
             "--skip-power-check",
             "--commit",

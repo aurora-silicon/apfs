@@ -181,7 +181,8 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      container.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
-     `8192` MiB), extends the partition into contiguous unallocated GPT space
+     `6144` MiB, 6 GiB; a stub already at or above the target is left as is
+     and never shrunk), extends the partition into contiguous unallocated GPT space
      (preserving partition number and PARTUUID, never shrinking Linux or
      creating a sibling stub) and grows the APFS container in place via
      `apfuse_fs::manage::resize_container`.

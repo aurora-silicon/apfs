@@ -72,7 +72,11 @@ const STATE_SCHEMA_VERSION: u64 = 1;
 const RECORD_HINT: &str = "Keep the upgrade record and journal. Use the helper that started \
     this upgrade or a compatible newer version to check --status. Do not restart the upgrade \
     or retry a write.";
-const DEFAULT_GROW_TARGET_MB: u64 = 8192;
+/// In-place grow target for the stub container. A 27.2 stub uses about
+/// 1.9 GB and an upgrade peaks near 2.85 GB with both Recovery generations
+/// staged, so 6 GiB leaves room for later macOS releases. Larger stubs are
+/// never shrunk.
+pub(crate) const DEFAULT_GROW_TARGET_MB: u64 = 6144;
 const BACKUP_CHUNK: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5654,6 +5658,13 @@ mod tests {
             vgid,
             old_active,
         }
+    }
+
+    #[test]
+    fn default_grow_target_is_six_gib() {
+        // Ryan's 20 Dec decision: one 6 GiB stub size for upgrades and fresh installs.
+        assert_eq!(DEFAULT_GROW_TARGET_MB, 6144);
+        assert_eq!(Args::default().grow_target_mb, 6144);
     }
 
     fn base_upgrade_args(env: &Env) -> Args {
