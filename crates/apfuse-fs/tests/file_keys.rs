@@ -726,6 +726,10 @@ fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
 }
 
 fn mount_keys(dev: Arc<dyn Device>) -> (Session, Arc<Enclave>) {
+    mount_keyed_view(dev, None)
+}
+
+fn mount_keyed_view(dev: Arc<dyn Device>, name: Option<&[u8]>) -> (Session, Arc<Enclave>) {
     let mut cx = Container::open(dev.clone()).unwrap();
     let enclave = Arc::new(Enclave {
         dev,
@@ -735,10 +739,9 @@ fn mount_keys(dev: Arc<dyn Device>) -> (Session, Arc<Enclave>) {
     });
     cx.unlock_external(enclave.clone());
     let oid = cx.volume_slots()[0].1;
-    (
-        Session::open(Arc::new(cx), oid, None, false).unwrap(),
-        enclave,
-    )
+    let snap = name.map(|n| apfuse_fs::snapshot::named(&cx, oid, n).unwrap().unwrap());
+    let session = Session::open(Arc::new(cx), oid, snap.as_ref(), snap.is_some()).unwrap();
+    (session, enclave)
 }
 
 // Seed an empty stream independently of the default create policy. Its
@@ -1263,6 +1266,114 @@ fn keyed_create_refuses_orphan_attributes_and_extents_before_mint() {
                 .is_none()
         );
     }
+}
+
+#[test]
+fn keyed_snapshot_survives_deleting_its_predecessor() {
+    check_keyed_snapshots(true);
+}
+
+#[test]
+fn keyed_snapshot_survives_deleting_its_successor() {
+    check_keyed_snapshots(false);
+}
+
+fn check_keyed_snapshots(oldest_first: bool) {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let id = session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, t| {
+            Ok(w.create_absent_with_file_key(t, ROOT_DIR, b"doc", FILE)?.id)
+        })
+        .unwrap();
+    let original = [0x37; 2 * BS];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: 2 * BS,
+            },
+            |w, t| w.write_at(t, id, 0, &original),
+        )
+        .unwrap();
+    session.create_snapshot(b"before").unwrap();
+    let key = session.read().volume().crypto_state(id).unwrap();
+
+    // Page-cache writeback must copy the frozen block and keep its logical tweak.
+    let bs = BS as u64;
+    let target = session.writeback_target(id, bs, bs, 2 * bs).unwrap();
+    assert!(target.held);
+    assert_eq!((target.crypto, target.tweak, target.count), (id, 1, 1));
+    let mut updated = original;
+    updated[BS..].fill(0x82);
+    enclave
+        .write_file_blocks(
+            FileCrypto {
+                crypto_id: target.crypto,
+                protection_class: key.protection_class,
+                wrapped_ekwk: &key.wrapped_ekwk,
+                wrapped_ek: &key.wrapped_ek,
+            },
+            target.paddr,
+            target.tweak,
+            &updated[BS..],
+        )
+        .unwrap();
+    session
+        .written(id, target.first, target.count, target.paddr, 2 * bs)
+        .unwrap();
+    session.create_snapshot(b"after").unwrap();
+    session.unlink(ROOT_DIR, b"doc").unwrap();
+    session.sync().unwrap();
+    drop(session);
+    drop(enclave);
+
+    let check = |name: &[u8], expected: &[u8]| {
+        let (snap, fresh) = mount_keyed_view(dev.clone(), Some(name));
+        let held = snap.read();
+        let vol = held.volume();
+        let inode = vol.inode(id).unwrap().unwrap();
+        let state = vol.crypto_state(id).unwrap();
+        assert_eq!(state.protection_class, key.protection_class);
+        assert_eq!(state.wrapped_ekwk, key.wrapped_ekwk);
+        assert_eq!(state.wrapped_ek, key.wrapped_ek);
+        assert_eq!(inode.dstream().unwrap().default_crypto_id.get(), id);
+        let extents = vol.extent_map(inode.val().private_id).unwrap();
+        assert!(extents.iter().all(|e| e.crypto_id == id));
+        assert_eq!(state.refcnt as usize, 1 + extents.len());
+        let mut got = vec![0; expected.len()];
+        assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), expected.len());
+        assert!(
+            got == expected,
+            "snapshot {name:?} returned different bytes"
+        );
+        assert!(fresh.made.lock().unwrap().is_empty());
+    };
+    check(b"before", &original);
+    check(b"after", &updated);
+
+    let (live, _) = mount_keys(dev.clone());
+    assert!(matches!(
+        live.read().volume().crypto_state(id),
+        Err(Error::NoMapping { .. })
+    ));
+    if oldest_first {
+        live.delete_snapshot(b"before").unwrap();
+        check(b"after", &updated);
+        live.delete_snapshot(b"after").unwrap();
+    } else {
+        live.delete_snapshot(b"after").unwrap();
+        check(b"before", &original);
+        live.delete_snapshot(b"before").unwrap();
+    }
+    drop(live);
+    let (cold, _) = mount_keys(dev);
+    assert!(cold.snapshots().unwrap().is_empty());
+    assert!(matches!(
+        cold.read().volume().crypto_state(id),
+        Err(Error::NoMapping { .. })
+    ));
 }
 
 #[test]
