@@ -37,6 +37,8 @@ pub struct Engine {
     pub(crate) cipher: Option<Arc<Cipher>>,
     /// The mount was opened for reading only, asked for or fallen back to.
     read_only: bool,
+    /// Require a new SEP key for each newly created regular file.
+    pub(crate) own_keys: bool,
 }
 
 // Calls arrive from any task at once; the session locks itself.
@@ -62,6 +64,7 @@ pub struct MountArgs {
     passphrase_len: usize,
     /// Writing an encrypted volume is allowed.
     experiment: bool,
+    own_keys: bool,
 }
 
 /// Directory entries carry a hash of a normalised name, so names that differ
@@ -77,6 +80,7 @@ const VOL_ENCRYPTED: u32 = 1 << 3;
 const VOL_UNIQUE_UUID: u32 = 1 << 4;
 /// The engine opened the volume for reading only, which the mount must be.
 const VOL_READ_ONLY: u32 = 1 << 5;
+const VOL_OWN_KEYS: u32 = 1 << 6;
 
 /// What the C side needs to know about the volume it mounted.
 #[repr(C)]
@@ -107,6 +111,9 @@ impl Engine {
         snapshot: Option<&[u8]>,
         passphrase: Option<&[u8]>,
     ) -> KResult<Box<Self>> {
+        if args.own_keys && (!cfg!(feature = "own-keys") || !args.experiment || !args.writable) {
+            return Err(Errno::OPNOTSUPP);
+        }
         let ctx = dev.ctx();
         let dev = Arc::new(dev);
         let mut cx = open_container(dev.clone())?;
@@ -147,7 +154,13 @@ impl Engine {
                 writable = false;
             }
         }
-        if writable && cipher.as_ref().is_some_and(|c| c.file_keys()) {
+        let file_keys = cipher.as_ref().is_some_and(|c| c.file_keys());
+        if args.own_keys {
+            if !writable || !file_keys || !unique_uuid || snapshot.is_some() {
+                return Err(Errno::OPNOTSUPP);
+            }
+            crate::kwarn!("apfs: volume {slot} will request a SEP key for each new regular file");
+        } else if writable && file_keys {
             crate::kwarn!(
                 "apfs: volume {slot} supports per-file keys; new files use the volume key"
             );
@@ -162,6 +175,7 @@ impl Engine {
             block_size,
             cipher,
             read_only: !writable,
+            own_keys: args.own_keys,
         });
         if writable {
             let swept = engine.session.reap_orphans()?;
@@ -192,6 +206,9 @@ impl Engine {
         }
         if self.read_only {
             flags |= VOL_READ_ONLY;
+        }
+        if self.own_keys {
+            flags |= VOL_OWN_KEYS;
         }
         if self.unique_uuid {
             flags |= VOL_UNIQUE_UUID;

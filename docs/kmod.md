@@ -26,10 +26,10 @@ kernel as a file descriptor (`passphrase_fd=`), never as a mount option:
     kmod/mount.apfs /dev/loop0 /mnt/apfs -o ro,volume=1
     kmod/mount.apfs /dev/loop0 /mnt/apfs -o rw,experiment,volume=1
 
-One with a single key for everything (a disk image, an external disk) can be
-written; one with a key for each file, as FileVault keeps a Data volume on
-Apple silicon, is mounted read-only, because every file it makes needs a new
-key from the Secure Enclave.
+On writable encrypted volumes new regular files use the volume key by
+default. Experimental builds can request a fresh SEP key per regular file
+on eligible volumes. See the [validation requirements](encrypted-volume-read-path.md#experimental-file-key-creation)
+before enabling that option.
 
 A volume whose key only the passphrase protects (a disk image, an external
 disk) is decrypted on the CPU; on Apple silicon the Secure Enclave unwraps the
