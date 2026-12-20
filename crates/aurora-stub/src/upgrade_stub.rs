@@ -72,7 +72,12 @@ const STATE_SCHEMA_VERSION: u64 = 1;
 const RECORD_HINT: &str = "Keep the upgrade record and journal. Use the helper that started \
     this upgrade or a compatible newer version to check --status. Do not restart the upgrade \
     or retry a write.";
-const DEFAULT_GROW_TARGET_MB: u64 = 8192;
+/// In-place grow target for the stub container: 5722 MiB is 5,999,951,872
+/// bytes, the 6 GB stub aurora-installer creates for macOS 26 and later, so
+/// fresh installs and upgraded stubs end up the same size and a fresh stub is
+/// never grown. A 27.2 stub uses about 1.9 GB and an upgrade peaks near
+/// 2.85 GB with both Recovery generations staged. Larger stubs are never shrunk.
+pub(crate) const DEFAULT_GROW_TARGET_MB: u64 = 5722;
 const BACKUP_CHUNK: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -853,6 +858,7 @@ pub struct Args {
     pub step2: Option<PathBuf>,
     pub launcher_files: Vec<PathBuf>,
     pub esp: Option<PathBuf>,
+    pub stage2_bin: Option<PathBuf>,
 
     // Owner & one-trip SEP policy
     pub policy_mode: PolicyMode,
@@ -921,6 +927,7 @@ impl Default for Args {
             step2: None,
             launcher_files: Vec::new(),
             esp: None,
+            stage2_bin: None,
             policy_mode: PolicyMode::FullMainAndRecovery,
             owner_container: None,
             owner_mount: None,
@@ -1110,7 +1117,7 @@ fn run_aura_with_plan<S: StartupControl>(
     let source = source_digest(&ro)?;
     let sys = SystemState::read(&ro.stub)?;
     sys.check_app(&ro.stub)?;
-    let Some(current) = &sys.boot_bin else {
+    let Some(current) = sys.active_stage1() else {
         refuse!("no installed Stage 1 to back up");
     };
     let installed = firmware::installed_release(&ro.stub)?;
@@ -1153,22 +1160,70 @@ fn run_aura_with_plan<S: StartupControl>(
     if planned_digest.is_some_and(|expected| expected != digest) {
         refuse!("Stage 1 changed after planning; check the release and retry (completed growth remains in place)");
     }
-    if &incoming.boot_bin == current {
+    let already_installed = match &incoming.native_recovery {
+        Some(nr) => sys.boot_macho.as_deref() == Some(nr.boot_macho.as_slice()),
+        None => incoming.boot_bin.as_slice() == current,
+    };
+    if already_installed {
         refuse!("the requested Stage 1 is already installed");
     }
     if version.is_none() {
         refuse!("the requested Stage 1 does not report a version");
     }
-    let needed = incoming.boot_bin.len() + incoming.step2.as_ref().map_or(0, String::len)
+    let native_extra = incoming.native_recovery.as_ref().map_or(0u64, |nr| {
+        nr.boot_macho.len() as u64
+            + nr.manifest_json.len() as u64
+            + nr.install_config_json
+                .as_ref()
+                .map_or(0, |c| c.len() as u64)
+            + nr.expanded_bytes.unwrap_or(0)
+    });
+    let needed = incoming.boot_bin.len()
+        + incoming.step2.as_ref().map_or(0, String::len)
         + incoming.companions.iter().map(|f| f.bytes.len()).sum::<usize>();
-    if ro.stub.free_bytes()? < needed as u64 + (16 << 20) {
+    if ro.stub.free_bytes()? < needed as u64 + native_extra + (16 << 20) {
         refuse!("insufficient free space for Stage 1 and transaction metadata");
     }
     let (stage, arm) = firmware::stage1_operations(&ro, &sys, Some(&incoming), &[])?;
     let stage = stage.ok_or_else(|| Error::Refused("missing Stage 1 operations".into()))?;
-    let backup = format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(current));
-    if ro.stub.find(Role::System, &backup)?.is_some() {
-        refuse!("the previous Stage 1 backup is still present");
+    let mut expected_swaps: Vec<(String, String, Vec<u8>, Vec<u8>)> = Vec::new();
+    if let Some(nr) = &incoming.native_recovery {
+        let mut push_swap = |path: &str, new_bytes: &[u8], limit: u64| -> Result<()> {
+            let Some(old_bytes) = ro.stub.read_optional(Role::System, path, limit)? else {
+                refuse!("{path} is missing on the stub System volume");
+            };
+            let backup = format!("{path}.prev-{}", boot::sha8(&old_bytes));
+            if ro.stub.find(Role::System, &backup)?.is_some() {
+                refuse!("the previous Stage 1 backup is still present");
+            }
+            expected_swaps.push((path.into(), backup, old_bytes, new_bytes.to_vec()));
+            Ok(())
+        };
+        push_swap(
+            crate::system::NATIVE_RAW_STAGE1,
+            &incoming.boot_bin,
+            boot::OBJECT_LIMIT,
+        )?;
+        push_swap(
+            crate::system::NATIVE_MACHO_STAGE1,
+            &nr.boot_macho,
+            boot::OBJECT_LIMIT,
+        )?;
+        push_swap(crate::system::NATIVE_MANIFEST, &nr.manifest_json, 1 << 20)?;
+        if let Some(cfg) = &nr.install_config_json {
+            push_swap(crate::system::NATIVE_INSTALL_CONFIG, cfg, 65_536)?;
+        }
+    } else {
+        let backup = format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(current));
+        if ro.stub.find(Role::System, &backup)?.is_some() {
+            refuse!("the previous Stage 1 backup is still present");
+        }
+        expected_swaps.push((
+            crate::system::BOOT_BIN.into(),
+            backup,
+            current.to_vec(),
+            incoming.boot_bin.clone(),
+        ));
     }
     if !args.commit {
         crate::edit::print_plan(Role::System, "stage-stage1", &stage);
@@ -1199,11 +1254,15 @@ fn run_aura_with_plan<S: StartupControl>(
     s.step(Role::System, "stage-stage1", stage)?;
     s.step(Role::System, "arm-finish", arm)?;
     let armed = SystemState::read(&s.stub)?;
-    if armed.markers() != Markers::Armed
-        || armed.boot_bin.as_ref() != Some(&incoming.boot_bin)
-        || s.stub.read_optional(Role::System, &backup, boot::OBJECT_LIMIT)?.as_ref() != Some(current)
-        || !s.baseline_unchanged()?
-    {
+    let swaps_ok = expected_swaps.iter().try_fold(true, |acc, (path, backup, old_b, new_b)| -> Result<bool> {
+        if !acc {
+            return Ok(false);
+        }
+        let got_new = s.stub.read_optional(Role::System, path, boot::OBJECT_LIMIT)?;
+        let got_old = s.stub.read_optional(Role::System, backup, boot::OBJECT_LIMIT)?;
+        Ok(got_new.as_ref() == Some(new_b) && got_old.as_ref() == Some(old_b))
+    })?;
+    if armed.markers() != Markers::Armed || !swaps_ok || !s.baseline_unchanged()? {
         refuse!("Stage 1, its backup, the installation markers or the original policy failed verification");
     }
     state = seal_staging(&s.journal)?;
@@ -1545,20 +1604,41 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
     }
     if let Some(want_sha) = &st.staged_stage1_sha256 {
         let sys = SystemState::read(&s.stub)?;
-        let Some(boot_bin) = &sys.boot_bin else {
-            refuse!("boot.bin missing while upgrade state expects staged Stage 1 {want_sha}");
+        let matched_sys: Option<&[u8]> = if let Some(b) = sys.boot_bin.as_deref()
+            && hex(&sha256(b)).eq_ignore_ascii_case(want_sha)
+        {
+            Some(b)
+        } else if let Some(m) = sys.boot_macho.as_deref()
+            && (hex(&sha256(m)).eq_ignore_ascii_case(want_sha)
+                || crate::window::expanded_sha256(m)
+                    .is_some_and(|d| hex(&d).eq_ignore_ascii_case(want_sha)))
+        {
+            Some(m)
+        } else {
+            None
+        };
+        let Some(stage1_bytes) = matched_sys else {
+            if sys.boot_bin.is_none() && sys.boot_macho.is_none() {
+                refuse!("boot.bin missing while upgrade state expects staged Stage 1 {want_sha}");
+            }
+            let got_boot_sha = sys
+                .active_stage1()
+                .map(|b| hex(&sha256(b)))
+                .unwrap_or_default();
+            let label = if sys.boot_macho.is_some() {
+                "Stage 1 (boot.bin/boot.macho)"
+            } else {
+                "boot.bin"
+            };
+            refuse!(
+                "{label} SHA-256 {got_boot_sha} does not match upgrade state staged_stage1_sha256 {want_sha}"
+            );
         };
         if let Some(want) = st.staged_stage1_version.as_deref()
-            && let Some(actual) = m1n1::version(boot_bin)
+            && let Some(actual) = m1n1::version(stage1_bytes)
             && actual.strip_prefix('v').unwrap_or(&actual) != want.strip_prefix('v').unwrap_or(want)
         {
             refuse!("boot.bin version does not match the staged Stage 1 version");
-        }
-        let got_boot_sha = hex(&sha256(boot_bin));
-        if !got_boot_sha.eq_ignore_ascii_case(want_sha) {
-            refuse!(
-                "boot.bin SHA-256 {got_boot_sha} does not match upgrade state staged_stage1_sha256 {want_sha}"
-            );
         }
         let vgid = s.stub.vgid_text();
         let active = boot::active(&s.stub, Role::Preboot)?;
@@ -1887,8 +1967,7 @@ fn complete_close(s: &mut Session, mut st: UpgradeState, state_path: &Path, arch
 fn source_digest(s: &Session) -> Result<String> {
     let sys = SystemState::read(&s.stub)?;
     if sys.markers() != Markers::Installed
-        || sys.boot_bin_next.is_some()
-        || sys.step2_next.is_some()
+        || sys.has_staged_stage1()
         || !sys.staged.is_empty()
     {
         refuse!("original installed markers or app files have not been restored");
@@ -1922,10 +2001,21 @@ fn source_digest(s: &Session) -> Result<String> {
         rel.version.as_bytes(),
         rel.build.as_bytes(),
         sys.boot_bin.as_deref().unwrap_or_default(),
+        sys.boot_macho.as_deref().unwrap_or_default(),
         sys.step2.as_deref().unwrap_or_default().as_bytes(),
     ] {
         hash.update(&(part.len() as u64).to_be_bytes());
         hash.update(part);
+    }
+    if sys.is_native_installer_app() {
+        for path in crate::system::NATIVE_STAGED_FILES {
+            let bytes = s
+                .stub
+                .read_optional(Role::System, path, boot::OBJECT_LIMIT)?
+                .unwrap_or_default();
+            hash.update(&(bytes.len() as u64).to_be_bytes());
+            hash.update(&bytes);
+        }
     }
     Ok(hex(&hash.finish()))
 }
@@ -2304,7 +2394,7 @@ where
         );
     }
     sys.check_app(&ro.stub)?;
-    if sys.boot_bin_next.is_some() || sys.step2_next.is_some() || !sys.staged.is_empty() {
+    if sys.has_staged_stage1() || !sys.staged.is_empty() {
         refuse!("staged .next files already exist on this stub; run `--rollback` first");
     }
 
@@ -2502,8 +2592,8 @@ where
     let preboot_active = boot::active(&ro.stub, Role::Preboot)?;
     let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str, preboot_active.as_deref());
     if let Some(enrolled) = boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
-        && let Some(b) = &sys.boot_bin
-        && sha256(b) != enrolled.payload_sha256
+        && (sys.boot_bin.is_some() || sys.boot_macho.is_some())
+        && !sys.matches_enrolled(&enrolled)
     {
         println!(
             "  Stage 1 migration: legacy boot.bin differs from enrolled Stage 1 ({}); replacing boot.bin with incoming Stage 1",
@@ -3560,7 +3650,7 @@ fn prepare_stage1_replacement(
             allow_unqualified: args.dev_allow_unqualified,
         })?
     };
-    let Some(current_boot_bin) = &sys.boot_bin else {
+    let Some(current_stage1) = sys.active_stage1() else {
         refuse!("current Finish Installation boot.bin is missing");
     };
     let chosen_ver = boot::chosen(&stub.vgid_text()).and_then(|props| {
@@ -3569,9 +3659,9 @@ fn prepare_stage1_replacement(
             .find(|(k, _)| matches!(*k, "aura-stage1-version" | "m1n1-stage1-version"))
             .map(|(_, v)| v)
     });
-    let current_ver = m1n1::version(current_boot_bin).or(chosen_ver);
+    let current_ver = m1n1::version(current_stage1).or(chosen_ver);
     let current_id = stage1_release::classify_stage1_bytes(
-        current_boot_bin,
+        current_stage1,
         current_ver.as_deref(),
     );
     let candidate_id = stage1_release::classify_stage1_bytes(
@@ -3585,9 +3675,12 @@ fn prepare_stage1_replacement(
         resolved.version.as_deref(),
         args.allow_downgrade,
     )?;
-    let Some(vars) = m1n1::variables(current_boot_bin).filter(|v| !v.is_empty()) else {
+    let Some(vars) = m1n1::variables(current_stage1).filter(|v| !v.is_empty()) else {
         refuse!("current boot.bin carries no chainload variables to preserve");
     };
+    if sys.is_native_installer_app() && args.step2.is_none() {
+        return prepare_native_recovery_stage1(stub, sys, args, &installed, resolved, &vars);
+    }
     let prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
     firmware::check_fuos_alignment(
         prepared.len(),
@@ -3595,7 +3688,15 @@ fn prepare_stage1_replacement(
         &args.firmware,
         "incoming Stage 1 boot.bin",
     )?;
-    stage1::check_stage2(&vars, args.esp.as_deref())?;
+    stage1::check_stage2_pair(
+        &vars,
+        &stage1::Stage2Check {
+            esp: args.esp.as_deref(),
+            expected_version: resolved.version.as_deref(),
+            installed_stage2: args.stage2_bin.as_deref(),
+            allow_downgrade: args.allow_downgrade,
+        },
+    )?;
 
     let vgid_text = stub.vgid_text();
     let preboot_uuid = uuid_text(&stub.vol(Role::Preboot).uuid);
@@ -3681,8 +3782,296 @@ fn prepare_stage1_replacement(
             boot_bin: prepared,
             step2,
             companions,
+            native_recovery: None,
         },
         prepared_sha,
+        resolved.version,
+        hex(&resolved.sha256),
+    ))
+}
+
+/// Prepare a Stage 1 update for a native macOS Aurora Installer stub
+/// (`AppName = "Aurora Installer.app"`).
+///
+/// `Aurora Installer.app` does not run `Finish Installation.app/.../step2.sh`
+/// or enroll `Finish Installation.app/.../boot.bin`; instead it verifies and
+/// enrolls `Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho`
+/// (expanding it for the execute window on M4/M5/Neo) against
+/// `manifest.json`, `install-config.json`, and `installation.json`, and then
+/// writes `boot.bin` and `boot.macho` once `kmutil configure-boot` succeeds.
+fn prepare_native_recovery_stage1(
+    stub: &Stub,
+    sys: &SystemState,
+    args: &Args,
+    installed: &firmware::Release,
+    resolved: stage1_release::ResolvedStage1,
+    vars: &[String],
+) -> Result<(StagedBootObject, String, Option<String>, String)> {
+    use crate::json::{self, Value};
+    use crate::system::{
+        NATIVE_INSTALL_CONFIG, NATIVE_MACHO_STAGE1, NATIVE_MANIFEST, NATIVE_PENDING,
+        NATIVE_RAW_STAGE1, NATIVE_RECEIPT,
+    };
+
+    if !args.launcher_files.is_empty() {
+        refuse!("--launcher-file applies only to shell step2.sh stubs, not Aurora Installer.app");
+    }
+    if sys.boot_macho.is_none() {
+        refuse!("native Aurora Installer stub is missing Finish Installation boot.macho");
+    }
+    if stub.find(Role::System, NATIVE_PENDING)?.is_some() {
+        refuse!("native Aurora Installer setup is unfinished (installation.pending.json exists)");
+    }
+
+    let read_json = |path: &str, limit: u64| -> Result<Value> {
+        let Some(bytes) = stub.read_optional(Role::System, path, limit)? else {
+            refuse!("native Aurora Installer metadata {path} is missing");
+        };
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| Error::Refused(format!("{path} is not valid UTF-8")))?;
+        json::parse(text)
+    };
+
+    let receipt = read_json(NATIVE_RECEIPT, 65_536)?;
+    if receipt.str_field("status") != Some("installed") {
+        refuse!("native Aurora Installer receipt {NATIVE_RECEIPT} is not in installed state");
+    }
+    let mut config = read_json(NATIVE_INSTALL_CONFIG, 65_536)?;
+    if config.get("schema").and_then(Value::as_u64) != Some(2) {
+        refuse!("unsupported schema in {NATIVE_INSTALL_CONFIG}");
+    }
+    let system_uuid = uuid_text(&stub.vol(Role::System).uuid);
+    let group_uuid = stub.vgid_text();
+    let preboot_uuid = uuid_text(&stub.vol(Role::Preboot).uuid);
+    let Some((esp_uuid, vars_stage2_path)) = m1n1::chainload(vars) else {
+        refuse!("current Stage 1 carries no chainload variable");
+    };
+    let uuid_eq = |field: &str, want: &str| {
+        config
+            .str_field(field)
+            .is_some_and(|got| got.eq_ignore_ascii_case(want))
+    };
+    if !uuid_eq("systemUUID", &system_uuid)
+        || !uuid_eq("groupUUID", &group_uuid)
+        || !uuid_eq("prebootUUID", &preboot_uuid)
+        || !uuid_eq("espUUID", &esp_uuid)
+    {
+        refuse!("{NATIVE_INSTALL_CONFIG} UUIDs do not match this stub or ESP");
+    }
+
+    let execute_window = crate::window::uses_execute_window(&installed.chip)?;
+    let target_boot_mode = if execute_window {
+        "macho"
+    } else {
+        "macho-standard"
+    };
+    let expected_stage2_path = if execute_window {
+        "m1n1/boot-ctxr.bin"
+    } else {
+        "m1n1/boot.bin"
+    };
+    let recorded_boot_mode = config.str_field("bootMode").unwrap_or_default().to_string();
+    let mode_matches = if execute_window {
+        recorded_boot_mode == "macho"
+    } else {
+        matches!(recorded_boot_mode.as_str(), "macho-standard" | "raw")
+    };
+    if !mode_matches {
+        refuse!(
+            "{NATIVE_INSTALL_CONFIG} bootMode {recorded_boot_mode:?} does not match chip {} (expected {target_boot_mode:?})",
+            installed.chip
+        );
+    }
+    if config.str_field("stage2Path") != Some(expected_stage2_path)
+        || vars_stage2_path != expected_stage2_path
+    {
+        refuse!(
+            "native Stage 1 Stage 2 path does not match {expected_stage2_path:?} for chip {}",
+            installed.chip
+        );
+    }
+
+    let mut manifest = read_json(NATIVE_MANIFEST, 1 << 20)?;
+    if manifest.get("schema").and_then(Value::as_u64) != Some(2) {
+        refuse!("unsupported schema in {NATIVE_MANIFEST}");
+    }
+    {
+        let Some(files) = manifest.get("files").and_then(Value::as_object) else {
+            refuse!("{NATIVE_MANIFEST} has no files inventory");
+        };
+        for req in ["raw/aura-raw.bin", "macho/aura-boot.macho", "raw/boot.bin"] {
+            if !files.contains_key(req) {
+                refuse!("{NATIVE_MANIFEST} is missing required entry {req:?}");
+            }
+        }
+    }
+    if stub.find(Role::System, NATIVE_RAW_STAGE1)?.is_none()
+        || stub.find(Role::System, NATIVE_MACHO_STAGE1)?.is_none()
+    {
+        refuse!("native Aurora Installer payload Stage 1 files are missing");
+    }
+
+    let (prepared_raw, prepared_macho) = match resolved.format {
+        Format::Raw => {
+            let Some(macho_src) = &resolved.macho_bytes else {
+                refuse!(
+                    "native Aurora Installer.app stubs require a Mach-O Stage 1 boot object \
+                     (aura-boot.macho) alongside raw aura.bin"
+                );
+            };
+            let raw = m1n1::prepare(&resolved.bytes, Format::Raw, vars)?;
+            let macho = crate::window::fill_macho(macho_src, &resolved.bytes, &raw)?;
+            (raw, macho)
+        }
+        Format::MachO => {
+            let extracted_raw = crate::window::extract_macho_raw(&resolved.bytes)?;
+            let raw = m1n1::prepare(&extracted_raw, Format::Raw, vars)?;
+            let macho = if m1n1::variables(&extracted_raw).is_some_and(|v| v.is_empty()) {
+                crate::window::fill_macho(&resolved.bytes, &extracted_raw, &raw)?
+            } else {
+                m1n1::prepare(&resolved.bytes, Format::MachO, vars)?
+            };
+            (raw, macho)
+        }
+    };
+
+    crate::window::validate_unpadded_macho(&prepared_macho)?;
+    if let Some(owner_choice) = receipt.str_field("startupKeys")
+        && owner_choice != "aurora"
+    {
+        refuse!(
+            "this native installation uses a custom Stage 2 owner key ({owner_choice}); \
+             update Stage 1 from macOS Aurora Installer"
+        );
+    }
+    if config.get("secureBootLabKey").and_then(Value::as_bool) == Some(true)
+        && prepared_macho
+            .windows(16)
+            .any(|w| w == b"AURORA-S1-KEY01\0")
+    {
+        refuse!(
+            "this native lab-key installation modifies Stage 1's key block during Recovery; \
+             update Stage 1 from macOS Aurora Installer"
+        );
+    }
+
+    let target_fw = if args.policy_mode == PolicyMode::Stage1Only {
+        installed.version.as_str()
+    } else {
+        args.firmware.as_str()
+    };
+    firmware::check_fuos_alignment(
+        prepared_raw.len(),
+        None,
+        target_fw,
+        "incoming Stage 1 boot.bin",
+    )?;
+    firmware::check_fuos_alignment(
+        prepared_macho.len(),
+        None,
+        target_fw,
+        "incoming Stage 1 boot.macho",
+    )?;
+    stage1::check_stage2_pair(
+        vars,
+        &stage1::Stage2Check {
+            esp: args.esp.as_deref(),
+            expected_version: resolved.version.as_deref(),
+            installed_stage2: args.stage2_bin.as_deref(),
+            allow_downgrade: args.allow_downgrade,
+        },
+    )?;
+
+    let (expected_enrolled_sha256, expanded_bytes) = if execute_window {
+        let Some((sha, sz)) = crate::window::expanded_sha256_and_size(&prepared_macho) else {
+            refuse!("incoming Mach-O Stage 1 cannot be expanded for this chip's execute window");
+        };
+        (sha, Some(sz))
+    } else {
+        (sha256(&prepared_macho), None)
+    };
+
+    let new_macho_sha = hex(&sha256(&prepared_macho));
+    let new_raw_sha = hex(&sha256(&prepared_raw));
+    let receipt_window = receipt.get("executeWindowSize").and_then(Value::as_u64);
+    let expected_window = execute_window.then_some(crate::window::EXECUTE_WINDOW_SIZE);
+    let cleanup_pending = receipt
+        .get("stage1CleanupPending")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if args.policy_mode == PolicyMode::Stage1Only
+        && !cleanup_pending
+        && receipt.str_field("stage1SHA256") == Some(new_macho_sha.as_str())
+        && receipt.str_field("stage2Path") == Some(expected_stage2_path)
+        && receipt.str_field("mode") == Some(target_boot_mode)
+        && receipt_window == expected_window
+    {
+        refuse!("the requested Stage 1 is already installed");
+    }
+
+    let install_config_json = if recorded_boot_mode != target_boot_mode {
+        if let Some(obj) = config.as_object_mut() {
+            obj.insert("bootMode".into(), Value::Str(target_boot_mode.into()));
+        }
+        Some(config.to_pretty_string().into_bytes())
+    } else {
+        None
+    };
+
+    {
+        let obj = manifest
+            .as_object_mut()
+            .ok_or_else(|| Error::Refused(format!("{NATIVE_MANIFEST} is not a JSON object")))?;
+        obj.insert("defaultMode".into(), Value::Str(target_boot_mode.into()));
+        let mut mode_entry = std::collections::BTreeMap::new();
+        mode_entry.insert("espPath".into(), Value::Str(expected_stage2_path.into()));
+        let mut modes = std::collections::BTreeMap::new();
+        modes.insert(target_boot_mode.into(), Value::Object(mode_entry));
+        obj.insert("modes".into(), Value::Object(modes));
+        let files = obj
+            .get_mut("files")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| Error::Refused(format!("{NATIVE_MANIFEST} files is not an object")))?;
+        files.remove("macho/aura-secure-boot.macho");
+        let make_entry = |bytes_len: usize, sha: String| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("bytes".into(), Value::Int(bytes_len as i64));
+            m.insert("sha256".into(), Value::Str(sha));
+            Value::Object(m)
+        };
+        files.insert(
+            "raw/aura-raw.bin".into(),
+            make_entry(prepared_raw.len(), new_raw_sha),
+        );
+        files.insert(
+            "macho/aura-boot.macho".into(),
+            make_entry(prepared_macho.len(), new_macho_sha),
+        );
+    }
+    let manifest_json = manifest.to_pretty_string().into_bytes();
+
+    println!(
+        "  Stage 1:         {} (native Aurora Installer Mach-O {}, {} bytes, version {}, digest verified={})",
+        resolved.source_label,
+        target_boot_mode,
+        prepared_macho.len(),
+        resolved.version.as_deref().unwrap_or("unknown"),
+        yes(resolved.verified_digest),
+    );
+    let staged_sha = hex(&expected_enrolled_sha256);
+    Ok((
+        StagedBootObject {
+            boot_bin: prepared_raw,
+            step2: None,
+            companions: Vec::new(),
+            native_recovery: Some(firmware::NativeRecoveryStage1 {
+                boot_macho: prepared_macho,
+                manifest_json,
+                install_config_json,
+                expanded_bytes,
+            }),
+        },
+        staged_sha,
         resolved.version,
         hex(&resolved.sha256),
     ))
@@ -4840,10 +5229,18 @@ mod tests {
         } else if len < 0x100 {
             out.push(0x81);
             out.push(len as u8);
-        } else {
+        } else if len < 0x1_0000 {
             out.push(0x82);
             out.push((len >> 8) as u8);
             out.push(len as u8);
+        } else if len < 0x100_0000 {
+            out.push(0x83);
+            out.push((len >> 16) as u8);
+            out.push((len >> 8) as u8);
+            out.push(len as u8);
+        } else {
+            out.push(0x84);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
         }
         out.extend_from_slice(body);
         out
@@ -4906,10 +5303,18 @@ mod tests {
         } else if len < 0x100 {
             out.push(0x81);
             out.push(len as u8);
-        } else {
+        } else if len < 0x1_0000 {
             out.push(0x82);
             out.push((len >> 8) as u8);
             out.push(len as u8);
+        } else if len < 0x100_0000 {
+            out.push(0x83);
+            out.push((len >> 16) as u8);
+            out.push((len >> 8) as u8);
+            out.push(len as u8);
+        } else {
+            out.push(0x84);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
         }
         out.extend_from_slice(&inner);
         out
@@ -5623,7 +6028,11 @@ mod tests {
 
         let esp_dir = tmp.0.join("esp");
         fs::create_dir_all(esp_dir.join("m1n1")).unwrap();
-        fs::write(esp_dir.join("m1n1/boot.bin"), b"stage2-payload").unwrap();
+        fs::write(
+            esp_dir.join("m1n1/boot.bin"),
+            b"stage2-payload##aura_ver##v1.0.0b99\0",
+        )
+        .unwrap();
 
         let old_s1 = tmp.0.join("old-m1n1.bin");
         fs::write(&old_s1, make_legacy_stage1("1.0.0b18")).unwrap();
@@ -5760,9 +6169,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn default_grow_target_matches_installer_6gb_stub() {
+        // Ryan's 20 Dec decision: one 6 GB stub size for upgrades and fresh
+        // installs, matching aurora-installer's 5,999,951,872-byte stub.
+        assert_eq!(DEFAULT_GROW_TARGET_MB << 20, 5_999_951_872);
+        assert_eq!(Args::default().grow_target_mb, DEFAULT_GROW_TARGET_MB);
+    }
+
     fn base_upgrade_args(env: &Env) -> Args {
+        upgrade_args_with_stage1(env, "1.0.0b20-179-gb8c198bd")
+    }
+
+    fn upgrade_args_with_stage1(env: &Env, version: &str) -> Args {
         let new_s1_path = env.tmp.0.join("aura-slim.bin");
-        let new_s1_bytes = make_slim_stage1("1.0.0b20-179-gb8c198bd");
+        let new_s1_bytes = make_slim_stage1(version);
         fs::write(&new_s1_path, &new_s1_bytes).unwrap();
         let s1_sha = hex(&sha256(&new_s1_bytes));
 
@@ -5771,9 +6192,9 @@ mod tests {
             &manifest_path,
             format!(
                 r#"{{
-                  "latest": "v1.0.0b20-179-gb8c198bd",
+                  "latest": "v{version}",
                   "releases": [{{
-                    "tag": "v1.0.0b20-179-gb8c198bd",
+                    "tag": "v{version}",
                     "url": "aura-slim.bin",
                     "sha256": "{s1_sha}",
                     "size": {}
@@ -5897,10 +6318,12 @@ mod tests {
     }
 
     #[test]
-    fn default_stage1_requires_channel_before_writes() {
+    fn unpinned_stage1_channel_refuses_before_writes() {
         let env = build_env("channel-preflight", "27.2", false);
         let mut args = base_upgrade_args(&env);
         let manifest = args.stage1_manifest.take();
+        // Do not depend on the build host's configured release channel.
+        args.aura_version = Some("stable".into());
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let mut sep = SimEnclave::new();
         let before = sha256(&fs::read(&env.isc_img).unwrap());
@@ -5917,6 +6340,7 @@ mod tests {
             assert!(!sep.committed);
             assert_eq!(xid(), start);
             assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
+            args.aura_version = None;
             args.stage1_manifest = manifest.clone();
             fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
         }
@@ -8192,8 +8616,17 @@ mod tests {
 
     #[test]
     fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
-        let env = build_env("full-main-ok", "27.2", false);
-        let mut args = base_upgrade_args(&env);
+        check_stage1_upgrade("full-main-ok", "1.0.0b20-179-gb8c198bd", "1.0.0b21.1");
+    }
+
+    #[test]
+    fn stage1_only_b21_to_b23() {
+        check_stage1_upgrade("stage1-b21-b23", "1.0.0b21", "1.0.0b23");
+    }
+
+    fn check_stage1_upgrade(label: &str, installed: &str, next: &str) {
+        let env = build_env(label, "27.2", false);
+        let mut args = upgrade_args_with_stage1(&env, installed);
         args.policy_mode = Args::default().policy_mode;
         assert_eq!(args.policy_mode, PolicyMode::FullMainAndRecovery);
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
@@ -8442,13 +8875,14 @@ mod tests {
         assert_eq!(final_st.phase, Phase::Finalized);
         assert_eq!(final_st.policy_kind, Some(PolicyKind::FullMainAndRecovery));
         assert!(final_st.boot_restitched);
+        assert_eq!(final_st.staged_stage1_version.as_deref(), Some(installed));
 
         let mut only = base_upgrade_args(&env);
         only.policy_mode = PolicyMode::Stage1Only;
         only.ipsw = None;
         only.apticket = None;
         let incoming = env.tmp.0.join("next-aura.bin");
-        let mut local = make_slim_stage1("1.0.0b21.1");
+        let mut local = make_slim_stage1(next);
         local[7] = 0x14;
         local[640..649].copy_from_slice(b"mcc,t8112");
         fs::write(&incoming, &local).unwrap();
@@ -8508,7 +8942,7 @@ mod tests {
         assert_eq!(staged.phase, Phase::ReadyForRecovery);
         assert_eq!(staged.target_firmware, "27.2");
         assert_eq!(staged.input_stage1_sha256, Some(hex(&sha256(&local))));
-        assert_eq!(staged.staged_stage1_version.as_deref(), Some("1.0.0b21.1"));
+        assert_eq!(staged.staged_stage1_version.as_deref(), Some(next));
         assert_eq!(sha256(&fs::read(&env.isc_img).unwrap()), before);
         status_with_startup(&only, &startup).unwrap();
         {
@@ -8550,6 +8984,7 @@ mod tests {
         let done = UpgradeState::load(state_p, &env.container_uuid, &env.vgid).unwrap().unwrap();
         assert_eq!(done.policy_mode, PolicyMode::Stage1Only);
         assert_eq!(done.phase, Phase::Finalized);
+        assert_eq!(done.staged_stage1_version.as_deref(), Some(next));
         assert_eq!(done.target_firmware, "27.2");
         assert!(!boot::has_retired_policy(&env.isc_img, &done.vgid).unwrap());
     }
@@ -8862,5 +9297,975 @@ mod tests {
             (iscp::path(&env.vgid, &gen_high, Part::Recovery), rec_old),
         ]);
         run_verify(&verify_args).unwrap();
+    }
+
+    fn der_int_u64(v: u64) -> Vec<u8> {
+        let be = v.to_be_bytes();
+        let first = be.iter().position(|&b| b != 0).unwrap_or(7);
+        let mut body = Vec::new();
+        if be[first] & 0x80 != 0 {
+            body.push(0);
+        }
+        body.extend_from_slice(&be[first..]);
+        der_tlv(0x02, &body)
+    }
+
+    fn im4p_compressed(kind: &[u8; 4], compressed: &[u8], uncompressed_size: u64) -> Vec<u8> {
+        der_seq(&[
+            der_ia5(b"IM4P"),
+            der_ia5(kind),
+            der_ia5(b"synthetic-compressed"),
+            der_oct(compressed),
+            der_seq(&[der_int_u64(1), der_int_u64(uncompressed_size)]),
+        ])
+    }
+
+    fn make_native_slim_raw(ver: &str, soc: &str) -> Vec<u8> {
+        let mut raw = vec![0u8; 0x18000];
+        let raw_len = raw.len();
+        raw[7] = 0x14;
+        raw[0x808..0x810].copy_from_slice(b"AURALOAD");
+        raw[0x810..0x814].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x814..0x818].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x818..0x820].copy_from_slice(&(raw_len as u64).to_le_bytes());
+        let tag = format!("chosen.aurora,aura-stage1-version={ver}\0");
+        raw[0x900..0x900 + tag.len()].copy_from_slice(tag.as_bytes());
+        let compat = format!("mcc,{soc}\0");
+        raw[0xa00..0xa00 + compat.len()].copy_from_slice(compat.as_bytes());
+        raw[0x1000..0x1010].copy_from_slice(b"AURORA-S1-CFG01\0");
+        raw[0x1010..0x1014].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x1014..0x1018].copy_from_slice(&0u32.to_le_bytes());
+        raw[raw_len - 8..].copy_from_slice(b"STACKBOT");
+        raw
+    }
+
+    /// Populate a test stub on 27.2 as an authentic native macOS Aurora Installer
+    /// (`Aurora Installer.app`) stub, returning `(vars, raw_v1, macho_v1, active_nsih)`.
+    fn install_native_stub_layout(
+        env: &Env,
+        chip_hex: &str,
+        soc: &str,
+        execute_window: bool,
+        installed_ver: &str,
+    ) -> (Vec<String>, Vec<u8>, Vec<u8>, String) {
+        use crate::edit::{Content, Op};
+        use crate::system::{
+            BOOT_BIN, BOOT_MACHO, IAPM_OFF, NATIVE_INSTALL_CONFIG, NATIVE_MACHO_STAGE1,
+            NATIVE_MANIFEST, NATIVE_RAW_STAGE1, NATIVE_RECEIPT, STEP2,
+        };
+
+        let esp_uuid = "11111111-2222-3333-4444-555555555555";
+        let boot_mode = if execute_window { "macho" } else { "macho-standard" };
+        let stage2_rel = if execute_window {
+            "m1n1/boot-ctxr.bin"
+        } else {
+            "m1n1/boot.bin"
+        };
+        let stage2_bytes = b"stage2-payload##aura_ver##v1.0.0b99\0".to_vec();
+        fs::create_dir_all(env.esp_dir.join("m1n1")).unwrap();
+        fs::write(env.esp_dir.join(stage2_rel), &stage2_bytes).unwrap();
+
+        let vars = vec![
+            format!("chosen.asahi,efi-system-partition={esp_uuid}"),
+            format!("chainload={esp_uuid};{stage2_rel}"),
+        ];
+        let raw_unfilled = make_native_slim_raw(installed_ver, soc);
+        let macho_unfilled = crate::window::build_test_aura_macho(&raw_unfilled);
+        let raw_filled = m1n1::prepare(&raw_unfilled, Format::Raw, &vars).unwrap();
+        let macho_filled =
+            crate::window::fill_macho(&macho_unfilled, &raw_unfilled, &raw_filled).unwrap();
+
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: Some(env.tmp.0.join("upgrade.journal")),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let vgid_s = s.stub.vgid_text();
+        let sys_uuid = uuid_text(&s.stub.vol(Role::System).uuid);
+        let preboot_uuid = uuid_text(&s.stub.vol(Role::Preboot).uuid);
+        let active = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
+
+        // Update Preboot Restore BuildManifest.plist chip + version to 27.2 / chip_hex.
+        let restore_bm = format!("{vgid_s}/Restore/BuildManifest.plist");
+        let old_bm = String::from_utf8(s.stub.read(Role::Preboot, &restore_bm, 1 << 20).unwrap())
+            .unwrap();
+        let new_bm = old_bm
+            .replace("<string>13.5</string>", "<string>27.2</string>")
+            .replace("<string>22G74</string>", "<string>26B123</string>")
+            .replace("<string>0x8112</string>", &format!("<string>{chip_hex}</string>"));
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                Op::Remove {
+                    path: restore_bm.clone(),
+                },
+                Op::Write {
+                    path: restore_bm,
+                    content: Content::Bytes(new_bm.into_bytes()),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let iapm_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>AppName</key><string>Aurora Installer.app</string>
+<key>ProductBuildVersion</key><string>00A191</string>
+<key>ProductVersion</key><string>12.1</string>
+</dict></plist>"#;
+        let native_step2 = "#!/bin/sh\nset -eu\nresources=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\nexec \"$resources/../../../Aurora Installer.app/Contents/MacOS/OmarchyRecovery\" \"$@\"\n";
+        let config_json = format!(
+            r#"{{
+  "schema": 2,
+  "volumeName": "Aurora Linux",
+  "systemUUID": "{sys_uuid}",
+  "groupUUID": "{vgid_s}",
+  "prebootUUID": "{preboot_uuid}",
+  "espUUID": "{}",
+  "bootMode": "{boot_mode}",
+  "stage2Path": "{stage2_rel}",
+  "bootstrap": null
+}}"#,
+            esp_uuid.to_ascii_uppercase()
+        );
+        let manifest_json = format!(
+            r#"{{
+  "schema": 2,
+  "defaultMode": "{boot_mode}",
+  "modes": {{
+    "{boot_mode}": {{
+      "espPath": "{stage2_rel}"
+    }}
+  }},
+  "files": {{
+    "raw/aura-raw.bin": {{
+      "bytes": {},
+      "sha256": "{}"
+    }},
+    "macho/aura-boot.macho": {{
+      "bytes": {},
+      "sha256": "{}"
+    }},
+    "raw/boot.bin": {{
+      "bytes": {},
+      "sha256": "{}"
+    }}
+  }}
+}}"#,
+            raw_filled.len(),
+            hex(&sha256(&raw_filled)),
+            macho_filled.len(),
+            hex(&sha256(&macho_filled)),
+            stage2_bytes.len(),
+            hex(&sha256(&stage2_bytes)),
+        );
+        let window_field = if execute_window {
+            format!(",\n  \"executeWindowSize\": {}", crate::window::EXECUTE_WINDOW_SIZE)
+        } else {
+            String::new()
+        };
+        let receipt_json = format!(
+            r#"{{
+  "schema": 1,
+  "status": "installed",
+  "mode": "{boot_mode}",
+  "stage1SHA256": "{}",
+  "stage2Path": "{stage2_rel}",
+  "stage2SHA256": "{}"{window_field}
+}}"#,
+            hex(&sha256(&macho_filled)),
+            hex(&sha256(&stage2_bytes)),
+        );
+
+        let sys_ops = vec![
+            Op::Mkdir { path: "Aurora Installer.app".into() },
+            Op::Mkdir { path: "Aurora Installer.app/Contents".into() },
+            Op::Mkdir { path: "Aurora Installer.app/Contents/MacOS".into() },
+            Op::Write {
+                path: "Aurora Installer.app/Contents/MacOS/OmarchyRecovery".into(),
+                content: Content::Bytes(b"#!/bin/sh\n".to_vec()),
+                mode: 0o755,
+            },
+            Op::Mkdir { path: "Aurora".into() },
+            Op::Mkdir { path: "Aurora/Recovery".into() },
+            Op::Mkdir { path: "Aurora/Recovery/InstallData".into() },
+            Op::Mkdir { path: "Aurora/Recovery/InstallData/AuraPayloads".into() },
+            Op::Mkdir { path: "Aurora/Recovery/InstallData/AuraPayloads/raw".into() },
+            Op::Mkdir { path: "Aurora/Recovery/InstallData/AuraPayloads/macho".into() },
+            Op::Mkdir { path: "Aurora/Recovery/State".into() },
+            Op::Remove { path: IAPM_OFF.into() },
+            Op::Write {
+                path: IAPM_OFF.into(),
+                content: Content::Bytes(iapm_plist.as_bytes().to_vec()),
+                mode: 0o644,
+            },
+            Op::Remove { path: STEP2.into() },
+            Op::Write {
+                path: STEP2.into(),
+                content: Content::Bytes(native_step2.as_bytes().to_vec()),
+                mode: 0o755,
+            },
+            Op::Remove { path: BOOT_BIN.into() },
+            Op::Write {
+                path: BOOT_BIN.into(),
+                content: Content::Bytes(raw_filled.clone()),
+                mode: 0o644,
+            },
+            Op::Write {
+                path: BOOT_MACHO.into(),
+                content: Content::Bytes(macho_filled.clone()),
+                mode: 0o644,
+            },
+            Op::Write {
+                path: NATIVE_INSTALL_CONFIG.into(),
+                content: Content::Bytes(config_json.into_bytes()),
+                mode: 0o600,
+            },
+            Op::Write {
+                path: NATIVE_MANIFEST.into(),
+                content: Content::Bytes(manifest_json.into_bytes()),
+                mode: 0o600,
+            },
+            Op::Write {
+                path: NATIVE_RAW_STAGE1.into(),
+                content: Content::Bytes(raw_filled.clone()),
+                mode: 0o600,
+            },
+            Op::Write {
+                path: NATIVE_MACHO_STAGE1.into(),
+                content: Content::Bytes(macho_filled.clone()),
+                mode: 0o600,
+            },
+            Op::Write {
+                path: "Aurora/Recovery/InstallData/AuraPayloads/raw/boot.bin".into(),
+                content: Content::Bytes(stage2_bytes),
+                mode: 0o600,
+            },
+            Op::Write {
+                path: NATIVE_RECEIPT.into(),
+                content: Content::Bytes(receipt_json.into_bytes()),
+                mode: 0o600,
+            },
+        ];
+        crate::edit::apply(&mut s.stub, Role::System, &sys_ops, |_| Ok(())).unwrap();
+
+        // Enroll macho_filled (unpadded on M1–M3, LZFSE-compressed expanded on M4/M5/Neo).
+        let fuos_im4p = if execute_window {
+            let (compressed, total_size) = crate::window::test_expand_macho_lzfse(&macho_filled);
+            im4p_compressed(b"fuos", &compressed, total_size)
+        } else {
+            im4p(b"fuos", &macho_filled)
+        };
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+        let kc_dir = format!("{vgid_s}/boot/{active}/System/Library/Caches/com.apple.kernelcaches");
+        let mut pb_ops: Vec<Op> = {
+            let vol = s.stub.volume(Role::Preboot).unwrap();
+            if let Some(dir) = crate::stub::find(&vol, &kc_dir).unwrap() {
+                crate::stub::list(&vol, &dir)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(n, _)| n.starts_with("kernelcache.custom."))
+                    .map(|(n, _)| Op::Remove {
+                        path: format!("{kc_dir}/{n}"),
+                    })
+                    .collect()
+            } else {
+                vec![Op::Mkdir { path: kc_dir.clone() }]
+            }
+        };
+        pb_ops.push(Op::Write {
+            path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+            content: Content::Bytes(enrolled_img4),
+            mode: 0o644,
+        });
+        crate::edit::apply(&mut s.stub, Role::Preboot, &pb_ops, |_| Ok(())).unwrap();
+        drop(s);
+
+        // Update iSCPreboot LocalPolicy to bind active nsih + new coih.
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&active).unwrap();
+        let lpnh = hex_upper(&[0x44u8; 48]);
+        let main_pol = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 1, b':', 0x22]),
+            &im4m(
+                &[
+                    (b"nsih", der_oct(&nsih_bytes)),
+                    (b"coih", der_oct(&coih_bytes)),
+                ],
+                &[],
+            ),
+        );
+        let rec_pol = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 1, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        let old_files: Vec<String> = isc
+            .listing()
+            .unwrap()
+            .get(&env.vgid)
+            .into_iter()
+            .flat_map(|m| {
+                m.iter()
+                    .flat_map(|(k, parts)| parts.iter().map(move |p| iscp::path(&env.vgid, k, *p)))
+            })
+            .collect();
+        if !old_files.is_empty() {
+            isc.remove(&old_files).unwrap();
+        }
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &lpnh, Part::Main), main_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Recovery), rec_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
+        ])
+        .unwrap();
+
+        (vars, raw_filled, macho_filled, active)
+    }
+
+    fn simulate_native_recovery_enrollment(env: &Env, active: &str, execute_window: bool) {
+        use crate::edit::{Content, Op};
+        use crate::system::{
+            BOOT_BIN, BOOT_MACHO, IAPM, IAPM_OFF, NATIVE_MACHO_STAGE1, NATIVE_MANIFEST,
+            NATIVE_RAW_STAGE1, NATIVE_RECEIPT, SV, SV_OFF,
+        };
+
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: Some(env.tmp.0.join("upgrade.journal")),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let vgid_s = s.stub.vgid_text();
+        let raw = s.stub.read(Role::System, NATIVE_RAW_STAGE1, boot::OBJECT_LIMIT).unwrap();
+        let macho = s.stub.read(Role::System, NATIVE_MACHO_STAGE1, boot::OBJECT_LIMIT).unwrap();
+        let manifest_bytes = s.stub.read(Role::System, NATIVE_MANIFEST, 1 << 20).unwrap();
+        let manifest = crate::json::parse(std::str::from_utf8(&manifest_bytes).unwrap()).unwrap();
+        let files = manifest.get("files").unwrap();
+        assert_eq!(
+            files.get("raw/aura-raw.bin").unwrap().str_field("sha256"),
+            Some(hex(&sha256(&raw)).as_str())
+        );
+        assert_eq!(
+            files.get("macho/aura-boot.macho").unwrap().str_field("sha256"),
+            Some(hex(&sha256(&macho)).as_str())
+        );
+
+        let fuos_im4p = if execute_window {
+            let (compressed, total_size) = crate::window::test_expand_macho_lzfse(&macho);
+            im4p_compressed(b"fuos", &compressed, total_size)
+        } else {
+            im4p(b"fuos", &macho)
+        };
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let enrolled_img4 = img4_wrap(&fuos_im4p, &fuos_im4m);
+        let kc_dir = format!("{vgid_s}/boot/{active}/System/Library/Caches/com.apple.kernelcaches");
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[Op::Write {
+                path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                content: Content::Bytes(enrolled_img4),
+                mode: 0o644,
+            }],
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let receipt_bytes = s.stub.read(Role::System, NATIVE_RECEIPT, 65_536).unwrap();
+        let mut receipt = crate::json::parse(std::str::from_utf8(&receipt_bytes).unwrap()).unwrap();
+        receipt
+            .as_object_mut()
+            .unwrap()
+            .insert("stage1SHA256".into(), crate::json::Value::Str(hex(&sha256(&macho))));
+        crate::edit::apply(
+            &mut s.stub,
+            Role::System,
+            &[
+                Op::Remove { path: BOOT_BIN.into() },
+                Op::Write {
+                    path: BOOT_BIN.into(),
+                    content: Content::Bytes(raw),
+                    mode: 0o644,
+                },
+                Op::Remove { path: BOOT_MACHO.into() },
+                Op::Write {
+                    path: BOOT_MACHO.into(),
+                    content: Content::Bytes(macho),
+                    mode: 0o644,
+                },
+                Op::Remove { path: NATIVE_RECEIPT.into() },
+                Op::Write {
+                    path: NATIVE_RECEIPT.into(),
+                    content: Content::Bytes(receipt.to_pretty_string().into_bytes()),
+                    mode: 0o600,
+                },
+                Op::Rename {
+                    from: IAPM.into(),
+                    to: IAPM_OFF.into(),
+                },
+                Op::Rename {
+                    from: SV_OFF.into(),
+                    to: SV.into(),
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        drop(s);
+
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(active).unwrap();
+        let lpnh = hex_upper(&[0x44u8; 48]);
+        let main_pol = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 2, b':', 0x22]),
+            &im4m(
+                &[
+                    (b"nsih", der_oct(&nsih_bytes)),
+                    (b"coih", der_oct(&coih_bytes)),
+                ],
+                &[],
+            ),
+        );
+        let rec_pol = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 2, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        isc.remove(&[
+            iscp::path(&env.vgid, &lpnh, Part::Main),
+            iscp::path(&env.vgid, &lpnh, Part::Recovery),
+            iscp::path(&env.vgid, &lpnh, Part::Fuos),
+        ])
+        .unwrap();
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &lpnh, Part::Main), main_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Recovery), rec_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
+        ])
+        .unwrap();
+    }
+
+    #[test]
+    fn native_installer_macho_standard_upgrade_aura_disarm_rollback_verify_finalize() {
+        use crate::edit::{Content, Op};
+        use crate::system::{
+            BOOT_MACHO, NATIVE_MACHO_STAGE1, NATIVE_PENDING, NATIVE_RECEIPT,
+        };
+
+        let env = build_env("native-macho-std", "27.2", false);
+        let (_vars, raw_v1, macho_v1, active) =
+            install_native_stub_layout(&env, "0x8112", "t8112", false, "1.0.0b21");
+
+        // 1. inspect + verify_paired_stage1 succeed even though boot.bin != enrolled.
+        let ro = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: Some(env.tmp.0.join("upgrade.journal")),
+                isc: Some(env.isc_img.clone()),
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        let sys = SystemState::read(&ro.stub).unwrap();
+        assert_eq!(sys.boot_bin.as_deref(), Some(raw_v1.as_slice()));
+        assert_eq!(sys.boot_macho.as_deref(), Some(macho_v1.as_slice()));
+        let enrolled = boot::enrolled(&ro.stub).unwrap().unwrap();
+        assert_ne!(sha256(&raw_v1), enrolled.payload_sha256);
+        assert_eq!(
+            sys.enrolled_match(&enrolled),
+            Some(crate::system::EnrolledStage1Match::BootMacho)
+        );
+        firmware::verify_paired_stage1(&ro, &sys, &active, true).unwrap();
+        crate::inspect::run(&ro, false).unwrap();
+        drop(ro);
+
+        // 2. Fail-closed: corrupt boot.macho so neither boot.bin nor boot.macho matches -> REFUSED.
+        {
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            let mut bad_macho = macho_v1.clone();
+            bad_macho[0x10900] ^= 1;
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[
+                    Op::Remove { path: BOOT_MACHO.into() },
+                    Op::Write {
+                        path: BOOT_MACHO.into(),
+                        content: Content::Bytes(bad_macho),
+                        mode: 0o644,
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+            let bad_sys = SystemState::read(&s.stub).unwrap();
+            let err = firmware::verify_paired_stage1(&s, &bad_sys, &active, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("matches neither boot.bin nor boot.macho"), "{err}");
+            // Restore good boot.macho.
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[
+                    Op::Remove { path: BOOT_MACHO.into() },
+                    Op::Write {
+                        path: BOOT_MACHO.into(),
+                        content: Content::Bytes(macho_v1.clone()),
+                        mode: 0o644,
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+
+        // Prepare incoming v1.0.0b23 directory with both aura.bin and aura-boot.macho.
+        let next_dir = env.tmp.0.join("next-b23");
+        fs::create_dir_all(&next_dir).unwrap();
+        let raw_v2_unfilled = make_native_slim_raw("1.0.0b23", "t8112");
+        let macho_v2_unfilled = crate::window::build_test_aura_macho(&raw_v2_unfilled);
+        fs::write(next_dir.join("aura.bin"), &raw_v2_unfilled).unwrap();
+
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut aura_args = base_upgrade_args(&env);
+        aura_args.policy_mode = PolicyMode::Stage1Only;
+        aura_args.ipsw = None;
+        aura_args.apticket = None;
+        aura_args.stage1_manifest = None;
+        aura_args.custom = true;
+        aura_args.commit = false;
+        aura_args.aura_version = Some(next_dir.to_string_lossy().into_owned());
+
+        // 3. Raw-only directory without aura-boot.macho -> REFUSED cleanly.
+        let err = run_aura(&aura_args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("aura-boot.macho"), "{err}");
+
+        // Write aura-boot.macho beside aura.bin.
+        fs::write(next_dir.join("aura-boot.macho"), &macho_v2_unfilled).unwrap();
+
+        // 4. installation.pending.json present -> REFUSED cleanly.
+        {
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[Op::Write {
+                    path: NATIVE_PENDING.into(),
+                    content: Content::Bytes(b"{}\n".to_vec()),
+                    mode: 0o600,
+                }],
+                |_| Ok(()),
+            )
+            .unwrap();
+            drop(s);
+            let err = run_aura(&aura_args, &mut startup).unwrap_err().to_string();
+            assert!(err.contains("installation.pending.json"), "{err}");
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[Op::Remove {
+                    path: NATIVE_PENDING.into(),
+                }],
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+
+        // 5. Custom owner key in installation.json -> REFUSED cleanly.
+        {
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            let orig_receipt = s.stub.read(Role::System, NATIVE_RECEIPT, 65_536).unwrap();
+            let mut parsed =
+                crate::json::parse(std::str::from_utf8(&orig_receipt).unwrap()).unwrap();
+            parsed
+                .as_object_mut()
+                .unwrap()
+                .insert("startupKeys".into(), crate::json::Value::Str("owner".into()));
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[
+                    Op::Remove { path: NATIVE_RECEIPT.into() },
+                    Op::Write {
+                        path: NATIVE_RECEIPT.into(),
+                        content: Content::Bytes(parsed.to_pretty_string().into_bytes()),
+                        mode: 0o600,
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+            drop(s);
+            let err = run_aura(&aura_args, &mut startup).unwrap_err().to_string();
+            assert!(err.contains("owner key"), "{err}");
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            crate::edit::apply(
+                &mut s.stub,
+                Role::System,
+                &[
+                    Op::Remove { path: NATIVE_RECEIPT.into() },
+                    Op::Write {
+                        path: NATIVE_RECEIPT.into(),
+                        content: Content::Bytes(orig_receipt),
+                        mode: 0o600,
+                    },
+                ],
+                |_| Ok(()),
+            )
+            .unwrap();
+        }
+
+        // 6. Dry-run succeeds without touching disk.
+        run_aura(&aura_args, &mut startup).unwrap();
+
+        // 7. Commit stages native payload files and arms Aurora Installer.app,
+        //    leaving Finish Installation boot.bin/boot.macho untouched until Recovery.
+        aura_args.commit = true;
+        run_aura(&aura_args, &mut startup).unwrap();
+        {
+            let ro = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: false,
+                },
+                false,
+            )
+            .unwrap();
+            let armed = SystemState::read(&ro.stub).unwrap();
+            assert_eq!(armed.markers(), Markers::Armed);
+            assert_eq!(armed.boot_bin.as_deref(), Some(raw_v1.as_slice()));
+            assert_eq!(armed.boot_macho.as_deref(), Some(macho_v1.as_slice()));
+            let staged_macho = ro
+                .stub
+                .read(Role::System, NATIVE_MACHO_STAGE1, boot::OBJECT_LIMIT)
+                .unwrap();
+            assert_eq!(m1n1::version(&staged_macho).as_deref(), Some("1.0.0b23"));
+        }
+
+        // 8. Rollback restores exact pre-upgrade native Recovery files and markers.
+        run_rollback(&aura_args, &mut startup).unwrap();
+        {
+            let ro = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: false,
+                },
+                false,
+            )
+            .unwrap();
+            let restored = SystemState::read(&ro.stub).unwrap();
+            assert_eq!(restored.markers(), Markers::Installed);
+            let restored_macho = ro
+                .stub
+                .read(Role::System, NATIVE_MACHO_STAGE1, boot::OBJECT_LIMIT)
+                .unwrap();
+            assert_eq!(restored_macho, macho_v1);
+        }
+
+        // 9. Stage again, test standalone `stage1::disarm` works before Recovery, then rollback.
+        run_aura(&aura_args, &mut startup).unwrap();
+        {
+            let mut s = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: true,
+                },
+                true,
+            )
+            .unwrap();
+            crate::stage1::disarm(&mut s).unwrap();
+            assert_eq!(SystemState::read(&s.stub).unwrap().markers(), Markers::Installed);
+            // Undo remaining stage-stage1 step and clean state file before final run.
+            crate::stage1::rollback(&mut s).unwrap();
+        }
+        let _ = fs::remove_file(aura_args.state_path.as_ref().unwrap());
+
+        // 10. Stage again, simulate Recovery enrolling b23, then --verify and --finalize!
+        run_aura(&aura_args, &mut startup).unwrap();
+        simulate_native_recovery_enrollment(&env, &active, false);
+
+        let mut verify_args = base_upgrade_args(&env);
+        verify_args.action = Action::Verify;
+        verify_args.commit = false;
+        run_verify(&verify_args).unwrap();
+
+        let mut fin_args = base_upgrade_args(&env);
+        fin_args.action = Action::Finalize;
+        fin_args.commit = true;
+        run_finalize(&fin_args).unwrap();
+
+        let final_st = UpgradeState::load(
+            aura_args.state_path.as_ref().unwrap(),
+            &env.container_uuid,
+            &env.vgid,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(final_st.phase, Phase::Finalized);
+
+        // 11. Re-running upgrade-aura with the same b23 is refused as already installed.
+        let err = run_aura(&aura_args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("already installed"), "{err}");
+    }
+
+    #[test]
+    fn native_installer_execute_window_macho_verify_and_upgrade_aura_from_zip() {
+        let env = build_env("native-macho-ew", "27.2", false);
+        let (vars, raw_v1, macho_v1, active) =
+            install_native_stub_layout(&env, "0x6040", "t6040", true, "1.0.0b21");
+
+        // 1. Verify enrolled compressed execute-window Stage 1 matches unpadded boot.macho,
+        //    and tampering 1 byte in boot.macho fails closed.
+        {
+            let ro = Session::open(
+                Options {
+                    device: env.stub_img.clone(),
+                    container: Some(env.container_uuid),
+                    journal: Some(env.tmp.0.join("upgrade.journal")),
+                    isc: Some(env.isc_img.clone()),
+                    commit: false,
+                },
+                false,
+            )
+            .unwrap();
+            let mut sys = SystemState::read(&ro.stub).unwrap();
+            let enrolled = boot::enrolled(&ro.stub).unwrap().unwrap();
+            assert_ne!(sha256(&raw_v1), enrolled.payload_sha256);
+            assert_ne!(sha256(&macho_v1), enrolled.payload_sha256);
+            assert_eq!(
+                sys.enrolled_match(&enrolled),
+                Some(crate::system::EnrolledStage1Match::BootMachoExpanded)
+            );
+            sys.boot_macho.as_mut().unwrap()[0x10900] ^= 1;
+            assert_eq!(sys.enrolled_match(&enrolled), None);
+        }
+
+        // 2. Build a local Stage 1 release .zip containing both aura.bin and aura-boot.macho.
+        let raw_v2_unfilled = make_native_slim_raw("1.0.0b23", "t6040");
+        let macho_v2_unfilled = crate::window::build_test_aura_macho(&raw_v2_unfilled);
+        let raw_v2_filled = m1n1::prepare(&raw_v2_unfilled, Format::Raw, &vars).unwrap();
+        let macho_v2_filled =
+            crate::window::fill_macho(&macho_v2_unfilled, &raw_v2_unfilled, &raw_v2_filled)
+                .unwrap();
+        let (expected_v2_enrolled_sha, _) =
+            crate::window::expanded_sha256_and_size(&macho_v2_filled).unwrap();
+
+        let zip_bytes = crate::zip::tests::archive(&[
+            ("aura.bin", &raw_v2_unfilled, 0o100644),
+            ("aura-boot.macho", &macho_v2_unfilled, 0o100644),
+        ]);
+        let zip_path = env.tmp.0.join("aura-1.0.0b23-stage1.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut aura_args = base_upgrade_args(&env);
+        aura_args.policy_mode = PolicyMode::Stage1Only;
+        aura_args.ipsw = None;
+        aura_args.apticket = None;
+        aura_args.stage1_manifest = None;
+        aura_args.soc = Some("t6040".into());
+        aura_args.stage1 = Some(zip_path.to_string_lossy().into_owned());
+        aura_args.commit = true;
+
+        run_aura(&aura_args, &mut startup).unwrap();
+        let staged = UpgradeState::load(
+            aura_args.state_path.as_ref().unwrap(),
+            &env.container_uuid,
+            &env.vgid,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            staged.staged_stage1_sha256.as_deref(),
+            Some(hex(&expected_v2_enrolled_sha).as_str())
+        );
+
+        // 3. Simulate Recovery expanding + compressing + enrolling b23, then finalize
+        //    (which runs check_state_matches_postboot + verify_post_boot + verify_paired_stage1).
+        simulate_native_recovery_enrollment(&env, &active, true);
+        let mut fin_args = base_upgrade_args(&env);
+        fin_args.action = Action::Finalize;
+        fin_args.commit = true;
+        run_finalize(&fin_args).unwrap();
+
+        let final_st = UpgradeState::load(
+            aura_args.state_path.as_ref().unwrap(),
+            &env.container_uuid,
+            &env.vgid,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(final_st.phase, Phase::Finalized);
+    }
+
+    #[test]
+    fn legacy_boot_bin_only_stub_refuses_mismatch_unchanged() {
+        use crate::edit::{Content, Op};
+
+        let env = build_env("legacy-mismatch", "27.2", false);
+        let mut s = Session::open(
+            Options {
+                device: env.stub_img.clone(),
+                container: Some(env.container_uuid),
+                journal: Some(env.tmp.0.join("upgrade.journal")),
+                isc: Some(env.isc_img.clone()),
+                commit: true,
+            },
+            true,
+        )
+        .unwrap();
+        let mut sys = SystemState::read(&s.stub).unwrap();
+        assert!(sys.boot_macho.is_none());
+        let boot_bin = sys.boot_bin.clone().unwrap();
+        let active = boot::active(&s.stub, Role::Preboot).unwrap().unwrap();
+        let vgid_s = s.stub.vgid_text();
+
+        let fuos_im4p = im4p(b"fuos", &boot_bin);
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih_bytes = sha384(&fuos_im4m);
+        let coih_hex = hex_upper(&coih_bytes);
+        let kc_dir = format!("{vgid_s}/boot/{active}/System/Library/Caches/com.apple.kernelcaches");
+        crate::edit::apply(
+            &mut s.stub,
+            Role::Preboot,
+            &[
+                Op::Mkdir { path: kc_dir.clone() },
+                Op::Write {
+                    path: format!("{kc_dir}/kernelcache.custom.{coih_hex}"),
+                    content: Content::Bytes(img4_wrap(&fuos_im4p, &fuos_im4m)),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        let nsih_bytes: [u8; 48] = crate::hash::parse_hex(&active).unwrap();
+        let lpnh = hex_upper(&[0x33u8; 48]);
+        let main_pol = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 1, b':', 0x22]),
+            &im4m(
+                &[
+                    (b"nsih", der_oct(&nsih_bytes)),
+                    (b"coih", der_oct(&coih_bytes)),
+                ],
+                &[],
+            ),
+        );
+        let rec_pol = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 1, b':', 0x22]),
+            &im4m(&[(b"nsih", der_oct(&nsih_bytes))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        let old_files: Vec<String> = isc
+            .listing()
+            .unwrap()
+            .get(&env.vgid)
+            .into_iter()
+            .flat_map(|m| {
+                m.iter()
+                    .flat_map(|(k, parts)| parts.iter().map(move |p| iscp::path(&env.vgid, k, *p)))
+            })
+            .collect();
+        if !old_files.is_empty() {
+            isc.remove(&old_files).unwrap();
+        }
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &lpnh, Part::Main), main_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Recovery), rec_pol),
+            (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
+        ])
+        .unwrap();
+        drop(isc);
+
+        // Matching boot.bin passes.
+        firmware::verify_paired_stage1(&s, &sys, &active, true).unwrap();
+        // Tamper boot_bin in memory so it mismatches enrolled Stage 1 -> exact legacy message.
+        sys.boot_bin.as_mut().unwrap()[0] ^= 0xff;
+        let err = firmware::verify_paired_stage1(&s, &sys, &active, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("the enrolled Stage 1 is not boot.bin"), "{err}");
     }
 }

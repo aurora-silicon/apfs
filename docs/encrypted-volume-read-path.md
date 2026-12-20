@@ -18,7 +18,7 @@ volumes with a key for each file, not yet tried on hardware.**
   volume on Apple silicon, can be mounted for writing with `-o experiment`
   (without it, it mounts read-only), unless macOS 27 made it: macOS 27 sets
   incompatible feature 0x40, which the write path does not understand yet,
-  so such a volume mounts read-only. New regular files do not get a key of their own: they
+  so such a volume mounts read-only. By default new regular files
   are created as protection class C and written under the volume key
   (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`), and the module logs that it does so
   (`crates/apfuse-fs/src/ops.rs`, `crates/apfs-kmod/src/mount.rs`).
@@ -31,8 +31,34 @@ volumes with a key for each file, not yet tried on hardware.**
   software stand-in for the enclave that ciphers by key and DUN, so a block
   under the wrong key or tweak reads back as noise. None of it has run on
   hardware: the only volumes with a key for each file on our Macs are ones
-  they boot from. The Secure Enclave call that makes a new file key
-  (`apfs_sep_new_file_key`) is wired up, but no write path reaches it.
+  they boot from.
+
+### Experimental file key creation
+
+The module build defaults to volume-key creation. A validation build with
+`make -C kmod LLVM=1 APFS_OWN_KEYS=1` enables the `own_keys` mount option.
+It requires `rw,experiment,own_keys` together, a writable live encrypted
+volume with `ONEKEY` clear, a unique nonzero volume UUID, 4096-byte blocks
+and SEP-backed keys. An unsupported request fails before orphan recovery.
+Shared mounts must agree on the policy and remounts cannot enable it.
+Incompatible feature `0x40` still prevents writes.
+
+Each new regular file gets an empty stream, a stream reference and a
+`CRYPTO_STATE` under its inode ID in one transaction. The key returned by
+`apfs_sep_new_file_key` is discarded after wrapping. The first I/O unwraps the
+stored record through the normal read path. This lets a failed create reuse
+the same ID without reusing a cached key. Key creation or attribute failure
+aborts the entire operation. Existing files and streamed xattrs keep their
+usual policy. Own-key extents use logical block numbers as tweaks.
+
+**This layout still needs macOS validation.** Before any hardware write,
+compare a macOS-created empty keyed file and its first extent on an isolated
+disposable container. Check the inode ID, stream records, class C without
+`PROT_CLASS_EXPLICIT`, version 6.0, zero cpflags, metadata OS version,
+revision 1 and the descriptor and extent reference counts. Validate
+synchronous I/O and page-cache writeback, a cold reopen from each OS,
+content hashes and offline filesystem checks before considering wider use.
+A revert cannot remove records already written to disk.
 
 ### Who decides what
 

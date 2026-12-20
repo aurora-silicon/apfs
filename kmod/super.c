@@ -255,6 +255,8 @@ static int apfs_show_options(struct seq_file *seq, struct dentry *root)
 	/* Only an encrypted volume needs it to be written. */
 	if (!sb_rdonly(sb) && (sbi->flags & APFS_VOL_ENCRYPTED))
 		seq_puts(seq, ",experiment");
+	if (sbi->flags & APFS_VOL_OWN_KEYS)
+		seq_puts(seq, ",own_keys");
 	return 0;
 }
 
@@ -276,6 +278,7 @@ struct apfs_fs_context {
 	bool slot_set;
 	bool uuid_set;
 	bool experiment;
+	bool own_keys;
 	uuid_t uuid;
 	char *snapshot;
 	u8 *passphrase;
@@ -307,7 +310,7 @@ static int apfs_read_passphrase(struct fs_context *fc, struct file *file,
 	return 0;
 }
 
-enum { Opt_volume, Opt_volume_uuid, Opt_snapshot, Opt_experiment, Opt_passphrase_fd };
+enum { Opt_volume, Opt_volume_uuid, Opt_snapshot, Opt_experiment, Opt_own_keys, Opt_passphrase_fd };
 
 static const struct fs_parameter_spec apfs_param_spec[] = {
 	fsparam_u32("vol", Opt_volume),
@@ -319,6 +322,7 @@ static const struct fs_parameter_spec apfs_param_spec[] = {
 	 * mount of one takes this flag, and falls back to read-only without it.
 	 */
 	fsparam_flag("experiment", Opt_experiment),
+	fsparam_flag("own_keys", Opt_own_keys),
 	fsparam_fd("passphrase_fd", Opt_passphrase_fd),
 	{}
 };
@@ -369,6 +373,9 @@ static int apfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case Opt_experiment:
 		ctx->experiment = true;
+		break;
+	case Opt_own_keys:
+		ctx->own_keys = true;
 		break;
 	case Opt_passphrase_fd: {
 		struct file *file;
@@ -436,6 +443,7 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 		.snapshot_len = ctx->snapshot ? strlen(ctx->snapshot) : 0,
 		.writable = !(fc->sb_flags & SB_RDONLY),
 		.experiment = ctx->experiment,
+		.own_keys = ctx->own_keys,
 	};
 	struct apfs_volume_info info;
 	struct apfs_sb_info *sbi;
@@ -555,6 +563,10 @@ static bool apfs_same_volume(struct super_block *sb,
 {
 	struct apfs_sb_info *sbi = APFS_SB(sb);
 
+	/* A shared superblock cannot silently change the create policy. */
+	if ((!remount || ctx->own_keys) &&
+	    ctx->own_keys != !!(sbi->flags & APFS_VOL_OWN_KEYS))
+		return false;
 	if (ctx->uuid_set &&
 	    (!(sbi->flags & APFS_VOL_UNIQUE_UUID) ||
 	     !uuid_equal(&ctx->uuid, &sb->s_uuid)))
@@ -569,15 +581,18 @@ static bool apfs_same_volume(struct super_block *sb,
 
 static int apfs_get_tree(struct fs_context *fc)
 {
+	struct apfs_fs_context *ctx = fc->fs_private;
 	int err;
 
+	if (ctx->own_keys && (!ctx->experiment || fc->sb_flags & SB_RDONLY))
+		return invalfc(fc, "own_keys requires rw,experiment");
 	err = get_tree_bdev(fc, apfs_fill_super);
 	if (err)
 		return err;
 	if (!apfs_same_volume(fc->root->d_sb, fc->fs_private, false)) {
 		struct super_block *sb = fc->root->d_sb;
 
-		errorfc(fc, "the device is already mounted as another volume");
+		errorfc(fc, "the device is already mounted with a different volume or key policy");
 		dput(fc->root);
 		fc->root = NULL;
 		deactivate_locked_super(sb);
@@ -597,7 +612,7 @@ static int apfs_reconfigure(struct fs_context *fc)
 	int err;
 
 	if (!apfs_same_volume(sb, fc->fs_private, true))
-		return invalfc(fc, "a remount cannot change the volume");
+		return invalfc(fc, "a remount cannot change the volume or key policy");
 	if (!(fc->sb_flags_mask & SB_RDONLY))
 		return 0;
 	want_ro = !!(fc->sb_flags & SB_RDONLY);

@@ -58,10 +58,10 @@ Encrypted volumes
   is untested on hardware.**
 - **Writing to volumes with a key for each file** (how FileVault keeps a
   Data volume on Apple silicon) is **untested on hardware**. New regular
-  files are created as protection class C under the volume key, not with a
-  key of their own from the Secure Enclave as macOS makes them
-  (`crates/apfuse-fs/src/ops.rs`; the kernel logs "new files use the volume
-  key"). Extended attributes too large to keep inline are written under the
+  files default to protection class C under the volume key. An
+  [experimental build option](docs/encrypted-volume-read-path.md#experimental-file-key-creation)
+  permits requesting a fresh key from the Secure Enclave at creation.
+  Extended attributes too large to keep inline are written under the
   volume key too (`crates/apfuse-fs/tests/file_keys.rs`). Cloning a whole
   file is refused on these volumes, and so is cloning a range of a file's
   own-key extents to a different offset; volume-key extents clone normally

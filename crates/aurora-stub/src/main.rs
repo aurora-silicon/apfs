@@ -59,6 +59,7 @@ mod keys;
 mod live_relocate;
 mod luks_shrink;
 mod m1n1;
+mod offer;
 mod owner;
 mod plist;
 mod policy;
@@ -90,6 +91,7 @@ use session::{Options, Session};
 const USAGE: &str = "\
 usage: aurora-stub <command> --device <partition|image> [options]
        aurora-stub upgrade-stub|upgrade-aura [--dry-run] [options]
+       aurora-stub offer [--status] [--quiet] [--defer | --defer-days <N> | --clear-defer]
        aurora-stub sysfw status|plan [--isc <path>] [options]
 
 commands:
@@ -149,8 +151,12 @@ commands:
       --esp <directory>        the mounted ESP, to check the Stage 2 it chainloads
   arm-finish        arm Finish Installation, swapping in what is staged
   disarm            undo arm-finish
+  check-firmware    check restore media before disarming or growing a stub
+      --ipsw <file|https URL> [--basesystem <dmg>]
+      --firmware <version> --build <build>   require this exact release
   update-firmware   replace the stub's OS firmware from a restore image
       --dry-run | --stage | --finalize
+      --firmware <version> --build <build>   optional release check for plan or stage
       --ipsw <file|https URL>  the full IPSW for this Mac
       --basesystem <dmg>       a decrypted BaseSystem, for an encrypted one
       --personalize            have Apple's signing server personalize the new
@@ -260,7 +266,7 @@ commands:
       --disk <path>            whole internal disk (GPT backup and in-place grow)
       --grow-stub              grow stub container in place if smaller than target (default on in automatic mode)
       --no-grow-stub           skip automatic in-place stub growth
-      --grow-target-mb <mb>    in-place grow target in MiB (default 8192)
+      --grow-target-mb <mb>    in-place grow target in MiB (default 5722 = 6 GB)
       --recovery-image <path>  verified independent aurora-relocate recovery image/dir for live root move
       --allow-no-recovery-image
                                opt in to live root move without a locally verified recovery image
@@ -365,6 +371,7 @@ struct Args {
     upgrade_rollback: bool,
     upgrade_verify: bool,
     firmware: Option<String>,
+    build: Option<String>,
     qualified_data: Option<PathBuf>,
     dev_allow_unqualified: bool,
     soc: Option<String>,
@@ -379,7 +386,16 @@ struct Args {
     stage1_format: Option<String>,
     stage1_sha256: Option<String>,
     stage1_manifest: Option<PathBuf>,
+    stage2_bin: Option<PathBuf>,
     launcher_files: Vec<PathBuf>,
+    // offer options
+    offer_quiet: bool,
+    offer_defer: bool,
+    offer_defer_days: Option<String>,
+    offer_clear_defer: bool,
+    offer_chosen_dir: Option<PathBuf>,
+    offer_channel_file: Option<PathBuf>,
+    offer_state_dir: Option<PathBuf>,
     two_trip: bool,
     full_main_policy: bool,
     allow_downgrade: bool,
@@ -431,6 +447,17 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             return Ok(a);
         }
         "sysfw" => &["--target", "--route", "--ipsw", "--disk", "--adt"],
+        "offer" => &[
+            "--status",
+            "--quiet",
+            "--defer",
+            "--defer-days",
+            "--clear-defer",
+            "--esp",
+            "--chosen-dir",
+            "--channel-file",
+            "--state-dir",
+        ],
         "create" => &[
             "--ipsw",
             "--basesystem",
@@ -492,7 +519,10 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         "stage-stage1" => &["--object", "--format", "--step2", "--esp"],
         "arm-finish" | "disarm" | "rollback" => &[],
         "restitch-boot" => &["--apticket"],
+        "check-firmware" => &["--ipsw", "--basesystem", "--firmware", "--build"],
         "update-firmware" => &[
+            "--firmware",
+            "--build",
             "--ipsw",
             "--basesystem",
             "--dry-run",
@@ -505,7 +535,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         ],
         "upgrade-aura" => &[
             "--dry-run",
-            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp",
+            "--status", "--verify", "--finalize", "--rollback", "--state", "--esp", "--stage2-bin",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
         ],
         "upgrade-stub" => &[
@@ -530,6 +560,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--stage1",
             "--stage1-format",
             "--stage1-sha256",
+            "--stage2-bin",
             "--stage1-manifest",
             "--step2",
             "--launcher-file",
@@ -648,6 +679,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--resume"
                 | "--live"
                 | "--allow-no-recovery-image"
+                | "--quiet"
+                | "--defer"
+                | "--clear-defer"
         ) {
             if inline.is_some() {
                 return Err(usage(format!("{flag} takes no value")));
@@ -816,6 +850,24 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                     }
                     continue;
                 }
+                "--quiet" => {
+                    if std::mem::replace(&mut a.offer_quiet, true) {
+                        return Err(usage("--quiet given twice".into()));
+                    }
+                    continue;
+                }
+                "--defer" => {
+                    if std::mem::replace(&mut a.offer_defer, true) {
+                        return Err(usage("--defer given twice".into()));
+                    }
+                    continue;
+                }
+                "--clear-defer" => {
+                    if std::mem::replace(&mut a.offer_clear_defer, true) {
+                        return Err(usage("--clear-defer given twice".into()));
+                    }
+                    continue;
+                }
                 "--dry-run" => firmware::Mode::DryRun,
                 "--stage" => firmware::Mode::Stage,
                 _ => firmware::Mode::Finalize,
@@ -876,6 +928,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--disk" => a.disk.replace(value.into()).map(drop),
             "--adt" => a.adt.replace(value.into()).map(drop),
             "--firmware" => a.firmware.replace(value).map(drop),
+            "--build" => a.build.replace(value).map(drop),
             "--qualified-data" => a.qualified_data.replace(value.into()).map(drop),
             "--soc" => a.soc.replace(value).map(drop),
             "--board" => a.board.replace(value).map(drop),
@@ -884,6 +937,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--stage1-format" => a.stage1_format.replace(value).map(drop),
             "--stage1-sha256" => a.stage1_sha256.replace(value).map(drop),
             "--stage1-manifest" => a.stage1_manifest.replace(value.into()).map(drop),
+            "--stage2-bin" => a.stage2_bin.replace(value.into()).map(drop),
+            "--defer-days" => a.offer_defer_days.replace(value).map(drop),
+            "--chosen-dir" => a.offer_chosen_dir.replace(value.into()).map(drop),
+            "--channel-file" => a.offer_channel_file.replace(value.into()).map(drop),
+            "--state-dir" => a.offer_state_dir.replace(value.into()).map(drop),
             "--launcher-file" => {
                 a.launcher_files.push(value.into());
                 None
@@ -912,6 +970,16 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         && (a.commit || a.upgrade_status || a.upgrade_rollback || a.upgrade_verify || a.poweroff)
     {
         return Err(usage("--dry-run only previews a new upgrade".into()));
+    }
+    if a.command == "check-firmware" || (a.command == "update-firmware"
+        && (a.firmware.is_some() || a.build.is_some()))
+    {
+        if a.mode == Some(firmware::Mode::Finalize)
+            || a.firmware.as_deref().is_none_or(|v| v.trim().is_empty())
+            || a.build.as_deref().is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(usage("give --firmware and --build together for a restore plan or stage".into()));
+        }
     }
     if a.command == "upgrade-stub" && let Some(target) = &a.target {
         if a.device.is_some() || a.container.is_some() || a.from_this_stub || a.isc.is_some() {
@@ -1154,6 +1222,36 @@ fn run(mut a: Args) -> Result<(), Error> {
     if matches!(a.command.as_str(), "upgrade-stub" | "upgrade-aura") {
         upgrade_host::configure(&mut a)?;
     }
+    if a.command == "offer" {
+        if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() || a.isc.is_some() {
+            return Err(usage(
+                "offer takes no --device, --isc, --commit, --journal or --container-uuid",
+            ));
+        }
+        if a.offer_defer && a.offer_defer_days.is_some() {
+            return Err(usage("give either --defer or --defer-days, not both"));
+        }
+        let defer_days = if let Some(raw) = a.offer_defer_days {
+            let days = raw
+                .parse::<u64>()
+                .map_err(|_| usage("--defer-days must be a positive integer"))?;
+            Some(Some(days))
+        } else if a.offer_defer {
+            Some(None)
+        } else {
+            None
+        };
+        return offer::run(&offer::Args {
+            status: a.upgrade_status,
+            quiet: a.offer_quiet,
+            defer_days,
+            clear_defer: a.offer_clear_defer,
+            chosen_dir: a.offer_chosen_dir,
+            esp: a.esp,
+            channel_file: a.offer_channel_file,
+            state_dir: a.offer_state_dir,
+        });
+    }
     if a.command == "sysfw" {
         if a.device.is_some() || a.commit || a.journal.is_some() || a.container.is_some() {
             return Err(usage(
@@ -1262,7 +1360,7 @@ fn run(mut a: Args) -> Result<(), Error> {
         return rename_policies(a, device, container);
     }
     let writes = match a.command.as_str() {
-        "inspect" => false,
+        "inspect" | "check-firmware" => false,
         "update-firmware" => a.mode != Some(firmware::Mode::DryRun),
         _ => true,
     };
@@ -1334,6 +1432,12 @@ fn run(mut a: Args) -> Result<(), Error> {
             };
             firmware::restitch_boot(&mut s, &isc, &apticket)
         }
+        "check-firmware" => firmware::check_media(
+            &s,
+            a.ipsw,
+            a.basesystem,
+            a.firmware.as_deref().zip(a.build.as_deref()).expect("required by parse"),
+        ),
         "update-firmware" => {
             let Some(mode) = a.mode else {
                 return Err(usage(
@@ -1347,19 +1451,20 @@ fn run(mut a: Args) -> Result<(), Error> {
                     "--apticket, --tss-url and --tss-cacert go with --personalize",
                 ));
             }
-            firmware::run(
-                &mut s,
-                &firmware::Args {
-                    ipsw: a.ipsw,
-                    basesystem: a.basesystem,
-                    mode,
-                    personalize: a.personalize.then_some(firmware::Personalize {
-                        apticket: a.apticket,
-                        tss_url: a.tss_url,
-                        tss_cacert: a.tss_cacert,
-                    }),
-                },
-            )
+            let args = firmware::Args {
+                ipsw: a.ipsw,
+                basesystem: a.basesystem,
+                mode,
+                personalize: a.personalize.then_some(firmware::Personalize {
+                    apticket: a.apticket,
+                    tss_url: a.tss_url,
+                    tss_cacert: a.tss_cacert,
+                }),
+            };
+            match a.firmware.as_deref().zip(a.build.as_deref()) {
+                Some(expected) => firmware::stage_release(&mut s, &args, expected),
+                None => firmware::run(&mut s, &args),
+            }
         }
         _ => unreachable!("command checked by parse"),
     }
@@ -1432,7 +1537,7 @@ fn upgrade_stub_command(
             .ok()
             .filter(|&n| n >= 512)
             .ok_or_else(|| usage("--grow-target-mb must be an integer >= 512"))?,
-        None => 8192,
+        None => upgrade_stub::DEFAULT_GROW_TARGET_MB,
     };
     let owner = uuid_arg("--owner", a.owner.as_deref())?;
     let owner_volume_group = uuid_arg("--owner-volume-group", a.owner_volume_group.as_deref())?;
@@ -1467,6 +1572,7 @@ fn upgrade_stub_command(
         step2: a.step2,
         launcher_files: a.launcher_files,
         esp: a.esp,
+        stage2_bin: a.stage2_bin,
         policy_mode: if a.command == "upgrade-aura" {
             upgrade_stub::PolicyMode::Stage1Only
         } else {
@@ -1817,6 +1923,20 @@ mod tests {
     }
 
     #[test]
+    fn release_checks_need_both_fields_and_never_apply_to_finalize() {
+        for cmd in ["check-firmware", "update-firmware"] {
+            assert!(parse_args(&[cmd, "--firmware=27.2"]).is_err());
+            assert!(parse_args(&[cmd, "--build=26B123"]).is_err());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build="]).is_err());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build=26B123"]).is_ok());
+            assert!(parse_args(&[cmd, "--firmware=27.2", "--build=26B123", "--finalize"]).is_err());
+        }
+        assert!(parse_args(&["check-firmware"]).is_err());
+        assert!(parse_args(&["check-firmware", "--firmware=27.2", "--build=26B123", "--personalize"]).is_err());
+        assert!(parse_args(&["update-firmware", "--finalize"]).is_ok());
+    }
+
+    #[test]
     fn relocation_rejects_the_unrelated_journal_option() {
         assert!(parse_args(&["relocate-grow", "--journal", "state"]).is_err());
         assert!(parse_args(&["relocate-grow", "--journal=state"]).is_err());
@@ -2095,7 +2215,7 @@ mod tests {
             "--fallback=Macintosh HD",
             "--from-this-stub",
             "--grow-stub",
-            "--grow-target-mb=8192",
+            "--grow-target-mb=5722",
             "--dev-allow-unqualified",
             "--skip-power-check",
             "--commit",

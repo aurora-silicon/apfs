@@ -2,10 +2,9 @@
 //! Writing a volume that keeps a key for each file, as FileVault keeps a Data
 //! volume on Apple silicon, through a stand-in for the Secure Enclave.
 //!
-//! The stand-in makes a "key" for each new file and ciphers file data under
-//! it, by key and by DUN, so that data written under the wrong key or the
-//! wrong DUN reads back as noise: the engine has to give a file a key with
-//! its first block, keep that key in a crypto state record, name it in every
+//! A synthetic key on an explicitly keyed stream ciphers its data by key
+//! and by DUN. Using the wrong key or DUN gives noise on readback. The
+//! engine must keep the key in a crypto state record, name it in every
 //! extent, number each block by its place in the file, read edges back
 //! through the same key, and let the record go with the file's last name.
 //! The volume's own nodes stay plain here, as the image they come from was
@@ -13,13 +12,17 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use apfuse_core::Error;
 use apfuse_core::jrec::ino::ROOT_DIR;
-use apfuse_core::volume::fs_flag;
+use apfuse_core::volume::{fs_flag, incompat};
 use apfuse_fs::device::{FileCrypto, KeyedIo, NewFileKey};
+use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
 use apfuse_fs::ops::NewFile;
 use apfuse_fs::session::{Edit, Session};
+use apfuse_fs::write::VolumeWriter;
 use apfuse_fs::{Container, Device};
 
 const BS: usize = 4096;
@@ -75,32 +78,37 @@ fn wrapped(id: u64, class: u32) -> NewFileKey {
 
 struct Enclave {
     dev: Arc<dyn Device>,
-    /// Keys made, by crypto id, with their class.
-    made: Mutex<HashMap<u64, u32>>,
+    /// Generation and class of the last key made under each id.
+    made: Mutex<HashMap<u64, (u64, u32)>>,
+    fail_next: AtomicBool,
 }
 
 impl Enclave {
-    /// A key the enclave can use: one it made, asked for with the record it
-    /// was kept in.
-    fn check(&self, crypto: &FileCrypto<'_>) -> std::io::Result<()> {
-        let made = self.made.lock().unwrap();
-        let class = made
-            .get(&crypto.crypto_id)
-            .ok_or_else(|| std::io::Error::other("no such key"))?;
-        let want = wrapped(crypto.crypto_id, *class);
-        if crypto.protection_class != *class
-            || crypto.wrapped_ekwk != want.wrapped_ekwk
-            || crypto.wrapped_ek != want.wrapped_ek
-        {
+    // Reopening needs only the wrapped record. A retry with the same id
+    // gets different synthetic key bytes to expose use of a discarded key.
+    fn check(&self, crypto: &FileCrypto<'_>) -> std::io::Result<u64> {
+        let key = u64::from_le_bytes(crypto.wrapped_ekwk[..8].try_into().unwrap());
+        let want = wrapped(key, crypto.protection_class);
+        if crypto.wrapped_ekwk != want.wrapped_ekwk || crypto.wrapped_ek != want.wrapped_ek {
             return Err(std::io::Error::other("wrong wrapped key"));
         }
-        Ok(())
+        if let Some(&(generation, class)) = self.made.lock().unwrap().get(&crypto.crypto_id) {
+            assert_eq!(
+                (key, crypto.protection_class),
+                (crypto.crypto_id ^ (generation << 32), class)
+            );
+        }
+        Ok(key)
     }
 }
 
 impl KeyedIo for Enclave {
     fn read_block(&self, paddr: u64, block_size: usize, buf: &mut [u8]) -> std::io::Result<()> {
-        assert_eq!(buf.as_ptr() as usize % 4096, 0, "keyed read buffer must be block-aligned");
+        assert_eq!(
+            buf.as_ptr() as usize % 4096,
+            0,
+            "keyed read buffer must be block-aligned"
+        );
         self.dev.read_at(paddr * block_size as u64, buf)
     }
     fn writes(&self) -> bool {
@@ -116,7 +124,11 @@ impl KeyedIo for Enclave {
         block_size: usize,
         buf: &mut [u8],
     ) -> std::io::Result<()> {
-        assert_eq!(buf.as_ptr() as usize % 4096, 0, "keyed volume read buffer must be block-aligned");
+        assert_eq!(
+            buf.as_ptr() as usize % 4096,
+            0,
+            "keyed volume read buffer must be block-aligned"
+        );
         self.dev.read_at(paddr * block_size as u64, buf)
     }
     fn read_file_block(
@@ -127,19 +139,27 @@ impl KeyedIo for Enclave {
         block_size: usize,
         buf: &mut [u8],
     ) -> std::io::Result<()> {
-        assert_eq!(buf.as_ptr() as usize % 4096, 0, "keyed file read buffer must be block-aligned");
-        self.check(&crypto)?;
+        assert_eq!(
+            buf.as_ptr() as usize % 4096,
+            0,
+            "keyed file read buffer must be block-aligned"
+        );
+        let key = self.check(&crypto)?;
         self.dev.read_at(paddr * block_size as u64, buf)?;
-        cipher(crypto.crypto_id, dun, buf);
+        cipher(key, dun, buf);
         Ok(())
     }
     fn makes_file_keys(&self) -> bool {
         true
     }
     fn new_file_key(&self, class: u32, crypto_id: u64) -> std::io::Result<NewFileKey> {
+        if self.fail_next.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("key creation refused"));
+        }
         let mut made = self.made.lock().unwrap();
-        assert!(made.insert(crypto_id, class).is_none(), "a key id is made once");
-        Ok(wrapped(crypto_id, class))
+        let entry = made.entry(crypto_id).or_insert((0, class));
+        entry.0 += 1;
+        Ok(wrapped(crypto_id ^ (entry.0 << 32), class))
     }
     fn write_file_blocks(
         &self,
@@ -148,21 +168,45 @@ impl KeyedIo for Enclave {
         dun: u64,
         buf: &[u8],
     ) -> std::io::Result<()> {
-        self.check(&crypto)?;
+        let key = self.check(&crypto)?;
         for (i, chunk) in buf.chunks(BS).enumerate() {
             let mut block = chunk.to_vec();
-            cipher(crypto.crypto_id, dun + i as u64, &mut block);
+            cipher(key, dun + i as u64, &mut block);
             self.dev.write_at((paddr + i as u64) * BS as u64, &block)?;
         }
         Ok(())
     }
 }
 
-fn corpus(name: &str) -> Option<Vec<u8>> {
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../harness/corpus")
-        .join(name);
-    std::fs::read(p).ok()
+fn formatted_with_quota(quota_blocks: u64) -> Arc<MemDevice> {
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0; 16 * 1024 * 1024])));
+    format_container(
+        dev.clone(),
+        FormatOptions {
+            initial_volume: Some(VolumeOptions {
+                quota_blocks,
+                ..VolumeOptions::new("FileKeys")
+            }),
+            ..FormatOptions::default()
+        },
+    )
+    .expect("format in-memory fixture");
+    dev
+}
+
+// Keep coverage on builders without the optional macOS corpus.
+fn written_image() -> Vec<u8> {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../harness/corpus/written.img");
+    match std::fs::read(p) {
+        Ok(image) => image,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Arc::try_unwrap(formatted_with_quota(0))
+            .ok()
+            .unwrap()
+            .0
+            .into_inner()
+            .unwrap(),
+        Err(e) => panic!("reading written.img: {e}"),
+    }
 }
 
 /// Make every copy of the volume superblock say the volume is encrypted
@@ -192,15 +236,13 @@ const FILE: NewFile = NewFile {
 
 #[test]
 fn ordinary_files_on_per_file_volumes_use_volume_key_like_macos() {
-    let Some(mut image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let mut image = written_image();
     assert!(mark_per_file(&mut image) > 0);
     let dev = Arc::new(MemDevice(Mutex::new(image))) as Arc<dyn Device>;
     let enclave = Arc::new(Enclave {
         dev: Arc::clone(&dev),
         made: Mutex::new(HashMap::new()),
+        fail_next: AtomicBool::new(false),
     });
     let mut cx = Container::open(Arc::clone(&dev)).expect("the image opens");
     cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
@@ -361,10 +403,7 @@ fn ordinary_files_on_per_file_volumes_use_volume_key_like_macos() {
 
 #[test]
 fn volume_key_reflinks_and_streamed_xattrs_on_per_file_volumes() {
-    let Some(mut image) = corpus("written.img") else {
-        eprintln!("skipping: harness/corpus/written.img not built");
-        return;
-    };
+    let mut image = written_image();
     assert!(mark_per_file(&mut image) > 0);
     struct TweakEnclave(Arc<dyn Device>);
     impl KeyedIo for TweakEnclave {
@@ -551,10 +590,7 @@ fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
     use apfuse_fs::btree_write::Edit as TreeEdit;
 
     for onekey in [true, false] {
-        let Some(mut image) = corpus("written.img") else {
-            eprintln!("skipping: harness/corpus/written.img not built");
-            return;
-        };
+        let mut image = written_image();
         let mut marked = 0;
         for block in image.as_chunks_mut::<BS>().0 {
             if &block[32..36] != b"APSB" || !apfuse_core::checksum::verify(block) {
@@ -577,6 +613,7 @@ fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
         let enclave = Arc::new(Enclave {
             dev: Arc::clone(&dev),
             made: Mutex::new(HashMap::new()),
+            fail_next: AtomicBool::new(false),
         });
         let mut cx = Container::open(Arc::clone(&dev)).expect("open");
         cx.unlock_external(Arc::clone(&enclave) as Arc<dyn KeyedIo>);
@@ -680,4 +717,487 @@ fn relocated_volume_key_extent_in_place_writeback_uses_extent_crypto_tweak() {
         assert_eq!(vol.read(&ino, 0, &mut got).expect("read"), 2 * BS);
         assert_eq!(got, updated, "onekey={onekey}: decrypted data must match rewritten blocks");
     }
+}
+
+fn mount_keys(dev: Arc<dyn Device>) -> (Session, Arc<Enclave>) {
+    let mut cx = Container::open(dev.clone()).unwrap();
+    let enclave = Arc::new(Enclave {
+        dev,
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+    });
+    cx.unlock_external(enclave.clone());
+    let oid = cx.volume_slots()[0].1;
+    (
+        Session::open(Arc::new(cx), oid, None, false).unwrap(),
+        enclave,
+    )
+}
+
+// Seed an empty stream independently of the default create policy. Its
+// descriptor owns one reference and each non-hole extent adds another.
+fn seed_own_key(
+    w: &mut VolumeWriter,
+    txn: &mut apfuse_fs::txn::Transaction,
+    enclave: &Enclave,
+    name: &[u8],
+) -> apfuse_core::Result<u64> {
+    use apfuse_core::jrec::{JCryptoStateVal, JDstream, JDstreamIdVal, JKey, RecType};
+    use apfuse_core::le::{U32, U64};
+    use apfuse_core::pod::as_bytes;
+    use apfuse_core::xfield::{XFieldWriter, ino_ext, xf_flag};
+    use apfuse_fs::btree_write::Edit::Put;
+
+    let id = w.create(txn, ROOT_DIR, name, FILE)?;
+    let ino = w.reader(txn).inode(id)?.unwrap();
+    let class = ino.val().default_protection_class;
+    let key = enclave.new_file_key(class, id).unwrap();
+    let record = JCryptoStateVal {
+        refcnt: 1,
+        major_version: 6,
+        minor_version: 0,
+        cpflags: 0,
+        persistent_class: class,
+        key_os_version: w.sb.meta_crypto.key_os_version.get(),
+        key_revision: 1,
+        wrapped_ekwk: &key.wrapped_ekwk,
+        wrapped_ek: &key.wrapped_ek,
+    }
+    .encode()
+    .unwrap();
+    let stream = JDstream {
+        default_crypto_id: U64::new(id),
+        ..JDstream::default()
+    };
+    let stream_id = JDstreamIdVal {
+        refcnt: U32::new(1),
+    };
+    let mut fields = XFieldWriter::new();
+    fields.push(
+        ino_ext::NAME,
+        xf_flag::DO_NOT_COPY,
+        ino.xfields().get(ino_ext::NAME).unwrap(),
+    );
+    fields.push(ino_ext::DSTREAM, xf_flag::SYSTEM_FIELD, as_bytes(&stream));
+    let inode = ino.val().encode(&fields.finish());
+    for (kind, val) in [
+        (RecType::CRYPTO_STATE, record.as_slice()),
+        (RecType::DSTREAM_ID, as_bytes(&stream_id)),
+        (RecType::INODE, inode.as_slice()),
+    ] {
+        w.edit_fs_tree(
+            txn,
+            as_bytes(&JKey::new(id, kind)),
+            Put(val),
+            apfuse_fs::keys::fs_head(id, kind),
+        )?;
+    }
+    Ok(id)
+}
+
+#[test]
+fn own_key_rollback_reuses_id_with_a_fresh_key() {
+    // Quota-limited creates run with rollback even after catalog changes.
+    let dev = formatted_with_quota(2048);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev);
+    let mut failed = 0;
+    let edit = Edit::Create { attributes: 0 };
+    let result = session.change(edit, |w, txn| {
+        failed = seed_own_key(w, txn, &enclave, b"retry")?;
+        Err::<(), _>(Error::NoSpace)
+    });
+    assert!(matches!(result, Err(Error::NoSpace)));
+    assert_ne!(failed, 0);
+    assert!(
+        session
+            .read()
+            .volume()
+            .lookup(ROOT_DIR, b"retry")
+            .unwrap()
+            .is_none()
+    );
+    assert!(session.read().volume().inode(failed).unwrap().is_none());
+    assert!(matches!(
+        session.read().volume().crypto_state(failed),
+        Err(Error::NoMapping { .. })
+    ));
+    let id = session
+        .change(edit, |w, txn| seed_own_key(w, txn, &enclave, b"retry"))
+        .unwrap();
+    assert_eq!(id, failed);
+    let state = session.read().volume().crypto_state(id).unwrap();
+    assert_eq!(state.wrapped_ekwk, wrapped(id ^ (2 << 32), 3).wrapped_ekwk);
+    session
+        .change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.write_at(txn, id, 0, &[7; BS])
+        })
+        .unwrap();
+    session.sync().unwrap();
+}
+
+#[test]
+fn own_key_streams_survive_writeback_truncate_and_reopen() {
+    check_streams(false);
+}
+
+#[test]
+fn created_keys_survive_writeback_truncate_and_reopen() {
+    check_streams(true);
+}
+
+fn check_streams(create_key: bool) {
+    use apfuse_core::jrec::{CRYPTO_SW_ID, FEXT_CRYPTO_FLAG};
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let create = |name: &[u8]| {
+        if create_key {
+            return session
+                .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+                    Ok(w.create_absent_with_file_key(txn, ROOT_DIR, name, FILE)?.id)
+                })
+                .unwrap();
+        }
+        session
+            .change(Edit::Namespace, |w, txn| {
+                seed_own_key(w, txn, &enclave, name)
+            })
+            .unwrap()
+    };
+    let id = create(b"direct");
+    let cached = create(b"cached");
+    session.sync().unwrap();
+    for file in [id, cached] {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(file).unwrap().unwrap();
+        assert_eq!(ino.size(), 0);
+        assert_eq!(ino.val().default_protection_class, 3);
+        assert_eq!(vol.crypto_state(file).unwrap().protection_class, 3);
+        assert_eq!(vol.dstream_refcount(file).unwrap(), 1);
+        assert_eq!(ino.dstream().unwrap().default_crypto_id.get(), file);
+        assert_eq!(vol.crypto_state(file).unwrap().refcnt, 1);
+    }
+    let bs = BS as u64;
+    session
+        .change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.write_at(txn, id, 0, &[9; BS])
+        })
+        .unwrap();
+    session.truncate(id, 0).unwrap();
+    assert_eq!(session.read().volume().crypto_state(id).unwrap().refcnt, 1);
+    session
+        .change(
+            Edit::Write {
+                offset: 2 * bs,
+                len: BS,
+            },
+            |w, txn| w.write_at(txn, id, 2 * bs, &[5; BS]),
+        )
+        .unwrap();
+    session
+        .change(Edit::Attribute { len: 2 * bs }, |w, txn| {
+            w.set_xattr(txn, id, b"user.large", &[8; 2 * BS], 0)
+        })
+        .unwrap();
+    assert!(matches!(
+        session.change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, id, 2 * bs, cached, 0, bs)
+        }),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        session.change(Edit::Namespace, |w, txn| {
+            w.clone_file(txn, id, ROOT_DIR, b"clone")
+        }),
+        Err(Error::Unsupported { .. })
+    ));
+
+    let t = session
+        .writeback_target(cached, 2 * bs, bs, 3 * bs)
+        .unwrap();
+    assert!(t.held);
+    assert_eq!((t.crypto, t.tweak, t.count), (cached, 2, 1));
+    let state = session.read().volume().crypto_state(cached).unwrap();
+    enclave
+        .write_file_blocks(
+            FileCrypto {
+                crypto_id: cached,
+                protection_class: state.protection_class,
+                wrapped_ekwk: &state.wrapped_ekwk,
+                wrapped_ek: &state.wrapped_ek,
+            },
+            t.paddr,
+            t.tweak,
+            &[7; BS],
+        )
+        .unwrap();
+    session
+        .written(cached, t.first, t.count, t.paddr, 3 * bs)
+        .unwrap();
+    session.sync().unwrap();
+    drop(session);
+    drop(enclave);
+
+    let (session, fresh) = mount_keys(dev);
+    for (file, byte) in [(id, 5), (cached, 7)] {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(file).unwrap().unwrap();
+        let mut out = vec![0; 3 * BS];
+        assert_eq!(vol.read(&ino, 0, &mut out).unwrap(), out.len());
+        assert!(out[..2 * BS].iter().all(|b| *b == 0));
+        assert!(out[2 * BS..].iter().all(|b| *b == byte));
+        let real: Vec<_> = vol
+            .extent_map(file)
+            .unwrap()
+            .into_iter()
+            .filter(|e| !e.is_hole())
+            .collect();
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].crypto_id, file);
+        assert_eq!(real[0].flags & FEXT_CRYPTO_FLAG, 0);
+        assert_eq!(vol.crypto_state(file).unwrap().refcnt, 2);
+    }
+    let attr = session
+        .read()
+        .volume()
+        .xattr(id, b"user.large")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        attr.stream().unwrap().1.default_crypto_id.get(),
+        CRYPTO_SW_ID
+    );
+    assert!(fresh.made.lock().unwrap().is_empty());
+    session.unlink(ROOT_DIR, b"direct").unwrap();
+    session.unlink(ROOT_DIR, b"cached").unwrap();
+    session.sync().unwrap();
+    for file in [id, cached] {
+        assert!(matches!(
+            session.read().volume().crypto_state(file),
+            Err(Error::NoMapping { .. })
+        ));
+    }
+}
+
+#[test]
+fn reserved_40_never_admits_writes_or_orphan_reaping() {
+    struct Probe {
+        dev: Arc<MemDevice>,
+        read_only: bool,
+        writes: AtomicU64,
+    }
+    impl Device for Probe {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.dev.read_at(offset, buf)
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> std::io::Result<()> {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            Err(std::io::Error::other("unexpected write"))
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> Option<u64> {
+            self.dev.size()
+        }
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+    }
+    let dev = formatted_with_quota(0);
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let oid = cx.volume_slots()[0].1;
+    let session = Session::open(cx, oid, None, false).unwrap();
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(txn, ROOT_DIR, b"held", FILE)
+        })
+        .unwrap();
+    session
+        .change(Edit::Unlink, |w, txn| {
+            w.unlink_keeping(txn, ROOT_DIR, b"held", true)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    drop(session);
+
+    for unknown in [0, 1 << 63] {
+        let bits = incompat::RESERVED_40 | unknown;
+        for block in dev.0.lock().unwrap().chunks_exact_mut(BS) {
+            if &block[32..36] == b"APSB" && apfuse_core::checksum::verify(block) {
+                let sb =
+                    apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block).unwrap();
+                sb.incompatible_features =
+                    apfuse_core::le::U64::new(sb.incompatible_features.get() | bits);
+                apfuse_core::checksum::seal(block);
+            }
+        }
+        for read_only in [false, true] {
+            let probe = Arc::new(Probe {
+                dev: dev.clone(),
+                read_only,
+                writes: AtomicU64::new(0),
+            });
+            let cx = Arc::new(Container::open(probe.clone()).unwrap());
+            assert!(matches!(VolumeWriter::open(&cx, oid), Err(Error::ReadOnly)));
+            let result = Session::open(cx, oid, None, read_only);
+            if read_only && unknown == 0 {
+                let session = result.unwrap();
+                assert_eq!(
+                    session.read().volume().recovery_candidates().unwrap().len(),
+                    1
+                );
+                assert!(matches!(session.reap_orphans(), Err(Error::ReadOnly)));
+            } else {
+                let expected = if read_only { unknown } else { bits };
+                assert!(matches!(result, Err(Error::Unsupported { bits, .. }) if bits == expected));
+            }
+            assert_eq!(probe.writes.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+#[test]
+fn keyed_create_rolls_back_both_before_and_after_mint() {
+    for quota in [0, 2048] {
+        for pending in [false, true] {
+            let dev = formatted_with_quota(quota);
+            assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+            let (session, enclave) = mount_keys(dev.clone());
+            let edit = Edit::CreateKeyed { attributes: 0 };
+            let before = pending.then(|| {
+                session
+                    .change(Edit::Namespace, |w, txn| {
+                        w.create(txn, ROOT_DIR, b"prior", FILE)
+                    })
+                    .unwrap()
+            });
+            let mut expected = 0;
+            enclave.fail_next.store(true, Ordering::Relaxed);
+            let create = session.change(edit, |w, txn| {
+                expected = w.sb.next_obj_id.get();
+                w.create_absent_with_file_key(txn, ROOT_DIR, b"keyed", FILE)
+            });
+            assert!(matches!(create, Err(Error::Io)));
+            assert_ne!(expected, 0);
+            assert!(enclave.made.lock().unwrap().is_empty());
+            assert!(
+                session
+                    .read()
+                    .volume()
+                    .lookup(ROOT_DIR, b"keyed")
+                    .unwrap()
+                    .is_none()
+            );
+            let create = session.change(edit, |w, txn| {
+                let ino = w.create_absent_with_file_key(txn, ROOT_DIR, b"keyed", FILE)?;
+                assert_eq!(ino.id, expected);
+                assert_eq!(w.sb.next_obj_id.get(), expected + 1);
+                assert_eq!(ino.dstream().unwrap().default_crypto_id.get(), ino.id);
+                Err::<(), _>(Error::NoSpace)
+            });
+            assert!(matches!(create, Err(Error::NoSpace)));
+            {
+                let held = session.read();
+                let vol = held.volume();
+                if let Some(prior) = before {
+                    assert!(vol.inode(prior).unwrap().is_some());
+                }
+                assert!(vol.inode(expected).unwrap().is_none());
+                assert!(vol.lookup(ROOT_DIR, b"keyed").unwrap().is_none());
+                assert!(matches!(
+                    vol.crypto_state(expected),
+                    Err(Error::NoMapping { .. })
+                ));
+                assert!(matches!(
+                    vol.dstream_refcount(expected),
+                    Err(Error::NoMapping { .. })
+                ));
+            }
+            let id = session
+                .change(edit, |w, txn| {
+                    Ok(
+                        w.create_absent_with_file_key(txn, ROOT_DIR, b"keyed", FILE)?
+                            .id,
+                    )
+                })
+                .unwrap();
+            assert_eq!(id, expected);
+            let state = session.read().volume().crypto_state(id).unwrap();
+            assert_eq!(state.wrapped_ekwk, wrapped(id ^ (2 << 32), 3).wrapped_ekwk);
+            session
+                .change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+                    w.write_at(txn, id, 0, &[0x63; BS])
+                })
+                .unwrap();
+            session.sync().unwrap();
+            drop(session);
+            let (cold, _) = mount_keys(dev);
+            let held = cold.read();
+            let vol = held.volume();
+            let ino = vol.inode(id).unwrap().unwrap();
+            let mut buf = vec![0; BS];
+            assert_eq!(vol.read(&ino, 0, &mut buf).unwrap(), BS);
+            assert_eq!(buf, vec![0x63; BS]);
+        }
+    }
+}
+
+#[test]
+fn own_key_rejects_ineligible_streams_and_catalog_collisions_before_mint() {
+    use apfuse_core::jrec::{CRYPTO_SW_ID, JKey, RecType};
+    use apfuse_core::le::U64;
+    use apfuse_core::pod::as_bytes;
+    use apfuse_fs::btree_write::Edit::Put;
+
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev);
+    let edit = Edit::CreateKeyed { attributes: 0 };
+    for flag in [fs_flag::ONEKEY, fs_flag::UNENCRYPTED] {
+        let create = session.change(edit, |w, txn| {
+            w.sb.fs_flags = U64::new(w.sb.fs_flags.get() | flag);
+            w.create_absent_with_file_key(txn, ROOT_DIR, b"invalid", FILE)
+        });
+        assert!(matches!(create, Err(Error::Invalid(_))));
+    }
+    for mode in [0o040755, 0o120777, 0o010600] {
+        let create = session.change(edit, |w, txn| {
+            w.create_absent_with_file_key(txn, ROOT_DIR, b"invalid", NewFile { mode, ..FILE })
+        });
+        assert!(matches!(create, Err(Error::Invalid(_))));
+    }
+    for kind in [RecType::INODE, RecType::CRYPTO_STATE, RecType::DSTREAM_ID] {
+        let create = session.change(edit, |w, txn| {
+            let id = w.sb.next_obj_id.get();
+            w.edit_fs_tree(
+                txn,
+                as_bytes(&JKey::new(id, kind)),
+                Put(&[1; 4]),
+                apfuse_fs::keys::fs_head(id, kind),
+            )?;
+            w.create_absent_with_file_key(txn, ROOT_DIR, b"invalid", FILE)
+        });
+        assert!(matches!(
+            create,
+            Err(Error::Malformed("file key id already in use"))
+        ));
+    }
+    let create = session.change(edit, |w, txn| {
+        w.sb.next_obj_id = U64::new(CRYPTO_SW_ID);
+        w.create_absent_with_file_key(txn, ROOT_DIR, b"invalid", FILE)
+    });
+    assert!(matches!(create, Err(Error::Malformed(_))));
+    assert!(
+        session
+            .read()
+            .volume()
+            .lookup(ROOT_DIR, b"invalid")
+            .unwrap()
+            .is_none()
+    );
+    assert!(enclave.made.lock().unwrap().is_empty());
 }

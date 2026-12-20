@@ -740,16 +740,33 @@ impl VolumeWriter {
         }
     }
 
-    #[cfg(all(feature = "rw", feature = "encryption"))]
-    #[allow(dead_code)]
-    /// Make a file key and the crypto state record that keeps it, named by
-    /// a new object id, counted once.
+    #[cfg(all(test, feature = "rw", feature = "encryption"))]
     pub(crate) fn new_crypto_state(
         &mut self,
         txn: &mut Transaction,
         class: u32,
     ) -> Result<(u64, crate::file::FileCryptoState)> {
         let id = self.take_catalog_ids(1, false)?;
+        Ok((id, self.new_crypto_state_at(txn, class, id)?))
+    }
+
+    /// The empty stream descriptor owns the first reference. Each real
+    /// extent takes its own reference when put_extent adds its record.
+    #[cfg(all(feature = "rw", feature = "encryption"))]
+    pub(crate) fn new_crypto_state_at(
+        &mut self,
+        txn: &mut Transaction,
+        class: u32,
+        id: u64,
+    ) -> Result<crate::file::FileCryptoState> {
+        if !self.file_keys() || !Self::is_file_crypto_id(id) {
+            return Err(Error::Invalid("per-file crypto state"));
+        }
+        for kind in [RecType::CRYPTO_STATE, RecType::DSTREAM_ID, RecType::INODE] {
+            if self.inspect_record(txn, crate::keys::fs_head(id, kind), |_| Ok(()))?.is_some() {
+                return Err(Error::Malformed("file key id already in use"));
+            }
+        }
         let key = txn.container().new_file_key(class, id)?;
         let record = apfuse_core::jrec::JCryptoStateVal {
             refcnt: 1,
@@ -771,15 +788,12 @@ impl VolumeWriter {
             Edit::Put(&record),
             crate::keys::fs_head(id, RecType::CRYPTO_STATE),
         )?;
-        Ok((
-            id,
-            crate::file::FileCryptoState {
-                refcnt: 1,
-                protection_class: class,
-                wrapped_ekwk: key.wrapped_ekwk,
-                wrapped_ek: key.wrapped_ek,
-            },
-        ))
+        Ok(crate::file::FileCryptoState {
+            refcnt: 1,
+            protection_class: class,
+            wrapped_ekwk: key.wrapped_ekwk,
+            wrapped_ek: key.wrapped_ek,
+        })
     }
 
     #[cfg(feature = "rw")]

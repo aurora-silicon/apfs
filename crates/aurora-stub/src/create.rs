@@ -4621,6 +4621,55 @@ mod tests {
     }
 
     #[test]
+    fn check_media_while_armed_and_recheck_the_release_before_staging() {
+        let tmp = TempDir::new("check-media");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let path = ipsw.to_string_lossy().into_owned();
+        let expected = ("13.5", "22G74");
+        let armed = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        let check = |target| firmware::check_media(&armed, Some(path.clone()), None, target);
+        check(expected).unwrap();
+        for target in [("13.5", "22G99"), ("27.2", "22G74")] {
+            let msg = check(target).unwrap_err().to_string();
+            assert!(msg.contains("13.5 (22G74)") && msg.contains("expected"), "{msg}");
+        }
+        assert_image_unchanged(&img, &before);
+        let journal = tmp.path().join("firmware.journal");
+        assert!(!journal.exists());
+        drop(armed);
+        refresh_inode(&img);
+
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        drop(s);
+        fs::remove_file(&journal).unwrap();
+        refresh_inode(&img);
+        let before = snapshot_image(&img);
+        // Change the image at the very same path after the successful check.
+        write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                ..Default::default()
+            },
+        );
+        for mode in [firmware::Mode::DryRun, firmware::Mode::Stage] {
+            let mut s = upgrade_session(&tmp, &img, &isc, mode == firmware::Mode::Stage);
+            let args = firmware::Args {
+                ipsw: Some(path.clone()),
+                basesystem: None,
+                mode,
+                personalize: None,
+            };
+            let msg = firmware::stage_release(&mut s, &args, expected).unwrap_err().to_string();
+            assert!(msg.contains("22G99") && msg.contains("expected 13.5 (22G74)"), "{msg}");
+            assert_image_unchanged(&img, &before);
+            assert!(!journal.exists());
+        }
+    }
+
+    #[test]
     fn firmware_finalize_accepts_personalized_ticket_and_rejects_old_generation() {
         let tmp = TempDir::new("firmware-finalize-ticket");
         let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
