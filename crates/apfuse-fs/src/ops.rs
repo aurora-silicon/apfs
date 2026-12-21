@@ -91,7 +91,7 @@ impl PrivateDirectory for OrphanTree<'_> {
     }
     fn edit_marker(&mut self, orphan: Orphan, name: &[u8], add: bool) -> Result<()> {
         if add {
-            let key = self.writer.new_drec_key(ino::PRIV_DIR, name)?;
+            let key = self.writer.new_drec_key(self.txn, ino::PRIV_DIR, name)?;
             self.writer
                 .put_drec(self.txn, key, orphan.id(), orphan.kind(), self.writer.now(), None)
         } else {
@@ -118,10 +118,24 @@ impl VolumeWriter {
     }
 
     /// Prepare the destination before allocating an object or changing links.
-    fn new_drec_key(&self, parent: u64, name: &[u8]) -> Result<Vec<u8>> {
+    fn new_drec_key(&self, txn: &Transaction, parent: u64, name: &[u8]) -> Result<Vec<u8>> {
         let hashed = self.hashed();
         let word = apfuse_core::directory::new_name_word(name, hashed, self.fold())
             .map_err(Error::FileName)?;
+
+        // JKey masks off the record type bits. Reject an oversized ID before
+        // it can resolve to a different directory. Check the current tree
+        // before allocating the child, which could itself get this ID.
+        if parent > apfuse_core::jrec::OBJ_ID_MASK {
+            return Err(Error::NotFound);
+        }
+        let is_dir = self.inspect_record(txn, keys::fs_head(parent, RecType::INODE), |record| {
+            let inode = InodeVal::parse(record).ok_or(Error::Malformed("short inode record"))?;
+            Ok(inode.is_dir())
+        })?;
+        if !is_dir.ok_or(Error::NotFound)? {
+            return Err(Error::NotDir);
+        }
         Ok(DrecKey::encode(parent, name, hashed.then_some(word)))
     }
 
@@ -271,7 +285,7 @@ impl VolumeWriter {
         name: &[u8],
         attrs: NewFile,
     ) -> Result<u64> {
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -321,7 +335,7 @@ impl VolumeWriter {
         attrs: NewFile,
         own_key: bool,
     ) -> Result<crate::inode::Inode> {
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         let mut record = Vec::new();
         let id = self.create_with_key(txn, parent, name, key, attrs, own_key, Some(&mut record))?;
         crate::inode::Inode::detached(id, &record)
@@ -928,7 +942,7 @@ impl VolumeWriter {
 
     /// Give an existing file another name.
     pub fn link(&mut self, txn: &mut Transaction, id: u64, parent: u64, name: &[u8]) -> Result<()> {
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -1027,7 +1041,7 @@ impl VolumeWriter {
                 bits: 0,
             });
         }
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -1199,7 +1213,7 @@ impl VolumeWriter {
         if how == Rename::Exchange {
             return self.exchange(txn, from, from_name, to, to_name).map(|_| None);
         }
-        let destination = self.new_drec_key(to, to_name)?;
+        let destination = self.new_drec_key(txn, to, to_name)?;
         let (from_key, record) = self
             .stored_drec(txn, from, from_name)?
             .ok_or(Error::NotFound)?;

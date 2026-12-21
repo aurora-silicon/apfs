@@ -1166,6 +1166,126 @@ fn reserved_40_never_admits_writes_or_orphan_reaping() {
 }
 
 #[test]
+fn invalid_destination_preserves_pending_keyed_write() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let file = keyed_file(&session, b"source");
+    let parent = keyed_file(&session, b"regular");
+    session.sync().unwrap();
+    let data = [0x5b; BS];
+    write_keyed(&session, file, 0, &data).unwrap();
+
+    for (dir, error) in [(parent, Error::NotDir), (parent + 1, Error::NotFound)] {
+        let moved = session.change(Edit::Namespace, |w, txn| {
+            w.rename(txn, ROOT_DIR, b"source", dir, b"dest")
+        });
+        assert!(
+            !session.is_broken(),
+            "rename returned {moved:?}, session broken"
+        );
+        assert_eq!(moved, Err(error));
+        assert_eq!(
+            session.change(Edit::Namespace, |w, txn| w.link(txn, file, dir, b"link")),
+            Err(error)
+        );
+        assert_eq!(
+            session.change(Edit::Namespace, |w, txn| w.create(txn, dir, b"new", FILE)),
+            Err(error)
+        );
+        check_keyed_bytes(&session, file, &data);
+    }
+
+    session.sync().unwrap();
+    drop(session);
+    let (cold, _) = mount_keys(dev);
+    check_keyed_bytes(&cold, file, &data);
+    let held = cold.read();
+    let vol = held.volume();
+    assert_eq!(
+        vol.lookup(ROOT_DIR, b"source").unwrap().unwrap().file_id(),
+        file
+    );
+    assert_eq!(
+        vol.inode(file).unwrap().unwrap().val().nchildren_or_nlink,
+        1
+    );
+}
+
+#[test]
+fn invalid_destination_precedes_key_creation() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev);
+    let parent = keyed_file(&session, b"regular");
+    for (dir, error) in [(parent, Error::NotDir), (parent + 1, Error::NotFound)] {
+        let result = session.change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+            w.create_absent_with_file_key(txn, dir, b"child", FILE)
+                .map(|i| i.id)
+        });
+        assert_eq!(
+            enclave.made.lock().unwrap().len(),
+            1,
+            "create returned {result:?}"
+        );
+        assert_eq!(result, Err(error));
+    }
+    // The first unused ID was also the missing directory above.
+    assert_eq!(keyed_file(&session, b"retry"), parent + 1);
+    session.sync().unwrap();
+}
+
+#[test]
+fn invalid_destination_cannot_become_its_own_parent() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let dir = NewFile {
+        mode: 0o040755,
+        ..FILE
+    };
+    let next = session.read().volume().superblock().next_obj_id.get();
+    let result = session.change(Edit::Namespace, |w, txn| w.create(txn, next, b"loop", dir));
+    session.sync().unwrap();
+    drop(session);
+
+    let (cold, _) = mount_keys(dev);
+    assert!(
+        cold.read().volume().inode(next).unwrap().is_none(),
+        "self-parent persisted: {result:?}"
+    );
+    assert_eq!(result, Err(Error::NotFound));
+    // A directory created earlier in the same transaction is a valid parent.
+    cold.change(Edit::Namespace, |w, txn| {
+        let parent = w.create(txn, ROOT_DIR, b"valid", dir)?;
+        assert_eq!(parent, next);
+        w.create(txn, parent, b"child", FILE)
+    })
+    .unwrap();
+    cold.sync().unwrap();
+}
+
+#[test]
+fn invalid_destination_must_not_alias_root() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev);
+    let alias = ROOT_DIR | (apfuse_core::jrec::OBJ_ID_MASK + 1);
+    let result = session.change(Edit::Namespace, |w, txn| {
+        w.create(txn, alias, b"unexpected", FILE)
+    });
+    assert_eq!(result, Err(Error::NotFound));
+    assert!(
+        session
+            .read()
+            .volume()
+            .lookup(ROOT_DIR, b"unexpected")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn keyed_create_rolls_back_both_before_and_after_mint() {
     for quota in [0, 2048] {
         for pending in [false, true] {
