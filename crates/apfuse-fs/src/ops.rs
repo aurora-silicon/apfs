@@ -123,13 +123,10 @@ impl VolumeWriter {
         let word = apfuse_core::directory::new_name_word(name, hashed, self.fold())
             .map_err(Error::FileName)?;
 
-        // JKey masks off the record type bits. Reject an oversized ID before
-        // it can resolve to a different directory. Check the current tree
-        // before allocating the child, which could itself get this ID.
-        if parent > apfuse_core::jrec::OBJ_ID_MASK {
-            return Err(Error::NotFound);
-        }
-        let is_dir = self.inspect_record(txn, keys::fs_head(parent, RecType::INODE), |record| {
+        // Check the current tree before allocating the child, which could
+        // itself get this ID.
+        let key = keys::inode_head(parent).ok_or(Error::NotFound)?;
+        let is_dir = self.inspect_record(txn, key, |record| {
             let inode = InodeVal::parse(record).ok_or(Error::Malformed("short inode record"))?;
             Ok(inode.is_dir())
         })?;
@@ -228,9 +225,8 @@ impl VolumeWriter {
     }
 
     fn inode_record(&self, txn: &Transaction, id: u64) -> Result<Vec<u8>> {
-        let record = self
-            .find_record(txn, keys::fs_head(id, RecType::INODE))?
-            .ok_or(Error::NotFound)?;
+        let key = keys::inode_head(id).ok_or(Error::NotFound)?;
+        let record = self.find_record(txn, key)?.ok_or(Error::NotFound)?;
         let fields = record
             .get(apfuse_core::inode_record::J_INODE_VAL_LEN..)
             .ok_or(Error::Malformed("short inode record"))?;
