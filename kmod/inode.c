@@ -197,7 +197,7 @@ int apfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 }
 
 /* `statx` can report when a file was made, and APFS records it in every inode. */
-int apfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+int apfs_getattr(apfs_idmap_t *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -271,7 +271,7 @@ int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
  * `chattr`: the immutable, append-only and no-dump flags, which APFS keeps as
  * BSD flags. Compression can be reported but not asked for.
  */
-int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct file_kattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
@@ -367,7 +367,7 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
  * operation, so that a volume with no room for the list's new stream keeps
  * the mode it had, and the list.
  */
-static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
+static int apfs_chmod(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct iattr *iattr, struct apfs_setattr *attr)
 {
 	const char *name = XATTR_NAME_POSIX_ACL_ACCESS;
@@ -417,7 +417,7 @@ static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
 	return err;
 }
 
-int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 		 struct iattr *iattr)
 {
 	struct inode *inode = d_inode(dentry);
