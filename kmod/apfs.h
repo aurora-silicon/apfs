@@ -20,12 +20,33 @@
 #include <linux/spinlock.h>
 #include <linux/time64.h>
 #include <linux/wait.h>
+#include <linux/iomap.h>
+#include <linux/version.h>
 #include <linux/workqueue.h>
 
 #include "apfs_engine.h"
 
-struct iomap_ops;
 struct shrinker;
+
+/*
+ * Linux 7.4 made the idmap argument const and replaced struct iomap_ops with
+ * a function that finishes the last mapping and produces the next one.
+ */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+typedef const struct mnt_idmap apfs_idmap_t;
+typedef iomap_iter_next_fn apfs_iomap_t;
+#define APFS_DEFINE_IOMAP(name, begin, end)				\
+	static DEFINE_IOMAP_ITER_NEXT_END(name, begin, end)
+#else
+typedef struct mnt_idmap apfs_idmap_t;
+typedef const struct iomap_ops *apfs_iomap_t;
+#define APFS_DEFINE_IOMAP(name, begin, end)				\
+	static const struct iomap_ops name##_ops = {			\
+		.iomap_begin	= begin,				\
+		.iomap_end	= end,					\
+	};								\
+	static const apfs_iomap_t name = &name##_ops;
+#endif
 
 #define APFS_SUPER_MAGIC	0x41504653	/* "APFS" */
 #define APFS_ROOT_INO		2
@@ -153,12 +174,12 @@ void apfs_fill_inode(struct inode *inode, const struct apfs_inode_attr *attr);
 void apfs_refresh(struct inode *inode, const struct apfs_inode_attr *attr);
 void apfs_refresh_blocks(struct inode *inode, const struct apfs_inode_attr *attr);
 void apfs_clear_no_xattrs(struct inode *inode);
-int apfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+int apfs_getattr(apfs_idmap_t *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags);
-int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 		 struct iattr *iattr);
 int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa);
-int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct file_kattr *fa);
 
 /* ioctl.c */
@@ -170,7 +191,6 @@ extern const struct inode_operations apfs_dir_inode_operations;
 extern const struct file_operations apfs_dir_operations;
 
 /* file.c */
-extern const struct iomap_ops apfs_iomap_ops;
 extern const struct inode_operations apfs_file_inode_operations;
 extern const struct file_operations apfs_file_operations;
 extern const struct address_space_operations apfs_aops;
@@ -208,7 +228,6 @@ struct apfs_crypt_map {
 struct iomap;
 struct iomap_iter;
 struct iomap_writepage_ctx;
-struct iomap_ops;
 
 int apfs_crypto_init(void);
 int apfs_keys_init(void);
@@ -223,15 +242,15 @@ int apfs_crypt_read_range_sync(const struct iomap_iter *iter,
 			       struct folio *folio, loff_t pos, size_t len);
 int apfs_crypt_submit_write(struct iomap_writepage_ctx *wpc,
 			    const struct apfs_key *key, u64 base_dun);
-void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops);
+void apfs_crypt_read_folio(struct folio *folio, apfs_iomap_t map_next);
 void apfs_crypt_readahead(struct readahead_control *rac,
-			  const struct iomap_ops *ops);
+			  apfs_iomap_t map_next);
 
 /* xattr.c */
 extern const struct xattr_handler * const apfs_xattr_handlers[];
 ssize_t apfs_listxattr(struct dentry *dentry, char *buf, size_t size);
 struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu);
-int apfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_set_acl(apfs_idmap_t *idmap, struct dentry *dentry,
 		 struct posix_acl *acl, int type);
 
 #endif /* _APFS_H */

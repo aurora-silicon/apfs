@@ -79,7 +79,7 @@ static int apfs_xattr_get(const struct xattr_handler *handler,
  * off while that may happen.
  */
 static int apfs_xattr_set(const struct xattr_handler *handler,
-			  struct mnt_idmap *idmap, struct dentry *unused,
+			  apfs_idmap_t *idmap, struct dentry *unused,
 			  struct inode *inode, const char *name,
 			  const void *value, size_t size, int flags)
 {
@@ -136,7 +136,7 @@ static int apfs_xattr_set(const struct xattr_handler *handler,
  * directories, symlinks, or special files.
  */
 static int apfs_xattr_other_set(const struct xattr_handler *handler,
-				struct mnt_idmap *idmap, struct dentry *dentry,
+				apfs_idmap_t *idmap, struct dentry *dentry,
 				struct inode *inode, const char *name,
 				const void *value, size_t size, int flags)
 {
@@ -248,7 +248,7 @@ struct posix_acl *apfs_get_acl(struct inode *inode, int type, bool rcu)
  * A new access ACL can change the mode, and the two are stored in one
  * change, so neither is ever seen without the other.
  */
-int apfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_set_acl(apfs_idmap_t *idmap, struct dentry *dentry,
 		 struct posix_acl *acl, int type)
 {
 	struct inode *inode = d_inode(dentry);

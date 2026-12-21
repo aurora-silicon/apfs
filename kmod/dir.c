@@ -370,25 +370,25 @@ out:
 	return err;
 }
 
-static int apfs_create(struct mnt_idmap *idmap, struct inode *dir,
+static int apfs_create(apfs_idmap_t *idmap, struct inode *dir,
 		       struct dentry *dentry, umode_t mode)
 {
 	return apfs_make(dir, dentry, mode | S_IFREG, 0, NULL);
 }
 
-static struct dentry *apfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+static struct dentry *apfs_mkdir(apfs_idmap_t *idmap, struct inode *dir,
 				 struct dentry *dentry, umode_t mode)
 {
 	return ERR_PTR(apfs_make(dir, dentry, mode | S_IFDIR, 0, NULL));
 }
 
-static int apfs_mknod(struct mnt_idmap *idmap, struct inode *dir,
+static int apfs_mknod(apfs_idmap_t *idmap, struct inode *dir,
 		      struct dentry *dentry, umode_t mode, dev_t rdev)
 {
 	return apfs_make(dir, dentry, mode, rdev, NULL);
 }
 
-static int apfs_symlink(struct mnt_idmap *idmap, struct inode *dir,
+static int apfs_symlink(apfs_idmap_t *idmap, struct inode *dir,
 			struct dentry *dentry, const char *target)
 {
 	return apfs_make(dir, dentry, S_IFLNK | 0777, 0, target);
@@ -469,7 +469,7 @@ static int apfs_rmdir(struct inode *dir, struct dentry *dentry)
  * could deadlock against a task taking the two in the other order, and the
  * engine orders what changes it.
  */
-static struct inode *apfs_respelled_victim(struct mnt_idmap *idmap,
+static struct inode *apfs_respelled_victim(apfs_idmap_t *idmap,
 					   struct inode *dir,
 					   struct dentry *dentry,
 					   struct inode *source,
@@ -527,7 +527,7 @@ static bool apfs_same_entry(struct inode *old_dir, struct dentry *old_dentry,
 		       old_dentry->d_name.len);
 }
 
-static int apfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
+static int apfs_rename(apfs_idmap_t *idmap, struct inode *old_dir,
 		       struct dentry *old_dentry, struct inode *new_dir,
 		       struct dentry *new_dentry, unsigned int flags)
 {
