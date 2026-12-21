@@ -325,6 +325,15 @@ pub fn confirm(message: &str) -> Result<bool> {
     Ok(answer.trim() == "yes")
 }
 
+/// The hint names no full command: one without the person's own flags, such as
+/// --dry-run, would do more than they asked for.
+fn require_root(command: &str, euid: libc::uid_t) -> Result<()> {
+    if euid != 0 {
+        refuse!("aurora-stub {command} must run as root. Run the same command again with sudo");
+    }
+    Ok(())
+}
+
 pub fn configure(args: &mut Args) -> Result<()> {
     if args.device.is_some() || args.list_releases {
         return Ok(());
@@ -367,6 +376,9 @@ pub fn configure(args: &mut Args) -> Result<()> {
     if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
         refuse!("development qualification overrides apply only to a new stub upgrade");
     }
+    // Without root no stub can be read, which discovery would report as an
+    // unidentified stub.
+    require_root(&args.command, unsafe { libc::geteuid() })?;
     let mut target = discover()?;
     println!(
         "Booted stub {:?} on {}",
@@ -468,6 +480,16 @@ pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_without_root_say_so_before_looking_for_a_stub() {
+        for command in ["upgrade-stub", "upgrade-aura"] {
+            let e = require_root(command, 1000).unwrap_err().to_string();
+            assert!(e.contains(&format!("aurora-stub {command} must run as root")), "{e}");
+            assert!(e.contains("again with sudo") && !e.contains("cannot identify"), "{e}");
+            require_root(command, 0).unwrap();
+        }
+    }
 
     #[test]
     fn default_images_cover_the_shipped_restore_inventory() {

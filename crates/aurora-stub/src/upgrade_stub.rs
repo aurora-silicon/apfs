@@ -2359,8 +2359,9 @@ where
     let sfr = firmware::validate_version(&sfr)?;
     if firmware::version_gt(&args.firmware, &sfr) {
         refuse!(
-            "target firmware {} is newer than system firmware {sfr}; update system firmware first",
-            args.firmware
+            "target firmware {target} is newer than system firmware {sfr}. Start up macOS, update it \
+             to {target} or later in System Settings > General > Software Update, then run this again",
+            target = args.firmware
         );
     }
 
@@ -6350,7 +6351,13 @@ mod tests {
             run_upgrade_with_backends::<_, SimEnclave>(&low_args, &mut startup_low, None, None)
                 .unwrap_err()
                 .to_string();
-        assert!(err_sfr.contains("newer than system firmware"), "{err_sfr}");
+        assert!(
+            err_sfr.contains(
+                "target firmware 27.2 is newer than system firmware 13.5. Start up macOS, \
+                 update it to 27.2 or later in System Settings > General > Software Update"
+            ),
+            "{err_sfr}"
+        );
 
         // 3. Issue #419: pre-existing LocalPolicy.before-upgrade (even empty) is refused!
         let env_rep = build_env("refuse-419", "27.2", true);
