@@ -2122,9 +2122,24 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
+    // Check the target before changing compression attributes, detaching a
+    // shared stream or claiming blocks. Direct callers can supply any inode.
+    fn read_regular_inode(
+        &self,
+        txn: &Transaction,
+        id: u64,
+    ) -> Result<(apfuse_core::jrec::InodeVal<'static>, Vec<u8>)> {
+        let (inode, fields) = self.read_inode(txn, id)?;
+        if !inode.is_reg() {
+            return Err(Error::NotPermitted);
+        }
+        Ok((inode, fields))
+    }
+
+    #[cfg(feature = "rw")]
     /// Truncation to zero only discards the storage used by the compression kind.
     fn discard_compression(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
-        let (val, _) = self.read_inode(txn, id)?;
+        let (val, _) = self.read_regular_inode(txn, id)?;
         if val.bsd_flags & UF_COMPRESSED == 0 {
             return Ok(());
         }
@@ -2208,12 +2223,9 @@ impl VolumeWriter {
         txn.select_volume_space(&self.sb)?;
         use crate::decmpfs;
 
-        let (val, blob) = self.read_inode(txn, id)?;
+        let (val, blob) = self.read_regular_inode(txn, id)?;
         let previous = Fields::parse(&blob)?.stream();
-        if previous.is_some_and(|st| st.size != 0)
-            || !val.is_reg()
-            || val.bsd_flags & UF_COMPRESSED == 0
-        {
+        if previous.is_some_and(|st| st.size != 0) || val.bsd_flags & UF_COMPRESSED == 0 {
             return Ok(());
         }
         let (header, attr) = self.compressed_attribute(txn, id)?;
@@ -2912,10 +2924,7 @@ impl VolumeWriter {
         count: u64,
     ) -> Result<Target> {
         let bs = txn.block_size() as u64;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         let stream = inode.private_id;
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
@@ -3152,14 +3161,10 @@ impl VolumeWriter {
         if keep == 0 {
             return Ok(());
         }
-        let (inode, _) = self.read_inode(txn, id)?;
-        let stream = match self.unshare_stream(txn, id, inode.private_id) {
-            Ok(s) => s,
-            Err(e) => {
-                txn.release_held(paddr as Paddr, keep);
-                return Err(e);
-            }
-        };
+        let stream = self
+            .read_regular_inode(txn, id)
+            .and_then(|(inode, _)| self.unshare_stream(txn, id, inode.private_id))
+            .inspect_err(|_| txn.release_held(paddr as Paddr, keep))?;
         let (mut inode, blob) = self.read_inode(txn, id)?;
         let mut fields = Fields::parse(&blob)?;
         let had_stream = fields.get(ino_ext::DSTREAM).is_some();
@@ -3402,10 +3407,7 @@ impl VolumeWriter {
             return Ok((0, 0));
         }
         let end = extent_end(offset, len, if zero { "zero range" } else { "allocate range" })?;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         let before = checked_stream(&Fields::parse(&blob)?)?.size;
         if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
             let reuse_decoded = !zero || !self.retains_snapshots();
@@ -3614,10 +3616,7 @@ impl VolumeWriter {
         let end = extent_end(offset, len, "allocate range")?;
         // Only a file has a data stream; a request for one against anything
         // else would put extents under a record that has no use for them.
-        let (mut inode, mut blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (mut inode, mut blob) = self.read_regular_inode(txn, id)?;
         if inode.bsd_flags & UF_COMPRESSED != 0
             && checked_stream(&Fields::parse(&blob)?)?.size == 0
         {
@@ -3684,10 +3683,7 @@ impl VolumeWriter {
         keep_size: bool,
     ) -> Result<()> {
         let end = extent_end(offset, len, "zero range")?;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         if len == 0 {
             return Ok(());
         }
@@ -3917,10 +3913,7 @@ impl VolumeWriter {
             return Ok(offset);
         }
         let requested_end = extent_end(offset, len, "hole range")?;
-        let (inode, _) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, _) = self.read_regular_inode(txn, id)?;
         let reader = self.reader(txn);
         let size = reader.stat_size(&reader.inode_required(id)?)?;
         let bs = txn.block_size() as u64;

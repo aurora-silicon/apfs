@@ -1897,3 +1897,78 @@ fn replacing_keyed_resource_fork_preserves_its_key() {
     ));
     assert_eq!(held.volume().crypto_state(id).unwrap().refcnt, 1);
 }
+
+#[test]
+fn data_edits_refuse_non_regular_inodes_before_changing_the_catalog() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    let file = keyed_file(&session, b"file");
+    let link = session
+        .change(Edit::Namespace, |w, txn| {
+            w.symlink(txn, ROOT_DIR, b"link", b"file", FILE)
+        })
+        .unwrap();
+    let fifo = session
+        .change(Edit::Namespace, |w, txn| {
+            w.create(
+                txn,
+                ROOT_DIR,
+                b"pipe",
+                NewFile {
+                    mode: 0o010600,
+                    ..FILE
+                },
+            )
+        })
+        .unwrap();
+    let data = [0x3d; BS];
+    write_keyed(&session, file, 0, &data).unwrap();
+
+    for id in [ROOT_DIR, link, fifo] {
+        let results = [
+            write_keyed(&session, id, 0, b"bad").map(|_| ()),
+            session.truncate(id, BS as u64),
+            session.change(Edit::Data, |w, txn| w.set_length(txn, id, 17)),
+            session.change(Edit::Data, |w, txn| w.truncate(txn, id, 0)),
+            session.change(Edit::Data, |w, txn| {
+                w.set_length_batch(txn, id, 0).map(|_| ())
+            }),
+            session.change(Edit::Data, |w, txn| w.make_writable(txn, id)),
+        ];
+        assert!(
+            results
+                .iter()
+                .all(|r| matches!(r, Err(Error::NotPermitted))),
+            "inode {id}: {results:?}"
+        );
+
+        // A rejected completion must return the caller's held blocks.
+        let bs = BS as u64;
+        let before = session.read().statfs().unwrap();
+        let target = session.writeback_target(file, bs, bs, 2 * bs).unwrap();
+        assert!(target.held);
+        assert!(session.read().statfs().unwrap().available < before.available);
+        assert!(matches!(
+            session.change(Edit::Written, |w, txn| {
+                w.record_written(txn, id, target.first, target.count, target.paddr, 2 * bs)
+            }),
+            Err(Error::NotPermitted)
+        ));
+        assert_eq!(session.read().statfs().unwrap(), before);
+    }
+    assert_eq!(enclave.made.lock().unwrap().len(), 1);
+    session.sync().unwrap();
+    drop(session);
+
+    let (cold, _) = mount_keys(dev);
+    check_keyed_bytes(&cold, file, &data);
+    let held = cold.read();
+    let vol = held.volume();
+    for id in [ROOT_DIR, link, fifo] {
+        let inode = vol.inode(id).unwrap().unwrap();
+        assert!(inode.dstream().is_none());
+        assert!(vol.extent_map(inode.val().private_id).unwrap().is_empty());
+    }
+    assert_eq!(vol.readlink(link).unwrap().unwrap(), b"file");
+}
