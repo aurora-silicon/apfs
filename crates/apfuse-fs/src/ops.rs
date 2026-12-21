@@ -630,11 +630,12 @@ impl VolumeWriter {
         xfields: &[u8],
     ) -> Result<()> {
         self.drop_xattrs(txn, id)?;
-        // A file macOS cloned shares its stream, and the original's stream is
-        // numbered the same as the original's inode. Sweeping every record
-        // under that number would take the extents and the count with it,
-        // leaving the other readers with nothing.
-        let stream_lives = self.drop_stream(txn, val.private_id)? && val.private_id == id;
+        // Only drop_stream can retire a stream's extents and reference count.
+        // After the original inode unshares, its old stream still has the
+        // inode's ID but belongs to the clones. Dropping its new private_id
+        // tells us nothing about the lifetime of that old stream.
+        let shared = self.drop_stream(txn, val.private_id)?;
+        let keep_stream_records = shared || val.private_id != id;
         if self.file_keys()
             && let Ok(fields) = Fields::parse(xfields)
             && let Some(dstream_bytes) = fields.get(ino_ext::DSTREAM)
@@ -650,7 +651,7 @@ impl VolumeWriter {
             let mut leftovers: Vec<Vec<u8>> = Vec::new();
             self.walk_object(txn, id, |key, value| {
                 let keep = apfuse_core::jrec::key_header(key).is_some_and(|h| match h.rec_type() {
-                    RecType::FILE_EXTENT | RecType::DSTREAM_ID => stream_lives,
+                    RecType::FILE_EXTENT | RecType::DSTREAM_ID => keep_stream_records,
                     // On per-file-key volumes, macOS stores CRYPTO_STATE under
                     // the original inode's id. `release_crypto_state` removes it
                     // once refcnt reaches 0; keep it whenever any clone or
@@ -2527,16 +2528,16 @@ mod xattr_crypto_tests {
         // Case 2: macOS-style shared-stream clone (shared private_id == src2, shared CRYPTO_STATE == src2).
         let payload2: Vec<u8> = (0..BS).map(|i| ((i * 31 + 11) % 251) as u8).collect();
         let src2 = seed_macos_pfk(&session, b"src2", &payload2);
-        let dst2 = session
+        let shared_clone = |src, name: &[u8]| session
             .change(SessionEdit::Namespace, |w, txn| {
-                let dst2 = w.create(txn, ROOT_DIR, b"dst2", file)?;
-                let (src_ino, src_blob) = w.read_inode(txn, src2)?;
+                let dst = w.create(txn, ROOT_DIR, name, file)?;
+                let (src_ino, src_blob) = w.read_inode(txn, src)?;
                 let src_fields = super::Fields::parse(&src_blob)?;
                 let ds_bytes = src_fields
                     .get(ino_ext::DSTREAM)
-                    .expect("src2 dstream xfield")
+                    .expect("src dstream xfield")
                     .to_vec();
-                let (mut dst_ino, dst_blob) = w.read_inode(txn, dst2)?;
+                let (mut dst_ino, dst_blob) = w.read_inode(txn, dst)?;
                 let mut dst_fields = super::Fields::parse(&dst_blob)?;
                 dst_ino.private_id = src_ino.private_id;
                 dst_ino.default_protection_class = src_ino.default_protection_class;
@@ -2545,12 +2546,13 @@ mod xattr_crypto_tests {
                     apfuse_core::xfield::xf_flag::SYSTEM_FIELD,
                     &ds_bytes,
                 );
-                w.put_inode(txn, dst2, &dst_ino, &dst_fields.encode()?)?;
+                w.put_inode(txn, dst, &dst_ino, &dst_fields.encode()?)?;
                 w.put_dstream_id(txn, src_ino.private_id, 2)?;
-                w.retain_crypto_state(txn, src2)?;
-                Ok(dst2)
+                w.retain_crypto_state(txn, src)?;
+                Ok(dst)
             })
             .expect("seed macos shared-stream PFK clone");
+        let dst2 = shared_clone(src2, b"dst2");
         session.sync().expect("sync shared-stream clone");
         assert_eq!(
             session
@@ -2583,6 +2585,40 @@ mod xattr_crypto_tests {
             .expect("unlink dst2");
         session.sync().expect("sync unlink dst2");
         assert!(session.read().volume().crypto_state(src2).is_err());
+
+        // The original leaves its stream behind when it shrinks. The clone
+        // still owns that stream, including the extent under the original ID.
+        let src3 = seed_macos_pfk(&session, b"src3", &payload2);
+        let dst3 = shared_clone(src3, b"dst3");
+        session.truncate(src3, 0).unwrap();
+        session.sync().unwrap();
+        let truncated = session.read().volume().inode(src3).unwrap().unwrap();
+        assert_ne!(truncated.val().private_id, src3);
+        session.unlink(ROOT_DIR, b"src3").unwrap();
+        session.sync().unwrap();
+        drop(session);
+
+        let mut cx = Container::open(dev.clone()).unwrap();
+        cx.unlock_external(Arc::new(InodeKeyPfkEnclave(dev)));
+        let session = Session::open(Arc::new(cx), vol_oid, None, false).unwrap();
+        {
+            let held = session.read();
+            let vol = held.volume();
+            assert!(vol.inode(src3).unwrap().is_none());
+            assert_eq!(vol.crypto_state(src3).unwrap().refcnt, 2);
+            let clone = vol.inode(dst3).unwrap().unwrap();
+            assert_eq!(clone.val().private_id, src3);
+            assert_eq!(vol.extent_map(src3).unwrap().len(), 1);
+            let mut got = vec![0; BS];
+            assert_eq!(vol.read(&clone, 0, &mut got).unwrap(), BS);
+            assert_eq!(got, payload2);
+        }
+        session.unlink(ROOT_DIR, b"dst3").unwrap();
+        session.sync().unwrap();
+        assert!(matches!(
+            session.read().volume().crypto_state(src3),
+            Err(Error::NoMapping { .. })
+        ));
     }
 
     #[test]
