@@ -2019,6 +2019,52 @@ fn replacing_keyed_resource_fork_preserves_its_key() {
 }
 
 #[test]
+fn data_edits_reject_out_of_range_inode_ids_before_type_checks() {
+    use apfuse_core::jrec::OBJ_ID_MASK;
+
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, _) = mount_keys(dev.clone());
+    let file = keyed_file(&session, b"pending");
+    let data = [0x3d; BS];
+    write_keyed(&session, file, 0, &data).unwrap();
+    let before = session.read().statfs().unwrap();
+    let budget = |id| {
+        session.change(Edit::Data, |w, txn| {
+            w.fallocate_space_budget(txn, id, 0, BS as u64, false, false)
+        })
+    };
+    assert!(matches!(budget(ROOT_DIR), Err(Error::NotPermitted)));
+    let invalid = (OBJ_ID_MASK + 1) | ROOT_DIR;
+    let result = budget(invalid);
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+    {
+        let held = session.read();
+        let vol = held.volume();
+        assert!(vol.inode(invalid).unwrap().is_none());
+        assert!(vol.inode_with_xattr_hint(invalid).unwrap().is_none());
+        assert!(vol.open_file(invalid).unwrap().is_none());
+    }
+    assert!(matches!(
+        write_keyed(&session, invalid, 0, b"bad"),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        session.truncate(invalid, 0),
+        Err(Error::NoMapping { oid, .. }) if oid == invalid
+    ));
+    assert!(matches!(
+        session.change(Edit::Data, |w, txn| w.truncate(txn, invalid, 0)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(session.read().statfs().unwrap(), before);
+    session.sync().unwrap();
+    drop(session);
+    let (cold, _) = mount_keys(dev);
+    check_keyed_bytes(&cold, file, &data);
+}
+
+#[test]
 fn data_edits_refuse_non_regular_inodes_before_changing_the_catalog() {
     let dev = formatted_with_quota(0);
     assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
