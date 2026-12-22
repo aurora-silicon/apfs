@@ -980,9 +980,10 @@ and the metadata record must agree. The metadata supplies the physical frozen
 volume superblock and extent-reference tree. The live volume's object map
 resolves virtual objects at the frozen transaction. This handles Apple's
 snapshots with a zero object-map pointer in the frozen superblock and images
-created by earlier versions of this driver. The kernel currently supports
-unencrypted snapshots. Separate loop devices allow simultaneous kernel views
-of different generations of the same image.
+created by earlier versions of this driver. A snapshot of an encrypted volume
+takes the live volume's passphrase
+([design](encrypted-volume-read-path.md#snapshots)). Separate loop devices
+allow simultaneous kernel views of different generations of the same image.
 
 On the M2 Pro the kernel and FUSE mounted the named macOS update snapshot
 with its seal pinned and verified the same 574,407,776 bytes as the live

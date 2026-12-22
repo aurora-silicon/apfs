@@ -120,7 +120,22 @@ Unmounting closes the engine in `put_super`, after the inodes are gone and
 while the device is still held: SEP unloads the class keys, then every key is
 evicted and freed with `kfree_sensitive`, the crypto API wiping its key
 schedule the same way. The passphrase is read from its descriptor at mount,
-used and wiped. A snapshot of an encrypted volume is refused for now.
+used and wiped.
+
+### Snapshots
+
+`snapshot=NAME` mounts a snapshot of an encrypted volume, read-only, with what
+unlocks the live volume: the container's keybag holds one key for both. The
+object map, looked up at the snapshot's transaction, says which of its nodes
+are encrypted. Its own catalog records each extent's tweak, and the crypto
+state of each file with its own key, so a file since deleted from the live
+volume still opens.
+
+The unlock follows the live superblock. A frozen superblock that differs from
+it in whether the volume is encrypted, or in whether it has one key
+(`ONEKEY`), is refused as malformed. While the live volume has an encryption
+rolling state its snapshots are refused, as the volume is. Mounting a snapshot
+through the Secure Enclave has not been tried on hardware yet.
 
 ### Writing
 

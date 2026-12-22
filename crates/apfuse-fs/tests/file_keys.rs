@@ -2138,3 +2138,92 @@ fn data_edits_refuse_non_regular_inodes_before_changing_the_catalog() {
     }
     assert_eq!(vol.readlink(link).unwrap().unwrap(), b"file");
 }
+
+/// Edit the volume superblocks of `dev` that `pick` chooses, and reseal them.
+fn edit_superblocks(
+    dev: &MemDevice,
+    pick: impl Fn(&apfuse_core::volume::ApfsSuperblock) -> bool,
+    edit: impl Fn(&mut apfuse_core::volume::ApfsSuperblock),
+) {
+    let mut edited = 0;
+    for block in dev.0.lock().unwrap().chunks_exact_mut(BS) {
+        if &block[32..36] != b"APSB" || !apfuse_core::checksum::verify(block) {
+            continue;
+        }
+        let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block)
+            .expect("a volume superblock");
+        if pick(sb) {
+            edit(sb);
+            apfuse_core::checksum::seal(block);
+            edited += 1;
+        }
+    }
+    assert_ne!(edited, 0);
+}
+
+/// Open the snapshot `frozen` of a volume with a key for each file, after
+/// `edit` changed its image.
+fn open_frozen(edit: impl Fn(&MemDevice)) -> apfuse_core::Result<Session> {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+    session.create_snapshot(b"frozen").unwrap();
+    session.unmount().unwrap();
+    drop((session, enclave));
+    edit(&dev);
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev,
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let oid = cx.volume_slots()[0].1;
+    let snap = apfuse_fs::snapshot::named(&cx, oid, b"frozen")
+        .unwrap()
+        .unwrap();
+    Session::open(Arc::new(cx), oid, Some(&snap), true)
+}
+
+// The volume is unlocked by what its live superblock says, so a snapshot
+// that was encrypted another way must not be read with those keys.
+#[test]
+fn a_snapshot_encrypted_another_way_is_refused() {
+    use apfuse_core::le::U64;
+
+    open_frozen(|_| ()).expect("the snapshot as it was made");
+    for flag in [fs_flag::ONEKEY, fs_flag::UNENCRYPTED] {
+        let opened = open_frozen(|dev| {
+            edit_superblocks(
+                dev,
+                |sb| sb.o.storage().is_physical(),
+                |sb| sb.fs_flags = U64::new(sb.fs_flags.get() ^ flag),
+            );
+        });
+        assert!(
+            matches!(
+                opened.err(),
+                Some(Error::Malformed("invalid snapshot superblock"))
+            ),
+            "flag {flag:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_is_refused_while_the_live_volume_changes_keys() {
+    let opened = open_frozen(|dev| {
+        edit_superblocks(
+            dev,
+            |sb| !sb.o.storage().is_physical(),
+            |sb| sb.er_state_oid = apfuse_core::le::U64::new(1),
+        );
+    });
+    assert!(matches!(
+        opened.err(),
+        Some(Error::Unsupported {
+            feature: "encryption rolling in progress",
+            bits: 1
+        })
+    ));
+}
