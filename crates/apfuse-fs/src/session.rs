@@ -823,6 +823,10 @@ impl Session {
     }
 
     /// Publish whatever is open, for `fsync` and for unmounting.
+    ///
+    /// File data rewritten in place changes no record, so there can be nothing
+    /// to publish and still data in the device's write cache. A commit flushes
+    /// that cache before its superblock; without one it is flushed here.
     pub fn sync(&self) -> Result<()> {
         let mut st = self.write_state();
         if st.broken.is_some() {
@@ -837,9 +841,14 @@ impl Session {
             .is_some_and(|o| o.mapped_at.is_none() && o.txn.edits() == 0)
         {
             st.close();
-            return Ok(());
         }
-        st.publish_or_revert(self.oid)
+        if st.open.is_some() {
+            return st.publish_or_revert(self.oid);
+        }
+        let cx = Arc::clone(&st.cx);
+        // The flush can take a while, and needs nothing the lock protects.
+        drop(st);
+        cx.device().flush().map_err(|_| Error::Io)
     }
 
     /// Publish an open transaction that has been sitting long enough.
