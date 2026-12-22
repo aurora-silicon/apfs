@@ -189,43 +189,129 @@ impl Identity {
         }
     }
 
-    fn check_idle(&self) -> Result<()> {
+    /// The booted stub must be idle before another stub is upgraded. A
+    /// journal with no upgrade record is archived only when it is provably
+    /// left over from an older, manually finalized update (see
+    /// [`idle_action`]), and only when `archive` (the commit, after every
+    /// preflight check) is set; a dry run just says it would.
+    fn check_idle(&self, device: &std::path::Path, isc: &std::path::Path, archive: bool) -> Result<()> {
         let state = UpgradeState::load(
             &UpgradeState::default_path(&self.container),
             &self.container,
             &self.group,
         )?;
-        let journal = crate::journal::Journal::load(
-            &crate::journal::default_path(&self.container),
-            self.container,
-        )?;
-        if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
-            || !journal.is_empty()
-        {
-            refuse!(
-                "the booted stub has an unfinished upgrade. Check its --status before upgrading another stub"
-            );
+        let journal_path = crate::journal::default_path(&self.container);
+        let journal = crate::journal::Journal::load(&journal_path, self.container)?;
+        let stale = state.is_none() && !journal.is_empty() && journal_is_stale(device, isc, self.container)?;
+        let record = state.as_ref().map(|s| (s.phase, s.policy_commit_ambiguous));
+        match idle_action(record, journal.is_empty(), stale, archive) {
+            IdleAction::Idle => Ok(()),
+            IdleAction::WouldArchive => {
+                println!(
+                    "  note: the booted stub's journal {} has no upgrade record and no longer matches the stub; it will be archived when the upgrade is committed",
+                    journal_path.display()
+                );
+                Ok(())
+            }
+            IdleAction::Archive => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut kept = journal_path.clone().into_os_string();
+                kept.push(format!(".stale-{stamp}"));
+                std::fs::rename(&journal_path, &kept)?;
+                println!(
+                    "  note: archived a stale journal with no upgrade record to {}",
+                    std::path::Path::new(&kept).display()
+                );
+                Ok(())
+            }
+            IdleAction::Busy => refuse!(
+                "the booted stub has an unfinished update. Check its --status (or finish, disarm or roll it back) before upgrading another stub"
+            ),
         }
-        Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleAction {
+    Idle,
+    WouldArchive,
+    Archive,
+    Busy,
+}
+
+/// `record` is the booted stub's upgrade record: (phase, ambiguous commit).
+fn idle_action(record: Option<(Phase, bool)>, journal_empty: bool, stale: bool, archive: bool) -> IdleAction {
+    match record {
+        Some((phase, ambiguous)) if phase != Phase::Finalized || ambiguous => IdleAction::Busy,
+        _ if journal_empty => IdleAction::Idle,
+        None if stale && archive => IdleAction::Archive,
+        None if stale => IdleAction::WouldArchive,
+        _ => IdleAction::Busy,
+    }
+}
+
+/// A journal is stale when the stub is installed with nothing staged and no
+/// longer boots what the journal's baseline recorded: its undo steps can no
+/// longer apply (journal.rs), as after a manually finalized older upgrade.
+/// An armed stub, staged files or a matching baseline mean an update is in
+/// progress, so the journal is still the user's undo record.
+fn journal_is_stale(device: &std::path::Path, isc: &std::path::Path, container: [u8; 16]) -> Result<bool> {
+    let s = crate::session::Session::open(
+        crate::session::Options {
+            device: device.to_path_buf(),
+            container: Some(container),
+            journal: None,
+            isc: Some(isc.to_path_buf()),
+            commit: false,
+        },
+        false,
+    )?;
+    session_journal_is_stale(&s)
+}
+
+/// [`journal_is_stale`] for a session that is already open, with whatever
+/// journal path it was opened with.
+pub(crate) fn session_journal_is_stale(s: &crate::session::Session) -> Result<bool> {
+    let sys = crate::system::SystemState::read(&s.stub)?;
+    Ok(stale_verdict(
+        sys.markers() == crate::system::Markers::Installed,
+        sys.boot_bin_next.is_none() && sys.step2_next.is_none() && sys.staged.is_empty()
+            && s.journal.steps.last().is_none_or(|step| step.xid.is_some()),
+        s.journal.baseline.as_ref(),
+        &s.baseline()?,
+    ))
+}
+
+fn stale_verdict(
+    installed: bool,
+    nothing_staged: bool,
+    recorded: Option<&crate::journal::Baseline>,
+    now: &crate::journal::Baseline,
+) -> bool {
+    installed && nothing_staged && recorded.is_some_and(|b| b != now)
 }
 
 #[derive(Debug)]
 pub struct Selection {
     running: Identity,
     running_path: PathBuf,
+    running_isc: PathBuf,
     selected: Identity,
 }
 
 impl Selection {
-    pub fn recheck(&self, target: &Stub) -> Result<()> {
+    /// `archive` is set only on the commit, after every preflight check.
+    pub fn recheck(&self, target: &Stub, archive: bool) -> Result<()> {
         if self.running.group != uuid("apfs-preboot-uuid")?
             || self.running != Identity::read(&self.running_path)?
             || self.selected != Identity::from_stub(target)
         {
             refuse!("the selected or booted stub changed during preflight");
         }
-        self.running.check_idle()
+        self.running.check_idle(&self.running_path, &self.running_isc, archive)
     }
 }
 
@@ -276,6 +362,7 @@ impl Target {
         let selection = Selection {
             running,
             running_path: self.device.clone(),
+            running_isc: self.isc.clone(),
             selected: selected.clone(),
         };
         std::mem::swap(&mut self.device, &mut self.peers[*index]);
@@ -394,7 +481,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
             uuid_text(&target.group)
         );
         if staging && let Some(selection) = &args.selection {
-            selection.running.check_idle()?;
+            selection.running.check_idle(&selection.running_path, &selection.running_isc, false)?;
         }
     }
     if staging {
@@ -479,6 +566,34 @@ pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_provably_stale_journal_is_archived_and_only_on_commit() {
+        use crate::journal::Baseline;
+        let then = Baseline { active: "A".into(), enrolled: "E1".into() };
+        let moved = Baseline { active: "B".into(), enrolled: "E2".into() };
+        // Installed, nothing staged, booting something else than the journal recorded.
+        assert!(stale_verdict(true, true, Some(&then), &moved));
+        // Armed stub (aurora-stub arm), staged files, a matching baseline or
+        // no baseline keep the journal as the undo record.
+        assert!(!stale_verdict(false, true, Some(&then), &moved));
+        assert!(!stale_verdict(true, false, Some(&then), &moved));
+        assert!(!stale_verdict(true, true, Some(&then), &then));
+        assert!(!stale_verdict(true, true, None, &moved));
+
+        assert_eq!(idle_action(None, true, false, true), IdleAction::Idle);
+        // A dry run never moves the journal.
+        assert_eq!(idle_action(None, false, true, false), IdleAction::WouldArchive);
+        assert_eq!(idle_action(None, false, true, true), IdleAction::Archive);
+        // Not provably stale: refuse and leave it for disarm or rollback.
+        assert_eq!(idle_action(None, false, false, true), IdleAction::Busy);
+        assert_eq!(idle_action(None, false, false, false), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::ReadyForRecovery, false)), true, true, true), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::Finalized, false)), true, false, true), IdleAction::Idle);
+        assert_eq!(idle_action(Some((Phase::Finalized, false)), false, true, true), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::Finalized, true)), true, false, true), IdleAction::Busy);
+    }
+
     use super::*;
 
     #[test]
