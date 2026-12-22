@@ -8,8 +8,8 @@
  * it, the volume mounts read-only and the log says so. A volume that carries
  * a feature the engine cannot write (macOS 27's incompatible flag 0x40) also
  * falls back to read-only. An encrypted volume takes its passphrase from a
- * file descriptor, which mount.apfs passes as passphrase_fd; its snapshots
- * cannot be mounted yet.
+ * file descriptor, which mount.apfs passes as passphrase_fd, and so do its
+ * snapshots.
  *
  * A writable mount does some of its work in the background, on a workqueue
  * of its own: it records data writes as they complete, takes away files

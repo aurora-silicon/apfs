@@ -378,7 +378,11 @@ impl ApfsSuperblock {
         self.incompatible_features.get() & incompat::SEALED_VOLUME != 0
     }
 
+    /// Whether this is the superblock that snapshot `xid` of the volume `live`
+    /// froze at block `physical`. A snapshot is read with the live volume's
+    /// keys, so both have to be encrypted, or not, in the same way.
     pub fn is_snapshot_of(&self, live: &Self, physical: u64, xid: u64) -> bool {
+        let keys = |sb: &Self| sb.is_encrypted().then(|| sb.fs_flags.get() & fs_flag::ONEKEY);
         self.is_valid_magic()
             && self.o.kind() == crate::object::ObjType::FS
             && self.o.storage().is_physical()
@@ -386,7 +390,7 @@ impl ApfsSuperblock {
             && self.o.xid.get() == xid
             && self.vol_uuid == live.vol_uuid
             && self.fs_index == live.fs_index
-            && self.is_encrypted() == live.is_encrypted()
+            && keys(self) == keys(live)
     }
 
     pub fn valid_seal_layout(&self) -> bool {

@@ -278,10 +278,6 @@ fn select(cx: &Container, args: &MountArgs) -> KResult<(usize, Oid, bool)> {
             LookupError::Read(e) => e.into(),
         })?;
     let sb = Volume::superblock_in_slot(cx, slot)?;
-    if !args.snapshot.is_null() && sb.is_encrypted() {
-        crate::kwarn!("apfs: volume {slot} is encrypted, and its snapshots cannot be mounted yet");
-        return Err(Errno::OPNOTSUPP);
-    }
     let unique_uuid = if args.has_uuid {
         true
     } else if sb.vol_uuid != [0; 16] {
