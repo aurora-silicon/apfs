@@ -3,6 +3,8 @@
 //! a unique additional stub on that same disk.
 
 use crate::error::{Error, Result, refuse};
+use crate::offer::{self, Stage1Check};
+use crate::session::{Options, Session};
 use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
 use crate::upgrade_stub::{self, Action, Phase, PolicyMode, UpgradeState};
 use crate::{Args, firmware, json};
@@ -312,6 +314,33 @@ fn discover() -> Result<Target> {
         refuse!("the running container and volume group disagree");
     }
     Ok(target)
+}
+
+/// Read-only look at the booted stub for `offer`: would `upgrade-aura` accept
+/// the Stage 1 that is installed now?
+pub fn check_running_stage1() -> Result<Stage1Check> {
+    let target = discover()?;
+    let state = UpgradeState::load(
+        &UpgradeState::default_path(&target.container),
+        &target.container,
+        &target.group,
+    )?;
+    let s = Session::open(
+        Options {
+            device: target.device,
+            container: Some(target.container),
+            journal: None,
+            isc: Some(target.isc),
+            commit: false,
+        },
+        false,
+    )?;
+    if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+        || !s.journal.is_empty()
+    {
+        return Ok(Stage1Check::InProgress);
+    }
+    offer::check_stage1(&s)
 }
 
 pub fn confirm(message: &str) -> Result<bool> {
