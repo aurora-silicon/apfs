@@ -195,6 +195,22 @@ fn compressed_launcher(template: &str) -> bool {
     found && restored == [true; 2]
 }
 
+/// Execute-window chips on which a release Stage 1, padded by this tool, was
+/// enrolled in Recovery and started Linux. Add a chip only with such a run: a
+/// pass on one chip says nothing about the next.
+const ENROLLED_ON_HARDWARE: &[&str] = &["0x6050"];
+
+/// Refuse to pad a release Stage 1 for a chip nobody has tried it on.
+pub fn check_tried(chip: &str) -> Result<()> {
+    if uses_execute_window(chip)? && !ENROLLED_ON_HARDWARE.contains(&chip) {
+        refuse!(
+            "upgrading Stage 1 from Linux has not been tried on this chip ({chip}) yet, so \
+             nothing was changed. Update the boot loader with the Aurora Installer in macOS instead"
+        );
+    }
+    Ok(())
+}
+
 /// Whether this chip requires a padded execute-window Mach-O Stage 1
 /// (`AuraStage1Format.usesExecuteWindow` / `data/execute-window.json` v1).
 pub fn uses_execute_window(chip: &str) -> Result<bool> {
@@ -793,6 +809,19 @@ mod tests {
 
     fn with_markers(line: &str) -> String {
         format!("{line}\n{}\n{}\n", RESTORE_MARKERS[0], RESTORE_MARKERS[1])
+    }
+
+    #[test]
+    fn only_tried_chips_get_a_padded_release() {
+        check_tried("0x6050").unwrap();
+        // No execute window: nothing to pad, nothing to refuse.
+        for chip in ["0x8103", "0x6000", "0x8112", "0x8122"] {
+            check_tried(chip).unwrap();
+        }
+        for chip in ["0x8132", "0x8140", "0x8142", "0x6040", "0x6041", "0x6051"] {
+            let e = check_tried(chip).unwrap_err().to_string();
+            assert!(e.contains(chip) && e.contains("nothing was changed"), "{e}");
+        }
     }
 
     #[test]

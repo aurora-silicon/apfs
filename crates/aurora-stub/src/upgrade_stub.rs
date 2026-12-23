@@ -3437,6 +3437,9 @@ fn prepare_stage1_replacement(
     let mut prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
     if format == Format::Raw && crate::window::uses_execute_window(&installed.chip)? {
         // Releases ship the raw image; this chip needs the padded boot object.
+        if !args.dev_allow_unqualified {
+            crate::window::check_tried(&installed.chip)?;
+        }
         prepared = crate::window::wrap_execute_window(&prepared)?;
         format = Format::MachO;
         println!(
