@@ -45,8 +45,29 @@ while ! kmutil configure-boot --compress -v "$SYS_VOL" -c boot.bin; do
     read x
 done
 # Leave the installing state, as the Finish Installation app does.
-mv -f "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist"
-mv -f "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist"
+# recoveryOS mounts this volume read-only. Safe to run again after a failure.
+leave_installing() {
+    mount -u -w "$SYS_VOL" || return 1
+    if [ -e "$SYS_VOL/.IAPhysicalMedia" ]; then
+        mv -f "$SYS_VOL/.IAPhysicalMedia" "$SYS_VOL/IAPhysicalMedia-disabled.plist" || return 1
+    fi
+    if [ -e "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" ]; then
+        mv -f "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist" || return 1
+    fi
+    [ ! -e "$SYS_VOL/.IAPhysicalMedia" ] && [ -f "$SYS_VOL/IAPhysicalMedia-disabled.plist" ] &&
+        [ ! -e "$SYS_VOL/System/Library/CoreServices/SystemVersion-disabled.plist" ] && [ -f "$SYS_VOL/System/Library/CoreServices/SystemVersion.plist" ]
+}
+while ! leave_installing; do
+    echo
+    echo "Stage 1 is enrolled, but this disk is still marked as being installed."
+    echo "Press enter to try again, or type r and press enter to restart anyway."
+    echo "After a restart, $DISTRO will report that the upgrade is not finished."
+    read x || x=r
+    if [ "$x" = r ]; then
+        reboot
+        exit 1
+    fi
+done
 echo
 echo "Done. Restarting into $DISTRO."
 sleep 3
