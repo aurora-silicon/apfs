@@ -47,6 +47,13 @@ pub fn fs_head(obj_id: u64, ty: RecType) -> impl FnMut(&[u8]) -> Ordering {
     }
 }
 
+/// An inode lookup needs the full ID. JKey reserves the high bits for
+/// the record type, so an ID using any of those bits has no catalog key.
+#[inline]
+pub(crate) fn inode_head(id: u64) -> Option<impl FnMut(&[u8]) -> Ordering> {
+    (id <= jrec::OBJ_ID_MASK).then(|| fs_head(id, RecType::INODE))
+}
+
 /// File extent records, ordered by inode then logical offset.
 ///
 /// The filesystem tree holds records of every type, and most have keys shorter
@@ -317,6 +324,16 @@ mod tests {
     use super::*;
     use apfuse_core::jrec::{DrecKey, JFileExtentKey, XattrKey};
     use apfuse_core::le::U64;
+
+    #[test]
+    fn inode_key_accepts_the_last_catalog_id() {
+        let last = jrec::OBJ_ID_MASK;
+        let key = JKey::new(last, RecType::INODE);
+        let mut compare = inode_head(last).unwrap();
+        assert_eq!(compare(pod::as_bytes(&key)), Ordering::Equal);
+        assert!(inode_head(last + 1).is_none());
+        assert!(inode_head(u64::MAX).is_none());
+    }
 
     fn assert_strict_total_order(keys: &[Vec<u8>], hashed: bool) {
         for a in keys {

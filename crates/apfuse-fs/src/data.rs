@@ -740,16 +740,39 @@ impl VolumeWriter {
         }
     }
 
-    #[cfg(all(feature = "rw", feature = "encryption"))]
-    #[allow(dead_code)]
-    /// Make a file key and the crypto state record that keeps it, named by
-    /// a new object id, counted once.
+    #[cfg(all(test, feature = "rw", feature = "encryption"))]
     pub(crate) fn new_crypto_state(
         &mut self,
         txn: &mut Transaction,
         class: u32,
     ) -> Result<(u64, crate::file::FileCryptoState)> {
         let id = self.take_catalog_ids(1, false)?;
+        Ok((id, self.new_crypto_state_at(txn, class, id)?))
+    }
+
+    /// The empty stream descriptor owns the first reference. Each real
+    /// extent takes its own reference when put_extent adds its record.
+    #[cfg(all(feature = "rw", feature = "encryption"))]
+    pub(crate) fn new_crypto_state_at(
+        &mut self,
+        txn: &mut Transaction,
+        class: u32,
+        id: u64,
+    ) -> Result<crate::file::FileCryptoState> {
+        if !self.file_keys() || !Self::is_file_crypto_id(id) {
+            return Err(Error::Invalid("per-file crypto state"));
+        }
+        // The new inode and stream share this ID. A stale catalog counter
+        // could attach an old xattr or extent even without an inode, stream
+        // count or key record. Stop at the first record in the staged tree.
+        let mut occupied = false;
+        self.walk_object(txn, id, |_, _| {
+            occupied = true;
+            false
+        })?;
+        if occupied {
+            return Err(Error::Malformed("file key id already in use"));
+        }
         let key = txn.container().new_file_key(class, id)?;
         let record = apfuse_core::jrec::JCryptoStateVal {
             refcnt: 1,
@@ -771,15 +794,12 @@ impl VolumeWriter {
             Edit::Put(&record),
             crate::keys::fs_head(id, RecType::CRYPTO_STATE),
         )?;
-        Ok((
-            id,
-            crate::file::FileCryptoState {
-                refcnt: 1,
-                protection_class: class,
-                wrapped_ekwk: key.wrapped_ekwk,
-                wrapped_ek: key.wrapped_ek,
-            },
-        ))
+        Ok(crate::file::FileCryptoState {
+            refcnt: 1,
+            protection_class: class,
+            wrapped_ekwk: key.wrapped_ekwk,
+            wrapped_ek: key.wrapped_ek,
+        })
     }
 
     #[cfg(feature = "rw")]
@@ -925,13 +945,14 @@ impl VolumeWriter {
         txn: &mut Transaction,
         id: u64,
         data: &[u8],
+        crypto: u64,
     ) -> Result<Stream> {
         let bs = txn.block_size() as u64;
-        let cipher = if self.sb.is_encrypted() {
-            DataCipher::Volume
-        } else {
-            DataCipher::Plain
+        let mut replacement = Stream {
+            crypto,
+            ..Stream::default()
         };
+        let cipher = self.stream_cipher(txn, &mut replacement, NEW_FILE_PROTECTION_CLASS)?;
         self.allocate_stream(
             txn,
             id,
@@ -2101,9 +2122,24 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
+    // Check the target before changing compression attributes, detaching a
+    // shared stream or claiming blocks. Direct callers can supply any inode.
+    fn read_regular_inode(
+        &self,
+        txn: &Transaction,
+        id: u64,
+    ) -> Result<(apfuse_core::jrec::InodeVal<'static>, Vec<u8>)> {
+        let (inode, fields) = self.read_inode(txn, id)?;
+        if !inode.is_reg() {
+            return Err(Error::NotPermitted);
+        }
+        Ok((inode, fields))
+    }
+
+    #[cfg(feature = "rw")]
     /// Truncation to zero only discards the storage used by the compression kind.
     fn discard_compression(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
-        let (val, _) = self.read_inode(txn, id)?;
+        let (val, _) = self.read_regular_inode(txn, id)?;
         if val.bsd_flags & UF_COMPRESSED == 0 {
             return Ok(());
         }
@@ -2187,13 +2223,9 @@ impl VolumeWriter {
         txn.select_volume_space(&self.sb)?;
         use crate::decmpfs;
 
-        let (val, blob) = self.read_inode(txn, id)?;
-        if Fields::parse(&blob)?
-            .stream()
-            .is_some_and(|st| st.size != 0)
-            || !val.is_reg()
-            || val.bsd_flags & UF_COMPRESSED == 0
-        {
+        let (val, blob) = self.read_regular_inode(txn, id)?;
+        let previous = Fields::parse(&blob)?.stream();
+        if previous.is_some_and(|st| st.size != 0) || val.bsd_flags & UF_COMPRESSED == 0 {
             return Ok(());
         }
         let (header, attr) = self.compressed_attribute(txn, id)?;
@@ -2220,11 +2252,16 @@ impl VolumeWriter {
         };
         let bs = txn.block_size();
         let stream = self.take_catalog_ids(1, false)?;
+        // Compression moves the bytes out of the data stream, but the
+        // empty descriptor can still own a file key. Carry just its key
+        // into the replacement, including when it starts as a hole.
+        let mut replacement = Stream::default();
+        if self.file_keys() {
+            replacement.crypto = previous.map_or(0, |st| st.crypto);
+        }
         let st = if make_hole {
-            let mut st = Stream {
-                size: header.size,
-                ..Stream::default()
-            };
+            let mut st = replacement;
+            st.size = header.size;
             self.name_key_state(&mut st);
             self.put_hole(
                 txn,
@@ -2237,15 +2274,11 @@ impl VolumeWriter {
         } else {
             let mut pieces = decmpfs::Pieces::default();
             let mut block = vec![0u8; decmpfs::CHUNK];
-            // The expanded file is written with what any new stream of the
-            // file's would be: on a volume with a key for each file, a key of
-            // its own, in the class the file has.
             let class = match val.default_protection_class {
                 0 => NEW_FILE_PROTECTION_CLASS,
                 class => class,
             };
-            let mut keyed = Stream::default();
-            let cipher = self.stream_cipher(txn, &mut keyed, class)?;
+            let cipher = self.stream_cipher(txn, &mut replacement, class)?;
             self.allocate_stream(txn, stream, header.size, &cipher, |w, txn, first, phys, blocks| {
                 let mut off = first * bs as u64;
                 let mut paddr = phys;
@@ -2891,10 +2924,7 @@ impl VolumeWriter {
         count: u64,
     ) -> Result<Target> {
         let bs = txn.block_size() as u64;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         let stream = inode.private_id;
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
@@ -3131,14 +3161,10 @@ impl VolumeWriter {
         if keep == 0 {
             return Ok(());
         }
-        let (inode, _) = self.read_inode(txn, id)?;
-        let stream = match self.unshare_stream(txn, id, inode.private_id) {
-            Ok(s) => s,
-            Err(e) => {
-                txn.release_held(paddr as Paddr, keep);
-                return Err(e);
-            }
-        };
+        let stream = self
+            .read_regular_inode(txn, id)
+            .and_then(|(inode, _)| self.unshare_stream(txn, id, inode.private_id))
+            .inspect_err(|_| txn.release_held(paddr as Paddr, keep))?;
         let (mut inode, blob) = self.read_inode(txn, id)?;
         let mut fields = Fields::parse(&blob)?;
         let had_stream = fields.get(ino_ext::DSTREAM).is_some();
@@ -3381,10 +3407,7 @@ impl VolumeWriter {
             return Ok((0, 0));
         }
         let end = extent_end(offset, len, if zero { "zero range" } else { "allocate range" })?;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         let before = checked_stream(&Fields::parse(&blob)?)?.size;
         if before == 0 && inode.bsd_flags & UF_COMPRESSED != 0 {
             let reuse_decoded = !zero || !self.retains_snapshots();
@@ -3593,10 +3616,7 @@ impl VolumeWriter {
         let end = extent_end(offset, len, "allocate range")?;
         // Only a file has a data stream; a request for one against anything
         // else would put extents under a record that has no use for them.
-        let (mut inode, mut blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (mut inode, mut blob) = self.read_regular_inode(txn, id)?;
         if inode.bsd_flags & UF_COMPRESSED != 0
             && checked_stream(&Fields::parse(&blob)?)?.size == 0
         {
@@ -3663,10 +3683,7 @@ impl VolumeWriter {
         keep_size: bool,
     ) -> Result<()> {
         let end = extent_end(offset, len, "zero range")?;
-        let (inode, blob) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, blob) = self.read_regular_inode(txn, id)?;
         if len == 0 {
             return Ok(());
         }
@@ -3896,10 +3913,7 @@ impl VolumeWriter {
             return Ok(offset);
         }
         let requested_end = extent_end(offset, len, "hole range")?;
-        let (inode, _) = self.read_inode(txn, id)?;
-        if !inode.is_reg() {
-            return Err(Error::NotPermitted);
-        }
+        let (inode, _) = self.read_regular_inode(txn, id)?;
         let reader = self.reader(txn);
         let size = reader.stat_size(&reader.inode_required(id)?)?;
         let bs = txn.block_size() as u64;

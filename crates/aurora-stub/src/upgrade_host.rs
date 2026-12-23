@@ -13,10 +13,50 @@ use std::process::Command;
 
 const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
 const ISC: &str = "69646961-6700-11aa-aa11-00306543ecac";
-const IPSW: &str = concat!(
-    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/",
-    "UniversalMac_27.2_26B123_Restore.ipsw"
-);
+
+// Public restore URLs from aurora-installer macOS/scripts/restore-image-firmware.json.
+// The built-in inventory selects the build. It does not grant upgrade approval.
+const RESTORE_IMAGES: &[(&str, &str)] = &[
+    (
+        "26B7124",
+        "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw",
+    ),
+    (
+        "26B8125",
+        "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw",
+    ),
+    (
+        "26B123",
+        "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+    ),
+];
+
+fn set_default_ipsw(args: &mut Args, compatible: &std::path::Path) -> Result<()> {
+    let target = crate::qualify::DEFAULT_TARGET_FIRMWARE;
+    if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or(target) == target {
+        args.ipsw = Some(default_ipsw(&fs::read(compatible)?)?.into());
+    }
+    Ok(())
+}
+
+fn default_ipsw(compatible: &[u8]) -> Result<&'static str> {
+    let Some((soc, board)) = crate::qualify::soc_board_from_compatible(compatible) else {
+        refuse!("cannot identify this Mac for restore image selection");
+    };
+    let table = crate::qualify::QualificationTable::builtin()?;
+    let version = crate::qualify::DEFAULT_TARGET_FIRMWARE;
+    let mut rows = table
+        .rows
+        .iter()
+        .filter(|row| row.soc == soc && row.board == board && row.firmware == version);
+    let (Some(row), None) = (rows.next(), rows.next()) else {
+        refuse!("no unique macOS {version} restore build for {board} ({soc})");
+    };
+    let Some((_, url)) = RESTORE_IMAGES.iter().find(|(build, _)| *build == row.build) else {
+        refuse!("no restore image URL for build {}", row.build);
+    };
+    Ok(url)
+}
 
 #[derive(Debug)]
 struct Target {
@@ -285,6 +325,15 @@ pub fn confirm(message: &str) -> Result<bool> {
     Ok(answer.trim() == "yes")
 }
 
+/// The hint names no full command: one without the person's own flags, such as
+/// --dry-run, would do more than they asked for.
+fn require_root(command: &str, euid: libc::uid_t) -> Result<()> {
+    if euid != 0 {
+        refuse!("aurora-stub {command} must run as root. Run the same command again with sudo");
+    }
+    Ok(())
+}
+
 pub fn configure(args: &mut Args) -> Result<()> {
     if args.device.is_some() || args.list_releases {
         return Ok(());
@@ -327,6 +376,9 @@ pub fn configure(args: &mut Args) -> Result<()> {
     if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
         refuse!("development qualification overrides apply only to a new stub upgrade");
     }
+    // Without root no stub can be read, which discovery would report as an
+    // unidentified stub.
+    require_root(&args.command, unsafe { libc::geteuid() })?;
     let mut target = discover()?;
     println!(
         "Booted stub {:?} on {}",
@@ -350,9 +402,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
             args.from_this_stub = args.selection.is_none();
             args.disk = Some(target.disk);
             args.peers = Some(target.peers);
-            if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
-                args.ipsw = Some(IPSW.into());
-            }
+            set_default_ipsw(args, std::path::Path::new("/proc/device-tree/compatible"))?;
         }
         if args.mode != Some(firmware::Mode::DryRun) {
             args.interactive = true;
@@ -430,6 +480,77 @@ pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_without_root_say_so_before_looking_for_a_stub() {
+        for command in ["upgrade-stub", "upgrade-aura"] {
+            let e = require_root(command, 1000).unwrap_err().to_string();
+            assert!(e.contains(&format!("aurora-stub {command} must run as root")), "{e}");
+            assert!(e.contains("again with sudo") && !e.contains("cannot identify"), "{e}");
+            require_root(command, 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_images_cover_the_shipped_restore_inventory() {
+        assert_eq!(crate::qualify::DEFAULT_TARGET_FIRMWARE, "27.2");
+        for (build, url) in RESTORE_IMAGES {
+            assert_ne!(*build, "26B131");
+            assert!(
+                url.ends_with(&format!("/UniversalMac_27.2_{build}_Restore.ipsw")),
+                "default restore inventory must list 27.2 images only: {url}"
+            );
+        }
+        let table = crate::qualify::QualificationTable::builtin().unwrap();
+        let mut builds = std::collections::BTreeSet::new();
+        for row in &table.rows {
+            assert_eq!(
+                row.firmware,
+                crate::qualify::DEFAULT_TARGET_FIRMWARE,
+                "built-in qualification table must target 27.2 only ({})",
+                row.board
+            );
+            assert_ne!(row.build, "26B131", "{}", row.board);
+            let dt = format!(
+                "apple,{}\0apple,{}\0apple,arm-platform\0",
+                row.board, row.soc
+            );
+            let url = default_ipsw(dt.as_bytes()).unwrap();
+            assert!(url.starts_with("https://updates.cdn-apple.com/"));
+            assert!(url.ends_with(&format!(
+                "/UniversalMac_27.2_{}_Restore.ipsw",
+                row.build
+            )));
+            builds.insert(&row.build);
+        }
+        assert_eq!(builds.len(), RESTORE_IMAGES.len());
+    }
+
+    #[test]
+    fn default_image_requires_a_matching_board_and_soc() {
+        for dt in ["", "apple,j516s", "apple,t6030", "apple,j516s\0apple,t6050"] {
+            assert!(default_ipsw(dt.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_media_and_other_versions_do_not_need_device_tree_lookup() {
+        let missing = std::path::Path::new("");
+        let mut args = Args {
+            ipsw: Some("local.ipsw".into()),
+            ..Default::default()
+        };
+        set_default_ipsw(&mut args, missing).unwrap();
+        assert_eq!(args.ipsw.as_deref(), Some("local.ipsw"));
+        args.ipsw = None;
+        args.firmware = Some("13.5".into());
+        set_default_ipsw(&mut args, missing).unwrap();
+        assert!(args.ipsw.is_none());
+        args.firmware = Some("27.2".into());
+        assert!(set_default_ipsw(&mut args, missing).is_err());
+        assert!(args.ipsw.is_none());
+    }
+
     fn running() -> Target {
         Target {
             device: "/dev/boot".into(),

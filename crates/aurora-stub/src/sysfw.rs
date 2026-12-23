@@ -336,6 +336,47 @@ impl Facts {
         }
     }
 
+    /// Whether the running system firmware is confirmed at or above `floor`
+    /// for a Stage 1 update.
+    ///
+    /// Stage 1 publishes `system-fw-version` from its own release table, so a
+    /// release newer than that table (macOS 27.3 under Stage 1 b20) reads
+    /// `unknown` while `iboot1-version` still names the running iBoot1. Then
+    /// the running firmware is confirmed by the boot itself: system firmware
+    /// is never older than the OS firmware it boots, so an iBoot1 at least as
+    /// new as the running iBoot2 of an OS firmware that meets `floor`, together
+    /// with an iSCPreboot release that meets `floor`, confirms it. A numeric
+    /// `system-fw-version` is still required to agree with iSCPreboot.
+    pub fn running_firmware_meets(&self, floor: &str) -> bool {
+        let iboot = |v: &Option<String>| {
+            v.as_deref()
+                .and_then(parse_iboot_version)
+                .filter(|v| v.len() >= 3)
+        };
+        let Some(iboot1) = iboot(&self.chosen_iboot1) else {
+            return false;
+        };
+        if !matches!(self.verdict(floor), Verdict::Meets) {
+            return false;
+        }
+        match self.chosen_system_fw.as_deref() {
+            Some(v) if is_version(v) => parse_version_parts(v).is_some_and(|v| v.len() >= 2),
+            // Absent: an older Stage 1 that publishes nothing; not confirmed.
+            None => false,
+            Some(_) => {
+                let Some(iboot2) = iboot(&self.chosen_iboot2) else {
+                    return false;
+                };
+                let os_meets = self
+                    .chosen_os_fw
+                    .as_deref()
+                    .filter(|v| parse_version_parts(v).is_some_and(|v| v.len() >= 2))
+                    .is_some_and(|v| !version_gt(floor, v));
+                os_meets && !iboot_lt(&iboot1, &iboot2)
+            }
+        }
+    }
+
     /// The firmware region of the NOR is exposed writable to Linux.
     pub fn nor_firmware_writable(&self) -> Option<bool> {
         self.nor
@@ -343,6 +384,17 @@ impl Facts {
             .find(|m| m.name == "firmware")
             .map(|m| m.writable)
     }
+}
+
+/// `a` is an older iBoot than `b` (missing components count as zero).
+fn iboot_lt(a: &[u32], b: &[u32]) -> bool {
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x < y;
+        }
+    }
+    false
 }
 
 /// Dotted decimal only, such as `27.2` or `27.2.1`.
@@ -1368,6 +1420,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// aurora-silicon/apfs#192: Stage 1 b20 on macOS 27.3 (26C62) publishes
+    /// system-fw-version "unknown" beside iBoot1 mBoot-20457.61.4.
+    #[test]
+    fn running_firmware_unknown_release() {
+        let release = |v: &str| Some(Release { version: v.into(), build: "26C62".into() });
+        let reported = Facts {
+            chosen_system_fw: Some("unknown".into()),
+            chosen_iboot1: Some("mBoot-20457.61.4".into()),
+            chosen_os_fw: Some("27.2".into()),
+            chosen_iboot2: Some("mBoot-20457.41.3".into()),
+            sfr: release("27.3"),
+            ..Facts::default()
+        };
+        assert!(reported.running_firmware_meets("27.2"));
+        // A numeric /chosen value still has to agree with iSCPreboot.
+        let mut f = reported.clone();
+        f.chosen_system_fw = Some("27.3".into());
+        assert!(f.running_firmware_meets("27.2"));
+        f.chosen_system_fw = Some("26.2".into());
+        assert!(!f.running_firmware_meets("27.2"));
+        // Nothing published: an older Stage 1, not confirmed.
+        f.chosen_system_fw = None;
+        assert!(!f.running_firmware_meets("27.2"));
+        // An unknown release is confirmed only by the boot itself.
+        let refuse = |edit: &dyn Fn(&mut Facts), why: &str| {
+            let mut f = reported.clone();
+            edit(&mut f);
+            assert!(!f.running_firmware_meets("27.2"), "{why}");
+        };
+        refuse(&|f| f.chosen_iboot1 = Some("mBoot-20457.1.29".into()), "iBoot1 older than iBoot2");
+        refuse(&|f| f.chosen_iboot1 = None, "no iBoot1");
+        refuse(&|f| f.chosen_iboot1 = Some("mBoot-20457".into()), "short iBoot1");
+        refuse(&|f| f.chosen_iboot2 = None, "no iBoot2");
+        refuse(&|f| f.chosen_iboot2 = Some("garbage".into()), "bad iBoot2");
+        refuse(&|f| f.chosen_os_fw = Some("26.6".into()), "OS firmware below the floor");
+        refuse(&|f| f.chosen_os_fw = Some("unknown".into()), "OS firmware unknown");
+        refuse(&|f| f.chosen_os_fw = None, "no OS firmware");
+        refuse(&|f| f.sfr = release("26.2"), "iSCPreboot below the floor");
+        refuse(&|f| f.sfr = None, "no iSCPreboot release");
+        refuse(&|f| f.sfr = release("?"), "unreadable iSCPreboot release");
+        // Same iBoot as the OS firmware: system firmware equals the OS release.
+        let mut f = reported.clone();
+        f.chosen_iboot1 = Some("mBoot-20457.41.3".into());
+        assert!(f.running_firmware_meets("27.2"));
     }
 
     #[test]

@@ -16,6 +16,10 @@ test = false
 doctest = false
 bench = false
 
+[features]
+# Off in distribution builds until the on-disk layout has hardware coverage.
+own-keys = []
+
 [dependencies]
 apfuse-core = { path = "../apfuse-core", default-features = false }
 apfuse-crypto = { path = "../apfuse-crypto", default-features = false }

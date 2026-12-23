@@ -8,11 +8,11 @@
 # A copy of the macOS-made encrypted fixture of read-suite.sh (a FileVault
 # volume protected by a passphrase alone, between two plain ones) is written
 # by write_checks.py's workloads through mount.apfs, then read back by the
-# module from a cold start (encrypted-write-guest.sh). On the host, the
-# CLI's listing of the vault, with the passphrase, has to agree with the
-# module's line for line, the CLI has to find every derived value and the
-# allocation maps right, and the plain volumes beside the vault have to be
-# exactly as they were.
+# module from a cold start, along with a snapshot taken on the way
+# (encrypted-write-guest.sh). On the host, the CLI's listing of the vault,
+# with the passphrase, has to agree with the module's line for line, the CLI
+# has to find every derived value and the allocation maps right, and the
+# plain volumes beside the vault have to be exactly as they were.
 #
 #   APFS_FIXTURES        where the Apple-made fixtures are
 #   APFUSE               the CLI               default: target/release/apfuse
