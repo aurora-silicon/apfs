@@ -9992,6 +9992,12 @@ mod tests {
         let file = env.tmp.0.join("restore.sh");
         fs::write(&file, &script).unwrap();
         assert!(Command::new("sh").arg("-n").arg(&file).status().unwrap().success());
+        assert!(script.contains("Keep the upgrade records") && !script.contains("upgrade is not finished"), "{script}");
+        // It works whether or not Finish Installation got to the markers.
+        use crate::window::tests::{Fault, assert_finished, run_launcher};
+        for renamed in 0..=2 {
+            assert_finished(run_launcher("restore", &script, renamed, Fault::None, false));
+        }
 
         run_rollback(&args, &mut startup).unwrap();
         assert_eq!(startup.current_raw, selected);

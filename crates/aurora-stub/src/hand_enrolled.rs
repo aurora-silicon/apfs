@@ -185,6 +185,10 @@ fn restore_script(s: &Session, sys: &SystemState, file: &str, flags: &str) -> Re
             "select this disk again and press Continue.",
             "and choose Options. This disk has to be the startup disk.",
         )
+        .replace(
+            "After a restart, $DISTRO will report that the upgrade is not finished.",
+            "Keep the upgrade records and ask before the next upgrade.",
+        )
         .replace("##DISTRO##", distro)
         .replace("##VGID##", &s.stub.vgid_text())
         .replace("##PREBOOT##", &uuid_text(&s.stub.vol(Role::Preboot).uuid)))

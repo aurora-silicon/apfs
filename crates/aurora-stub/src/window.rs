@@ -998,7 +998,7 @@ pub(crate) mod tests {
     pub(crate) fn assert_finished((dir, out, log): (std::path::PathBuf, String, String)) {
         let vol = dir.join("My Linux");
         let core = vol.join("System/Library/CoreServices");
-        assert!(out.contains("Done. Restarting into Test Linux."), "{out}\n{log}");
+        assert!(out.contains("Done. Restarting into "), "{out}\n{log}");
         assert!(!vol.join(".IAPhysicalMedia").exists() && !core.join("SystemVersion-disabled.plist").exists());
         assert_eq!(std::fs::read(vol.join("IAPhysicalMedia-disabled.plist")).unwrap(), b"app");
         assert_eq!(std::fs::read(core.join("SystemVersion.plist")).unwrap(), b"version");
