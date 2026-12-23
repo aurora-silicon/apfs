@@ -141,7 +141,7 @@ pub(crate) fn valid_object(bytes: &[u8]) -> bool {
 // recoveryOS mounts the volume read-only, so bare renames fail there (K114s,
 // 23 December). Only this whole block, taken from the shipped launcher, counts.
 const LEAVE_START: &str = "leave_installing() {";
-const LEAVE_END: &str = "while ! leave_installing; do";
+const LEAVE_LOOP: &str = "while ! leave_installing; do";
 
 fn code_lines(script: &str) -> impl Iterator<Item = &str> {
     script
@@ -155,7 +155,12 @@ fn leave_block() -> Vec<&'static str> {
     let mut lines: Vec<_> = code_lines(EXECUTE_WINDOW_STEP2)
         .skip_while(|l| *l != LEAVE_START)
         .collect();
-    let end = lines.iter().position(|l| *l == LEAVE_END).map_or(0, |i| i + 1);
+    // Up to the end of the retry loop: a script cut inside it enrolls and dies.
+    let end = lines
+        .iter()
+        .position(|l| *l == LEAVE_LOOP)
+        .and_then(|at| Some(at + lines[at..].iter().position(|l| *l == "done")? + 1))
+        .unwrap_or(0);
     lines.truncate(end);
     lines
 }
@@ -431,7 +436,7 @@ pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
         }
         if !compressed_launcher(launcher) {
             refuse!(
-                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher followed by the shipped leave_installing step"
+                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher followed by the leave_installing step of Aurora's own. upgrade-aura brings one; for other commands pass crates/aurora-stub/data/step2-execute-window.sh.in with --step2"
             );
         }
     } else if bytes.len() > OBJECT_LIMIT {
@@ -807,7 +812,7 @@ pub fn expanded_sha256(object: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Local check against Aura's own tools: AURA_RAW = a release aura.bin,
@@ -825,8 +830,9 @@ mod tests {
         assert!(got == want, "first difference at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
     }
 
+    /// `line` opens a retry loop, as in the shipped launcher.
     fn with_markers(line: &str) -> String {
-        format!("{line}\n{}\n", leave_block().join("\n"))
+        format!("{line}\nread x\ndone\n{}\n", leave_block().join("\n"))
     }
 
     #[test]
@@ -846,6 +852,14 @@ mod tests {
     fn launcher_must_leave_the_installing_state_after_enrolling() {
         let line = "while ! kmutil configure-boot --compress -v \"$SYS_VOL\" -c boot.bin; do";
         assert!(compressed_launcher(&with_markers(line)));
+        let sound = std::process::Command::new("sh").args(["-nc", &with_markers(line)]).status().unwrap();
+        assert!(sound.success());
+        // A launcher cut off anywhere before the end of the step is refused.
+        let shipped: Vec<_> = EXECUTE_WINDOW_STEP2.lines().collect();
+        let end = shipped.iter().rposition(|l| *l == "done").unwrap();
+        for cut in 0..end {
+            assert!(!compressed_launcher(&shipped[..=cut].join("\n")), "{}", shipped[cut]);
+        }
         // Enrolling alone leaves the stub armed (J616s, 17 December).
         assert!(!compressed_launcher(line));
         // So do bare renames: recoveryOS mounts the volume read-only.
@@ -885,32 +899,49 @@ mod tests {
         assert_eq!(default_step2("0x6040", Format::Raw).unwrap(), None);
     }
 
-    /// Runs the shipped launcher against a volume that starts read-only, as
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Fault {
+        None,
+        /// The volume can't be made writable.
+        Mount,
+        /// The second rename fails.
+        SecondMv,
+        /// `mv` reports success and does nothing.
+        IdleMv,
+    }
+
+    /// Runs a launcher against a volume that starts read-only, as
     /// recoveryOS mounts it. Returns its output and the commands it ran.
-    /// `mount_ok`: whether the remount works. `real`: mount the volume
-    /// read-only for real (needs user namespaces) instead of a failing `mv`.
-    fn run_launcher(name: &str, renamed: bool, mount_ok: bool, real: bool) -> (std::path::PathBuf, String, String) {
+    /// `renamed`: how many markers an earlier try already renamed. `fault`:
+    /// what goes wrong. `real`: mount the volume read-only for real (needs
+    /// user namespaces) instead of a failing `mv`.
+    pub(crate) fn run_launcher(name: &str, script: &str, renamed: u8, fault: Fault, real: bool) -> (std::path::PathBuf, String, String) {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("aurora-stub-launcher-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (vol, bin) = (dir.join("vol"), dir.join("bin"));
+        let (vol, bin) = (dir.join("My Linux"), dir.join("bin"));
         let app = vol.join("Finish Installation.app/Contents/Resources");
         let core = vol.join("System/Library/CoreServices");
         for d in [&app, &core, &bin] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let first = if renamed { "IAPhysicalMedia-disabled.plist" } else { ".IAPhysicalMedia" };
+        let first = if renamed > 0 { "IAPhysicalMedia-disabled.plist" } else { ".IAPhysicalMedia" };
         std::fs::write(vol.join(first), "app").unwrap();
-        std::fs::write(core.join("SystemVersion-disabled.plist"), "version").unwrap();
-        std::fs::write(app.join("step2.sh"), EXECUTE_WINDOW_STEP2.replace("##DISTRO##", "Test Linux")).unwrap();
+        let second = if renamed > 1 { "SystemVersion.plist" } else { "SystemVersion-disabled.plist" };
+        std::fs::write(core.join(second), "version").unwrap();
+        std::fs::write(app.join("step2.sh"), script.replace("##DISTRO##", "Test Linux")).unwrap();
         let log = "echo \"${0##*/} $*\" >> \"$T/log\"\n";
-        let remount = match (mount_ok, real) {
+        let remount = match (fault != Fault::Mount, real) {
             (false, _) => "exit 1",
             (true, false) => ": > \"$T/rw\"",
             (true, true) => "[ \"$1 $2\" = \"-u -w\" ] && exec \"$REAL_MOUNT\" -o remount,bind,rw \"$3\"",
         };
-        let mv = if real {
+        let mv = if fault == Fault::SecondMv {
+            "case \"$2\" in *SystemVersion*) exit 1 ;; esac\nexec \"$REAL_MV\" \"$@\""
+        } else if fault == Fault::IdleMv {
+            "exit 0"
+        } else if real {
             "exec \"$REAL_MV\" \"$@\""
         } else {
             "[ -e \"$T/rw\" ] || { echo \"mv: Read-only file system\" >&2; exit 1; }\nexec \"$REAL_MV\" \"$@\""
@@ -938,9 +969,9 @@ mod tests {
         let mut cmd = if real {
             let mut c = std::process::Command::new("unshare");
             c.args(["-rm", "sh", "-ec"]).arg(
-                "\"$REAL_MOUNT\" --bind \"$T/vol\" \"$T/vol\"; \"$REAL_MOUNT\" -o remount,bind,ro \"$T/vol\"\n\
-                 if touch \"$T/vol/probe\" 2>/dev/null; then echo NOT READ-ONLY; exit 9; fi\n\
-                 PATH=\"$T/bin:$PATH\" sh \"$T/vol/Finish Installation.app/Contents/Resources/step2.sh\"",
+                "\"$REAL_MOUNT\" --bind \"$T/My Linux\" \"$T/My Linux\"; \"$REAL_MOUNT\" -o remount,bind,ro \"$T/My Linux\"\n\
+                 if touch \"$T/My Linux/probe\" 2>/dev/null; then echo NOT READ-ONLY; exit 9; fi\n\
+                 PATH=\"$T/bin:$PATH\" sh \"$T/My Linux/Finish Installation.app/Contents/Resources/step2.sh\"",
             );
             c
         } else {
@@ -964,42 +995,46 @@ mod tests {
         (dir, String::from_utf8_lossy(&out.stdout).into_owned(), log)
     }
 
-    fn assert_finished((dir, out, log): (std::path::PathBuf, String, String)) {
-        let vol = dir.join("vol");
+    pub(crate) fn assert_finished((dir, out, log): (std::path::PathBuf, String, String)) {
+        let vol = dir.join("My Linux");
         let core = vol.join("System/Library/CoreServices");
         assert!(out.contains("Done. Restarting into Test Linux."), "{out}\n{log}");
         assert!(!vol.join(".IAPhysicalMedia").exists() && !core.join("SystemVersion-disabled.plist").exists());
         assert_eq!(std::fs::read(vol.join("IAPhysicalMedia-disabled.plist")).unwrap(), b"app");
         assert_eq!(std::fs::read(core.join("SystemVersion.plist")).unwrap(), b"version");
         let at = |what: &str| log.lines().position(|l| l.starts_with(what)).unwrap_or_else(|| panic!("no {what}: {log}"));
-        assert!(at("kmutil configure-boot --compress") < at("mount -u -w ") && at("mount -u -w ") < at("mv -f "));
+        assert!(at("kmutil configure-boot ") < at("mount -u -w ") && log.lines().position(|l| l.starts_with("mv -f ")).is_none_or(|mv| at("mount -u -w ") < mv));
         assert_eq!(log.lines().filter(|l| *l == "reboot ").count(), 1, "{log}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn launcher_finishes_on_a_read_only_volume() {
-        assert_finished(run_launcher("ro", false, true, false));
+        assert_finished(run_launcher("ro", EXECUTE_WINDOW_STEP2, 0, Fault::None, false));
         // An earlier try stopped between the two renames.
-        assert_finished(run_launcher("half", true, true, false));
+        assert_finished(run_launcher("half", EXECUTE_WINDOW_STEP2, 1, Fault::None, false));
+        assert_finished(run_launcher("again", EXECUTE_WINDOW_STEP2, 2, Fault::None, false));
     }
 
     /// The same on a real read-only mount: `cargo test -- --ignored real_read_only`.
     #[test]
     #[ignore = "needs unprivileged user namespaces"]
     fn launcher_finishes_on_a_real_read_only_mount() {
-        assert_finished(run_launcher("real", false, true, true));
-        assert_finished(run_launcher("real-half", true, true, true));
+        assert_finished(run_launcher("real", EXECUTE_WINDOW_STEP2, 0, Fault::None, true));
+        assert_finished(run_launcher("real-half", EXECUTE_WINDOW_STEP2, 1, Fault::None, true));
     }
 
     #[test]
     fn launcher_never_reports_success_while_the_stub_is_armed() {
-        let (dir, out, log) = run_launcher("stuck", false, false, false);
-        assert!(!out.contains("Done.") && out.contains("still marked as being installed"), "{out}");
-        assert!(dir.join("vol/.IAPhysicalMedia").exists());
-        assert_eq!(log.lines().filter(|l| l.starts_with("mount ")).count(), 2, "{log}");
-        assert_eq!(log.lines().filter(|l| *l == "reboot ").count(), 1, "{log}");
-        std::fs::remove_dir_all(dir).unwrap();
+        for (name, fault) in [("mount", Fault::Mount), ("second", Fault::SecondMv), ("idle", Fault::IdleMv)] {
+            let (dir, out, log) = run_launcher(name, EXECUTE_WINDOW_STEP2, 0, fault, false);
+            assert!(!out.contains("Done.") && out.contains("still marked as being installed"), "{name}: {out}");
+            assert!(dir.join("My Linux/System/Library/CoreServices/SystemVersion-disabled.plist").exists());
+            // Tried twice, then restarted because the user asked for it.
+            assert_eq!(log.lines().filter(|l| l.starts_with("mount ")).count(), 2, "{name}: {log}");
+            assert_eq!(log.lines().filter(|l| *l == "reboot ").count(), 1, "{name}: {log}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
