@@ -185,7 +185,6 @@ fn restore_script(s: &Session, sys: &SystemState, file: &str, flags: &str) -> Re
             "select this disk again and press Continue.",
             "and choose Options. This disk has to be the startup disk.",
         )
-        .replace("\nmv -f ", "\nmv -f 2>/dev/null ")
         .replace("##DISTRO##", distro)
         .replace("##VGID##", &s.stub.vgid_text())
         .replace("##PREBOOT##", &uuid_text(&s.stub.vol(Role::Preboot).uuid)))

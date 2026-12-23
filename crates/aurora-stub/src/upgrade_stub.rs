@@ -9987,6 +9987,8 @@ mod tests {
         assert!(script.contains(&format!(
             "kmutil configure-boot --raw --entry-point 2048 --lowest-virtual-address 0 -v \"$SYS_VOL\" -c boot.bin.prev-{id};"
         )), "{script}");
+        // It leaves the installing state like the launcher, errors included.
+        assert!(script.contains("mount -u -w \"$SYS_VOL\" || return 1") && !script.contains("mv -f 2>"), "{script}");
         let file = env.tmp.0.join("restore.sh");
         fs::write(&file, &script).unwrap();
         assert!(Command::new("sh").arg("-n").arg(&file).status().unwrap().success());
