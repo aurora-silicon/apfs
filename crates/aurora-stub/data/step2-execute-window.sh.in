@@ -38,11 +38,11 @@ fi
 echo "Enter the Mac owner's password when asked."
 while ! bputil -nc -v "$VGID"; do
     echo "Security policy change failed. Press enter to try again."
-    read x
+    read x || exit 1
 done
 while ! kmutil configure-boot --compress -v "$SYS_VOL" -c boot.bin; do
     echo "Boot object enrollment failed. Press enter to try again."
-    read x
+    read x || exit 1
 done
 # Leave the installing state, as the Finish Installation app does.
 # recoveryOS mounts this volume read-only. Safe to run again after a failure.
