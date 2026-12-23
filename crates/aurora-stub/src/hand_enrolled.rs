@@ -179,10 +179,23 @@ fn restore_script(s: &Session, sys: &SystemState, file: &str, flags: &str) -> Re
             "# Enrolls again the Stage 1 this disk started before the upgrade.",
         )
         .replace("finishing the upgrade of", "putting back the previous Stage 1 of")
+        // Picking the disk would start the enrolled Stage 1; Options opens the
+        // Recovery of the startup disk, which still is this one.
+        .replace(
+            "select this disk again and press Continue.",
+            "and choose Options. This disk has to be the startup disk.",
+        )
         .replace("\nmv -f ", "\nmv -f 2>/dev/null ")
         .replace("##DISTRO##", distro)
         .replace("##VGID##", &s.stub.vgid_text())
         .replace("##PREBOOT##", &uuid_text(&s.stub.vol(Role::Preboot).uuid)))
+}
+
+/// Where the copy is while it is being written.
+pub fn partial(copy: &Path) -> PathBuf {
+    let mut name = copy.as_os_str().to_owned();
+    name.push(".part");
+    name.into()
 }
 
 /// Save the object beside the upgrade record too. The copy in the stub is
@@ -194,20 +207,22 @@ pub fn save_copy(state_path: &Path, container: &str, object: &[u8]) -> Result<Pa
     };
     fs::create_dir_all(dir)?;
     let path = dir.join(format!("{container}.stage1-{}", sha8(object)));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-    {
-        Ok(mut f) => {
-            f.write_all(object)?;
-            f.sync_all()?;
-            fs::File::open(dir)?.sync_all()?;
+    // A copy from an earlier attempt is usable only if it is this object.
+    if fs::symlink_metadata(&path).is_err() {
+        let part = partial(&path);
+        match fs::remove_file(&part) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
-        // From an earlier attempt: usable only if it is this object.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&part)?;
+        f.write_all(object)?;
+        f.sync_all()?;
+        fs::rename(&part, &path)?;
+        fs::File::open(dir)?.sync_all()?;
     }
     let meta = fs::symlink_metadata(&path)?;
     if !meta.is_file() || meta.size() != object.len() as u64 || fs::read(&path)? != object {

@@ -1251,7 +1251,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if let Some(h) = &by_hand {
         emit_line(std::io::stdout(), format_args!(
             "\nThe previous Stage 1 stays in the stub until the new one has started Linux. If the new\n\
-             one does not start, open this disk's Recovery as in the steps below, then Terminal, and run\n  \
+             one was enrolled and does not start Linux, leave the startup disk as it is, hold the\n\
+             power button and choose Options. In that Recovery open Utilities > Terminal and run\n  \
              sh \"/Volumes/{}/{}\"",
             state.stub_name,
             h.script
@@ -2083,6 +2084,16 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
     if st.switched_default
         && let Some(fallback) = st.fallback_vgid.as_deref().and_then(parse_uuid)
         && boot::startup_group(&current) == Some(fallback)
+    {
+        return Ok(true);
+    }
+    // Staging was cut after it selected the stub and before it recorded that.
+    let target = parse_uuid(&st.vgid);
+    if st.policy_mode == PolicyMode::Stage1Only && st.phase == Phase::Staged
+        && st.handoff_boot_volume_raw.is_none()
+        && target.is_some()
+        && boot::startup_group(&current) == target
+        && boot::startup_group(original) != target
     {
         return Ok(true);
     }
@@ -9972,6 +9983,7 @@ mod tests {
         // The way back in Recovery is complete and valid shell.
         let script = String::from_utf8(system_file(&env, &script_path).unwrap()).unwrap();
         assert!(!script.contains("##"), "{script}");
+        assert!(script.contains("choose Options") && !script.contains("select this disk again"), "{script}");
         assert!(script.contains(&format!(
             "kmutil configure-boot --raw --entry-point 2048 --lowest-virtual-address 0 -v \"$SYS_VOL\" -c boot.bin.prev-{id};"
         )), "{script}");
@@ -9986,9 +9998,14 @@ mod tests {
             assert_eq!(system_file(&env, &gone), None, "{gone}");
         }
         assert_eq!(images().1, before.1);
-        // The copy beside the upgrade record is kept, and a second try accepts it.
+        // The copy beside the upgrade record is kept.
         assert_eq!(fs::read(&copy).unwrap(), object);
+        // Half a copy, left by a power cut, does not block the next try.
+        fs::remove_file(&copy).unwrap();
+        fs::write(hand_enrolled::partial(&copy), b"half").unwrap();
         run_aura(&args, &mut startup).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), object);
+        assert!(!hand_enrolled::partial(&copy).exists());
     }
 
     #[test]
@@ -10038,6 +10055,31 @@ mod tests {
         args.replace_hand_enrolled = false;
         let err = run_aura(&args, &mut startup).unwrap_err().to_string();
         assert!(!err.contains(hand_enrolled::FLAG), "{err}");
+    }
+
+    #[test]
+    fn rollback_after_a_cut_between_selecting_and_recording_the_startup_disk() {
+        let ByHand { env, mut args, mut startup, old_boot_bin, .. } = hand_enrolled_env("by-hand-cut");
+        args.replace_hand_enrolled = true;
+        let selected = startup.current_raw.clone();
+        run_aura(&args, &mut startup).unwrap();
+        // The record as it was when the stub had been selected already.
+        let path = args.state_path.clone().unwrap();
+        let mut st = UpgradeState::load(&path, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        st.phase = Phase::Staged;
+        st.switched_default = false;
+        st.handoff_boot_volume_raw = None;
+        st.save(&path).unwrap();
+        // A third disk selected since then is the user's choice and stays.
+        let ours = std::mem::replace(
+            &mut startup.current_raw,
+            format!("changed:partition:{}", uuid_text(&[0x5c; 16])),
+        );
+        run_rollback(&args, &mut startup).unwrap_err();
+        startup.current_raw = ours;
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(startup.current_raw, selected);
+        assert_eq!(system_file(&env, crate::system::BOOT_BIN), Some(old_boot_bin));
     }
 
     #[test]

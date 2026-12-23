@@ -114,8 +114,10 @@ upgrade then goes on as usual, and `--rollback` undoes it until you have been
 to Recovery. The option does not apply to installs made with the macOS Aurora
 Installer.
 
-If the new Stage 1 does not start Linux, open the same disk's Recovery again,
-then Terminal, and run the `restore-stage1.prev-<id>` script whose full path
+If the new Stage 1 was enrolled and does not start Linux, leave the startup disk
+as it is, hold the power button and choose **Options**. Picking the disk itself
+would only start the new Stage 1 again. In that Recovery open Utilities >
+Terminal and run the `restore-stage1.prev-<id>` script whose full path
 `upgrade-aura` printed. It enrolls the previous Stage 1 again. `--rollback`
 does not recognise that state and refuses without changing anything, so keep
 the upgrade records and ask before the next upgrade. The script and the copy in
