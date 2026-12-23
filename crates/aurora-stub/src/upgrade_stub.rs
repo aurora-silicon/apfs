@@ -54,6 +54,7 @@ use apfuse_fs::{Container, FileDevice};
 
 use crate::boot;
 use crate::error::{Error, Result, refuse};
+use crate::hand_enrolled;
 use crate::firmware::{self, Mode as FwMode, Personalize, StagedBootObject};
 use crate::hash::{Sha256, hex, sha256};
 use crate::iscp::{Isc, Part};
@@ -850,6 +851,8 @@ pub struct Args {
     // Stage 1 Aura release input
     pub aura_version: Option<String>,
     pub custom: bool,
+    /// The enrolled Stage 1 is not the stub's boot.bin: copy it there first.
+    pub replace_hand_enrolled: bool,
     pub allow_downgrade: bool,
     pub stage1: Option<String>,
     pub stage1_format: Option<Format>,
@@ -913,6 +916,7 @@ impl Default for Args {
             board: None,
             aura_version: None,
             custom: false,
+            replace_hand_enrolled: false,
             allow_downgrade: false,
             stage1: None,
             stage1_format: None,
@@ -1058,11 +1062,11 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         check_upgrade_power(false)?;
     }
     let source = source_digest(&ro)?;
-    let sys = SystemState::read(&ro.stub)?;
+    let mut sys = SystemState::read(&ro.stub)?;
     sys.check_app(&ro.stub)?;
-    let Some(current) = sys.active_stage1() else {
+    if sys.active_stage1().is_none() {
         refuse!("no installed Stage 1 to back up");
-    };
+    }
     let installed = firmware::installed_release(&ro.stub)?;
     let Some(sfr) = firmware::system_firmware_from_isc_only(&args.isc)? else {
         refuse!("cannot confirm the system firmware floor");
@@ -1080,7 +1084,34 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
         refuse!("no active boot directory");
     };
-    firmware::verify_paired_stage1(&ro, &sys, &active, true)?;
+    let mut by_hand = if args.replace_hand_enrolled {
+        Some(hand_enrolled::plan(&ro, &mut sys, &active)?)
+    } else {
+        if let Err(e) = firmware::verify_paired_stage1(&ro, &sys, &active, true) {
+            // Name the way through only when it would work.
+            let mut again = SystemState::read(&ro.stub)?;
+            if hand_enrolled::plan(&ro, &mut again, &active).is_ok() {
+                refuse!(
+                    "this Mac's Stage 1 was installed by hand: it is not the one in the stub. \
+                     Run the same command with {} to save it and go on",
+                    hand_enrolled::FLAG
+                );
+            }
+            return Err(e);
+        }
+        None
+    };
+    let Some(current) = sys.active_stage1() else {
+        refuse!("no installed Stage 1 to back up");
+    };
+    if let Some(h) = &by_hand {
+        emit_line(std::io::stdout(), format_args!(
+            "  Enrolled Stage 1 was installed by hand ({} bytes, sha256 {}). It is saved first and\n  \
+             becomes the previous Stage 1. The stub's own boot.bin was not in use.",
+            h.object.len(),
+            hex(&sha256(&h.object))
+        ));
+    }
     let name = &ro.stub.vol(Role::System).name;
     startup.check_name(name)?;
     let original = startup.read_boot_volume_raw()?;
@@ -1113,7 +1144,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     });
     let needed = incoming.boot_bin.len()
         + incoming.step2.as_ref().map_or(0, String::len)
-        + incoming.companions.iter().map(|f| f.bytes.len()).sum::<usize>();
+        + incoming.companions.iter().map(|f| f.bytes.len()).sum::<usize>()
+        + by_hand.as_ref().map_or(0, |h| h.staged_bytes());
     if ro.stub.free_bytes()? < needed as u64 + native_extra + (16 << 20) {
         refuse!("insufficient free space for Stage 1 and transaction metadata");
     }
@@ -1159,6 +1191,9 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         ));
     }
     if !args.commit {
+        if let Some(h) = &by_hand {
+            crate::edit::print_plan(Role::System, hand_enrolled::STEP, &h.ops);
+        }
         crate::edit::print_plan(Role::System, "stage-stage1", &stage);
         crate::edit::print_plan(Role::System, "arm-finish", &arm);
         return Ok(());
@@ -1181,9 +1216,16 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if !args.skip_power_check || !s.is_image {
         check_upgrade_power(false)?;
     }
+    if let Some(h) = &by_hand {
+        let copy = hand_enrolled::save_copy(&state_path, &state.container_uuid, &h.object)?;
+        emit_line(std::io::stdout(), format_args!("  Saved the enrolled Stage 1 as {}", copy.display()));
+    }
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
     s.journal.progress = Some(StageProgress::attach(&state_path, &state, &s.journal, s.stub.vgid)?);
+    if let Some(h) = &mut by_hand {
+        s.step(Role::System, hand_enrolled::STEP, std::mem::take(&mut h.ops))?;
+    }
     s.step(Role::System, "stage-stage1", stage)?;
     s.step(Role::System, "arm-finish", arm)?;
     let armed = SystemState::read(&s.stub)?;
@@ -1195,7 +1237,8 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         let got_old = s.stub.read_optional(Role::System, backup, boot::OBJECT_LIMIT)?;
         Ok(got_new.as_ref() == Some(new_b) && got_old.as_ref() == Some(old_b))
     })?;
-    if armed.markers() != Markers::Armed || !swaps_ok || !s.baseline_unchanged()? {
+    let by_hand_ok = by_hand.as_ref().map_or(Ok(true), |h| h.saved(&s))?;
+    if armed.markers() != Markers::Armed || !swaps_ok || !by_hand_ok || !s.baseline_unchanged()? {
         refuse!("Stage 1, its backup, the installation markers or the original policy failed verification");
     }
     state = seal_staging(&s.journal)?;
@@ -1205,6 +1248,15 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     select_for_recovery(startup, &mut state)?;
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
+    if let Some(h) = &by_hand {
+        emit_line(std::io::stdout(), format_args!(
+            "\nThe previous Stage 1 stays in the stub until the new one has started Linux. If the new\n\
+             one does not start, open this disk's Recovery as in the steps below, then Terminal, and run\n  \
+             sh \"/Volumes/{}/{}\"",
+            state.stub_name,
+            h.script
+        ));
+    }
     finish_handoff(&state, args)
 }
 
@@ -9774,5 +9826,234 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("the enrolled Stage 1 is not boot.bin"), "{err}");
+    }
+
+    /// Enroll `object` as Recovery does: a fuOS image in Preboot and a policy
+    /// generation that names it. The files in the stub are left alone.
+    fn enroll_object(env: &Env, object: &[u8], nonce: u8) {
+        let fuos_im4p = im4p(b"fuos", object);
+        let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
+        let coih = sha384(&fuos_im4m);
+        let dev = crate::stub::open_device(&env.stub_img, true).unwrap();
+        let mut stub = Stub::open(dev).unwrap();
+        let mut dir = uuid_text(&env.vgid);
+        let mut ops = Vec::new();
+        for part in ["boot", &env.old_active, "System", "Library", "Caches", "com.apple.kernelcaches"] {
+            dir = format!("{dir}/{part}");
+            if stub.find(Role::Preboot, &dir).unwrap().is_none() {
+                ops.push(crate::edit::Op::Mkdir { path: dir.clone() });
+            }
+        }
+        let path = format!("{dir}/kernelcache.custom.{}", hex_upper(&coih));
+        if stub.find(Role::Preboot, &path).unwrap().is_none() {
+            ops.push(crate::edit::Op::Write {
+                path,
+                content: crate::edit::Content::Bytes(img4_wrap(&fuos_im4p, &fuos_im4m)),
+                mode: 0o644,
+            });
+        }
+        crate::edit::apply(&mut stub, Role::Preboot, &ops, |_| Ok(())).unwrap();
+        drop(stub);
+
+        let nsih: [u8; 48] = crate::hash::parse_hex(&env.old_active).unwrap();
+        let main = img4_wrap(
+            &im4p(b"lpol", &[b'M', b':', 2, b':', nonce]),
+            &im4m(&[(b"nsih", der_oct(&nsih)), (b"coih", der_oct(&coih))], &[]),
+        );
+        let recovery = img4_wrap(
+            &im4p(b"lpol", &[b'R', b':', 2, b':', nonce]),
+            &im4m(&[(b"nsih", der_oct(&nsih))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        let old: Vec<String> = isc
+            .listing()
+            .unwrap()
+            .get(&env.vgid)
+            .into_iter()
+            .flatten()
+            .flat_map(|(k, parts)| parts.iter().map(move |p| iscp::path(&env.vgid, k, *p)))
+            .collect();
+        if !old.is_empty() {
+            isc.remove(&old).unwrap();
+        }
+        let lpnh = hex_upper(&[nonce; 48]);
+        isc.write_new(&[
+            (iscp::path(&env.vgid, &lpnh, Part::Main), main),
+            (iscp::path(&env.vgid, &lpnh, Part::Recovery), recovery),
+            (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
+        ])
+        .unwrap();
+    }
+
+    fn system_file(env: &Env, path: &str) -> Option<Vec<u8>> {
+        let dev = Arc::new(FileDevice::open(&env.stub_img, true).unwrap());
+        Stub::open(dev).unwrap().read_optional(Role::System, path, boot::OBJECT_LIMIT).unwrap()
+    }
+
+    /// The Finish Installation app leaves the installing state after enrolling.
+    fn leave_installing_state(env: &Env) {
+        let dev = crate::stub::open_device(&env.stub_img, true).unwrap();
+        let mut stub = Stub::open(dev).unwrap();
+        let rename = |from: &str, to: &str| crate::edit::Op::Rename { from: from.into(), to: to.into() };
+        crate::edit::apply(
+            &mut stub,
+            Role::System,
+            &[
+                rename(crate::system::IAPM, crate::system::IAPM_OFF),
+                rename(crate::system::SV_OFF, crate::system::SV),
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+    }
+
+    struct ByHand {
+        env: Env,
+        args: Args,
+        startup: MockStartup,
+        old_boot_bin: Vec<u8>,
+        object: Vec<u8>,
+    }
+
+    /// An installed stub whose Mac starts `object`, which the stub never held.
+    fn hand_enrolled_env(label: &str) -> ByHand {
+        let env = build_env(label, "27.2", false);
+        let old_boot_bin = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        let vars = m1n1::variables(&old_boot_bin).unwrap();
+        let object =
+            m1n1::prepare(&make_slim_stage1("1.0.0b20-179-gb8c198bd"), Format::Raw, &vars).unwrap();
+        enroll_object(&env, &object, 0x31);
+        let mut args = upgrade_args_with_stage1(&env, "1.0.0b23");
+        args.policy_mode = PolicyMode::Stage1Only;
+        args.ipsw = None;
+        args.apticket = None;
+        let mut startup = MockStartup::new(SIBLING_VGID, "Ubuntu", SIBLING_VGID);
+        startup.by_name.insert("Aurora".into(), env.vgid);
+        ByHand { env, args, startup, old_boot_bin, object }
+    }
+
+    fn prev(bytes: &[u8]) -> String {
+        format!("{}.prev-{}", crate::system::BOOT_BIN, boot::sha8(bytes))
+    }
+
+    #[test]
+    fn hand_enrolled_stage1_is_named_saved_and_rolled_back() {
+        let ByHand { env, mut args, mut startup, old_boot_bin, object } = hand_enrolled_env("by-hand");
+        let images = || (sha256(&fs::read(&env.stub_img).unwrap()), sha256(&fs::read(&env.isc_img).unwrap()));
+        let before = images();
+        let selected = startup.current_raw.clone();
+
+        // Without the flag: refused, the flag is named, nothing is written.
+        let err = run_aura(&args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("installed by hand") && err.contains(hand_enrolled::FLAG), "{err}");
+        args.replace_hand_enrolled = true;
+        args.commit = false;
+        run_aura(&args, &mut startup).unwrap();
+        assert_eq!(images(), before);
+        assert_eq!(startup.current_raw, selected);
+
+        args.commit = true;
+        run_aura(&args, &mut startup).unwrap();
+        let id = boot::sha8(&object);
+        let script_path = format!("Finish Installation.app/Contents/Resources/restore-stage1.prev-{id}");
+        let staged = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        assert_eq!(m1n1::version(&staged).as_deref(), Some("1.0.0b23"));
+        assert_eq!(m1n1::variables(&staged), m1n1::variables(&object));
+        assert_eq!(system_file(&env, &prev(&object)), Some(object.clone()));
+        assert_eq!(system_file(&env, &prev(&old_boot_bin)), Some(old_boot_bin.clone()));
+        let copy = env.tmp.0.join(format!("{}.stage1-{id}", uuid_text(&env.container_uuid)));
+        assert_eq!(fs::read(&copy).unwrap(), object);
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+        assert_eq!(images().1, before.1);
+
+        // The way back in Recovery is complete and valid shell.
+        let script = String::from_utf8(system_file(&env, &script_path).unwrap()).unwrap();
+        assert!(!script.contains("##"), "{script}");
+        assert!(script.contains(&format!(
+            "kmutil configure-boot --raw --entry-point 2048 --lowest-virtual-address 0 -v \"$SYS_VOL\" -c boot.bin.prev-{id};"
+        )), "{script}");
+        let file = env.tmp.0.join("restore.sh");
+        fs::write(&file, &script).unwrap();
+        assert!(Command::new("sh").arg("-n").arg(&file).status().unwrap().success());
+
+        run_rollback(&args, &mut startup).unwrap();
+        assert_eq!(startup.current_raw, selected);
+        assert_eq!(system_file(&env, crate::system::BOOT_BIN), Some(old_boot_bin.clone()));
+        for gone in [prev(&object), prev(&old_boot_bin), script_path] {
+            assert_eq!(system_file(&env, &gone), None, "{gone}");
+        }
+        assert_eq!(images().1, before.1);
+        // The copy beside the upgrade record is kept, and a second try accepts it.
+        assert_eq!(fs::read(&copy).unwrap(), object);
+        run_aura(&args, &mut startup).unwrap();
+    }
+
+    #[test]
+    fn hand_enrolled_upgrade_finishes_and_leaves_an_ordinary_stub() {
+        let ByHand { env, mut args, mut startup, object, .. } = hand_enrolled_env("by-hand-finish");
+        args.replace_hand_enrolled = true;
+        run_aura(&args, &mut startup).unwrap();
+        let new = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        enroll_object(&env, &new, 0x32);
+        leave_installing_state(&env);
+        args.commit = false;
+        run_verify(&args).unwrap();
+        args.commit = true;
+        run_finalize(&args).unwrap();
+        for gone in [
+            prev(&object),
+            format!("Finish Installation.app/Contents/Resources/restore-stage1.prev-{}", boot::sha8(&object)),
+        ] {
+            assert_eq!(system_file(&env, &gone), None, "{gone}");
+        }
+        let copy = env.tmp.0.join(format!("{}.stage1-{}", uuid_text(&env.container_uuid), boot::sha8(&object)));
+        assert_eq!(fs::read(copy).unwrap(), object);
+        // From here on the flag has nothing to do.
+        args.commit = false;
+        let err = run_aura(&args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("run the command without"), "{err}");
+    }
+
+    #[test]
+    fn hand_enrolled_flag_keeps_every_other_check() {
+        // An enrolled object that starts another Stage 2 belongs to another setup.
+        let ByHand { env, mut args, mut startup, object, .. } = hand_enrolled_env("by-hand-other");
+        args.replace_hand_enrolled = true;
+        let mut vars = m1n1::variables(&object).unwrap();
+        for v in &mut vars {
+            *v = v.replace("m1n1/boot.bin", "m1n1/else.bin");
+        }
+        let other = m1n1::prepare(&make_slim_stage1("1.0.0b20-179-gb8c198bd"), Format::Raw, &vars).unwrap();
+        enroll_object(&env, &other, 0x33);
+        let err = run_aura(&args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("different Stage 2 files"), "{err}");
+
+        // Not an Aura Stage 1 at all: refused, and the flag isn't offered.
+        enroll_object(&env, &[0x5a; 65536], 0x34);
+        let err = run_aura(&args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("not a configured Aura Stage 1"), "{err}");
+        args.replace_hand_enrolled = false;
+        let err = run_aura(&args, &mut startup).unwrap_err().to_string();
+        assert!(!err.contains(hand_enrolled::FLAG), "{err}");
+    }
+
+    #[test]
+    fn rollback_changes_nothing_after_the_previous_stage1_was_put_back_in_recovery() {
+        // The new Stage 1 was enrolled and did not start Linux; Recovery then
+        // enrolled the previous one again with the script in the stub. The
+        // journal no longer describes this stub: every file has to stay.
+        let ByHand { env, mut args, mut startup, object, .. } = hand_enrolled_env("by-hand-back");
+        args.replace_hand_enrolled = true;
+        run_aura(&args, &mut startup).unwrap();
+        let new = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        enroll_object(&env, &new, 0x32);
+        leave_installing_state(&env);
+        enroll_object(&env, &object, 0x35);
+        let selected = startup.current_raw.clone();
+        run_rollback(&args, &mut startup).unwrap_err();
+        assert_eq!(system_file(&env, crate::system::BOOT_BIN), Some(new));
+        assert_eq!(system_file(&env, &prev(&object)), Some(object));
+        assert_eq!(startup.current_raw, selected);
+        assert!(args.state_path.as_ref().unwrap().exists() && args.journal.as_ref().unwrap().exists());
     }
 }

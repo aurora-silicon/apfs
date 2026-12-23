@@ -113,7 +113,7 @@ fn code_address(header: &[u8], kind: u32) -> Option<u64> {
     code
 }
 
-fn valid_object(bytes: &[u8]) -> bool {
+pub(crate) fn valid_object(bytes: &[u8]) -> bool {
     if bytes.len() != SIZE || &bytes[CODE + 0x808..CODE + 0x810] != b"AURALOAD" {
         return false;
     }
