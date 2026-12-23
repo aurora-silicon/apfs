@@ -4068,7 +4068,7 @@ fn check_ac_power_in(root: &Path, require_battery: bool) -> Result<()> {
         );
     }
     if has_battery && !ac_online {
-        refuse!("AC power adapter is not connected; plug in power before running upgrade-stub");
+        refuse!("AC power adapter is not connected; plug in power and run the same command again");
     }
     Ok(())
 }
@@ -9293,6 +9293,10 @@ mod tests {
             Some(crate::system::EnrolledStage1Match::BootMacho)
         );
         firmware::verify_paired_stage1(&ro, &sys, &active, true).unwrap();
+        assert_eq!(
+            crate::offer::check_stage1(&ro).unwrap(),
+            crate::offer::Stage1Check::Paired
+        );
         crate::inspect::run(&ro, false).unwrap();
         drop(ro);
 
@@ -9330,6 +9334,11 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("matches neither boot.bin nor boot.macho"), "{err}");
+            // The offer sees the same refusal, and names the cause.
+            assert_eq!(
+                crate::offer::check_stage1(&s).unwrap(),
+                crate::offer::Stage1Check::OtherObject
+            );
             // Restore good boot.macho.
             crate::edit::apply(
                 &mut s.stub,

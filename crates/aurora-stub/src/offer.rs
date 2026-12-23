@@ -15,7 +15,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result, refuse};
 use crate::m1n1;
+use crate::session::Session;
 use crate::stage1_release::parse_aura_version;
+use crate::stub::Role;
+use crate::system::SystemState;
+use crate::{boot, firmware, upgrade_host};
 
 pub const OFFERED_FIRMWARE: &str = "27.2";
 pub const OFFERED_AURA: &str = "v1.0.0b23";
@@ -38,6 +42,39 @@ pub struct Args {
     pub state_dir: Option<PathBuf>,
 }
 
+/// What `upgrade-aura` would find when it compares the enrolled Stage 1 with
+/// the files on the boot stub. Reading the stub needs root.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Stage1Check {
+    #[default]
+    NotChecked,
+    Paired,
+    /// A complete Stage 1 is enrolled, but it is not one of the stub's files.
+    OtherObject,
+    InProgress,
+    Refused(String),
+}
+
+/// The same check `upgrade-aura` makes before it stages anything.
+pub fn check_stage1(s: &Session) -> Result<Stage1Check> {
+    let sys = SystemState::read(&s.stub)?;
+    let Some(active) = boot::active(&s.stub, Role::Preboot)? else {
+        return Ok(Stage1Check::Refused("no active boot directory".into()));
+    };
+    let reason = match firmware::verify_paired_stage1(s, &sys, &active, true) {
+        Ok(()) => return Ok(Stage1Check::Paired),
+        Err(Error::Refused(reason)) => reason,
+        Err(e) => return Err(e),
+    };
+    if let Some(enrolled) = boot::enrolled(&s.stub)?
+        && enrolled.consistent()?
+        && !sys.matches_enrolled(&enrolled)
+    {
+        return Ok(Stage1Check::OtherObject);
+    }
+    Ok(Stage1Check::Refused(reason))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferState {
     Unsupported,
@@ -46,6 +83,7 @@ pub enum OfferState {
     Deferred,
     AvailableFull,
     AvailableStage1Only,
+    BlockedStage1,
     AvailableStage2Only,
 }
 
@@ -58,6 +96,7 @@ impl OfferState {
             Self::Deferred => "deferred",
             Self::AvailableFull => "available",
             Self::AvailableStage1Only => "available-stage1",
+            Self::BlockedStage1 => "blocked-stage1",
             Self::AvailableStage2Only => "available-stage2",
         }
     }
@@ -75,6 +114,24 @@ pub struct Report {
     pub channel: String,
     pub layout: &'static str,
     pub defer_until: Option<u64>,
+    pub stage1_check: Stage1Check,
+}
+
+impl Report {
+    /// Never offer `upgrade-aura` where it would refuse.
+    fn apply_stage1_check(&mut self, check: Stage1Check) {
+        if self.state == OfferState::AvailableStage1Only
+            && !matches!(check, Stage1Check::NotChecked | Stage1Check::Paired)
+        {
+            self.state = OfferState::BlockedStage1;
+        }
+        self.stage1_check = check;
+    }
+}
+
+/// A Stage 1 between releases was most likely installed by hand.
+fn is_development_build(version: &str) -> bool {
+    version.contains('-') || parse_aura_version(version).is_none()
 }
 
 fn read_dt_string(dir: &Path, names: &[&str]) -> Option<String> {
@@ -287,6 +344,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             channel,
             layout,
             defer_until: None,
+            stage1_check: Stage1Check::NotChecked,
         };
     }
 
@@ -310,6 +368,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             channel,
             layout,
             defer_until: None,
+            stage1_check: Stage1Check::NotChecked,
         };
     }
 
@@ -328,6 +387,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             channel,
             layout,
             defer_until,
+            stage1_check: Stage1Check::NotChecked,
         };
     }
 
@@ -346,6 +406,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             channel,
             layout,
             defer_until: None,
+            stage1_check: Stage1Check::NotChecked,
         };
     }
 
@@ -367,6 +428,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         channel,
         layout,
         defer_until: None,
+        stage1_check: Stage1Check::NotChecked,
     }
 }
 
@@ -440,6 +502,42 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
                 );
             }
             Some(msg)
+        }
+        OfferState::BlockedStage1 => {
+            let version = r.stage1_ver.as_deref().unwrap_or("unknown");
+            let why = match &r.stage1_check {
+                Stage1Check::InProgress => {
+                    return Some(
+                        "An Aurora Linux boot upgrade is already in progress. Check it with:\n\
+                           sudo aurora-stub upgrade-aura --status"
+                            .into(),
+                    );
+                }
+                Stage1Check::Refused(reason) => {
+                    format!("aurora-stub cannot confirm the installed one: {reason}.")
+                }
+                _ => "This Mac's Stage 1 was installed by hand: it is not the one saved on the boot stub.\n\
+                      Replacing it needs one trip to Recovery."
+                    .into(),
+            };
+            Some(format!(
+                "Aura {OFFERED_AURA} is available, but Stage 1 ({version}) cannot be upgraded from Linux on this Mac.\n\
+                 {why}\n\
+                 Nothing was changed, and Linux keeps starting as before.\n\
+                 To defer this reminder: aurora-stub offer --defer"
+            ))
+        }
+        OfferState::AvailableStage1Only
+            if r.stage1_check == Stage1Check::NotChecked
+                && r.stage1_ver.as_deref().is_some_and(is_development_build) =>
+        {
+            Some(format!(
+                "Aura {OFFERED_AURA} is available. This Mac's Stage 1 ({}) is a development build, which may not be upgradable from Linux.\n\
+                 To check, without changing anything, run:\n\
+                   sudo aurora-stub offer\n\
+                 To defer this reminder: aurora-stub offer --defer",
+                r.stage1_ver.as_deref().unwrap_or("unknown")
+            ))
         }
         OfferState::AvailableStage1Only => {
             let mut msg = format!(
@@ -540,7 +638,16 @@ pub fn run(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let report = evaluate(args, now);
+    let mut report = evaluate(args, now);
+    // Overridden inputs do not describe the running Mac. If the stub cannot be
+    // read, the offer stays: upgrade-aura makes the same check itself.
+    if report.state == OfferState::AvailableStage1Only
+        && args.chosen_dir.is_none()
+        && unsafe { libc::geteuid() } == 0
+        && let Ok(check) = upgrade_host::check_running_stage1()
+    {
+        report.apply_stage1_check(check);
+    }
     if let Some(text) = format_offer(&report, args.status) {
         println!("{text}");
     } else if !args.quiet && !args.status {
@@ -704,6 +811,62 @@ mod tests {
             evaluate(&args_asahi, 1_800_000_000).state,
             OfferState::AvailableStage1Only
         );
+    }
+
+    #[test]
+    fn stage1_offer_never_names_a_command_that_would_refuse() {
+        let tmp = Tmp::new("by-hand");
+        let chosen = tmp.0.join("chosen");
+        write_chosen(
+            &chosen,
+            &[
+                ("aurora,os-fw-version", "27.2"),
+                ("aurora,aura-stage1-version", "v1.0.0b20-179-gb8c198bd"),
+                ("aurora,aura-stage2-version", "1.0.0b23"),
+            ],
+        );
+        let args = Args {
+            chosen_dir: Some(chosen.clone()),
+            esp: Some(tmp.0.join("no-esp")),
+            state_dir: Some(tmp.0.join("state")),
+            ..Default::default()
+        };
+        let offer = |check: Stage1Check| {
+            let mut r = evaluate(&args, 1_800_000_000);
+            assert_eq!(r.state, OfferState::AvailableStage1Only);
+            r.apply_stage1_check(check);
+            (r.state, format_offer(&r, false).unwrap())
+        };
+
+        // Without root: point to the check, not to the upgrade.
+        let (state, text) = offer(Stage1Check::NotChecked);
+        assert_eq!(state, OfferState::AvailableStage1Only);
+        assert!(text.contains("sudo aurora-stub offer\n"), "{text}");
+        assert!(!text.contains("upgrade-aura"), "{text}");
+
+        let (state, text) = offer(Stage1Check::Paired);
+        assert_eq!(state, OfferState::AvailableStage1Only);
+        assert!(text.contains("sudo aurora-stub upgrade-aura"), "{text}");
+
+        let (state, text) = offer(Stage1Check::OtherObject);
+        assert_eq!(state, OfferState::BlockedStage1);
+        assert!(text.contains("installed by hand"), "{text}");
+        assert!(text.contains("one trip to Recovery"), "{text}");
+        assert!(!text.contains("upgrade-aura"), "{text}");
+
+        let (state, text) = offer(Stage1Check::Refused("no Stage 1 is enrolled".into()));
+        assert_eq!(state, OfferState::BlockedStage1);
+        assert!(text.contains("no Stage 1 is enrolled"), "{text}");
+        assert!(!text.contains("by hand") && !text.contains("upgrade-aura"), "{text}");
+
+        let (state, text) = offer(Stage1Check::InProgress);
+        assert_eq!(state, OfferState::BlockedStage1);
+        assert!(text.contains("upgrade-aura --status"), "{text}");
+
+        // A release Stage 1 keeps its offer without root.
+        write_chosen(&chosen, &[("aurora,aura-stage1-version", "1.0.0b22.1")]);
+        let (_, text) = offer(Stage1Check::NotChecked);
+        assert!(text.contains("sudo aurora-stub upgrade-aura"), "{text}");
     }
 
     #[test]
