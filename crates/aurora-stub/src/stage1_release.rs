@@ -61,6 +61,7 @@ pub struct Stage1Spec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChannelEntry {
     tag: String,
+    fallback_version: String,
     url: String,
     archive_sha256: Option<[u8; 32]>,
     member: String,
@@ -133,7 +134,7 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
         )?;
         resolved.source_label = format!("release {} ({})", entry.tag, entry.member);
         if resolved.version.is_none() {
-            resolved.version = Some(entry.tag);
+            resolved.version = Some(entry.fallback_version);
         }
         Ok(resolved)
     } else {
@@ -155,7 +156,7 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
         )?;
         resolved.source_label = format!("release {} ({})", entry.tag, entry.member);
         if resolved.version.is_none() {
-            resolved.version = Some(entry.tag);
+            resolved.version = Some(entry.fallback_version);
         }
         Ok(resolved)
     }
@@ -534,9 +535,34 @@ fn lookup_channel_entry(
     parse_release_object(sec, format, default_member)
 }
 
+/// Aura maintenance tags v<VERSION>.<n> keep VERSION in the image and
+/// identify its build with the first eight hex digits of the release commit.
+/// Do not use the tag revision to rank the embedded Stage 1 version.
+fn maintenance_version(obj: &Value, tag: &str) -> Result<Option<String>> {
+    let Some(version) = tag.strip_prefix('v') else { return Ok(None) };
+    if version.contains('-') || version.matches('.').count() != 3 {
+        return Ok(None);
+    }
+    let (base, revision) = version.rsplit_once('.').unwrap();
+    if parse_aura_version(base).is_none()
+        || revision.starts_with('0')
+        || !revision.bytes().all(|c| c.is_ascii_digit())
+        || revision.parse::<u32>().is_err()
+    {
+        refuse!("invalid Aura maintenance tag {tag}");
+    }
+    let commit = obj.str_field("commit").unwrap_or_default();
+    if commit.len() != 40 || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
+        refuse!("expected a full release commit for Aura maintenance tag {tag}");
+    }
+    Ok(Some(format!("{base}-g{}", &commit[..8])))
+}
+
 /// A release page identifies the tag. Only the matching listed archive
 /// supplies Stage 1. Direct asset URLs and offline paths remain valid.
-fn release_asset_url(obj: &Value, tag: &str, location: &str, has_digest: bool) -> Result<String> {
+fn release_asset_url(
+    obj: &Value, tag: &str, version: &str, location: &str, has_digest: bool,
+) -> Result<String> {
     const BASE: &str = "https://github.com/aurora-silicon/aura/releases";
     let location = location.trim();
     if !location.starts_with(&format!("{BASE}/tag/")) {
@@ -545,12 +571,12 @@ fn release_asset_url(obj: &Value, tag: &str, location: &str, has_digest: bool) -
     if location != format!("{BASE}/tag/{tag}")
         || !tag.starts_with('v')
         || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
-        || parse_aura_version(tag).is_none()
+        || parse_aura_version(version).is_none()
         || !has_digest
     {
         refuse!("expected a matching Aura release tag and a Stage 1 archive SHA-256");
     }
-    let name = format!("aura-{}-stage1.zip", &tag[1..]);
+    let name = format!("aura-{}-stage1.zip", version.strip_prefix('v').unwrap_or(version));
     let assets = obj.get("assets").and_then(Value::as_array).unwrap_or_default();
     if assets.iter().filter(|a| a.as_str() == Some(name.as_str())).count() != 1 {
         refuse!("expected exactly one {name} in the release assets");
@@ -582,7 +608,14 @@ fn parse_release_object(
         .or_else(|| stage1.str_field("url"))
         .or_else(|| obj.str_field("url"))
         .ok_or_else(|| Error::Refused(format!("Stage 1 manifest entry {tag:?} missing url")))?;
-    let url = release_asset_url(obj, &tag, location, archive_sha256.is_some())?;
+    // Older binaries can lack a version marker. Keep the channel tag for
+    // display and use the release build label only after digest verification.
+    let fallback_version = match maintenance_version(obj, &tag)? {
+        Some(label) if archive_sha256.is_some() => label,
+        Some(_) => refuse!("expected a Stage 1 archive SHA-256 for {tag}"),
+        None => tag.clone(),
+    };
+    let url = release_asset_url(obj, &tag, &fallback_version, location, archive_sha256.is_some())?;
 
     let (member_sha256, member_size) = if let Some(files) = stage1.get("files").and_then(Value::as_object)
         && let Some(meta) = files.get(&member)
@@ -601,6 +634,7 @@ fn parse_release_object(
 
     Ok(ChannelEntry {
         tag,
+        fallback_version,
         url,
         archive_sha256,
         member,
@@ -665,6 +699,15 @@ pub fn parse_aura_version(raw: &str) -> Option<AuraVersion> {
     // Installed development builds use git describe. Never silently truncate
     // malformed versions to their release prefix for the downgrade check.
     let (base, commits_ahead) = match s.split_once('-') {
+        // A release build label names a commit but gives no distance
+        // from the base version. Do not infer one from the tag revision.
+        Some((base, rest)) if rest.starts_with('g') => {
+            let hash = &rest[1..];
+            if hash.len() != 8 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            (base, 0)
+        }
         Some((base, rest)) => {
             let (count, hash) = rest.split_once("-g")?;
             let hash = hash.strip_suffix("-dirty").unwrap_or(hash);
@@ -852,6 +895,62 @@ mod tests {
         assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), false).is_err());
         assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), Some("v1.0.0b20"), true).is_ok());
         assert!(check_no_downgrade(Some("v1.0.0b18"), Some("1.0.0b20-179-gb8c198bd"), false).is_ok());
+    }
+
+    #[test]
+    fn maintenance_release_uses_commit_label_for_both_members() {
+        let tag = "v1.0.0b14.1";
+        let commit = "3ff77894567239362a116e7fcbb214c55dccf5a4";
+        let name = "aura-1.0.0b14-g3ff77894-stage1.zip";
+        let digest = "a".repeat(64);
+        let doc = format!(r#"{{"latest":{{
+            "tag":"{tag}","commit":"{commit}",
+            "url":"https://github.com/aurora-silicon/aura/releases/tag/{tag}",
+            "assets":["aura-1.0.0b14-g3ff77894-stage1-debug.zip","{name}"],
+            "stage1":{{"archive":"{digest}","files":{{
+                "aura.bin":{{"sha256":"{digest}"}},
+                "aura-boot.macho":{{"sha256":"{digest}"}}
+            }}}}
+        }}}}"#);
+        for selector in ["latest", tag] {
+            for format in [Format::Raw, Format::MachO] {
+                let entry = lookup_channel_entry(&doc, selector, Some(format)).unwrap();
+                assert_eq!(entry.tag, tag);
+                assert_eq!(entry.fallback_version, "1.0.0b14-g3ff77894");
+                assert_eq!(entry.url, format!(
+                    "https://github.com/aurora-silicon/aura/releases/download/{tag}/{name}"
+                ));
+                assert_eq!(entry.member, if format == Format::Raw { "aura.bin" } else { "aura-boot.macho" });
+            }
+        }
+        for bad in [
+            doc.replace("commit", "missing"),
+            doc.replace(commit, &commit[..8]),
+            doc.replace(commit, &"f".repeat(40)),
+            doc.replace(commit, &format!("{}z", &commit[..39])),
+            doc.replace(name, "aura-1.0.0b14.1-stage1.zip"),
+            doc.replace(name, &format!(r#"{name}","{name}"#)),
+            doc.replace("archive", "missing"),
+            doc.replace(tag, "v1.0.0b14."),
+            doc.replace(tag, "v1.0.0b14.x"),
+            doc.replace(tag, "v1.0.0b14.0"),
+            doc.replace(tag, "v1.0.0b14.01"),
+            doc.replace(tag, "v1.0.0b14.1.2"),
+        ] {
+            assert!(lookup_channel_entry(&bad, "latest", None).is_err());
+        }
+    }
+
+    #[test]
+    fn maintenance_label_does_not_override_installed_build_order() {
+        let label = Some("1.0.0b20-gb8c198bd");
+        assert_eq!(parse_aura_version(label.unwrap()), parse_aura_version("1.0.0b20"));
+        for bad in ["1.0.0b20-g1234", "1.0.0b20-g1234567z", "1.0.0b20-g12345678-extra"] {
+            assert!(parse_aura_version(bad).is_none());
+        }
+        assert!(check_no_downgrade(Some("v1.5.2"), label, false).is_ok());
+        assert!(check_no_downgrade(Some("v1.0.0b18"), label, false).is_ok());
+        assert!(check_no_downgrade(Some("1.0.0b20-179-gb8c198bd"), label, false).is_err());
     }
 
     #[test]
