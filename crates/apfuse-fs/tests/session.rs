@@ -3626,7 +3626,7 @@ fn a_volume_macos_has_yet_to_revert_is_not_written() {
         );
         assert!(
             matches!(
-                delete_volume(&cx, VolumeSelector::Slot(0)),
+                delete_volume(&cx, VolumeSelector::default()),
                 Err(Error::Unsupported { .. })
             ),
             "{case}: deletion"
