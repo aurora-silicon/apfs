@@ -464,6 +464,7 @@ impl Session {
                     bits: vol_rocompat,
                 });
             }
+            crate::write::check_no_revert(&cx, vol.superblock())?;
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {

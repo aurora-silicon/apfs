@@ -15,6 +15,7 @@ use apfuse_core::volume_select::{LookupError, VolumeSelector};
 use apfuse_core::{Error, Result};
 use apfuse_fs::allocator::Allocator;
 use apfuse_fs::session::Session;
+use apfuse_fs::write::check_no_revert;
 use apfuse_fs::{Container, Volume, snapshot};
 
 use crate::crypto::{self, Cipher};
@@ -146,7 +147,13 @@ impl Engine {
             } else if sb.unsupported_incompat() == apfuse_core::volume::incompat::RESERVED_40 {
                 Some("it carries macOS 27's incompatible feature 0x40, which is not understood for writing")
             } else {
-                None
+                match check_no_revert(&cx, &sb) {
+                    Ok(()) => None,
+                    Err(Error::Unsupported { .. }) => {
+                        Some("macOS has yet to revert it to a snapshot, which would discard what is written")
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             };
             if let Some(why) = why {
                 crate::kwarn!("apfs: volume {slot} mounted read-only: {why}");
