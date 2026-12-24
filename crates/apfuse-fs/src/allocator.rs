@@ -79,6 +79,20 @@ pub(crate) fn fq_ip_node_limit(block_size: u32, ip_blocks: u64) -> u16 {
     limit.min(cap).min(u64::from(u16::MAX)) as u16
 }
 
+/// Records an internal-pool queue of `limit` nodes holds whatever their size.
+fn ip_queue_records(block_size: usize, limit: u16) -> usize {
+    let per = apfuse_core::free_queue::node_capacity(block_size, true)
+        .unwrap_or(1)
+        .max(1);
+    let below = usize::from(limit).saturating_sub(1);
+    let leaves = match below {
+        0 | 1 => 1,
+        n if n <= per => n,
+        n => n - n.div_ceil(per),
+    };
+    per * leaves
+}
+
 /// A chunk's allocation state, as this transaction sees it.
 #[derive(Clone)]
 struct Chunk {
@@ -1101,6 +1115,14 @@ impl Allocator {
         })
     }
 
+    /// Whether releases old enough to come back are still queued, because
+    /// [`Self::reclaim`] stopped at its budget.
+    pub fn reclaim_behind(&self) -> bool {
+        self.queued
+            .first_key_value()
+            .is_some_and(|(&(xid, _), _)| xid < self.xid.saturating_sub(RETAINED_CHECKPOINTS))
+    }
+
     /// Blocks currently free on the main device.
     pub fn free_blocks(&self) -> u64 {
         self.sm.dev[SD_MAIN]
@@ -1395,10 +1417,6 @@ impl Allocator {
 
     /// Clear the bits of blocks released long enough ago to be safe to reuse.
     fn reclaim(&mut self, cx: &Container) -> Result<()> {
-        for (key, count) in reclaimable(&self.queued, self.xid) {
-            self.clear_run(cx, key.1, count)?;
-            self.queued.remove(&key);
-        }
         for (key, count) in
             reclaimable_with(&self.queued_ip, self.xid, RETAINED_CHECKPOINTS_INTERNAL)
         {
@@ -1411,6 +1429,40 @@ impl Allocator {
                 }
             }
             self.queued_ip.remove(&key);
+        }
+
+        // Every chunk changed here puts its old bitmap block on the pool's
+        // queue, which holds two generations within a fixed node limit. Each
+        // takes at most three eighths, which leaves a quarter for the chunks
+        // the two transactions allocate from. The rest waits its turn.
+        let records = ip_queue_records(self.block_size, self.sm.fq[SFQ_IP].tree_node_limit.get());
+        let room = records.saturating_sub(self.queued_ip.len());
+        let mut budget = room.min(records / 2) * 3 / 4;
+        for ((xid, start), count) in reclaimable(&self.queued, self.xid) {
+            let end = start + count as Paddr;
+            let mut at = start;
+            while at < end {
+                let (ci, ki) = self.chunk_of(at).ok_or(Error::OutOfBounds { paddr: at })?;
+                let cib = &self.cibs[ci];
+                let info = &cib.chunks[ki].info;
+                let cost = usize::from(!cib.chunks[ki].dirty) + usize::from(!cib.dirty);
+                if cost > budget {
+                    break;
+                }
+                budget -= cost;
+                let next = end.min((info.addr.get() + u64::from(info.block_count.get())) as Paddr);
+                self.clear_run(cx, at, (next - at) as u64)?;
+                at = next;
+            }
+            if at > start {
+                self.queued.remove(&(xid, start));
+                if at < end {
+                    self.queued.insert((xid, at), (end - at) as u64);
+                }
+            }
+            if at < end {
+                break;
+            }
         }
         Ok(())
     }

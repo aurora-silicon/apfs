@@ -1922,6 +1922,105 @@ mod tests {
         cx
     }
 
+    /// Pages of a large device that were written; the rest read as zeros.
+    struct SparseDev {
+        size: u64,
+        pages: Mutex<std::collections::HashMap<u64, Box<[u8; 4096]>>>,
+    }
+
+    impl Device for SparseDev {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                match pages.get(&(at / 4096)) {
+                    Some(page) => buf[done..done + n].copy_from_slice(&page[from..from + n]),
+                    None => buf[done..done + n].fill(0),
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                let page = pages.entry(at / 4096).or_insert_with(|| Box::new([0; 4096]));
+                page[from..from + n].copy_from_slice(&buf[done..done + n]);
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> Option<u64> {
+            Some(self.size)
+        }
+    }
+
+    #[test]
+    fn mass_free_across_chunks_stays_within_the_pool_queue() {
+        // 48 GB: 358 chunks, and one node for the internal pool's queue.
+        let dev = Arc::new(SparseDev {
+            size: 48_000_000_000,
+            pages: Mutex::new(Default::default()),
+        });
+        let mut cx = format_container(dev.clone() as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let sm = cx.spaceman().expect("spaceman");
+        assert_eq!(sm.fq[SFQ_IP].tree_node_limit.get(), 1);
+        let per_chunk = u64::from(sm.blocks_per_chunk.get());
+
+        // Fill every whole chunk but the first, in order, so that neighbours
+        // have neighbouring bitmap blocks.
+        let mut txn = cx.begin().expect("begin fill");
+        let starts: Vec<Paddr> = (1..cx.block_count() / per_chunk)
+            .map(|_| txn.alloc_data(per_chunk).expect("a whole chunk"))
+            .collect();
+        assert_eq!(starts.len(), 356);
+        cx = txn.commit().expect("commit fill").1;
+
+        // One block from every other chunk, then one from each of the rest.
+        for odd in [0, 1] {
+            let mut txn = cx.begin().expect("begin free");
+            for &at in starts.iter().skip(odd).step_by(2) {
+                txn.free(at, 1).expect("free");
+            }
+            cx = txn.commit().expect("commit free").1;
+        }
+
+        // Reclaiming them retires 178 separate bitmap blocks in each of two
+        // consecutive checkpoints. A failure repeats after a reopen.
+        for i in 0..20 {
+            let txn = cx.begin().expect("begin empty");
+            cx = match txn.commit() {
+                Ok((_, next)) => next,
+                Err(first) => {
+                    let again = Container::open(dev.clone() as Arc<dyn Device>)
+                        .map(Arc::new)
+                        .and_then(|cx| cx.begin())
+                        .and_then(|txn| txn.commit())
+                        .map(|(xid, _)| xid);
+                    panic!("empty commit {i}: {first:?}; after a reopen: {again:?}");
+                }
+            };
+        }
+        let cx = Arc::new(Container::open(dev as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.spaceman().unwrap().fq[SFQ_MAIN].count.get(), 0);
+        check_invariants(&cx);
+        push_commits(cx, 1);
+    }
+
     /// Stands in for a key the enclave holds: XOR under a key byte and the
     /// block's number, so a block under the wrong key or tweak reads as noise.
     #[cfg(feature = "encryption")]

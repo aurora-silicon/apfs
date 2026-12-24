@@ -1036,7 +1036,7 @@ impl Session {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
@@ -1131,7 +1131,7 @@ impl Session {
             let run_end = end.max(self.promised().run_end(ino, first, limit));
             let need_reclaim = {
                 let open = st.open.as_ref().expect("just opened");
-                open.txn.xid() < until && open.txn.available_data() < run_end - first
+                open.txn.may_reclaim(until) && open.txn.available_data() < run_end - first
             };
             if need_reclaim {
                 st.publish_or_revert(self.oid)?;
@@ -1144,7 +1144,7 @@ impl Session {
                 .writeback_target(&mut open.txn, ino, first, run_end - first)
             {
                 Ok(target) => break target,
-                Err(Error::NoSpace) if open.txn.xid() < until => {
+                Err(Error::NoSpace) if open.txn.may_reclaim(until) => {
                     st.publish_or_revert(self.oid)?;
                     st.begin(self.oid)?;
                 }
@@ -1473,7 +1473,7 @@ impl State {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space { Error::QuotaExceeded } else { Error::NoSpace });
             }
             // Only previously queued releases can extend this deadline.
@@ -1499,7 +1499,7 @@ impl State {
         loop {
             self.begin(oid)?;
             let open = self.open.as_ref().expect("open for draining");
-            if !open.txn.queue_pressure() || open.txn.xid() >= until {
+            if !open.txn.queue_pressure() || !open.txn.may_reclaim(until) {
                 self.reclaim_until = Some(open.txn.reclaim_until());
                 return Ok(());
             }
