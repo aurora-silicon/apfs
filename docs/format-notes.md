@@ -558,10 +558,20 @@ twenty-two-bit hash and a name of up to 255 bytes, so no cookie can say which
 entry a listing stopped at. This driver's is the hash and the entry's position
 within the run that shares it, which is what a resumed listing seeks to.
 
-That is exact unless an entry earlier in the same run is removed between two
-`readdir` calls, which shifts the positions after it and can step over one
-entry that was itself untouched. It needs a hash collision, a removal
-interleaved with the listing, and the buffer to have ended inside that run.
+That is exact unless entries earlier in the same run are removed between two
+`readdir` calls, which shifts the positions after them and steps over as many
+entries that were themselves untouched. On a hashed volume it needs a hash
+collision, a removal interleaved with the listing, and the buffer to have ended
+inside that run. A byte-exact volume has no hash: its cookie holds the first
+five bytes of the name, so the run is every name that shares them, and removing
+each batch of `file-0000`, `file-0001`, ... before reading the next would miss
+about half of the directory.
+
+The kernel module therefore keeps the last name it handed out with the open
+directory and resumes after that name, which is exact on both layouts. The
+position in the cookie serves a `seekdir` to anywhere else, and FUSE, which
+has no open directory to keep a name with.
+
 The alternative — a prefix of the name in the spare bits — trades a listing
 that can skip an entry for one that can repeat a group of names sharing that
 prefix indefinitely, which is worse: a caller makes no progress at all. The

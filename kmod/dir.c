@@ -140,6 +140,12 @@ static struct dentry *apfs_lookup(struct inode *dir, struct dentry *dentry,
  * engine has returned, because the caller's buffer may be a mapping of a
  * file on this volume, and a fault there must not happen inside an engine
  * call.
+ *
+ * A cookie counts the entries that sort alike, which on a byte-exact volume
+ * is every name with the same first bytes, so it loses its place once some of
+ * them are removed. The open directory therefore remembers the last name it
+ * handed out, and a listing that carries on from there resumes after the name.
+ * The VFS holds the file's position lock over a listing, which covers this too.
  */
 #define APFS_READDIR_BATCH	PAGE_SIZE
 
@@ -158,6 +164,15 @@ struct apfs_dir_batch {
 	void *buf;
 	size_t used;
 	bool full;
+};
+
+/* A directory key gives a name and its NUL ten bits of length. */
+#define APFS_NAME_BYTES		1022
+
+struct apfs_dir_place {
+	loff_t pos;
+	size_t len;
+	char name[APFS_NAME_BYTES];
 };
 
 static size_t apfs_dirent_size(size_t len)
@@ -185,18 +200,32 @@ static bool apfs_gather(void *ctx, const char *name, size_t len, u64 ino,
 	return true;
 }
 
+static int apfs_dir_release(struct inode *inode, struct file *file)
+{
+	kfree(file->private_data);
+	return 0;
+}
+
 static int apfs_readdir(struct file *file, struct dir_context *ctx)
 {
+	struct apfs_dir_place *place = file->private_data;
 	struct inode *dir = file_inode(file);
 	struct apfs_dir_batch batch;
 	int err = 0;
 
 	if (!dir_emit_dots(file, ctx))
 		return 0;
+	if (!place) {
+		place = kzalloc_obj(*place, GFP_KERNEL);
+		if (!place)
+			return -ENOMEM;
+		file->private_data = place;
+	}
 	batch.buf = kmalloc(APFS_READDIR_BATCH, GFP_KERNEL);
 	if (!batch.buf)
 		return -ENOMEM;
 	do {
+		bool known = place->len && place->pos == ctx->pos;
 		size_t at = 0;
 
 		batch.used = 0;
@@ -204,7 +233,8 @@ static int apfs_readdir(struct file *file, struct dir_context *ctx)
 		scoped_guard(apfs_nofs)
 			err = apfs_engine_readdir(APFS_ENGINE(dir), dir->i_ino,
 						  ctx->pos - APFS_DOTS,
-						  apfs_gather, &batch);
+						  known ? place->name : NULL,
+						  place->len, apfs_gather, &batch);
 		while (at < batch.used) {
 			struct apfs_dirent *de = batch.buf + at;
 
@@ -216,6 +246,9 @@ static int apfs_readdir(struct file *file, struct dir_context *ctx)
 			if (!dir_emit(ctx, de->name, de->len, de->ino, de->type))
 				goto out;
 			ctx->pos = de->cookie + APFS_DOTS;
+			place->pos = ctx->pos;
+			place->len = de->len;
+			memcpy(place->name, de->name, de->len);
 			at += apfs_dirent_size(de->len);
 		}
 	} while (!err && batch.full);
@@ -603,6 +636,7 @@ const struct file_operations apfs_dir_operations = {
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
 	.iterate_shared	= apfs_readdir,
+	.release	= apfs_dir_release,
 	.fsync		= apfs_fsync,
 	.unlocked_ioctl	= apfs_ioctl,
 	.compat_ioctl	= compat_ptr_ioctl,

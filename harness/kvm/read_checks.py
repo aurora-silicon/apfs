@@ -261,16 +261,15 @@ def check_readdir(path, count):
 SYS_getdents64 = 61
 
 
-def getdents(path, size):
-    """Every name in a directory, read with getdents64 into a SIZE-byte
-    buffer: a few entries a call, each call resuming where the last one's
-    buffer filled up."""
+def getdents_calls(path, size):
+    """The names each getdents64 call into a SIZE-byte buffer returns, each
+    call resuming where the last one's buffer filled up."""
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     buf = ctypes.create_string_buffer(size)
-    names = []
     libc.syscall.restype = ctypes.c_long
     call = (ctypes.c_long(SYS_getdents64), ctypes.c_long(fd), buf, ctypes.c_long(size))
     while (n := libc.syscall(*call)) > 0:
+        names = []
         at = 0
         while at < n:
             reclen = struct.unpack_from("=H", buf, at + 16)[0]
@@ -278,10 +277,15 @@ def getdents(path, size):
             if name not in (b".", b".."):
                 names.append(name)
             at += reclen
+        yield names
     os.close(fd)
     if n < 0:
         raise OSError(ctypes.get_errno(), path)
-    return names
+
+
+def getdents(path, size):
+    """Every name in a directory, listed a SIZE-byte buffer at a time."""
+    return [name for names in getdents_calls(path, size) for name in names]
 
 
 def check_parallel(path, threads=8):
