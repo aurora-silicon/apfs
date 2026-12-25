@@ -219,6 +219,7 @@ int apfs_engine_set_acl(const struct apfs_engine *engine, u64 ino,
 int apfs_engine_lookup(const struct apfs_engine *engine, u64 dir,
 		       const char *name, size_t len, u64 *ino, bool *exact);
 int apfs_engine_readdir(const struct apfs_engine *engine, u64 dir, u64 cookie,
+			const char *after, size_t after_len,
 			apfs_dirent_fn emit, void *ctx);
 bool apfs_engine_name_hash(const char *name, size_t len, bool fold, u32 *hash);
 bool apfs_engine_name_eq(const char *a, size_t a_len, const char *b,
