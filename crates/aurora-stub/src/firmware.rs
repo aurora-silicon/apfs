@@ -1177,11 +1177,12 @@ fn require_live_floor(
 
 fn check_live_plan(s: &Session, plan: &Plan) -> Result<()> {
     if !s.is_image {
+        let (system, iboot1) = crate::sysfw::running_versions(Path::new("/proc/device-tree/chosen"))?;
         require_live_floor(
             &plan.release.version,
             plan.target_iboot.as_deref(),
-            system_firmware_from_chosen().as_deref(),
-            system_iboot_from_chosen().as_deref(),
+            system.as_deref(),
+            iboot1.as_deref(),
         )?;
     }
     Ok(())
