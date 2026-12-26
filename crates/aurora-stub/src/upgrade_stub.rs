@@ -947,6 +947,13 @@ impl Default for Args {
 
 /// Main production entry point invoked by `aurora-stub upgrade-stub`.
 pub fn run(args: &Args) -> Result<()> {
+    dispatch(args, crate::sepdev::SepPnon::open)
+}
+
+fn dispatch(
+    args: &Args,
+    open_sep: impl FnOnce() -> Result<crate::sepdev::SepPnon>,
+) -> Result<()> {
     // Reject an unnamed commit before the one-trip path opens any transport.
     if args.commit && args.container.is_none() {
         refuse!("name the container with --container-uuid when passing --commit");
@@ -960,7 +967,21 @@ pub fn run(args: &Args) -> Result<()> {
         Action::Upgrade if args.policy_mode == PolicyMode::Stage1Only => run_aura(args, &mut startup),
         Action::Upgrade => {
             if args.commit && args.policy_mode.uses_sep() {
-                let mut sep = crate::sepdev::SepPnon::open()?;
+                let mut sep = open_sep().map_err(|err| {
+                    let hint = match &err {
+                        Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            "Check kernel support for the Secure Enclave device. Where supported, --two-trip requires two Recovery visits."
+                        }
+                        Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            "Check device access permissions."
+                        }
+                        _ => "Check the Secure Enclave device before retrying.",
+                    };
+                    Error::Refused(format!(
+                        "one-visit upgrade could not open {} ({err}). {hint}",
+                        crate::sepdev::DEVICE
+                    ))
+                })?;
                 run_upgrade_with_backends(args, &mut startup, Some(&mut sep), None)
             } else {
                 run_upgrade_with_backends::<_, crate::sepdev::SepPnon>(
@@ -5796,6 +5817,39 @@ mod tests {
             skip_container_backup_for_test: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn one_visit_dispatch_checks_container_before_opening_device() {
+        let args = Args { commit: true, ..Args::default() };
+        let err = dispatch(&args, || panic!("unexpected device open")).unwrap_err();
+        assert!(err.to_string().contains("--container-uuid"), "{err}");
+    }
+
+    #[test]
+    fn one_visit_dispatch_explains_device_open_failure() {
+        let mut args = Args {
+            commit: true,
+            container: Some([1; 16]),
+            ..Args::default()
+        };
+        for (code, expected) in [
+            (libc::ENOENT, "--two-trip"),
+            (libc::EACCES, "access permissions"),
+            (libc::EIO, "before retrying"),
+        ] {
+            let cause = std::io::Error::from_raw_os_error(code);
+            let original = cause.to_string();
+            let err = dispatch(&args, || Err(Error::Io(cause))).unwrap_err();
+            let message = err.to_string();
+            for part in ["one-visit", "open", crate::sepdev::DEVICE, &original, expected] {
+                assert!(message.contains(part), "{message}");
+            }
+            assert_eq!(message.contains("--two-trip"), code == libc::ENOENT);
+        }
+        args.policy_mode = PolicyMode::OneTrip;
+        let err = dispatch(&args, || Err(Error::Io(std::io::Error::from_raw_os_error(libc::ENOENT))));
+        assert!(err.unwrap_err().to_string().contains(crate::sepdev::DEVICE));
     }
 
     #[test]
