@@ -2489,7 +2489,7 @@ pub(crate) fn verify_post_boot(s: &Session) -> Result<String> {
     let sys = SystemState::read(&s.stub)?;
     if sys.markers() != Markers::Installed {
         refuse!(
-            "Finish Installation has not completed: the stub is {:?}",
+            "Finish Installation has not completed: the stub is {:?}. Run it again in this disk's own Recovery",
             sys.markers()
         );
     }

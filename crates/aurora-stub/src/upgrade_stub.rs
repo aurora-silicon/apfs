@@ -3510,7 +3510,21 @@ fn prepare_stage1_replacement(
     if sys.is_native_installer_app() && args.step2.is_none() {
         return prepare_native_recovery_stage1(stub, sys, args, &installed, resolved, &vars);
     }
-    let prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
+    let mut format = resolved.format;
+    let mut prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
+    if format == Format::Raw && crate::window::uses_execute_window(&installed.chip)? {
+        // Releases ship the raw image; this chip needs the padded boot object.
+        if !args.dev_allow_unqualified {
+            crate::window::check_tried(&installed.chip)?;
+        }
+        prepared = crate::window::wrap_execute_window(&prepared)?;
+        format = Format::MachO;
+        println!(
+            "  Stage 1 wrapped and padded for the {} execute window ({} bytes)",
+            installed.chip,
+            prepared.len()
+        );
+    }
     firmware::check_fuos_alignment(
         prepared.len(),
         None,
@@ -3531,17 +3545,17 @@ fn prepare_stage1_replacement(
     let preboot_uuid = uuid_text(&stub.vol(Role::Preboot).uuid);
     let current_step2 = sys.step2.as_deref().unwrap_or_default();
     let distro = crate::system::step2_value(current_step2, "DISTRO").unwrap_or("Aurora Linux");
-    let step2 = match &args.step2 {
-        Some(template) => {
-            let text = fs::read_to_string(template)?;
-            Some(
-                text.replace("##DISTRO##", distro)
-                    .replace("##VGID##", &vgid_text)
-                    .replace("##PREBOOT##", &preboot_uuid),
-            )
-        }
-        None => None,
+    let template = match &args.step2 {
+        Some(template) => Some(fs::read_to_string(template)?),
+        // Execute-window chips need the direct compress launcher that also
+        // leaves the installing state; ship it rather than ask for one.
+        None => crate::window::default_step2(&installed.chip, format)?.map(str::to_string),
     };
+    let step2 = template.map(|text| {
+        text.replace("##DISTRO##", distro)
+            .replace("##VGID##", &vgid_text)
+            .replace("##PREBOOT##", &preboot_uuid)
+    });
 
     // Load optional companion launcher files (e.g. aurora-stage1-enrol.sh,
     // aurora-auth-pty.sh) placed beside step2.sh in Finish Installation.app.
@@ -3591,12 +3605,12 @@ fn prepare_stage1_replacement(
         .or(sys.step2.as_deref())
         .unwrap_or_default();
     crate::window::check(&installed.chip, &prepared, enrolling)?;
-    validate_launcher_bundle(stub, enrolling, &companions, resolved.format, &prepared)?;
+    validate_launcher_bundle(stub, enrolling, &companions, format, &prepared)?;
     let prepared_sha = hex(&sha256(&prepared));
     println!(
         "  Stage 1:         {} ({:?}, {} bytes, version {}, digest verified={}{})",
         resolved.source_label,
-        resolved.format,
+        format,
         prepared.len(),
         resolved.version.as_deref().unwrap_or("unknown"),
         yes(resolved.verified_digest),
