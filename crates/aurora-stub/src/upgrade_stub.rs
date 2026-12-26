@@ -1424,37 +1424,17 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         s.journal.steps.len()
     );
 
-    if let Ok((soc, board)) = qualify::detect_soc_board(
-        args.soc.as_deref(),
-        args.board.as_deref(),
-        inst.as_ref().map(|r| r.chip.as_str()),
-        inst.as_ref().map(|r| r.device_class.as_str()),
-    ) {
-        let table = QualificationTable::load(args.qualified_data.as_deref())?;
-        let eval = table.evaluate(&soc, &board, &args.firmware, None);
-        println!(
-            "  qualification:   {soc}/{board} -> {} qualified={} (fwabi_ok={}, hardware_ok={})",
-            args.firmware,
-            yes(eval.qualified),
-            yes(eval.fwabi_ok),
-            yes(eval.hardware_ok)
-        );
-        for reason in &eval.reasons {
-            println!("    note: {reason}");
-        }
-    }
-
-    match state {
+    match &state {
         None => {
             println!("  upgrade state:   none ({})", state_path.display());
             println!("  rollback safe:   {}", yes(false));
         }
         Some(st) => {
-            let selection = status_selection(&s, &st, retired_policy, live_policy, startup);
+            let selection = status_selection(&s, st, retired_policy, live_policy, startup);
             let interrupted = interrupted_handoff(
-                &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
+                st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
             );
-            let post_visit = post_visit_guidance(&st, sys.markers());
+            let post_visit = post_visit_guidance(st, sys.markers());
             if interrupted.is_some() {
                 println!("  upgrade state:   incomplete, do not start Recovery");
                 println!("  saved phase:     {} ({})", st.phase.as_str(), state_path.display());
@@ -1493,7 +1473,7 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             if let Some(bdir) = &st.backup_dir {
                 println!("  backup dir:      {bdir}");
             }
-            if let Some(warning) = interrupted.or_else(|| handoff_warning(&st)) {
+            if let Some(warning) = interrupted.or_else(|| handoff_warning(st)) {
                 println!("  ACTION REQUIRED: {warning}");
             } else if let Some(note) = post_visit {
                 println!("  next step:       {note}");
@@ -1524,7 +1504,44 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             }
         }
     }
+
+    // An unavailable optional table must never hide the transaction or
+    // the instructions for an interrupted policy commit.
+    let target = state.as_ref().map_or(args.firmware.as_str(), |st| st.target_firmware.as_str());
+    match status_qualification(args, target, inst.as_ref()) {
+        Ok(message) => println!("  qualification:   {message}"),
+        Err(err) => {
+            println!("  qualification:   unavailable");
+            return Err(err);
+        }
+    }
     Ok(())
+}
+
+/// Status works offline. Only the installed Restore bundle can supply a
+/// build here. Do not pick a different build just because it is qualified.
+fn status_qualification(
+    args: &Args,
+    target: &str,
+    installed: Option<&firmware::Release>,
+) -> Result<String> {
+    let table = QualificationTable::load(args.qualified_data.as_deref())?;
+    let Some(release) = installed.filter(|r| r.version == target && !r.build.trim().is_empty()) else {
+        return Ok(format!("{target} target build unknown from the installed Restore bundle."));
+    };
+    let (soc, board) = qualify::detect_soc_board(
+        args.soc.as_deref(), args.board.as_deref(), Some(&release.chip), Some(&release.device_class),
+    )?;
+    let eval = table.evaluate(&soc, &board, target, Some(&release.build));
+    let mut report = format!(
+        "{soc}/{board} installed {target} ({}) qualified={} (fwabi_ok={}, hardware_ok={})",
+        release.build, yes(eval.qualified), yes(eval.fwabi_ok), yes(eval.hardware_ok)
+    );
+    for reason in &eval.reasons {
+        report.push_str("\n    note: ");
+        report.push_str(reason);
+    }
+    Ok(report)
 }
 
 // boot::chosen returns None when Linux booted from a different volume group.
@@ -6480,6 +6497,59 @@ mod tests {
             Some(env.old_active.as_str())
         );
         assert_eq!(SystemState::read(&stub).unwrap().markers(), Markers::Installed);
+    }
+
+    #[test]
+    fn status_requires_the_target_build_even_when_another_build_passes() {
+        let env = build_env("status-build", "27.2", false);
+        let args = base_upgrade_args(&env);
+        let status = |version: &str, build: &str| {
+            let release = firmware::Release {
+                version: version.into(),
+                build: build.into(),
+                board: "0x28".into(),
+                chip: "0x8112".into(),
+                device_class: "j413ap".into(),
+            };
+            status_qualification(&args, "27.2", Some(&release)).unwrap()
+        };
+        assert!(status_qualification(&args, "27.2", None).unwrap().contains("target build unknown"));
+        assert!(status("27.2", "26B123").contains("27.2 (26B123) qualified=yes"));
+        assert!(status("27.2", "26B999").contains("27.2 (26B999) qualified=NO"));
+        assert!(status("27.2", "").contains("target build unknown"));
+        assert!(status("13.5", "22G74").contains("target build unknown"));
+    }
+
+    #[test]
+    fn status_prints_commit_warning_before_table_error() {
+        const CHILD: &str = "AURORA_STATUS_TABLE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "upgrade_stub::tests::status_prints_commit_warning_before_table_error";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let text = String::from_utf8(out.stdout).unwrap();
+            let (_, status) = text.split_once("upgrade-stub status:").unwrap();
+            let (record, _) = status.split_once("qualification:   unavailable").unwrap();
+            assert!(record.contains("upgrade state:   policy-commit-ambiguous"));
+            assert!(record.contains("ACTION REQUIRED: Policy commit outcome unknown. Do not reboot"));
+            return;
+        }
+        let (env, mut args, startup) = staged_pair("status-table", false);
+        let path = args.state_path.as_ref().unwrap();
+        let mut st = UpgradeState::load(path, &env.container_uuid, &env.vgid).unwrap().unwrap();
+        st.phase = Phase::PolicyCommitAmbiguous;
+        st.policy_mode = PolicyMode::OneTrip;
+        st.policy_commit_sent = true;
+        st.policy_commit_ambiguous = true;
+        st.save(path).unwrap();
+        let before = fs::read(path).unwrap();
+        args.action = Action::Status;
+        args.commit = false;
+        args.qualified_data = Some(env.tmp.0.join("missing-table"));
+        assert!(status_with_startup(&args, &startup).is_err());
+        assert_eq!(before, fs::read(path).unwrap());
     }
 
     #[test]

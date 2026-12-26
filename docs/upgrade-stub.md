@@ -285,6 +285,13 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 
 ## Companion submodes
 
+`--status` prints the transaction and any recovery warning before checking
+qualification. A missing or invalid `--qualified-data` file still returns
+an error. The recorded target takes precedence over the command default.
+Status evaluates only an installed Restore build matching that target.
+Before staging, the exact target build may be unknown offline. The upgrade
+preview checks the selected IPSW independently.
+
 ```sh
 # Inspect stub, qualification, policies, upgrade state, and rollback safety
 sudo aurora-stub upgrade-stub --status --device /dev/nvme0n1p3 --isc /dev/nvme0n1p1
