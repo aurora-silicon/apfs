@@ -2465,42 +2465,21 @@ where
 
     // Evaluate data-driven schema v1 qualification table against the EXACT build.
     let qual_table = QualificationTable::load(args.qualified_data.as_deref())?;
-    let eval = qual_table.evaluate(&soc, &board, &args.firmware, Some(&ipsw_build));
     println!(
         "Preflight: stub {stub_name:?} ({soc}/{board}), installed macOS {} ({}), \
          target macOS {} ({ipsw_build}), system fw {sfr}",
         installed_rel.version, installed_rel.build, args.firmware
     );
-    if !eval.qualified {
-        if args.dev_allow_unqualified {
+    match qual_table.require_build(&soc, &board, &args.firmware, &ipsw_build) {
+        Ok(()) => println!(
+            "  qualification: PASS ({soc}/{board} {} build {ipsw_build})",
+            args.firmware
+        ),
+        Err(err) if args.dev_allow_unqualified => {
             println!("WARNING: --dev-allow-unqualified bypasses firmware qualification gate!");
-            for r in &eval.reasons {
-                println!("  WARNING: {r}");
-            }
-        } else {
-            let qualified_list = qual_table.qualified_versions_for(&soc, &board);
-            let available = if qualified_list.is_empty() {
-                "none".to_string()
-            } else {
-                qualified_list
-                    .iter()
-                    .map(|(fw, b)| format!("{fw} ({b})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            refuse!(
-                "macOS {} is NOT qualified for {soc}/{board}: {} (currently qualified: {available}); \
-                 pass --dev-allow-unqualified only for development/testing",
-                args.firmware,
-                eval.reasons.join("; ")
-            );
+            println!("  WARNING: {err}");
         }
-    } else {
-        println!(
-            "  qualification: PASS ({soc}/{board} {} build {})",
-            args.firmware,
-            eval.matched_build.as_deref().unwrap_or("?")
-        );
+        Err(message) => return Err(Error::Refused(message)),
     }
 
     // Read-only owner record check on stub Preboot.
@@ -6496,6 +6475,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("NOT qualified") && err.contains("gpu=missing"), "{err}");
+
+        assert!(err.contains("26B123") && err.contains("updated distribution support"), "{err}");
+        assert!(!err.contains("--dev-allow-unqualified"), "{err}");
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
 
         // 2. System firmware below target is HARD REFUSED even with --dev-allow-unqualified.
         let env_low = build_env("refuse-sfr", "13.5", false);

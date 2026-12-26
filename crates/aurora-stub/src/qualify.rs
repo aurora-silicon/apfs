@@ -315,6 +315,27 @@ impl QualificationTable {
         }
     }
 
+    /// Check the exact selected build before the installer can change the disk.
+    pub fn require_build(
+        &self, soc: &str, board: &str, version: &str, build: &str,
+    ) -> std::result::Result<(), String> {
+        let eval = self.evaluate(soc, board, version, Some(build));
+        if eval.qualified {
+            return Ok(());
+        }
+        let available = self.qualified_versions_for(soc, board)
+            .into_iter()
+            .map(|(fw, id)| format!("{fw} ({id})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let available = if available.is_empty() { "none" } else { &available };
+        Err(format!(
+            "macOS {version} is NOT qualified for {soc}/{board} (build {build}): {}. \
+             Currently qualified: {available}. Check for updated distribution support before retrying.",
+            eval.reasons.join("; ")
+        ))
+    }
+
     /// List all firmware versions currently qualified for `(soc, board)`.
     pub fn qualified_versions_for(&self, soc: &str, board: &str) -> Vec<(String, String)> {
         self.rows
@@ -596,6 +617,16 @@ mod tests {
         let table = QualificationTable::parse(json).unwrap();
         let ok = table.evaluate("t6040", "j616s", "27.2", Some("26B123"));
         assert!(ok.qualified && ok.fwabi_ok && ok.hardware_ok);
+        table.require_build("t6040", "j616s", "27.2", "26B123").unwrap();
+        for (soc, board, build, reason) in [
+            ("t6040", "j616s", "another", "27.2 (26B123)"),
+            ("t8112", "j473", "26B123", "dcp=absent"),
+            ("unknown", "absent", "26B123", "no qualification row"),
+        ] {
+            let msg = table.require_build(soc, board, "27.2", build).unwrap_err();
+            assert!(msg.contains(reason) && msg.contains(build), "{msg}");
+            assert!(!msg.contains("--dev-allow-unqualified"));
+        }
         assert_eq!(
             table.qualified_versions_for("t6040", "j616s"),
             vec![("27.2".to_string(), "26B123".to_string())]
