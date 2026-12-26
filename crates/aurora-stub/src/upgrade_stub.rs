@@ -2125,12 +2125,12 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
 
     if let Some(st) = &state {
         if !st.rollback_permitted() {
-            refuse!(
-                "refusing rollback in phase {}: the Secure Enclave nonce commit was already sent \
-                 or committed; NEVER blindly restore pre-commit iSCPreboot policies. Complete the \
-                 paired Recovery enrollment or inspect SEP nonces first",
-                st.phase.as_str()
+            // A failed reset can leave the outcome uncertain even if the
+            // commit was never sent. Keep the same guidance as --status.
+            let guidance = handoff_warning(st).unwrap_or(
+                "Do not attempt a blind rollback. Keep the upgrade records and check --status for the next step.",
             );
+            refuse!("rollback is unavailable in phase {}. {guidance}", st.phase.as_str());
         }
     }
 
@@ -6191,7 +6191,9 @@ mod tests {
         // Rollback and fresh upgrade attempts must both refuse!
         let mut rb_args = base_upgrade_args(&env);
         rb_args.action = Action::Rollback;
-        assert!(run_rollback(&rb_args, &mut startup).is_err());
+        let err = run_rollback(&rb_args, &mut startup).unwrap_err().to_string();
+        assert!(err.contains("Do not reboot or restore old policies"), "{err}");
+        assert!(!err.contains("Complete the paired Recovery"), "{err}");
 
         let mut sep2 = SimEnclave::new();
         assert!(run_upgrade_with_backends(&args, &mut startup, Some(&mut sep2), None).is_err());
@@ -8776,6 +8778,16 @@ mod tests {
         assert_eq!(st_b.phase, Phase::PolicyCommitAmbiguous);
         assert!(st_b.policy_commit_ambiguous);
         assert!(!st_b.rollback_permitted());
+        assert!(!st_b.policy_commit_sent && !st_b.policy_committed);
+        for commit in [false, true] {
+            args_b.action = Action::Rollback;
+            args_b.commit = commit;
+            let err = run_rollback(&args_b, &mut startup_b).unwrap_err().to_string();
+            assert!(err.contains(handoff_warning(&st_b).unwrap()), "{err}");
+            assert!(!err.contains("already sent"), "{err}");
+            assert!(!err.contains("Complete the paired Recovery"), "{err}");
+            assert_eq!(startup_b.current_default().unwrap(), SIBLING_VGID);
+        }
     }
 
     #[test]
