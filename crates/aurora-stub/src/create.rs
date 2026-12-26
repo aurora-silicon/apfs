@@ -4541,6 +4541,10 @@ mod tests {
         let new_lpnh = "22".repeat(48);
         write_synthetic_policies(&isc, &vgid, &new_lpnh, &new, None);
         assert!(!s.baseline_unchanged().unwrap());
+        crate::inspect::run(&s, false).unwrap();
+        let retry = s.check_open_update().unwrap_err().to_string();
+        assert!(retry.contains("still armed"), "{retry}");
+        assert!(!retry.contains("finalize"), "{retry}");
         let interrupted_err = stage1::rollback(&mut s).unwrap_err().to_string();
         assert!(interrupted_err.contains("Rollback refused"), "{interrupted_err}");
         assert!(interrupted_err.contains("Keep the journal"), "{interrupted_err}");
