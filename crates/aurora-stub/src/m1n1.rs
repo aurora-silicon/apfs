@@ -13,7 +13,7 @@ const MARKER: &[u8] = b"STACKBOT";
 const VERSION: &[u8] = b"##m1n1_ver##";
 const AURA_VERSION: &[u8] = b"##aura_ver##";
 const AURA_STAGE1_VERSION: &[u8] = b"chosen.aurora,aura-stage1-version=";
-const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+pub(crate) const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
 const AURA_SIG_TRAILER_MAGIC: &[u8] = b"AURSIGT1";
 const AURA_SIG_HEADER_MAGIC: &[u8] = b"aura_sig";
 

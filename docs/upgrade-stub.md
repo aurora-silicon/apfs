@@ -102,6 +102,28 @@ update verifies the new enrollment and the original active boot directories
 before removing the previous image. A failed or ambiguous verification keeps
 the backup and journal for inspection.
 
+### A Stage 1 that was installed by hand
+
+If somebody ran `kmutil configure-boot` on a file that is not in the stub, the
+enrolled Stage 1 matches neither `boot.bin` nor `boot.macho`, and `upgrade-aura`
+refuses. With `--replace-hand-enrolled` it first takes the enrolled object out
+of Preboot, checks it against the LocalPolicy, and keeps it twice: as
+`/var/lib/aurora-stub/<container>.stage1-<id>` on this system, and in the stub
+as the previous `boot.bin`. Both happen before the new Stage 1 is staged. The
+upgrade then goes on as usual, and `--rollback` undoes it until you have been
+to Recovery. The option does not apply to installs made with the macOS Aurora
+Installer.
+
+If the new Stage 1 was enrolled and does not start Linux, leave the startup disk
+as it is, hold the power button and choose **Options**. Picking the disk itself
+would only start the new Stage 1 again. In that Recovery open Utilities >
+Terminal and run the `restore-stage1.prev-<id>` script whose full path
+`upgrade-aura` printed. It enrolls the previous Stage 1 again. `--rollback`
+does not recognise that state and refuses without changing anything, so keep
+the upgrade records and ask before the next upgrade. The script and the copy in
+the stub are removed once the upgrade is verified and finished. The copy under
+`/var/lib/aurora-stub` stays.
+
 ## Selecting Stage 1
 
 Use `aurora-stub upgrade-aura --list` to read the running Stage 1 version and

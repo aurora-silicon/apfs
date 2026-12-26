@@ -49,6 +49,7 @@ mod edit;
 mod error;
 mod firmware;
 mod growth_power;
+mod hand_enrolled;
 mod hash;
 mod image4;
 mod inspect;
@@ -239,6 +240,8 @@ commands:
       --board <board>          override detected board (offline image runs)
       --version <selection>    stable, beta, nightly, edge, exact tag or ./build/
       --i-know-this-is-custom  acknowledge an unsigned local Stage 1 image
+      --replace-hand-enrolled  upgrade-aura only: the enrolled Stage 1 was installed by
+                               hand. Save it in the stub and on this system first
       --stage1 <path|ver>      Stage 1 binary, .zip, or tag (default latest)
       --stage1-format raw|macho Stage 1 format (auto-detected if omitted)
       --stage1-sha256 <hex>    expected SHA-256 of the Stage 1 artifact
@@ -367,6 +370,7 @@ struct Args {
     board: Option<String>,
     aura_version: Option<String>,
     custom: bool,
+    replace_hand_enrolled: bool,
     list_releases: bool,
     interactive: bool,
     peers: Option<Vec<PathBuf>>,
@@ -522,6 +526,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--dry-run",
             "--status", "--verify", "--finalize", "--rollback", "--state", "--esp", "--stage2-bin",
             "--version", "--list", "--i-know-this-is-custom", "--allow-downgrade",
+            "--replace-hand-enrolled",
         ],
         "upgrade-stub" => &[
             "--target",
@@ -638,6 +643,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--allow-missing-fwabi"
                 | "--list"
                 | "--i-know-this-is-custom"
+                | "--replace-hand-enrolled"
                 | "--allow-downgrade"
                 | "--two-trip"
                 | "--full-main-policy"
@@ -714,6 +720,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--list" | "--i-know-this-is-custom" => {
                     let slot = if flag == "--list" { &mut a.list_releases } else { &mut a.custom };
                     if std::mem::replace(slot, true) {
+                        return Err(usage(format!("{flag} given twice")));
+                    }
+                    continue;
+                }
+                "--replace-hand-enrolled" => {
+                    if std::mem::replace(&mut a.replace_hand_enrolled, true) {
                         return Err(usage(format!("{flag} given twice")));
                     }
                     continue;
@@ -952,6 +964,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
         || a.stage1_format.is_some() || a.stage1_sha256.is_some())
     {
         return Err(usage("--version cannot be combined with --stage1 options".into()));
+    }
+    if a.replace_hand_enrolled
+        && (a.list_releases || a.upgrade_status || a.upgrade_verify || a.upgrade_rollback || a.mode == Some(firmware::Mode::Finalize))
+    {
+        return Err(usage("--replace-hand-enrolled applies only to staging an upgrade".into()));
     }
     if a.custom && !a.aura_version.as_deref().is_some_and(stage1_release::custom_path) {
         return Err(usage("--i-know-this-is-custom requires --version with an explicit local path".into()));
@@ -1491,6 +1508,7 @@ fn upgrade_stub_command(
         },
         aura_version: a.aura_version,
         custom: a.custom,
+        replace_hand_enrolled: a.replace_hand_enrolled,
         allow_downgrade: a.allow_downgrade,
         owner_container: a.owner_container,
         owner_mount: a.owner_mount,
