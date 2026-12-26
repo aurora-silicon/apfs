@@ -11,6 +11,7 @@ use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::Error;
 
@@ -62,8 +63,9 @@ fn io_arg(fd: RawFd, kind: u32, key: &[u8], uuid: &[u8; 16], offset: u64, buf: &
     a
 }
 
+#[derive(Clone)]
 pub struct Keys {
-    file: File,
+    file: Arc<File>,
 }
 
 impl Keys {
@@ -79,7 +81,7 @@ impl Keys {
             .custom_flags(libc::O_CLOEXEC)
             .open(path)
         {
-            Ok(file) => Ok(Some(Keys { file })),
+            Ok(file) => Ok(Some(Keys { file: Arc::new(file) })),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -133,21 +135,33 @@ impl Keys {
 
 /// Whole blocks of the device held by `fd` (opened with `O_EXCL`), through
 /// one key: a container's media key, or a volume's key.
-pub struct KeyedBlocks<'a> {
-    keys: &'a Keys,
+pub struct KeyedBlocks {
+    keys: Keys,
     fd: RawFd,
     kind: u32,
     key: Vec<u8>,
     uuid: [u8; 16],
 }
 
-impl<'a> KeyedBlocks<'a> {
-    pub fn media(keys: &'a Keys, fd: RawFd, wrapped: &[u8]) -> Self {
-        KeyedBlocks { keys, fd, kind: KIND_MEDIA, key: wrapped.to_vec(), uuid: [0; 16] }
+impl KeyedBlocks {
+    pub fn media(keys: &Keys, fd: RawFd, wrapped: &[u8]) -> Self {
+        KeyedBlocks {
+            keys: keys.clone(),
+            fd,
+            kind: KIND_MEDIA,
+            key: wrapped.to_vec(),
+            uuid: [0; 16],
+        }
     }
 
-    pub fn volume(keys: &'a Keys, fd: RawFd, uuid: [u8; 16], record: &[u8]) -> Self {
-        KeyedBlocks { keys, fd, kind: KIND_VOLUME, key: record.to_vec(), uuid }
+    pub fn volume(keys: &Keys, fd: RawFd, uuid: [u8; 16], record: &[u8]) -> Self {
+        KeyedBlocks {
+            keys: keys.clone(),
+            fd,
+            kind: KIND_VOLUME,
+            key: record.to_vec(),
+            uuid,
+        }
     }
 
     fn io(&self, write: bool, first: u64, buf: &[u8]) -> io::Result<()> {
@@ -165,7 +179,7 @@ impl<'a> KeyedBlocks<'a> {
     }
 }
 
-impl apfuse_fs::device::KeyedIo for KeyedBlocks<'_> {
+impl apfuse_fs::device::KeyedIo for KeyedBlocks {
     fn read_block(&self, paddr: u64, block_size: usize, buf: &mut [u8]) -> io::Result<()> {
         if block_size != BLOCK {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "keys cipher 4 KiB blocks"));
@@ -196,11 +210,11 @@ pub trait KeySource {
     /// Blocks through the container media key `wrapped`.
     fn media_io<'a>(&'a self, wrapped: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a>;
     /// Blocks through the key `record` of volume `uuid`.
-    fn volume_io<'a>(
-        &'a self,
+    fn volume_io(
+        &self,
         uuid: [u8; 16],
         record: &[u8],
-    ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a>;
+    ) -> Arc<dyn apfuse_fs::device::KeyedIo>;
 }
 
 /// The key device, ciphering blocks of the device held by `fd`.
@@ -222,12 +236,12 @@ impl KeySource for KeysOn<'_> {
     fn media_io<'a>(&'a self, wrapped: &[u8]) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
         Box::new(KeyedBlocks::media(self.keys, self.fd, wrapped))
     }
-    fn volume_io<'a>(
-        &'a self,
+    fn volume_io(
+        &self,
         uuid: [u8; 16],
         record: &[u8],
-    ) -> Box<dyn apfuse_fs::device::KeyedIo + 'a> {
-        Box::new(KeyedBlocks::volume(self.keys, self.fd, uuid, record))
+    ) -> Arc<dyn apfuse_fs::device::KeyedIo> {
+        Arc::new(KeyedBlocks::volume(self.keys, self.fd, uuid, record))
     }
 }
 

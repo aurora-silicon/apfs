@@ -4,6 +4,7 @@
 
 #[allow(unused_imports)]
 use alloc::{
+    collections::BTreeMap,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -94,6 +95,21 @@ impl Default for FormatOptions {
     }
 }
 
+/// A directory to create in a newly formatted volume's initial catalog tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialDir {
+    /// Slash-separated path relative to the volume root (for example
+    /// `"private/var"`). Every parent directory must appear earlier in
+    /// [`VolumeOptions::initial_dirs`].
+    pub path: String,
+    /// Owner user ID.
+    pub uid: u32,
+    /// Owner group ID.
+    pub gid: u32,
+    /// Permission bits (`0..=0o7777`; `S_IFDIR` is added automatically).
+    pub mode: u16,
+}
+
 /// Options for adding a volume to an existing container.
 #[derive(Clone, Debug)]
 pub struct VolumeOptions {
@@ -110,6 +126,10 @@ pub struct VolumeOptions {
     pub group_with: Option<VolumeSelector>,
     /// Format as case-sensitive (`APFSX`); default is case-insensitive.
     pub case_sensitive: bool,
+    /// Mark a newly created System volume bootable in its APFS superblock.
+    pub bootable: bool,
+    /// Directories created in the volume's initial catalog tree block.
+    pub initial_dirs: Vec<InitialDir>,
     /// Reserved blocks guaranteed to this volume (default 0).
     pub reserve_blocks: u64,
     /// Maximum blocks this volume may allocate (0 = unlimited).
@@ -128,6 +148,8 @@ impl VolumeOptions {
             volume_group_id: None,
             group_with: None,
             case_sensitive: false,
+            bootable: false,
+            initial_dirs: Vec::new(),
             reserve_blocks: 0,
             quota_blocks: 0,
             uuid: None,
@@ -190,6 +212,9 @@ fn validate_volume_options(opts: &VolumeOptions) -> Result<()> {
     if !is_known_role(opts.role) {
         return Err(Error::Invalid("volume role"));
     }
+    if opts.bootable && opts.role != VolumeRole::SYSTEM {
+        return Err(Error::Invalid("bootable flag requires a System volume"));
+    }
     if opts.volume_group_id.is_some() && opts.group_with.is_some() {
         return Err(Error::Invalid("conflicting volume group options"));
     }
@@ -201,6 +226,54 @@ fn validate_volume_options(opts: &VolumeOptions) -> Result<()> {
     }
     if opts.quota_blocks != 0 && opts.quota_blocks < INITIAL_VOL_OWNED_BLOCKS {
         return Err(Error::Invalid("volume quota smaller than initial metadata"));
+    }
+    validate_initial_dirs(opts)?;
+    Ok(())
+}
+
+fn validate_initial_dirs(opts: &VolumeOptions) -> Result<()> {
+    let hashed = !opts.case_sensitive;
+    let fold = !opts.case_sensitive;
+    let mut parents: BTreeMap<&str, u64> = BTreeMap::new();
+    parents.insert("", ino::ROOT_DIR);
+    let mut children: Vec<(u64, &[u8])> = Vec::with_capacity(opts.initial_dirs.len());
+    for (idx, dir) in opts.initial_dirs.iter().enumerate() {
+        if dir.mode & !0o7777 != 0 {
+            return Err(Error::Invalid("initial directory mode"));
+        }
+        if dir.path.is_empty()
+            || dir.path.starts_with('/')
+            || dir.path.ends_with('/')
+            || dir.path.as_bytes().contains(&0)
+        {
+            return Err(Error::Invalid("initial directory path"));
+        }
+        for comp in dir.path.split('/') {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                return Err(Error::Invalid("initial directory path"));
+            }
+        }
+        let (parent_path, name) = match dir.path.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", dir.path.as_str()),
+        };
+        let Some(&parent_ino) = parents.get(parent_path) else {
+            return Err(Error::Invalid("initial directory parent missing"));
+        };
+        let _ = new_name_word(name.as_bytes(), hashed, fold).map_err(Error::FileName)?;
+        let duplicate = children.iter().any(|&(p, existing)| {
+            p == parent_ino
+                && if hashed {
+                    apfuse_core::unicode::canonical_eq(existing, name.as_bytes(), fold)
+                } else {
+                    existing == name.as_bytes()
+                }
+        });
+        if duplicate {
+            return Err(Error::Exists);
+        }
+        children.push((parent_ino, name.as_bytes()));
+        parents.insert(dir.path.as_str(), FIRST_USER_ID + idx as u64);
     }
     Ok(())
 }
@@ -919,7 +992,18 @@ fn create_volume_with(
     let extref_paddr = txn.alloc(1)?;
     let snapmeta_paddr = txn.alloc(1)?;
 
-    // Build initial catalog records: root (ino 2) and private-dir (ino 3) under parent 1.
+    // Volume superblock identity/namespace parameters needed when populating
+    // the initial catalog tree.
+    let grouped_ino_space = volume_group_id != [0u8; 16]
+        && matches!(opts.role, VolumeRole::SYSTEM | VolumeRole::DATA);
+    let mut next_obj_id = if grouped_ino_space && opts.role == VolumeRole::SYSTEM {
+        SYSTEM_INO_SPACE_BASE + FIRST_USER_ID
+    } else {
+        FIRST_USER_ID
+    };
+
+    // Build initial catalog records: root (ino 2), private-dir (ino 3) under
+    // parent 1, and any requested initial directories under root.
     // Plain (unhashed) directory keys are required when neither CASE_INSENSITIVE nor
     // NORMALIZATION_INSENSITIVE is set (i.e. case-sensitive APFSX); hashed keys are
     // required when case-insensitive.
@@ -930,48 +1014,95 @@ fn create_volume_with(
     let drec_priv_word = new_name_word(b"private-dir", hashed, fold)
         .map_err(Error::FileName)?;
 
-    let mut root_xf = XFieldWriter::new();
-    root_xf.push(ino_ext::NAME, xf_flag::DO_NOT_COPY, b"root\0");
-    let root_ino = InodeVal::new(
-        ino::ROOT_DIR_PARENT,
-        ino::ROOT_DIR,
-        opts.now_ns,
-        0,
-        0,
-        0o040755,
-    )
-    .encode(&root_xf.finish());
+    struct PendingDir<'a> {
+        ino: u64,
+        parent: u64,
+        name: &'a [u8],
+        uid: u32,
+        gid: u32,
+        mode: u16,
+        nchildren: i32,
+    }
 
-    let mut priv_xf = XFieldWriter::new();
-    priv_xf.push(ino_ext::NAME, xf_flag::DO_NOT_COPY, b"private-dir\0");
-    let priv_ino = InodeVal::new(
-        ino::ROOT_DIR_PARENT,
-        ino::PRIV_DIR,
-        opts.now_ns,
-        0,
-        0,
-        0o040644,
-    )
-    .encode(&priv_xf.finish());
+    let mut dir_inodes: Vec<PendingDir<'_>> = Vec::with_capacity(2 + opts.initial_dirs.len());
+    dir_inodes.push(PendingDir {
+        ino: ino::ROOT_DIR,
+        parent: ino::ROOT_DIR_PARENT,
+        name: b"root",
+        uid: 0,
+        gid: 0,
+        mode: 0o040755,
+        nchildren: 0,
+    });
+    dir_inodes.push(PendingDir {
+        ino: ino::PRIV_DIR,
+        parent: ino::ROOT_DIR_PARENT,
+        name: b"private-dir",
+        uid: 0,
+        gid: 0,
+        mode: 0o040644,
+        nchildren: 0,
+    });
 
-    let mut records: Vec<(Vec<u8>, Vec<u8>)> = vec![
-        (
-            DrecKey::encode(ino::ROOT_DIR_PARENT, b"private-dir", hashed.then_some(drec_priv_word)),
-            DrecVal::encode(ino::PRIV_DIR, opts.now_ns, dt::DIR, &[]),
-        ),
-        (
-            DrecKey::encode(ino::ROOT_DIR_PARENT, b"root", hashed.then_some(drec_root_word)),
-            DrecVal::encode(ino::ROOT_DIR, opts.now_ns, dt::DIR, &[]),
-        ),
-        (
-            pod::as_bytes(&JKey::new(ino::ROOT_DIR, RecType::INODE)).to_vec(),
-            root_ino,
-        ),
-        (
-            pod::as_bytes(&JKey::new(ino::PRIV_DIR, RecType::INODE)).to_vec(),
-            priv_ino,
-        ),
-    ];
+    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(4 + opts.initial_dirs.len() * 2);
+    records.push((
+        DrecKey::encode(ino::ROOT_DIR_PARENT, b"private-dir", hashed.then_some(drec_priv_word)),
+        DrecVal::encode(ino::PRIV_DIR, opts.now_ns, dt::DIR, &[]),
+    ));
+    records.push((
+        DrecKey::encode(ino::ROOT_DIR_PARENT, b"root", hashed.then_some(drec_root_word)),
+        DrecVal::encode(ino::ROOT_DIR, opts.now_ns, dt::DIR, &[]),
+    ));
+
+    let mut path_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    path_to_idx.insert("", 0);
+    for dir in &opts.initial_dirs {
+        let (parent_path, name) = match dir.path.rsplit_once('/') {
+            Some((p, n)) => (p, n),
+            None => ("", dir.path.as_str()),
+        };
+        let &parent_idx = path_to_idx
+            .get(parent_path)
+            .ok_or(Error::Invalid("initial directory parent missing"))?;
+        let parent_ino = dir_inodes[parent_idx].ino;
+        let id = next_obj_id;
+        next_obj_id = next_obj_id.checked_add(1).ok_or(Error::NoSpace)?;
+        dir_inodes[parent_idx].nchildren = dir_inodes[parent_idx]
+            .nchildren
+            .checked_add(1)
+            .ok_or(Error::Invalid("initial directory child count overflow"))?;
+        let word = new_name_word(name.as_bytes(), hashed, fold).map_err(Error::FileName)?;
+        records.push((
+            DrecKey::encode(parent_ino, name.as_bytes(), hashed.then_some(word)),
+            DrecVal::encode(id, opts.now_ns, dt::DIR, &[]),
+        ));
+        let idx = dir_inodes.len();
+        dir_inodes.push(PendingDir {
+            ino: id,
+            parent: parent_ino,
+            name: name.as_bytes(),
+            uid: dir.uid,
+            gid: dir.gid,
+            mode: 0o040000 | (dir.mode & 0o7777),
+            nchildren: 0,
+        });
+        path_to_idx.insert(dir.path.as_str(), idx);
+    }
+
+    for dir in &dir_inodes {
+        let mut xf = XFieldWriter::new();
+        let mut named = Vec::with_capacity(dir.name.len() + 1);
+        named.extend_from_slice(dir.name);
+        named.push(0);
+        xf.push(ino_ext::NAME, xf_flag::DO_NOT_COPY, &named);
+        let mut val = InodeVal::new(dir.parent, dir.ino, opts.now_ns, dir.uid, dir.gid, dir.mode);
+        val.nchildren_or_nlink = dir.nchildren;
+        let encoded = val.encode(&xf.finish());
+        records.push((
+            pod::as_bytes(&JKey::new(dir.ino, RecType::INODE)).to_vec(),
+            encoded,
+        ));
+    }
     records.sort_by(|(a, _), (b, _)| crate::keys::fs_key_cmp_with(a, b, hashed));
 
     let longest_key = records.iter().map(|(k, _)| k.len()).max().unwrap_or(0) as u32;
@@ -1141,8 +1272,6 @@ fn create_volume_with(
     }
 
     // Volume superblock.
-    let grouped_ino_space = volume_group_id != [0u8; 16]
-        && matches!(opts.role, VolumeRole::SYSTEM | VolumeRole::DATA);
     let mut features = vol_feature::HARDLINK_MAP_RECORDS;
     if grouped_ino_space {
         features |= vol_feature::VOLGRP_SYSTEM_INO_SPACE;
@@ -1151,11 +1280,6 @@ fn create_volume_with(
         0
     } else {
         vol_incompat::CASE_INSENSITIVE
-    };
-    let next_obj_id = if grouped_ino_space && opts.role == VolumeRole::SYSTEM {
-        SYSTEM_INO_SPACE_BASE + FIRST_USER_ID
-    } else {
-        FIRST_USER_ID
     };
     let vol_uuid = opts.uuid.unwrap_or_else(generate_uuid);
 
@@ -1187,14 +1311,16 @@ fn create_volume_with(
         sb.extentref_tree_oid = U64::new(extref_paddr as u64);
         sb.snap_meta_tree_oid = U64::new(snapmeta_paddr as u64);
         sb.next_obj_id = U64::new(next_obj_id);
+        sb.num_directories = U64::new(opts.initial_dirs.len() as u64);
         sb.vol_uuid = vol_uuid;
         sb.last_mod_time = U64::new(opts.now_ns);
-        sb.fs_flags = U64::new(fs_flag::UNENCRYPTED);
+        let boot_flag = if opts.bootable { fs_flag::BOOTABLE } else { 0 };
+        sb.fs_flags = U64::new(fs_flag::UNENCRYPTED | boot_flag);
         #[cfg(feature = "encryption")]
         if let Some(e) = encryption {
             // A key for each file, as macOS keeps a Data volume: neither
             // unencrypted nor one key for all.
-            sb.fs_flags = U64::new(0);
+            sb.fs_flags = U64::new(boot_flag);
             sb.meta_crypto = apfuse_core::volume::WrappedMetaCryptoState {
                 major_version: U16::new(META_CRYPTO_MAJOR),
                 minor_version: U16::new(0),
@@ -3570,5 +3696,62 @@ mod tests {
         let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
         assert_eq!(cx.superblock().max_file_systems.get(), 5);
         check_invariants(&cx);
+    }
+
+    #[test]
+    fn initial_dirs_populate_catalog_and_reject_invalid_specs() {
+        let dev = MemDev::new(64 << 20);
+        let mut opts = VolumeOptions::new("Data");
+        opts.role = VolumeRole::DATA;
+        opts.initial_dirs = vec![
+            InitialDir { path: "private".into(), uid: 0, gid: 80, mode: 0o755 },
+            InitialDir { path: "private/var".into(), uid: 0, gid: 80, mode: 0o755 },
+            InitialDir { path: "private/var/db".into(), uid: 0, gid: 80, mode: 0o755 },
+            InitialDir { path: "private/var/db/dslocal".into(), uid: 0, gid: 80, mode: 0o755 },
+        ];
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(opts),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format with initial_dirs");
+        let sb = Volume::superblock_in_slot(&cx, 0).expect("sb");
+        assert_eq!(sb.num_directories.get(), 4);
+        assert_eq!(sb.next_obj_id.get(), FIRST_USER_ID + 4);
+        let vol = Volume::open(&cx, sb.o.oid.get()).expect("open");
+        let root_ino = vol.inode_required(ino::ROOT_DIR).expect("root inode");
+        assert_eq!(root_ino.val().nchildren_or_nlink, 1);
+        let priv_id = vol.lookup(ino::ROOT_DIR, b"private").expect("private").unwrap().file_id();
+        let var_id = vol.lookup(priv_id, b"var").expect("var").unwrap().file_id();
+        let db_id = vol.lookup(var_id, b"db").expect("db").unwrap().file_id();
+        let ds_id = vol.lookup(db_id, b"dslocal").expect("dslocal").unwrap().file_id();
+        let ds_ino = vol.inode_required(ds_id).expect("dslocal inode");
+        let ds_val = ds_ino.val();
+        assert_eq!((ds_val.owner, ds_val.group, ds_val.mode & 0o7777), (0, 80, 0o755));
+        assert_eq!(ds_val.nchildren_or_nlink, 0);
+        check_invariants(&cx);
+
+        // Missing parent is rejected before modifying container.
+        let mut missing_parent = VolumeOptions::new("Bad1");
+        missing_parent.initial_dirs = vec![InitialDir {
+            path: "a/b".into(),
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+        }];
+        assert!(matches!(
+            create_volume(&cx, missing_parent),
+            Err(Error::Invalid(_))
+        ));
+
+        // Case-insensitive duplicate is rejected on default APFS volume.
+        let mut dup = VolumeOptions::new("Bad2");
+        dup.initial_dirs = vec![
+            InitialDir { path: "Private".into(), uid: 0, gid: 0, mode: 0o755 },
+            InitialDir { path: "private".into(), uid: 0, gid: 0, mode: 0o755 },
+        ];
+        assert!(matches!(create_volume(&cx, dup), Err(Error::Exists)));
     }
 }
