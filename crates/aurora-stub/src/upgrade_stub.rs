@@ -1527,27 +1527,101 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
     Ok(())
 }
 
-// boot::chosen returns None when Linux booted from a different volume group.
-// A correct on-disk policy alone cannot establish which OS just booted.
-fn check_running_boot(st: &UpgradeState, chosen: Option<&[(&str, String)]>) -> Result<()> {
-    let Some(props) = chosen else {
-        refuse!("boot Linux from the upgraded stub before verification or cleanup");
+// A shared Stage 1 version can boot from different ESPs. Require an
+// unambiguous destination before staging and use the same digest-checked
+// configuration after enrollment.
+fn return_target(object: &[u8], recorded: Option<&str>) -> Result<(String, bool)> {
+    let embedded = m1n1::version(object);
+    let Some(version) = embedded.as_deref().filter(|v| !version_number(v).trim().is_empty()) else {
+        refuse!("cannot verify Stage 1 after reboot without an embedded version");
     };
-    let value = |key: &str| props.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
-    if value("os-fw-version") != Some(st.target_firmware.as_str()) {
-        refuse!("the running OS firmware does not match the upgrade record");
+    if recorded.map(version_number) != Some(version_number(version)) {
+        refuse!("the Stage 1 version does not match boot.bin");
     }
-    let Some(expected) = st.staged_stage1_version.as_deref().filter(|v| !v.is_empty()) else {
+    let vars = m1n1::variables(object).unwrap_or_default();
+    let Some((esp, path)) = m1n1::chainload(&vars) else {
+        refuse!("Stage 1 has no chainload target");
+    };
+    if parse_uuid(&esp).is_none() || path.is_empty()
+        || vars.iter().filter(|v| v.starts_with("chainload=")).count() != 1
+    {
+        refuse!("cannot identify a single Stage 1 chainload target");
+    }
+    let mut required = false;
+    for var in &vars {
+        if let Some(id) = var.strip_prefix("chosen.asahi,efi-system-partition=")
+            .or_else(|| var.strip_prefix("chosen.aurora,efi-system-partition="))
+            .or_else(|| var.strip_prefix("chosen.efi-system-partition="))
+        {
+            if !id.eq_ignore_ascii_case(&esp) {
+                refuse!("Stage 1 EFI partition disagrees with its chainload target");
+            }
+            required = true;
+        }
+    }
+    Ok((esp, required))
+}
+
+fn version_number(version: &str) -> &str {
+    version.strip_prefix('v').unwrap_or(version)
+}
+
+// Keep the primary group and OS evidence required by the live verifier.
+// An optional property may be absent, but a read error is not absence.
+fn check_running_boot(st: &UpgradeState, object: &[u8], chosen: &Path) -> Result<()> {
+    let read = |name: &str| -> Result<Option<String>> {
+        match fs::read_to_string(chosen.join(name)) {
+            Ok(mut value) => {
+                if value.ends_with('\0') {
+                    value.pop();
+                }
+                Ok(Some(value))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => refuse!("cannot read running boot property {name}: {e}"),
+        }
+    };
+    for name in ["apfs-preboot-uuid", "aurora,apfs-preboot-uuid", "asahi,apfs-preboot-uuid"] {
+        match read(name)? {
+            Some(id) if id.eq_ignore_ascii_case(&st.vgid) => {}
+            None if name != "apfs-preboot-uuid" => {}
+            _ => refuse!("boot Linux from the upgraded stub before verification or cleanup"),
+        }
+    }
+    for name in ["asahi,os-fw-version", "aurora,os-fw-version", "os-fw-version"] {
+        match read(name)? {
+            Some(os) if os == st.target_firmware => {}
+            None if name != "asahi,os-fw-version" => {}
+            _ => refuse!("the running OS firmware does not match the upgrade record"),
+        }
+    }
+    let Some(expected) = st.staged_stage1_version.as_deref() else {
         refuse!("cannot verify the running Stage 1 without a recorded version");
     };
-    let Some(running) = value("aura-stage1-version").or_else(|| value("m1n1-stage1-version")) else {
-        refuse!("the running Stage 1 did not report a version");
-    };
-    if running.strip_prefix('v').unwrap_or(running) != expected.strip_prefix('v').unwrap_or(expected) {
-        refuse!("the running Stage 1 does not match the upgrade record");
+    let (esp, required) = return_target(object, Some(expected))?;
+    let mut reported = false;
+    for name in ["aurora,aura-stage1-version", "asahi,m1n1-stage1-version"] {
+        if let Some(running) = read(name)? {
+            if version_number(&running) != version_number(expected) {
+                refuse!("the running Stage 1 does not match the upgrade record");
+            }
+            reported = true;
+        }
     }
-    if st.staged_stage1_sha256.is_none() {
-        refuse!("missing Stage 1 digest in the upgrade record");
+    if !reported {
+        refuse!("the running Stage 1 did not report a version");
+    }
+    let mut found = false;
+    for name in ["asahi,efi-system-partition", "aurora,efi-system-partition", "efi-system-partition"] {
+        if let Some(id) = read(name)? {
+            if !id.eq_ignore_ascii_case(&esp) {
+                refuse!("the running EFI partition differs from the staged Stage 1");
+            }
+            found = true;
+        }
+    }
+    if required && !found {
+        refuse!("the running EFI partition is missing. Keep the upgrade records and check --status");
     }
     Ok(())
 }
@@ -1665,6 +1739,11 @@ fn check_state_matches_postboot(s: &Session, st: &UpgradeState) -> Result<()> {
                 "enrolled Stage 1 SHA-256 {got_enrolled_sha} does not match upgrade state staged_stage1_sha256 {want_sha}"
             );
         }
+        if !s.is_image {
+            check_running_boot(st, boot_bin, Path::new("/proc/device-tree/chosen"))?;
+        }
+    } else if !s.is_image {
+        refuse!("missing Stage 1 digest in the upgrade record");
     }
     Ok(())
 }
@@ -1791,9 +1870,6 @@ pub fn run_verify(args: &Args) -> Result<()> {
     }
     check_upgrade_journal(&st, &s.journal)?;
     check_state_matches_postboot(&s, &st)?;
-    if is_block_device(&args.device) {
-        check_running_boot(&st, boot::chosen(&s.stub.vgid_text()).as_deref())?;
-    }
     let active = firmware::verify_post_boot(&s)?;
     println!(
         "upgrade-stub --verify: PASS (active boot {}, markers Installed, LocalPolicy + enrolled Stage 1 verified).",
@@ -1881,9 +1957,6 @@ pub fn run_finalize(args: &Args) -> Result<()> {
     }
     check_upgrade_journal(&st, &s.journal)?;
     check_state_matches_postboot(&s, &st)?;
-    if is_block_device(&args.device) {
-        check_running_boot(&st, boot::chosen(&s.stub.vgid_text()).as_deref())?;
-    }
     if st.phase != Phase::Closing {
         if args.commit && is_block_device(&args.device) && st.handoff_boot_volume_raw.is_some() {
             firmware::verify_post_boot(&s)?;
@@ -3511,6 +3584,9 @@ fn prepare_stage1_replacement(
         return prepare_native_recovery_stage1(stub, sys, args, &installed, resolved, &vars);
     }
     let prepared = m1n1::prepare(&resolved.bytes, resolved.format, &vars)?;
+    if !session.is_image {
+        return_target(&prepared, resolved.version.as_deref())?;
+    }
     firmware::check_fuos_alignment(
         prepared.len(),
         None,
@@ -8267,6 +8343,78 @@ mod tests {
     }
 
     #[test]
+    fn return_target_needs_a_version_and_one_consistent_destination() {
+        let make = |vars: &[String]| {
+            m1n1::prepare(&make_legacy_stage1("1.5.2"), m1n1::Format::Raw, vars).unwrap()
+        };
+        let chainload = format!("chainload={ESP_UUID};m1n1/boot.bin");
+        let legacy = make(std::slice::from_ref(&chainload));
+        assert_eq!(return_target(&legacy, Some("v1.5.2")).unwrap(), (ESP_UUID.to_owned(), false));
+        assert!(return_target(&legacy, None).is_err());
+        assert!(return_target(&legacy, Some("1.5.1")).is_err());
+        let other = format!("chosen.asahi,efi-system-partition={}", uuid_text(&SIBLING_VGID));
+        for vars in [
+            vec![other.clone()],
+            vec![chainload.clone(), other],
+            vec![chainload.clone(), chainload],
+            vec!["chainload=invalid;m1n1/boot.bin".to_string()],
+        ] {
+            assert!(return_target(&make(&vars), Some("1.5.2")).is_err());
+        }
+    }
+
+    fn exercise_running_boot(st: &UpgradeState) {
+        let dir = TestDir::new("running-boot");
+        let chosen = &dir.0;
+        let put = |name: &str, value: &str| fs::write(chosen.join(name), format!("{value}\0")).unwrap();
+        let version = st.staged_stage1_version.as_deref().unwrap();
+        let esp = "abcdefab-1234-489a-bcde-0123456789ab";
+        let chainload = format!("chainload={esp};m1n1/boot.bin");
+        let vars = [format!("chosen.asahi,efi-system-partition={esp}"), chainload.clone()];
+        let object = m1n1::prepare(&make_slim_stage1(version), m1n1::Format::Raw, &vars).unwrap();
+        let check = || check_running_boot(st, &object, chosen);
+        assert!(check().is_err());
+        put("apfs-preboot-uuid", &st.vgid.to_lowercase());
+        put("asahi,os-fw-version", &st.target_firmware);
+        put("asahi,efi-system-partition", &esp.to_uppercase());
+        assert!(check().is_err());
+        put("aurora,aura-stage1-version", version);
+        check().unwrap();
+        for (name, wrong) in [
+            ("apfs-preboot-uuid", "invalid"),
+            ("aurora,apfs-preboot-uuid", "invalid"),
+            ("asahi,os-fw-version", "13.5"),
+            ("aurora,os-fw-version", "13.5"),
+            ("aurora,aura-stage1-version", "stale"),
+            ("asahi,m1n1-stage1-version", "stale"),
+            ("asahi,efi-system-partition", "invalid"),
+            ("aurora,efi-system-partition", ESP_UUID),
+        ] {
+            let path = chosen.join(name);
+            let old = fs::read(&path).ok();
+            put(name, wrong);
+            assert!(check().is_err(), "{name}");
+            if let Some(value) = old {
+                fs::write(path, value).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        put("asahi,m1n1-stage1-version", &format!("v{}", version_number(version)));
+        check().unwrap();
+        fs::remove_file(chosen.join("aurora,aura-stage1-version")).unwrap();
+        check().unwrap();
+        fs::remove_file(chosen.join("asahi,efi-system-partition")).unwrap();
+        assert!(check().is_err());
+
+        // Older Stage 1 objects can chainload without publishing an ESP.
+        let legacy = m1n1::prepare(&make_legacy_stage1(version), m1n1::Format::Raw, &[chainload]).unwrap();
+        check_running_boot(st, &legacy, chosen).unwrap();
+        put("asahi,efi-system-partition", ESP_UUID);
+        assert!(check_running_boot(st, &legacy, chosen).is_err());
+    }
+
+    #[test]
     fn full_main_policy_precommit_restitch_commits_verifies_and_finalizes() {
         check_stage1_upgrade("full-main-ok", "1.0.0b20-179-gb8c198bd", "1.0.0b21.1");
     }
@@ -8359,18 +8507,7 @@ mod tests {
             assert!(may_finish(&auto, env.vgid).is_err());
         };
         check_auto(&st);
-        let mut props = [
-            ("os-fw-version", st.target_firmware.clone()),
-            ("aura-stage1-version", st.staged_stage1_version.clone().unwrap()),
-        ];
-        check_running_boot(&st, Some(&props)).unwrap();
-        assert!(check_running_boot(&st, None).is_err());
-        assert!(check_running_boot(&st, Some(&props[..1])).is_err());
-        props[0].1 = "13.5".to_owned();
-        assert!(check_running_boot(&st, Some(&props)).is_err());
-        props[0].1 = st.target_firmware.clone();
-        props[1].1.push_str(".1");
-        assert!(check_running_boot(&st, Some(&props)).is_err());
+        exercise_running_boot(&st);
 
         // If another group started out as default, select the target for
         // Recovery, then restore exactly once after a successful return.
