@@ -336,7 +336,13 @@ gates early consumers on recovery of a pending on-disk relocation journal.
 It does not initiate a move. It cannot find an external journal file.
 Keep this integration confined to a separately bootable recovery image.
 Its kernel, initramfs and boot chain must remain readable even when the
-target ESP, boot filesystem and encrypted root are in transit.
+target ESP, boot filesystem and encrypted root are in transit. Live
+encrypted root relocation (`relocate-grow --live` and automatic
+`upgrade-stub` growth when the root must move) refuses unless an
+independent persistent recovery image or hook directory is verified
+(automatically under `/run/aurora-recovery`, `/mnt/aurora-recovery`, or
+`/var/lib/aurora-recovery`, or via `--recovery-image <path>`), or the
+caller explicitly opts in with `--allow-no-recovery-image`.
 
 Package the hook as `/usr/lib/initcpio/install/aurora-relocate` and add
 `aurora-relocate` after `base` and `systemd` in the recovery preset's
