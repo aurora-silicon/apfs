@@ -224,6 +224,9 @@ pub struct UpgradeState {
     pub switched_default: bool,
     pub original_boot_volume_raw: Option<String>,
     pub handoff_boot_volume_raw: Option<String>,
+    /// First readback of a temporary switch. A group alone cannot authorize
+    /// overwriting another startup selection, even on older records.
+    pub fallback_boot_volume_raw: Option<String>,
     pub fallback_vgid: Option<String>,
     pub fallback_name: Option<String>,
     pub retired_policy: bool,
@@ -370,6 +373,7 @@ impl UpgradeState {
             switched_default: req_bool("switched_default")?,
             original_boot_volume_raw: opt_str("original_boot_volume_raw")?,
             handoff_boot_volume_raw: opt_str("handoff_boot_volume_raw")?,
+            fallback_boot_volume_raw: opt_str("fallback_boot_volume_raw")?,
             fallback_vgid: opt_str("fallback_vgid")?,
             fallback_name: opt_str("fallback_name")?,
             retired_policy: req_bool("retired_policy")?,
@@ -448,6 +452,9 @@ impl UpgradeState {
             "staged_stage1_version".into(),
             opt_val(&self.staged_stage1_version),
         );
+        if self.fallback_boot_volume_raw.is_some() {
+            map.insert("fallback_boot_volume_raw".into(), opt_val(&self.fallback_boot_volume_raw));
+        }
         if self.handoff_boot_volume_raw.is_some() {
             map.insert("handoff_boot_volume_raw".into(), opt_val(&self.handoff_boot_volume_raw));
         }
@@ -658,7 +665,8 @@ pub trait StartupControl {
             Error::Refused("cannot parse system:boot-volume from NVRAM".into())
         })
     }
-    fn set_default_by_name(&mut self, name: &str) -> Result<[u8; 16]>;
+    /// Return the complete first readback, including the partition.
+    fn set_default_by_name(&mut self, name: &str) -> Result<String>;
     fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()>;
 }
 
@@ -703,6 +711,42 @@ fn bless_read(option: &str) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|_| Error::Verify("invalid startup volume output".into()))
 }
 
+fn same_selection(left: &str, right: &str) -> bool {
+    fn value(raw: &str) -> &str {
+        raw.strip_prefix("system:boot-volume=").unwrap_or(raw)
+    }
+    value(left).eq_ignore_ascii_case(value(right))
+}
+
+// In a running upgrade only one selection is expected at each boundary.
+// Rollback also accepts an already restored original after a lost reply.
+fn require_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<()> {
+    let expected = if let Some(raw) = &st.handoff_boot_volume_raw {
+        Some(raw)
+    } else if st.switched_default {
+        st.fallback_boot_volume_raw.as_ref()
+    } else {
+        st.original_boot_volume_raw.as_ref()
+    };
+    require_raw(st, startup, expected.map(String::as_str))
+}
+
+fn require_raw<S: StartupControl>(st: &UpgradeState, startup: &S, expected: Option<&str>) -> Result<()> {
+    let reason = match startup.read_boot_volume_raw() {
+        Ok(raw) if expected.is_some_and(|v| same_selection(&raw, v)) => return Ok(()),
+        Ok(_) => "startup selection changed",
+        Err(_) => "cannot read the startup selection",
+    };
+    let guidance = handoff_warning(st).unwrap_or_else(|| {
+        if st.policy_committed {
+            "Do not reboot or roll back. Keep the upgrade records and check --status."
+        } else {
+            "Do not reboot. Keep any backups and journal. Check --status before retrying."
+        }
+    });
+    refuse!("{reason}. {guidance}");
+}
+
 // Never signal readiness until all three observations identify the target.
 // When the stub started out as the default, restore its exact NVRAM tuple.
 fn select_for_recovery<S: StartupControl>(
@@ -710,27 +754,25 @@ fn select_for_recovery<S: StartupControl>(
     st: &mut UpgradeState,
 ) -> Result<()> {
     let target = parse_uuid(&st.vgid).ok_or_else(|| Error::Refused("invalid target group".into()))?;
-    let changed = check_selection(st, startup)?;
+    require_selection(st, startup)?;
     let Some(saved) = st.original_boot_volume_raw.as_deref() else {
         refuse!("missing original startup selection");
     };
-    if boot::startup_group(saved) == Some(target) {
-        if changed {
+    let raw = if boot::startup_group(saved) == Some(target) {
+        if st.switched_default {
             startup.restore_boot_volume_raw(saved)?;
         }
+        saved.to_owned()
     } else {
-        if changed || startup.set_default_by_name(&st.stub_name)? != target {
-            refuse!("startup volume did not resolve to the upgrade target");
-        }
-    }
-    let raw = startup.read_boot_volume_raw()?;
+        startup.set_default_by_name(&st.stub_name)?
+    };
     if boot::startup_group(&raw) != Some(target) {
         refuse!("startup readback does not name the upgrade target");
     }
     startup.verify_picker(&st.stub_name)?;
-    st.switched_default = !saved.eq_ignore_ascii_case(&raw);
+    st.switched_default = !same_selection(saved, &raw);
     st.handoff_boot_volume_raw = Some(raw);
-    Ok(())
+    require_selection(st, startup)
 }
 
 // Idempotent across a stop after restoration but before journal cleanup.
@@ -748,14 +790,14 @@ fn restore_after_recovery<S: StartupControl>(startup: &mut S, st: &UpgradeState)
         refuse!("invalid startup volume in upgrade state");
     }
     let now = startup.read_boot_volume_raw()?;
-    if now.eq_ignore_ascii_case(original) {
+    if same_selection(&now, original) {
         return Ok(());
     }
-    if !now.eq_ignore_ascii_case(handoff) {
+    if !same_selection(&now, handoff) {
         refuse!("startup selection changed since staging. Keeping the current default and backups");
     }
     startup.restore_boot_volume_raw(original)?;
-    if !startup.read_boot_volume_raw()?.eq_ignore_ascii_case(original) {
+    if !same_selection(&startup.read_boot_volume_raw()?, original) {
         refuse!("startup restoration did not persist. Keep the upgrade records");
     }
     Ok(())
@@ -790,14 +832,14 @@ impl StartupControl for SystemStartupControl {
         Ok(raw)
     }
 
-    fn set_default_by_name(&mut self, name: &str) -> Result<[u8; 16]> {
+    fn set_default_by_name(&mut self, name: &str) -> Result<String> {
         let status = Command::new("aurora-bless")
             .args(["--set-boot", name, "-y"])
             .status()?;
         if !status.success() {
             refuse!("aurora-bless --set-boot {name:?} failed");
         }
-        self.current_default()
+        self.read_boot_volume_raw()
     }
 
     fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()> {
@@ -1000,6 +1042,7 @@ fn new_upgrade_state(
         switched_default: false,
         original_boot_volume_raw: Some(original_boot_raw),
         handoff_boot_volume_raw: None,
+        fallback_boot_volume_raw: None,
         fallback_vgid: None,
         fallback_name: args.fallback.clone(),
         retired_policy: false,
@@ -1242,6 +1285,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     if !args.skip_power_check || !s.is_image {
         check_upgrade_power(false)?;
     }
+    require_selection(&state, startup)?;
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
     s.journal.progress = Some(StageProgress::attach(&state_path, &state, &s.journal, s.stub.vgid)?);
@@ -1266,7 +1310,7 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
     select_for_recovery(startup, &mut state)?;
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
-    finish_handoff(&state, args)
+    finish_handoff(&state, args, startup)
 }
 
 fn state_path_for(args: &Args, container: &[u8; 16]) -> PathBuf {
@@ -2080,17 +2124,18 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
         refuse!("missing original startup selection");
     };
     let current = startup.read_boot_volume_raw()?;
-    if current.eq_ignore_ascii_case(original) {
+    if same_selection(&current, original) {
         return Ok(false);
     }
     if st.policy_mode == PolicyMode::Stage1Only && st.switched_default
-        && st.handoff_boot_volume_raw.as_ref().is_some_and(|raw| raw.eq_ignore_ascii_case(&current))
+        && st.handoff_boot_volume_raw.as_ref().is_some_and(|raw| same_selection(raw, &current))
         && boot::startup_group(&current) == parse_uuid(&st.vgid)
     {
         return Ok(true);
     }
     if st.switched_default
         && let Some(fallback) = st.fallback_vgid.as_deref().and_then(parse_uuid)
+        && st.fallback_boot_volume_raw.as_ref().is_some_and(|raw| same_selection(raw, &current))
         && boot::startup_group(&current) == Some(fallback)
     {
         return Ok(true);
@@ -2763,14 +2808,12 @@ where
     }
     drop(ro);
     if let Some(plan) = &automatic {
-        if startup.read_boot_volume_raw()? != original_boot_raw {
-            refuse!("startup selection changed during preflight");
-        }
         state.fallback_name = Some(plan.fallback.clone());
         state.fallback_vgid = Some(uuid_text(&plan.group));
     }
     state.input_stage1_sha256 = Some(input_sha);
     require_power()?;
+    require_selection(&state, startup)?;
     state.save(&state_path)?;
 
     // ---- 2. Verified backups (iSCPreboot, stub container, optional GPT) ----
@@ -2809,6 +2852,7 @@ where
         })
     };
     verify_before_staging(false)?;
+    require_selection(&state, startup)?;
     // ---- 3. Optional in-place container growth (after verified backup!) ----
     if needs_grow {
         grow_stub_in_place(
@@ -2818,6 +2862,7 @@ where
             grow_target_bytes,
         )?;
         verify_before_staging(true)?;
+        require_selection(&state, startup)?;
     }
 
     // ---- 4. Journal missing or stale owner records on the stub only. ----
@@ -2829,6 +2874,7 @@ where
         )?);
     }
     if let Some(files) = owner_files {
+        require_selection(&state, startup)?;
         let mut sync_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
@@ -2852,6 +2898,7 @@ where
 
     // ---- 5. Unified personalized firmware + Stage 1 staging (no cross-wire) ----
     {
+        require_selection(&state, startup)?;
         let mut stage_sess = Session::open_tracked(
             Options {
                 device: args.device.clone(),
@@ -2891,20 +2938,11 @@ where
 
     // ---- 6. Temporary NVRAM default swap (if target stub is default) ----
     if let Some(plan) = &automatic {
-        // Recheck selection, name and policy after the potentially lengthy media writes.
-        let recheck = (|| -> Result<()> {
-            if resolve(&paired_groups()?)?.as_ref() != Some(plan)
-                || startup.read_boot_volume_raw()? != original_boot_raw
-            {
-                refuse!("owner or startup selection changed while staging. Keep the upgrade records");
-            }
-            Ok(())
-        })();
-        if let Err(e) = recheck {
-            unwind_precommit(args, startup, &mut state, &state_path, &e);
-            return Err(e);
+        if resolve(&paired_groups()?)?.as_ref() != Some(plan) {
+            refuse!("owner or startup selection changed while staging. Keep the upgrade records");
         }
     }
+    require_selection(&state, startup)?;
     if need_default_swap {
         let fb_name = fallback.expect("checked in preflight");
         say!("Switching NVRAM default temporarily to fallback {fb_name:?} ...");
@@ -2912,27 +2950,25 @@ where
         state.switched_default = true;
         state.phase = Phase::DefaultSwapped;
         state.save(&state_path)?;
-        let fb_vgid = match startup.set_default_by_name(fb_name) {
-            Ok(g) => g,
-            Err(e) => {
-                unwind_precommit(args, startup, &mut state, &state_path, &e);
-                return Err(e);
-            }
+        require_raw(&state, startup, Some(&original_boot_raw))?;
+        // Capture the first readback, including the partition. An uncertain
+        // write cannot authorize another startup write during automatic undo.
+        let raw = startup.set_default_by_name(fb_name).map_err(|_| {
+            Error::Refused("Cannot confirm the startup switch. Do not reboot. Keep the upgrade records and check --status.".into())
+        })?;
+        let Some(fb_vgid) = boot::startup_group(&raw) else {
+            refuse!("invalid startup readback. Keep the upgrade records and check --status");
         };
-        if let Some(plan) = &automatic {
-            if fb_vgid != plan.group {
-                refuse!("the selected fallback group differs from the verified group. Check the startup volume before rebooting and keep all upgrade records");
-            }
-            if let Err(e) = startup.verify_picker(fb_name) {
-                unwind_precommit(args, startup, &mut state, &state_path, &e);
-                return Err(e);
-            }
+        if automatic.as_ref().is_some_and(|plan| fb_vgid != plan.group) {
+            refuse!("the selected fallback group differs from the verified group. Check the startup volume before rebooting and keep all upgrade records");
         }
         // Persist the resolved fallback group immediately after NVRAM changes so
         // unwind_precommit / run_rollback recognizes the active fallback default
         // if any subsequent check (policies_opt / check_retire) fails.
+        state.fallback_boot_volume_raw = Some(raw);
         state.fallback_vgid = Some(uuid_text(&fb_vgid));
         state.save(&state_path)?;
+        require_selection(&state, startup)?;
         if fb_vgid == vgid {
             let e = Error::Refused(format!(
                 "fallback {fb_name:?} resolved to the target stub itself; refusing policy-retire"
@@ -2987,6 +3023,8 @@ where
         startup.verify_picker(&plan.fallback)?;
     }
 
+    require_selection(&state, startup)?;
+
     // ---- 7. Retire entire target LocalPolicy directory ----
     // Record retirement intent BEFORE renaming so an interrupted or lost reply
     // still informs unwind/rollback to check live iSCPreboot state safely.
@@ -2994,10 +3032,13 @@ where
     state.retired_policy = true;
     state.phase = Phase::PolicyRetired;
     state.save(&state_path)?;
+    require_selection(&state, startup)?;
     if let Err(e) = Isc::open(&args.isc, true).and_then(|mut isc| isc.rename_policies(&vgid, true)) {
         unwind_precommit(args, startup, &mut state, &state_path, &e);
         return Err(e);
     }
+
+    require_selection(&state, startup)?;
 
     // ---- 8. Linux SEP policy commit (Full main+recovery or legacy recovery-only) ----
     if args.policy_mode == PolicyMode::FullMainAndRecovery {
@@ -3047,6 +3088,7 @@ where
             .unwrap_or(crate::tss::DEFAULT_TSS_URL);
         let tss_cacert = args.tss_cacert.as_deref();
         let mut hook_marked_commit_sent = false;
+        let mut selection_lost = false;
         let mut interrupted_writer = None;
 
         let commit_res = policy::run_main_full_with_hook(
@@ -3084,6 +3126,12 @@ where
                 // reversible via 0x04 reset, and refresh staged_journal_sha256.
                 // Pass the already-read `isc_id` so we never reopen `iSCPreboot`
                 // while `run_main_full_with_hook` holds an exclusive handle.
+                // Personalization can take time. Preserve the existing
+                // journal on a failed read, even if a second read would pass.
+                if let Err(error) = require_selection(&state, startup) {
+                    selection_lost = true;
+                    return Err(error);
+                }
                 let mut restitch_sess = Session::open_tracked(
                     Options {
                         device: args.device.clone(),
@@ -3129,6 +3177,7 @@ where
                 // Close the gap between preparing the final digest and
                 // publishing commit intent. Keep a newer record untouched.
                 progress.verify(journal.path())?;
+                require_selection(&state, startup)?;
                 // Persist commit-sent immediately before returning Ok(()) so
                 // sudden power loss during iSCPreboot writes or 0x03 commit
                 // is never mistaken for safe pre-commit rollback.
@@ -3177,6 +3226,8 @@ where
                     } else {
                         warn_line!("Could not save the reset record. Keep the fallback and upgrade records.");
                     }
+                } else if selection_lost {
+                    warn_line!("Policy proposal reset. Keep the upgrade records and check the startup selection before cancellation.");
                 } else if matches!(err, Error::Refused(_)) {
                     unwind_precommit(args, startup, &mut state, &state_path, &err);
                 } else {
@@ -3221,6 +3272,7 @@ where
             }
         };
 
+        require_selection(&state, startup)?;
         // Mark commit-sent BEFORE invoking SEP commit so sudden power loss is
         // never mistakenly treated as safe for blind pre-commit rollback.
         state.policy_kind = Some(PolicyKind::RecoveryOnly);
@@ -3281,43 +3333,36 @@ where
                 return Err(redacted);
             }
         }
-
-        // Restore target stub as NVRAM default unless --fallback-default was requested.
-        if state.switched_default && !args.fallback_default {
-            if let Some(raw) = &state.original_boot_volume_raw {
-                say!("Restoring {stub_name:?} as NVRAM startup default ...");
-                if let Err(error) = startup.restore_boot_volume_raw(raw) {
-                    if let Some(warning) = handoff_warning(&state) {
-                        warn_line!("{warning}");
-                    }
-                    return Err(error);
-                }
-                state.switched_default = false;
-            }
-        }
-    } else if state.switched_default && !args.fallback_default {
-        // Two-trip mode (Neo step 8): restore target stub default if requested.
-        if let Some(raw) = &state.original_boot_volume_raw {
-            say!("Restoring {stub_name:?} as NVRAM startup default (two-trip Neo step 8) ...");
-            if let Err(error) = startup.restore_boot_volume_raw(raw) {
-                if let Some(warning) = handoff_warning(&state) {
-                    warn_line!("{warning}");
-                }
-                return Err(error);
-            }
-            state.switched_default = false;
-        }
     }
 
+    if args.policy_mode != PolicyMode::FullMainAndRecovery
+        && state.switched_default && !args.fallback_default
+    {
+        require_selection(&state, startup)?;
+        let raw = state.original_boot_volume_raw.as_deref()
+            .ok_or_else(|| Error::Refused("missing original startup selection".into()))?;
+        say!("Restoring {stub_name:?} as NVRAM startup default ...");
+        if let Err(error) = startup.restore_boot_volume_raw(raw) {
+            if let Some(warning) = handoff_warning(&state) {
+                warn_line!("{warning}");
+            }
+            return Err(error);
+        }
+        state.switched_default = false;
+    }
+
+    require_selection(&state, startup)?;
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
 
-    finish_handoff(&state, args)
+    finish_handoff(&state, args, startup)
 }
 
-fn finish_handoff(state: &UpgradeState, args: &Args) -> Result<()> {
+fn finish_handoff<S: StartupControl>(state: &UpgradeState, args: &Args, startup: &S) -> Result<()> {
+    require_selection(state, startup)?;
     print_user_steps(state, args);
     if args.poweroff || (args.interactive && crate::upgrade_host::confirm("Power off now?")?) {
+        require_selection(state, startup)?;
         say!("Powering off now ...");
         let status = Command::new("systemctl").arg("poweroff").status()?;
         if !status.success() {
@@ -5540,7 +5585,7 @@ mod tests {
             Ok(self.current_raw.clone())
         }
 
-        fn set_default_by_name(&mut self, name: &str) -> Result<[u8; 16]> {
+        fn set_default_by_name(&mut self, name: &str) -> Result<String> {
             let Some(&g) = self.by_name.get(name) else {
                 refuse!("mock startup has no volume {name:?}");
             };
@@ -5549,7 +5594,8 @@ mod tests {
                 uuid_text(&g)
             );
             self.history.push(format!("set:{name}"));
-            Ok(g)
+            if self.cut == Some("readback") { refuse!("lost startup switch readback"); }
+            self.read_boot_volume_raw()
         }
 
         fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()> {
@@ -6231,6 +6277,132 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_switch_does_not_restore_by_group() {
+        let env = build_env("lost-switch", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        args.fallback = Some("Fallback".into());
+        let mut startup = MockStartup::new(env.vgid, "Fallback", SIBLING_VGID);
+        startup.cut = Some("readback");
+        let before = sha256(&fs::read(&env.isc_img).unwrap());
+        let error = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
+            .unwrap_err().to_string();
+        assert!(error.contains("Cannot confirm the startup switch"));
+        let mut st = UpgradeState::load(
+            args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid,
+        ).unwrap().unwrap();
+        assert_eq!(st.phase, Phase::DefaultSwapped);
+        assert!(args.journal.as_ref().unwrap().is_file());
+        assert_eq!(startup.history, ["set:Fallback"]);
+        assert_eq!(before, sha256(&fs::read(&env.isc_img).unwrap()));
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        // Automatic plans and older records can already have a group.
+        st.fallback_vgid = Some(uuid_text(&SIBLING_VGID));
+        assert!(check_selection(&st, &startup).is_err());
+    }
+
+    #[test]
+    fn startup_tuple_formatting() {
+        assert!(same_selection("system:boot-volume=A:B:C", "a:b:c"));
+        assert!(!same_selection("A:B:C", "A:D:C"));
+    }
+
+    #[test]
+    fn startup_drift_stops_before_the_next_upgrade_transition() {
+        // Change only the partition, keeping the group and picker entry.
+        struct Changed<'a> {
+            disk: std::cell::RefCell<MockStartup>,
+            env: &'a Env,
+            path: &'a Path,
+            boundary: Phase,
+            after_restitch: &'a std::cell::Cell<bool>,
+        }
+
+        impl StartupControl for Changed<'_> {
+            fn check_name(&self, name: &str) -> Result<()> { self.disk.borrow().check_name(name) }
+            fn verify_picker(&self, name: &str) -> Result<()> { self.disk.borrow().verify_picker(name) }
+            fn read_boot_volume_raw(&self) -> Result<String> {
+                let mut disk = self.disk.borrow_mut();
+                if let Some(st) = UpgradeState::load(self.path, &self.env.container_uuid, &self.env.vgid)?
+                    && (self.after_restitch.get() || st.phase == self.boundary)
+                    && (st.phase != Phase::DefaultSwapped || st.fallback_boot_volume_raw.is_some())
+                {
+                    if self.boundary == Phase::BackedUp {
+                        refuse!("simulated read failure");
+                    }
+                    disk.current_raw = format!(
+                        "EF57347C-0000-AA11-AA11-00306543ECAC:33333333-3333-4333-8333-333333333333:{}",
+                        uuid_text(&disk.current_default()?)
+                    );
+                }
+                disk.read_boot_volume_raw()
+            }
+            fn set_default_by_name(&mut self, name: &str) -> Result<String> {
+                self.disk.get_mut().set_default_by_name(name)
+            }
+            fn restore_boot_volume_raw(&mut self, raw: &str) -> Result<()> {
+                self.disk.get_mut().restore_boot_volume_raw(raw)
+            }
+        }
+
+        for (boundary, swap, mode) in [
+            (Phase::BackedUp, false, PolicyMode::TwoTrip),
+            (Phase::Staged, false, PolicyMode::TwoTrip),
+            (Phase::Staged, true, PolicyMode::OneTrip),
+            (Phase::DefaultSwapped, true, PolicyMode::TwoTrip),
+            (Phase::PolicyRetired, false, PolicyMode::OneTrip),
+            (Phase::PolicyRetired, true, PolicyMode::TwoTrip),
+            (Phase::PolicyCommitted, true, PolicyMode::OneTrip),
+            (Phase::PolicyCommitted, false, PolicyMode::FullMainAndRecovery),
+            (Phase::PolicyReset, true, PolicyMode::FullMainAndRecovery),
+            (Phase::ReadyForRecovery, false, PolicyMode::TwoTrip),
+        ] {
+            let env = build_env("startup-drift", "27.2", false);
+            let mut args = base_upgrade_args(&env);
+            args.policy_mode = mode;
+            args.fallback = swap.then(|| "Fallback".into());
+            let initial = if swap { env.vgid } else { SIBLING_VGID };
+            let path = args.state_path.as_ref().unwrap();
+            let after_restitch = std::cell::Cell::new(false);
+            let mut startup = Changed {
+                disk: std::cell::RefCell::new(MockStartup::new(initial, "Fallback", SIBLING_VGID)),
+                env: &env, path, boundary, after_restitch: &after_restitch,
+            };
+            let before = sha256(&fs::read(&env.isc_img).unwrap());
+            let mut sep = SimEnclave::new();
+            let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+            let error = run_upgrade_with_hooks(
+                &args, &mut startup, Some(&mut sep), Some(auth),
+                Some(|proposed| Ok(make_snuf_ticket_for_272(proposed))),
+                Some(|| { after_restitch.set(boundary == Phase::PolicyReset); Ok(()) }),
+            ).unwrap_err().to_string();
+            assert!(error.contains("startup selection"), "{boundary:?}: {error}");
+            let st = UpgradeState::load(path, &env.container_uuid, &env.vgid).unwrap().unwrap();
+            assert_eq!(st.phase, boundary);
+            assert_eq!(sep.committed, boundary == Phase::PolicyCommitted);
+            assert_eq!(st.rollback_permitted(), !sep.committed);
+            let disk = startup.disk.borrow();
+            assert_eq!(disk.history.len(), usize::from(swap && boundary != Phase::Staged));
+            assert_eq!(args.journal.as_ref().unwrap().is_file(), boundary != Phase::BackedUp);
+            if boundary != Phase::BackedUp {
+                assert!(disk.current_raw.contains(":33333333-"));
+                assert!(check_selection(&st, &*disk).is_err());
+            }
+            if boundary == Phase::PolicyRetired {
+                // Retirement intent was saved but no policy was moved.
+                assert_eq!(before, sha256(&fs::read(&env.isc_img).unwrap()));
+            }
+            if matches!(boundary, Phase::BackedUp | Phase::Staged | Phase::DefaultSwapped) {
+                assert_eq!(before, sha256(&fs::read(&env.isc_img).unwrap()));
+                assert!(!st.retired_policy);
+            }
+            if boundary == Phase::PolicyReset {
+                assert_eq!(sep.ops.last(), Some(&0x04));
+            }
+        }
+    }
+
+    #[test]
     fn two_trip_handoff_selection_and_cancel() {
         for case in ["before", "after", "keep", "restore"] {
             let env = build_env("handoff-two", "27.2", false);
@@ -6559,6 +6731,7 @@ mod tests {
             switched_default: false,
             original_boot_volume_raw: None,
             handoff_boot_volume_raw: None,
+            fallback_boot_volume_raw: None,
             fallback_vgid: None,
             fallback_name: None,
             retired_policy: false,
