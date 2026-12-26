@@ -79,6 +79,11 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             feature: "volume read-only compatible",
             ..
         } => Some("the volume carries an unsupported read-only-compatible feature"),
+        apfuse_core::Error::Unsupported { feature, .. }
+            if *feature == apfuse_fs::write::REVERT_PENDING =>
+        {
+            Some("macOS has yet to revert it to a snapshot, which would discard what is written")
+        }
         // Session::open refuses a writable sealed volume with this.
         apfuse_core::Error::ReadOnly => Some("a sealed system volume cannot be written"),
         _ => None,
@@ -289,6 +294,13 @@ mod tests {
             read_only_reason(&Error::Unsupported {
                 feature: "volume read-only compatible",
                 bits: 0x1,
+            })
+            .is_some()
+        );
+        assert!(
+            read_only_reason(&Error::Unsupported {
+                feature: apfuse_fs::write::REVERT_PENDING,
+                bits: 1,
             })
             .is_some()
         );

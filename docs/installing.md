@@ -139,7 +139,8 @@ opening its backing file in a writer.
 
     sudo mount -t apfs -o ro /dev/loop0 /mnt/apfs
 
-Read-only is the default and needs no argument. A container holds several
+Pass `ro` whenever you only mean to read: without it, a volume without
+encryption is mounted for writing (see below). A container holds several
 volumes; `-o volume=n` picks one, counting from zero:
 
     sudo mount -t apfs -o ro,volume=1 /dev/nvme0n1p2 /mnt/apfs
@@ -166,8 +167,10 @@ Writing an encrypted volume is newer, and takes `experiment` as well:
 
 A volume the driver will not write mounts read-only instead of failing, and
 the kernel log (`dmesg`) says why: an encrypted volume without `experiment`,
-a sealed System volume, a snapshot, or a volume made by macOS 27 (it carries
-incompatible feature 0x40, which is not understood for writing yet). Back
+a sealed System volume, a snapshot, a volume made by macOS 27 (it carries
+incompatible feature 0x40, which is not understood for writing yet), or a
+volume macOS has yet to revert to a snapshot, since the revert would discard
+what Linux wrote. Back
 up first, and mount with `ro` anything you only mean to read.
 
 In `/etc/fstab`, if you have decided:

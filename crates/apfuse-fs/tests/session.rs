@@ -3559,3 +3559,85 @@ fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
     ro.unmount().expect("read-only unmount");
     assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
 }
+
+#[test]
+fn a_volume_macos_has_yet_to_revert_is_not_written() {
+    use apfuse_core::le::U64;
+    use apfuse_core::omap::OmapPhys;
+    use apfuse_core::volume::ApfsSuperblock;
+    use apfuse_core::volume_select::VolumeSelector;
+    use apfuse_core::{Error, checksum, pod};
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, delete_volume, format_container};
+    use apfuse_fs::write::VolumeWriter;
+
+    // revert_to_xid, revert_to_sblock_oid, and the object map's
+    // pending_revert_min and pending_revert_max.
+    for (xid, sblock, min, max) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 2)] {
+        let case = format!("xid={xid} sblock={sblock} omap={min}..{max}");
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 << 20])));
+        let opts = FormatOptions {
+            initial_volume: Some(VolumeOptions::new("Revert")),
+            ..Default::default()
+        };
+        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let bs = cx.block_size();
+        let omap_at = Volume::superblock_of(&cx, oid, cx.xid())
+            .expect("volume superblock")
+            .omap_oid
+            .get() as usize
+            * bs;
+        assert!(VolumeWriter::open(&cx, oid).is_ok(), "{case}: writable before");
+        drop(cx);
+
+        {
+            let mut image = dev.0.lock().expect("not poisoned");
+            let mut patched = false;
+            for block in image.chunks_exact_mut(bs) {
+                if &block[32..36] == b"APSB" && checksum::verify(block) {
+                    let sb = pod::read_mut::<ApfsSuperblock>(block).expect("superblock");
+                    sb.revert_to_xid = U64::new(xid);
+                    sb.revert_to_sblock_oid = U64::new(sblock);
+                    checksum::seal(block);
+                    patched = true;
+                }
+            }
+            assert!(patched, "{case}: no volume superblock found");
+            let block = &mut image[omap_at..omap_at + bs];
+            assert!(checksum::verify(block), "{case}: object map");
+            let omap = pod::read_mut::<OmapPhys>(block).expect("object map");
+            omap.pending_revert_min = U64::new(min);
+            omap.pending_revert_max = U64::new(max);
+            checksum::seal(block);
+        }
+
+        let before = dev.0.lock().expect("not poisoned").clone();
+        let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+        assert!(
+            matches!(
+                Session::open(Arc::clone(&cx), oid, None, false),
+                Err(Error::Unsupported { .. })
+            ),
+            "{case}: a writable session"
+        );
+        assert!(
+            matches!(VolumeWriter::open(&cx, oid), Err(Error::Unsupported { .. })),
+            "{case}: a writer"
+        );
+        assert!(
+            matches!(
+                delete_volume(&cx, VolumeSelector::default()),
+                Err(Error::Unsupported { .. })
+            ),
+            "{case}: deletion"
+        );
+        assert!(
+            Session::open(cx, oid, None, true).is_ok(),
+            "{case}: reading stays possible"
+        );
+        assert!(
+            *dev.0.lock().expect("not poisoned") == before,
+            "{case}: a refusal writes nothing"
+        );
+    }
+}
