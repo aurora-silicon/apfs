@@ -190,6 +190,10 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      app and enrolled object can differ, but both must name the same ESP
      partition UUID and relative Stage 2 path. A conflict stops preparation
      before backup, even with a qualification or version override.
+   - When migrating to a slim Stage 1, a legacy `chainload=` line can
+     supply the ESP UUID without a separate partition hint if both
+     copies agree. The slim format cannot preserve additional boot
+     variables, so migration stops if either copy contains any.
    - An early Aura beta label without a commit count requires a later
      release under normal version checks. If the enrolled object cannot
      be identified, inspect the active policy and Preboot before retrying.

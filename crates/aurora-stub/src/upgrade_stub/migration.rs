@@ -50,14 +50,15 @@ fn check_version(
     )
 }
 
-pub(super) fn check(
+pub(super) fn checked_vars(
     session: &Session,
     app: &[u8],
-    vars: &[String],
+    vars: Vec<String>,
     candidate: &Stage1Identity,
-    next: Option<&str>,
+    resolved: &stage1_release::ResolvedStage1,
     allow_downgrade: bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let next = resolved.version.as_deref();
     let Some((app_version, aura)) = m1n1::installed_version(app) else {
         refuse!("cannot read the Recovery app Stage 1 version");
     };
@@ -98,7 +99,7 @@ pub(super) fn check(
                     .is_some_and(|(_, m)| boot::policy_hash(m, "coih").is_some())
             })
         {
-            return Ok(());
+            return Ok(vars);
         }
         refuse!("cannot tell which Stage 1 the active LocalPolicy selects");
     };
@@ -106,18 +107,15 @@ pub(super) fn check(
     let Some(enrolled) = m1n1::variables(&object) else {
         refuse!("cannot read the enrolled Stage 2 destination");
     };
-    if m1n1::migration_target(vars)? != m1n1::migration_target(&enrolled)? {
-        refuse!(
-            "the Recovery app and enrolled Stage 1 start different Stage 2 files. Check the ESP partition UUID and path"
-        );
-    }
+    let vars = m1n1::migration_vars(&resolved.bytes, vars, &enrolled)?;
     let Some((label, aura)) = m1n1::installed_version(&object) else {
         refuse!("cannot read the enrolled Stage 1 version");
     };
     if label != app_version {
         println!("  Stage 1 migration: Recovery app {app_version}, enrolled {label}");
     }
-    check_version("enrolled", &label, aura, candidate, next, allow_downgrade)
+    check_version("enrolled", &label, aura, candidate, next, allow_downgrade)?;
+    Ok(vars)
 }
 
 #[cfg(test)]

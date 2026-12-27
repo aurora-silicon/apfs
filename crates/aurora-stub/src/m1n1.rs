@@ -130,23 +130,58 @@ pub fn chainload(vars: &[String]) -> Option<(String, String)> {
     Some((uuid.to_ascii_lowercase(), path.to_string()))
 }
 
+fn esp_hint(var: &str) -> Option<&str> {
+    var.strip_prefix("chosen.asahi,efi-system-partition=")
+        .or_else(|| var.strip_prefix("chosen.aurora,efi-system-partition="))
+}
+
 /// Unlike a display hint, a migration needs one unambiguous destination.
 /// Legacy installations can have just the chainload line.
 pub fn migration_target(vars: &[String]) -> Result<(String, String), Error> {
-    let mut hints = vars.iter().filter_map(|v| {
-        v.strip_prefix("chosen.asahi,efi-system-partition=")
-            .or_else(|| v.strip_prefix("chosen.aurora,efi-system-partition="))
-    });
+    let mut hints = vars.iter().filter_map(|v| esp_hint(v));
     if let Some((uuid, path)) = chainload(vars)
         && vars.iter().filter(|v| v.starts_with("chainload=")).count() == 1
         && is_canonical_lower_uuid(&uuid)
         && is_valid_stage2_path(&path)
-        && hints.next().is_none_or(|hint| hint.eq_ignore_ascii_case(&uuid))
+        && hints
+            .next()
+            .is_none_or(|hint| hint.eq_ignore_ascii_case(&uuid))
         && hints.next().is_none()
     {
         return Ok((uuid, path));
     }
-    Err(Error::Refused("missing or ambiguous Stage 2 partition UUID or path".into()))
+    Err(Error::Refused(
+        "missing or ambiguous Stage 2 partition UUID or path".into(),
+    ))
+}
+
+/// A slim image stores the partition once, even when the old chainload
+/// line had no separate hint. Only translate a confirmed destination.
+/// Never discard other variables to fit the slim config block.
+pub fn migration_vars(
+    incoming: &[u8],
+    vars: Vec<String>,
+    enrolled: &[String],
+) -> Result<Vec<String>, Error> {
+    let target = migration_target(&vars)?;
+    if target != migration_target(enrolled)? {
+        return Err(Error::Refused(
+            "the Recovery app and enrolled Stage 1 start different Stage 2 files. Check the ESP partition UUID and path".into(),
+        ));
+    }
+    if find_cfg(incoming)?.is_none() {
+        return Ok(vars);
+    }
+    if !vars
+        .iter()
+        .chain(enrolled)
+        .all(|v| v.starts_with("chainload=") || esp_hint(v).is_some())
+    {
+        return Err(Error::Refused(
+            "AURORA-S1-CFG01 cannot preserve additional boot variables".into(),
+        ));
+    }
+    Ok(cfg_vars(&target.0, &target.1))
 }
 
 /// Early Aura Stage 1 used the Aura banner and the legacy chosen property.
@@ -491,6 +526,46 @@ chainload=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee;m1n1/boot.bin\n\0\0\0\0";
         img.extend_from_slice(block);
         img.resize(PAGE, 0);
         img
+    }
+
+    #[test]
+    fn migration_translates_only_the_confirmed_slim_destination() {
+        let raw = slim_raw(&cfg_block(1, 0, b"", b"", Some(0)));
+        let chain = vars()[1].replace("aaaaaaaa", "AAAAAAAA");
+        let hint = vars()[0].replace("chosen.asahi,", "chosen.aurora,");
+        let legacy = vec![chain.clone()];
+        let hinted = vec![hint.clone(), chain.clone()];
+        assert_eq!(
+            migration_vars(&raw, legacy.clone(), &vars()).unwrap(),
+            vars()
+        );
+        assert_eq!(
+            migration_vars(&raw, hinted.clone(), &legacy).unwrap(),
+            vars()
+        );
+        assert_eq!(
+            migration_vars(&base(), legacy.clone(), &vars()).unwrap(),
+            legacy
+        );
+        assert!(migration_vars(&raw, legacy.clone(), &["chainload=other".into()]).is_err());
+        assert!(
+            migration_vars(
+                &raw,
+                vec![hint.replace("aaaaaaaa", "00000000"), chain.clone()],
+                &vars()
+            )
+            .is_err()
+        );
+        let extra = vec!["chosen.foo=1".into(), chain.clone()];
+        assert!(migration_vars(&raw, legacy.clone(), &extra).is_err());
+        assert!(migration_vars(&raw, extra, &vars()).is_err());
+        let other = chain.replace("boot.bin", "other.bin");
+        assert!(migration_vars(&raw, legacy.clone(), std::slice::from_ref(&other)).is_err());
+        let other_vars = vec![vars()[0].clone(), other];
+        let filled = prepare(&raw, Format::Raw, &other_vars).unwrap();
+        let keep = migration_vars(&filled, legacy.clone(), &vars()).unwrap();
+        assert!(prepare(&filled, Format::Raw, &keep).is_err());
+        assert!(prepare(&raw, Format::Raw, &legacy).is_err());
     }
 
     #[test]

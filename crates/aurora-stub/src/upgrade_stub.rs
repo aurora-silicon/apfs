@@ -3464,7 +3464,7 @@ fn prepare_stage1_replacement(
     let Some(vars) = m1n1::variables(current_stage1).filter(|v| !v.is_empty()) else {
         refuse!("current boot.bin carries no chainload variables to preserve");
     };
-    if args.policy_mode == PolicyMode::Stage1Only {
+    let vars = if args.policy_mode == PolicyMode::Stage1Only {
         // Already checked by verify_paired_stage1 or hand_enrolled::plan.
         let current_ver = m1n1::version(current_stage1).or_else(|| {
             boot::chosen(&stub.vgid_text())?.into_iter()
@@ -3476,12 +3476,12 @@ fn prepare_stage1_replacement(
             &current_id, current_ver.as_deref(), &candidate_id,
             resolved.version.as_deref(), args.allow_downgrade,
         )?;
+        vars
     } else {
-        migration::check(
-            session, current_stage1, &vars, &candidate_id,
-            resolved.version.as_deref(), args.allow_downgrade,
-        )?;
-    }
+        migration::checked_vars(
+            session, current_stage1, vars, &candidate_id, &resolved, args.allow_downgrade,
+        )?
+    };
     if sys.is_native_installer_app() && args.step2.is_none() {
         return prepare_native_recovery_stage1(stub, sys, args, &installed, resolved, &vars);
     }
@@ -10023,6 +10023,55 @@ mod tests {
             args.action = Action::Rollback;
             run_rollback(&args, &mut startup).unwrap();
             assert_eq!(system_file(&env, crate::system::BOOT_BIN).unwrap(), app);
+            assert_eq!(startup.current_default().unwrap(), env.vgid);
+        }
+    }
+
+    #[test]
+    fn firmware_migration_keeps_the_chainload_only_destination_on_retry() {
+        use crate::edit::{Content, Op};
+        use crate::system::BOOT_BIN;
+
+        let env = build_env("migration-chainload", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let vars = m1n1::variables(&system_file(&env, BOOT_BIN).unwrap()).unwrap();
+        let chain = format!("chainload={ESP_UUID};m1n1/boot.bin");
+        let app = m1n1::prepare(&make_legacy_stage1("v1.5.2"), Format::Raw, &[chain]).unwrap();
+        let dev = crate::stub::open_device(&env.stub_img, true).unwrap();
+        let mut stub = Stub::open(dev).unwrap();
+        crate::edit::apply(
+            &mut stub,
+            Role::System,
+            &[
+                Op::Remove { path: BOOT_BIN.into() },
+                Op::Write {
+                    path: BOOT_BIN.into(),
+                    content: Content::Bytes(app.clone()),
+                    mode: 0o644,
+                },
+            ],
+            |_| Ok(()),
+        )
+        .unwrap();
+        drop(stub);
+        let object = m1n1::prepare(&make_slim_stage1("1.0.0b19"), Format::Raw, &vars).unwrap();
+        compressed_enrollment(&env, &object);
+
+        for attempt in 0..2 {
+            args.backup_dir = Some(env.tmp.0.join(format!("backup-{attempt}")));
+            args.action = Action::Upgrade;
+            args.commit = false;
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            assert_eq!(system_file(&env, BOOT_BIN).unwrap(), app);
+            args.commit = true;
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            let staged = system_file(&env, BOOT_BIN).unwrap();
+            assert_eq!(m1n1::variables(&staged).unwrap(), vars);
+            args.action = Action::Rollback;
+            run_rollback(&args, &mut startup).unwrap();
+            assert_eq!(system_file(&env, BOOT_BIN).unwrap(), app);
             assert_eq!(startup.current_default().unwrap(), env.vgid);
         }
     }
