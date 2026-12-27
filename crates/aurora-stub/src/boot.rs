@@ -185,7 +185,15 @@ pub fn enrolled_object(stub: &Stub, coih: &str) -> Result<Vec<u8>> {
     if &img.im4p.kind != b"fuos" {
         refuse!("the enrolled Stage 1 is not a fuOS object");
     }
+    if !matches_manifest(coih, img.im4m, &sha384(img.im4p.raw))? {
+        refuse!("the selected Stage 1 does not match its manifest");
+    }
     Ok(logical_bytes(img.im4p.payload, img.im4p.compression)?.into_owned())
+}
+
+fn matches_manifest(coih: &str, manifest: &[u8], digest: &[u8; 48]) -> Result<bool> {
+    let m = Manifest::parse(manifest)?;
+    Ok(m.digest("fuos") == Some(&digest[..]) && hex_upper(&sha384(manifest)) == coih)
 }
 
 impl Enrolled {
@@ -198,9 +206,7 @@ impl Enrolled {
 
     /// The object is bound to its own manifest and named by it.
     pub fn consistent(&self) -> Result<bool> {
-        let m = Manifest::parse(&self.manifest)?;
-        Ok(m.digest("fuos") == Some(&self.im4p_sha384[..])
-            && hex_upper(&sha384(&self.manifest)) == self.coih)
+        matches_manifest(&self.coih, &self.manifest, &self.im4p_sha384)
     }
 }
 

@@ -184,6 +184,17 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      is evaluated separately from Aura version numbers. Existing low-level
      `--stage1` and `--stage1-manifest` inputs accept caller-supplied media.
      They cannot be combined with `--version`.
+   - Before firmware migration, compares the proposed Stage 1 with the
+     Recovery app copy, the object named by the active LocalPolicy and
+     each Stage 1 version reported by this volume group at boot. The
+     app and enrolled object can differ, but both must name the same ESP
+     partition UUID and relative Stage 2 path. A conflict stops preparation
+     before backup, even with a qualification or version override.
+   - An early Aura beta label without a commit count requires a later
+     release under normal version checks. If the enrolled object cannot
+     be identified, inspect the active policy and Preboot before retrying.
+     Historical files are never selected by age. A file-backed rehearsal
+     with no custom object and no policy naming one can still run.
    - Supports updated delegating launchers via `--step2` plus repeatable
      `--launcher-file <path>` companions (staged into
      `Finish Installation.app/Contents/Resources/` and journaled before

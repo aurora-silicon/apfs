@@ -69,6 +69,8 @@ use crate::stage1_release::{self, Stage1Spec};
 use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
 use crate::system::{Markers, SystemState};
 
+mod migration;
+
 const STATE_SCHEMA_VERSION: u64 = 1;
 const RECORD_HINT: &str = "Keep the upgrade record and journal. Use the helper that started \
     this upgrade or a compatible newer version to check --status. Do not restart the upgrade \
@@ -2374,7 +2376,7 @@ where
         println!("  note: image has an unencrypted Data volume (offline rehearsal only)");
     }
 
-    // Refuse open journal, armed markers, or boot.bin != enrolled Stage 1.
+    // Refuse open journals and armed markers. Check the enrollment with the candidate below.
     if !ro.journal.is_empty() {
         refuse!(
             "journal {} is not empty ({} step(s)); run `--rollback` or `--finalize` first",
@@ -2586,19 +2588,6 @@ where
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro, &sys, args)?;
-
-    // Legacy stubs may have a different enrolled object. The new object replaces both.
-    let preboot_active = boot::active(&ro.stub, Role::Preboot)?;
-    let policy_coih = boot::boot_policy_coih(&args.isc, &vgid_str, preboot_active.as_deref());
-    if let Some(enrolled) = boot::enrolled_for(&ro.stub, policy_coih.as_deref())?
-        && (sys.boot_bin.is_some() || sys.boot_macho.is_some())
-        && !sys.matches_enrolled(&enrolled)
-    {
-        println!(
-            "  Stage 1 migration: legacy boot.bin differs from enrolled Stage 1 ({}); replacing boot.bin with incoming Stage 1",
-            boot::short(&enrolled.coih)
-        );
-    }
 
     // Validate SEP-commit owner inputs early (before any disk write!).
     if args.policy_mode.uses_sep() && args.commit {
@@ -3468,31 +3457,31 @@ fn prepare_stage1_replacement(
     let Some(current_stage1) = sys.active_stage1() else {
         refuse!("current Finish Installation boot.bin is missing");
     };
-    let chosen_ver = boot::chosen(&stub.vgid_text()).and_then(|props| {
-        props
-            .into_iter()
-            .find(|(k, _)| matches!(*k, "aura-stage1-version" | "m1n1-stage1-version"))
-            .map(|(_, v)| v)
-    });
-    let current_ver = m1n1::version(current_stage1).or(chosen_ver);
-    let current_id = stage1_release::classify_stage1_bytes(
-        current_stage1,
-        current_ver.as_deref(),
-    );
     let candidate_id = stage1_release::classify_stage1_bytes(
         &resolved.bytes,
         resolved.version.as_deref(),
     );
-    stage1_release::check_no_downgrade_identity(
-        &current_id,
-        current_ver.as_deref(),
-        &candidate_id,
-        resolved.version.as_deref(),
-        args.allow_downgrade,
-    )?;
     let Some(vars) = m1n1::variables(current_stage1).filter(|v| !v.is_empty()) else {
         refuse!("current boot.bin carries no chainload variables to preserve");
     };
+    if args.policy_mode == PolicyMode::Stage1Only {
+        // Already checked by verify_paired_stage1 or hand_enrolled::plan.
+        let current_ver = m1n1::version(current_stage1).or_else(|| {
+            boot::chosen(&stub.vgid_text())?.into_iter()
+                .find(|(k, _)| matches!(*k, "aura-stage1-version" | "m1n1-stage1-version"))
+                .map(|(_, v)| v)
+        });
+        let current_id = stage1_release::classify_stage1_bytes(current_stage1, current_ver.as_deref());
+        stage1_release::check_no_downgrade_identity(
+            &current_id, current_ver.as_deref(), &candidate_id,
+            resolved.version.as_deref(), args.allow_downgrade,
+        )?;
+    } else {
+        migration::check(
+            session, current_stage1, &vars, &candidate_id,
+            resolved.version.as_deref(), args.allow_downgrade,
+        )?;
+    }
     if sys.is_native_installer_app() && args.step2.is_none() {
         return prepare_native_recovery_stage1(stub, sys, args, &installed, resolved, &vars);
     }
@@ -9845,7 +9834,10 @@ mod tests {
     /// Enroll `object` as Recovery does: a fuOS image in Preboot and a policy
     /// generation that names it. The files in the stub are left alone.
     fn enroll_object(env: &Env, object: &[u8], nonce: u8) {
-        let fuos_im4p = im4p(b"fuos", object);
+        enroll_im4p(env, im4p(b"fuos", object), nonce);
+    }
+
+    fn enroll_im4p(env: &Env, fuos_im4p: Vec<u8>, nonce: u8) {
         let fuos_im4m = im4m(&[], &[(b"fuos", sha384(&fuos_im4p))]);
         let coih = sha384(&fuos_im4m);
         let dev = crate::stub::open_device(&env.stub_img, true).unwrap();
@@ -9897,6 +9889,142 @@ mod tests {
             (iscp::path(&env.vgid, &lpnh, Part::Fuos), fuos_im4m),
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn firmware_migration_never_guesses_the_enrollment_from_file_order() {
+        let env = build_env("migration-selection", "27.2", false);
+        let app = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        let mut args = base_upgrade_args(&env);
+        args.commit = false;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        // A lone file without a policy selection is not the active object.
+        enroll_object(&env, &app, 0x31);
+        let nsih = crate::hash::parse_hex(&env.old_active).unwrap();
+        write_test_isc(&env.isc_img, "27.2", Some(env.vgid), nsih, b"sibling-fuos-im4m", false);
+        let mut preview = || run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+        assert!(preview().unwrap_err().to_string().contains("LocalPolicy"));
+
+        // A second generation naming a different object is ambiguous.
+        enroll_object(&env, &app, 0x32);
+        let other_stem = hex_upper(&[0x33; 48]);
+        let other = img4_wrap(
+            &im4p(b"lpol", b"M:2:3"),
+            &im4m(&[(b"nsih", der_oct(&nsih)), (b"coih", der_oct(&[0x44; 48]))], &[]),
+        );
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        isc.write_new(&[(iscp::path(&env.vgid, &other_stem, Part::Main), other)]).unwrap();
+        drop(isc);
+        let err = preview().unwrap_err().to_string();
+        assert!(err.contains("LocalPolicy"), "{err}");
+
+        // With only the second policy, its missing file still has no substitute.
+        let mut isc = Isc::open(&env.isc_img, true).unwrap();
+        isc.remove(&[iscp::path(&env.vgid, &hex_upper(&[0x32; 48]), Part::Main)]).unwrap();
+        drop(isc);
+        let err = preview().unwrap_err().to_string();
+        assert!(err.contains("kernelcache.custom."), "{err}");
+        assert!(startup.history.is_empty());
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!args.journal.as_ref().unwrap().exists());
+    }
+
+    fn compressed_enrollment(env: &Env, object: &[u8]) {
+        let mut encoded = Vec::new();
+        for part in object.chunks(object.len() / 2) {
+            encoded.extend_from_slice(b"bvx-");
+            encoded.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            encoded.extend_from_slice(part);
+        }
+        encoded.extend_from_slice(b"bvx$");
+        enroll_im4p(env, im4p_compressed(b"fuos", &encoded, object.len() as u64), 0x31);
+    }
+
+    #[test]
+    fn firmware_migration_checks_the_selected_stage1_before_backup() {
+        let env = build_env("migration-conflicts", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let app = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        let vars = m1n1::variables(&app).unwrap();
+        let elsewhere = vars.iter().map(|v| v.replace("m1n1/boot.bin", "m1n1/other.bin")).collect::<Vec<_>>();
+        fs::write(env.esp_dir.join("m1n1/other.bin"), b"also exists").unwrap();
+        let other_esp = vars.iter().map(|v| v.replace(ESP_UUID, "99999999-1111-2222-3333-444444444444")).collect::<Vec<_>>();
+        let snapshot = || {
+            let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+            (stub.cx.xid(), sha256(&fs::read(&env.isc_img).unwrap()))
+        };
+        let mut accepted = Vec::new();
+        for (name, raw, target, why) in [
+            ("newer", make_slim_stage1("1.0.0b21"), &vars, "downgrade"),
+            ("unknown", make_slim_stage1("unknown"), &vars, "version"),
+            ("path", make_legacy_stage1("v1.5.2"), &elsewhere, "Stage 2"),
+            ("partition", make_slim_stage1("1.0.0b20"), &other_esp, "Stage 2"),
+        ] {
+            let object = m1n1::prepare(&raw, Format::Raw, target).unwrap();
+            // The policy selects the first file despite a newer inode.
+            enroll_object(&env, &object, 0x31);
+            let mut history = app.clone();
+            history[0..name.len()].copy_from_slice(name.as_bytes());
+            enroll_object(&env, &history, 0x32);
+            enroll_object(&env, &object, 0x33);
+            for compressed in [false, true] {
+                if compressed {
+                    compressed_enrollment(&env, &object);
+                }
+                let before = snapshot();
+                for development in [false, true] {
+                    args.dev_allow_unqualified = development;
+                    for commit in [false, true] {
+                        args.commit = commit;
+                        let result = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None);
+                        if !commit && result.is_ok() {
+                            accepted.push((name, compressed, development));
+                            break;
+                        }
+                        let err = result.unwrap_err().to_string();
+                        assert!(err.contains(why), "{name}: {err}");
+                        assert!(startup.history.is_empty());
+                        assert!(!args.state_path.as_ref().unwrap().exists());
+                        assert!(!args.journal.as_ref().unwrap().exists());
+                        assert!(!args.backup_dir.as_ref().unwrap().exists());
+                    }
+                }
+                assert_eq!(before, snapshot());
+            }
+        }
+        assert!(accepted.is_empty(), "unexpected migrations: {accepted:?}");
+    }
+
+    #[test]
+    fn firmware_migration_preserves_a_matching_destination_and_rolls_back() {
+        let env = build_env("migration-matching", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let app = system_file(&env, crate::system::BOOT_BIN).unwrap();
+        let vars = m1n1::variables(&app).unwrap();
+        let same = make_slim_stage1("1.0.0b20-179-gb8c198bd");
+        let mut early = make_legacy_stage1("");
+        let tag = b"##aura_ver##1.0.0b10-g1234abcd\0chosen.asahi,m1n1-stage1-version=1.0.0b10-g1234abcd\0";
+        early[64..64+tag.len()].copy_from_slice(tag);
+        for (i, raw) in [make_legacy_stage1("v1.5.2"), early, same].into_iter().enumerate() {
+            args.backup_dir = Some(env.tmp.0.join(format!("backup-{i}")));
+            let object = m1n1::prepare(&raw, Format::Raw, &vars).unwrap();
+            compressed_enrollment(&env, &object);
+            args.action = Action::Upgrade;
+            args.commit = false;
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            args.commit = true;
+            run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
+            let staged = system_file(&env, crate::system::BOOT_BIN).unwrap();
+            assert_eq!(m1n1::chainload(&m1n1::variables(&staged).unwrap()), m1n1::chainload(&vars));
+            args.action = Action::Rollback;
+            run_rollback(&args, &mut startup).unwrap();
+            assert_eq!(system_file(&env, crate::system::BOOT_BIN).unwrap(), app);
+            assert_eq!(startup.current_default().unwrap(), env.vgid);
+        }
     }
 
     fn system_file(env: &Env, path: &str) -> Option<Vec<u8>> {

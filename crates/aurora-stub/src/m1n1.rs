@@ -130,6 +130,37 @@ pub fn chainload(vars: &[String]) -> Option<(String, String)> {
     Some((uuid.to_ascii_lowercase(), path.to_string()))
 }
 
+/// Unlike a display hint, a migration needs one unambiguous destination.
+/// Legacy installations can have just the chainload line.
+pub fn migration_target(vars: &[String]) -> Result<(String, String), Error> {
+    let mut hints = vars.iter().filter_map(|v| {
+        v.strip_prefix("chosen.asahi,efi-system-partition=")
+            .or_else(|| v.strip_prefix("chosen.aurora,efi-system-partition="))
+    });
+    if let Some((uuid, path)) = chainload(vars)
+        && vars.iter().filter(|v| v.starts_with("chainload=")).count() == 1
+        && is_canonical_lower_uuid(&uuid)
+        && is_valid_stage2_path(&path)
+        && hints.next().is_none_or(|hint| hint.eq_ignore_ascii_case(&uuid))
+        && hints.next().is_none()
+    {
+        return Ok((uuid, path));
+    }
+    Err(Error::Refused("missing or ambiguous Stage 2 partition UUID or path".into()))
+}
+
+/// Early Aura Stage 1 used the Aura banner and the legacy chosen property.
+/// Recognize that pair only on installed objects, never on release inputs.
+pub fn installed_version(object: &[u8]) -> Option<(String, bool)> {
+    if let Some(label) = version(object) {
+        let aura = find(object, AURA_STAGE1_VERSION).is_some() || find(object, CFG_MAGIC).is_some();
+        return Some((label, aura));
+    }
+    let label = aura_stage2_version(object)?;
+    let property = format!("chosen.asahi,m1n1-stage1-version={label}\0");
+    find(object, property.as_bytes()).map(|_| (label, true))
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
