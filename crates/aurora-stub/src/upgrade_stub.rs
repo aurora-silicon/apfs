@@ -2228,6 +2228,9 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
     }
 
     if !args.commit {
+        if let Some(note) = unpublished_first_journal(st, &planned) {
+            say!("  {note}");
+        }
         say!("plan only: nothing is written without --commit");
         return Ok(());
     }
@@ -7703,6 +7706,26 @@ mod tests {
 
     #[test]
     fn rollback_reports_unpublished_first_journal() {
+        // The preview writes directly to stdout. Capture the real command
+        // output in a child, without redirecting other tests in this process.
+        const CHILD: &str = "AURORA_UPGRADE_FIRST_JOURNAL_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "upgrade_stub::tests::rollback_reports_unpublished_first_journal";
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let (_, plan) = text.split_once("upgrade-stub rollback plan:").unwrap();
+            let (preview, commit) = plan.split_once("plan only:").unwrap();
+            for section in [preview, commit] {
+                assert_eq!(section.matches("never published").count(), 1, "{section}");
+                assert!(section.contains("upgrade.journal.tmp"), "{section}");
+            }
+            return;
+        }
         let env = build_env("first-journal", "27.2", false);
         let mut args = base_upgrade_args(&env);
         args.policy_mode = PolicyMode::TwoTrip;
@@ -7779,8 +7802,12 @@ mod tests {
         args.action = Action::Status;
         status_with_startup(&args, &startup).unwrap();
         args.action = Action::Rollback;
+        let before = fs::read(record).unwrap();
         run_rollback(&args, &mut startup).unwrap();
-        assert!(record.exists() && !journal.exists());
+        assert_eq!(fs::read(record).unwrap(), before);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), bytes);
+        assert_eq!(startup.current_raw, original);
+        assert!(!journal.exists());
         args.commit = true;
         run_rollback(&args, &mut startup).unwrap();
         assert!(!record.exists() && !journal.exists());
