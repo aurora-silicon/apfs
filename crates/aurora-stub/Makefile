@@ -9,6 +9,8 @@ STAGE1_KEYS := root-ed25519.der root-mldsa87.der root-pins.sha384 beta.pub beta-
     revoked-subkeys.txt revoked-subkeys.root-ed25519.sig revoked-subkeys.root-mldsa87.sig
 UNIT := aurora-stub-finish.service
 UNITDIR := $(DESTDIR)/usr/lib/systemd/system
+RELOCATE_HOOK := ../../harness/linux/aurora-relocate-initramfs.sh
+RELOCATE_INSTALL := ../../harness/linux/aurora-relocate.install
 
 .PHONY: all install install-beta install-image
 all:
@@ -16,9 +18,14 @@ all:
 
 # Package builds can supply a target-specific AURORA_STUB. Never invoke the
 # target binary or the build machine's service manager during installation.
+# The mkinitcpio hook and helper are strictly opt-in: installing them never
+# modifies mkinitcpio.conf or activates recovery on a normal OS image; only an
+# independent recovery image that lists aurora-relocate in HOOKS uses them.
 install:
 	install -Dm0755 "$(AURORA_STUB)" "$(DESTDIR)/usr/bin/aurora-stub"
 	install -Dm0644 "systemd/$(UNIT)" "$(UNITDIR)/$(UNIT)"
+	install -Dm0755 "$(RELOCATE_HOOK)" "$(DESTDIR)/usr/lib/aurora/aurora-relocate-initramfs.sh"
+	install -Dm0644 "$(RELOCATE_INSTALL)" "$(DESTDIR)/usr/lib/initcpio/install/aurora-relocate"
 
 # Stage only into beta package roots. Never change the host's channel.
 install-beta: $(addprefix data/stage1-metadata/,$(STAGE1_KEYS))
