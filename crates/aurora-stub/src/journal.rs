@@ -139,6 +139,10 @@ impl Journal {
         &self.path
     }
 
+    pub(crate) fn temporary_path(&self) -> PathBuf {
+        self.path.with_extension("journal.tmp")
+    }
+
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
@@ -210,7 +214,7 @@ impl Journal {
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = self.path.with_extension("journal.tmp");
+        let tmp = self.temporary_path();
         let mut file = File::create(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
