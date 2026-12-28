@@ -8,6 +8,7 @@
 //! until the session publishes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apfuse_core::jrec::ino::ROOT_DIR;
@@ -3558,4 +3559,91 @@ fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
     let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
     ro.unmount().expect("read-only unmount");
     assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
+}
+
+/// A device that counts cache flushes, and fails them when told to.
+struct FlushDevice {
+    image: MemDevice,
+    flushes: AtomicU64,
+    failing: AtomicBool,
+}
+
+impl Device for FlushDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.image.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.image.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("flush failed"));
+        }
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn size(&self) -> Option<u64> {
+        self.image.size()
+    }
+}
+
+#[test]
+fn sync_flushes_data_rewritten_in_place() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(FlushDevice {
+        image: MemDevice(Mutex::new(vec![0u8; 16 << 20])),
+        flushes: AtomicU64::new(0),
+        failing: AtomicBool::new(false),
+    });
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("Flush")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+    let size = 4 * bs;
+
+    // Write a file's blocks through the page cache's path, and publish them.
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"wal", FILE))
+        .expect("create");
+    let write_back = |byte: u8, held: bool| {
+        session.reserve(id, 0, size).expect("reserve");
+        let mut at = 0;
+        while at < size {
+            let t = session
+                .writeback_target(id, at, size - at, size)
+                .expect("target");
+            assert_eq!(t.held, held, "new blocks are held, old ones rewritten");
+            dev.write_at(t.paddr * bs, &vec![byte; (t.count * bs) as usize])
+                .expect("write");
+            session
+                .written(id, t.first, t.count, t.paddr, size)
+                .expect("written");
+            at = (t.first + t.count) * bs;
+        }
+    };
+    write_back(0x11, true);
+    session.sync().expect("publish the file");
+
+    // Rewriting them changes no record, so there is no checkpoint to publish,
+    // but what was written is still only in the device's cache.
+    let xid = session.read().volume().xid();
+    write_back(0x22, false);
+    let before = dev.flushes.load(Ordering::Relaxed);
+    session.sync().expect("sync");
+    assert_eq!(session.read().volume().xid(), xid);
+    assert!(
+        dev.flushes.load(Ordering::Relaxed) > before,
+        "sync reported data durable without flushing the device"
+    );
+
+    // A flush that fails has to be reported.
+    write_back(0x33, false);
+    dev.failing.store(true, Ordering::Relaxed);
+    assert_eq!(session.sync().err(), Some(apfuse_core::Error::Io));
 }
