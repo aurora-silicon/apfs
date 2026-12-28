@@ -62,12 +62,6 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             Some("writing an encrypted volume is experimental (-o experiment)")
         }
         apfuse_core::Error::Unsupported {
-            feature: "volume incompatible",
-            bits,
-        } if *bits == apfuse_core::volume::incompat::RESERVED_40 => Some(
-            "it carries macOS 27's incompatible feature 0x40, which is not understood for writing",
-        ),
-        apfuse_core::Error::Unsupported {
             feature: "container read-only compatible",
             ..
         } => Some("the container carries an unsupported read-only-compatible feature"),
@@ -79,6 +73,10 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             feature: "volume read-only compatible",
             ..
         } => Some("the volume carries an unsupported read-only-compatible feature"),
+        apfuse_core::Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        } => Some("the volume's key-upgrade feature layout is not supported for writing"),
         // Session::open refuses a writable sealed volume with this.
         apfuse_core::Error::ReadOnly => Some("a sealed system volume cannot be written"),
         _ => None,
@@ -259,15 +257,15 @@ mod tests {
         );
         assert!(
             read_only_reason(&Error::Unsupported {
-                feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40,
+                feature: "writing a volume with an unsupported key-upgrade layout",
+                bits: apfuse_core::volume::incompat::KEY_UPGRADE_TREE,
             })
             .is_some()
         );
         assert!(
             read_only_reason(&Error::Unsupported {
                 feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40 | 0x80,
+                bits: 0x80,
             })
             .is_none()
         );

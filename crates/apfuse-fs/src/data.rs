@@ -1765,6 +1765,8 @@ impl VolumeWriter {
     ) -> Result<usize> {
         // A compressed file keeps its bytes somewhere the data stream is not;
         // it becomes an ordinary file before anything is written to it.
+        let (inode, _) = self.read_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         self.inflate_compressed(txn, id)?;
         self.write_impl(txn, id, offset, data, WriteMode::User)
     }
@@ -2455,6 +2457,8 @@ impl VolumeWriter {
         if size > MAX_FILE_SIZE {
             return Err(Error::Invalid("truncate length"));
         }
+        let (inode, _) = self.read_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         // Cutting a compressed file to nothing throws its contents away, which
         // is the one thing that does not need them expanded first — and a file
         // too large to expand in one go can still be emptied, as it can on
@@ -2925,6 +2929,7 @@ impl VolumeWriter {
     ) -> Result<Target> {
         let bs = txn.block_size() as u64;
         let (inode, blob) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         let stream = inode.private_id;
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
@@ -3617,6 +3622,7 @@ impl VolumeWriter {
         // Only a file has a data stream; a request for one against anything
         // else would put extents under a record that has no use for them.
         let (mut inode, mut blob) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         if inode.bsd_flags & UF_COMPRESSED != 0
             && checked_stream(&Fields::parse(&blob)?)?.size == 0
         {
@@ -3726,6 +3732,8 @@ impl VolumeWriter {
         if len == 0 {
             return Ok(());
         }
+        let (inode, _) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         self.check_zero_range_space(txn, id, offset, len, keep_size)?;
         self.inflate_compressed(txn, id)?;
 
@@ -3914,6 +3922,7 @@ impl VolumeWriter {
         }
         let requested_end = extent_end(offset, len, "hole range")?;
         let (inode, _) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         let reader = self.reader(txn);
         let size = reader.stat_size(&reader.inode_required(id)?)?;
         let bs = txn.block_size() as u64;
@@ -4090,6 +4099,8 @@ impl VolumeWriter {
         // becomes an ordinary file first.
         let (mut source, src_fields) = self.read_inode(txn, src)?;
         let (dst_inode, _) = self.read_inode(txn, dst)?;
+        Self::refuse_key_upgrade(&source)?;
+        Self::refuse_key_upgrade(&dst_inode)?;
         if !source.is_reg() || !dst_inode.is_reg() {
             return Err(Error::NotPermitted);
         }

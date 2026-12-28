@@ -464,6 +464,12 @@ impl Session {
                     bits: vol_rocompat,
                 });
             }
+            if !vol.superblock().valid_key_upgrade_layout() {
+                return Err(Error::Unsupported {
+                    feature: "writing a volume with an unsupported key-upgrade layout",
+                    bits: vol.superblock().incompatible_features.get(),
+                });
+            }
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {

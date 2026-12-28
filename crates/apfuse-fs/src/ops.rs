@@ -382,6 +382,9 @@ impl VolumeWriter {
             return Err(Error::NeedsKey);
             #[cfg(feature = "encryption")]
             {
+                if matches!(val.default_protection_class & 0x1f, 3 | 4 | 7) {
+                    val.internal_flags |= inode_flag::PROT_CLASS_EXPLICIT;
+                }
                 self.new_crypto_state_at(txn, val.default_protection_class, id)?;
                 self.put_dstream_id(txn, id, 1)?;
                 let stream = apfuse_core::jrec::JDstream {
@@ -476,6 +479,8 @@ impl VolumeWriter {
             if !empty {
                 return Err(Error::NotEmpty);
             }
+        } else if val.nchildren_or_nlink <= 1 {
+            Self::refuse_key_upgrade(&val)?;
         }
         let cmp = self.record_cmp(key.clone());
         if let Some(stored) = self.stored_name(&key)
@@ -600,6 +605,7 @@ impl VolumeWriter {
             return Ok(Some(false));
         }
         let (val, _) = self.read_inode(txn, orphan.id())?;
+        Self::refuse_key_upgrade(&val)?;
         let kind = file_type_of(val.mode);
         if kind != orphan.kind() {
             return Err(BAD_MARKER);
@@ -632,6 +638,16 @@ impl VolumeWriter {
         Ok(())
     }
 
+    pub(crate) fn refuse_key_upgrade(val: &InodeVal<'_>) -> Result<()> {
+        if val.internal_flags & inode_flag::KEY_UPGRADE_IN_PROGRESS != 0 {
+            return Err(Error::Unsupported {
+                feature: "modifying a file undergoing key upgrade",
+                bits: inode_flag::KEY_UPGRADE_IN_PROGRESS,
+            });
+        }
+        Ok(())
+    }
+
     fn drop_inode_records(
         &mut self,
         txn: &mut Transaction,
@@ -639,6 +655,7 @@ impl VolumeWriter {
         val: &InodeVal<'_>,
         xfields: &[u8],
     ) -> Result<()> {
+        Self::refuse_key_upgrade(val)?;
         self.drop_xattrs(txn, id)?;
         // Only drop_stream can retire a stream's extents and reference count.
         // After the original inode unshares, its old stream still has the
@@ -1042,6 +1059,7 @@ impl VolumeWriter {
             return Err(Error::Exists);
         }
         let (mut src, src_fields) = self.read_inode(txn, source)?;
+        Self::refuse_key_upgrade(&src)?;
         if src.is_dir() {
             return Err(Error::NotPermitted);
         }
@@ -1482,6 +1500,10 @@ impl VolumeWriter {
         }
         let previous = self.xattr_stream_ref(txn, id, name)?;
         apfuse_core::xattr_stream::check_set_flags(request_flags, previous.is_some())?;
+        if name == crate::decmpfs::RESOURCE_FORK {
+            let (val, _) = self.read_inode(txn, id)?;
+            Self::refuse_key_upgrade(&val)?;
+        }
         let previous_flags = previous.map_or(0, |(flags, _)| flags);
         let old_stream = previous.and_then(|(_, stream)| stream);
         let inode = self.inode_record(txn, id)?;
@@ -1525,6 +1547,10 @@ impl VolumeWriter {
         let (_, stream) = self
             .xattr_stream_ref(txn, id, name)?
             .ok_or(Error::NoAttribute)?;
+        if name == crate::decmpfs::RESOURCE_FORK {
+            let (val, _) = self.read_inode(txn, id)?;
+            Self::refuse_key_upgrade(&val)?;
+        }
         let inode = self.inode_record(txn, id)?;
         if let Some((stream, crypto_id)) = stream {
             self.drop_xattr_stream(txn, stream, crypto_id)?;

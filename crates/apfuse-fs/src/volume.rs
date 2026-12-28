@@ -240,23 +240,7 @@ impl<'c> Volume<'c> {
                 found: sb.magic.get(),
             });
         }
-        let mut unsupported = sb.unsupported_incompat();
-
-        // macOS 27 sets incompat 0x40 (RESERVED_40) on data-bearing volumes:
-        // measured on a live M2 Pro container, macOS's own Data volume carries
-        // it, as does every volume `diskutil apfs addVolume` creates. Refusing
-        // it means refusing most real volumes — and the oracle corpus never
-        // caught this because `newfs_apfs` images do not set it.
-        //
-        // A read-only build or device tolerates it, because nothing read so far
-        // depends on knowing what it means. The write path keeps refusing:
-        // writing a volume whose feature set is not understood is how a
-        // filesystem driver corrupts data, and this bit has not been
-        // characterised against macOS yet.
-        if cfg!(not(feature = "rw")) || cx.device().is_read_only() {
-            unsupported &= !apfuse_core::volume::incompat::RESERVED_40;
-        }
-
+        let unsupported = sb.unsupported_incompat();
         if unsupported != 0 {
             return Err(Error::Unsupported {
                 feature: "volume incompatible",

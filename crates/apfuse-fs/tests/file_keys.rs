@@ -886,6 +886,13 @@ fn check_streams(create_key: bool) {
         let ino = vol.inode(file).unwrap().unwrap();
         assert_eq!(ino.size(), 0);
         assert_eq!(ino.val().default_protection_class, 3);
+        if create_key {
+            assert_ne!(
+                ino.val().internal_flags & apfuse_core::jrec::inode_flag::PROT_CLASS_EXPLICIT,
+                0,
+                "per-file-keyed class C files must set PROT_CLASS_EXPLICIT"
+            );
+        }
         assert_eq!(vol.crypto_state(file).unwrap().protection_class, 3);
         assert_eq!(vol.dstream_refcount(file).unwrap(), 1);
         assert_eq!(ino.dstream().unwrap().default_crypto_id.get(), file);
@@ -1088,7 +1095,7 @@ fn keyed_orphan_recovery_keeps_the_last_reflink_alive() {
 }
 
 #[test]
-fn reserved_40_never_admits_writes_or_orphan_reaping() {
+fn unknown_incompat_never_admits_writes_or_orphan_reaping() {
     struct Probe {
         dev: Arc<MemDevice>,
         read_only: bool,
@@ -1129,14 +1136,13 @@ fn reserved_40_never_admits_writes_or_orphan_reaping() {
     session.sync().unwrap();
     drop(session);
 
-    for unknown in [0, 1 << 63] {
-        let bits = incompat::RESERVED_40 | unknown;
+    for unknown in [0x80u64, 1 << 63] {
         for block in dev.0.lock().unwrap().chunks_exact_mut(BS) {
             if &block[32..36] == b"APSB" && apfuse_core::checksum::verify(block) {
                 let sb =
                     apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block).unwrap();
                 sb.incompatible_features =
-                    apfuse_core::le::U64::new(sb.incompatible_features.get() | bits);
+                    apfuse_core::le::U64::new(sb.incompatible_features.get() | unknown);
                 apfuse_core::checksum::seal(block);
             }
         }
@@ -1149,20 +1155,394 @@ fn reserved_40_never_admits_writes_or_orphan_reaping() {
             let cx = Arc::new(Container::open(probe.clone()).unwrap());
             assert!(matches!(VolumeWriter::open(&cx, oid), Err(Error::ReadOnly)));
             let result = Session::open(cx, oid, None, read_only);
-            if read_only && unknown == 0 {
-                let session = result.unwrap();
-                assert_eq!(
-                    session.read().volume().recovery_candidates().unwrap().len(),
-                    1
-                );
-                assert!(matches!(session.reap_orphans(), Err(Error::ReadOnly)));
-            } else {
-                let expected = if read_only { unknown } else { bits };
-                assert!(matches!(result, Err(Error::Unsupported { bits, .. }) if bits == expected));
-            }
+            assert!(matches!(
+                result,
+                Err(Error::Unsupported { bits, .. }) if bits & unknown == unknown
+            ));
             assert_eq!(probe.writes.load(Ordering::Relaxed), 0);
         }
     }
+}
+
+/// Convert a formatted fixture into a hybrid per-file-key volume (`fs_flags 0x100`)
+/// with an allocated physical key-upgrade rolling B-tree (`incompat 0x40`,
+/// `o_subtype = 0x20`, fixed 8-byte key, 24-byte value) and populated extended
+/// superblock tail bytes (`0x420..0x478`).
+fn make_hybrid_key_upgrade_volume(dev: &Arc<MemDevice>) -> (u64, [u8; 0x58]) {
+    use apfuse_core::btree::{BtreeInfo, BtreeInfoFixed, BtreeNodeHeader, NLoc, btnode, tree_flag};
+    use apfuse_core::le::{U16, U32, U64};
+    use apfuse_core::object::{ObjPhys, ObjType, Storage};
+
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let oid = cx.volume_slots()[0].1;
+    let mut txn = cx.begin().unwrap();
+    let ku_paddr = txn.alloc(1).unwrap();
+    let xid = txn.xid();
+    let mut ku_block = txn.take_block();
+    let hdr = BtreeNodeHeader {
+        o: ObjPhys {
+            cksum: U64::new(0),
+            oid: U64::new(ku_paddr as u64),
+            xid: U64::new(xid),
+            ty: U32::new(Storage::PHYSICAL | ObjType::BTREE.0),
+            subtype: U32::new(ObjType::KEY_UPGRADE_TREE.0),
+        },
+        flags: U16::new(btnode::ROOT | btnode::LEAF | btnode::FIXED_KV_SIZE),
+        level: U16::new(0),
+        nkeys: U32::new(0),
+        table_space: NLoc {
+            off: U16::new(0),
+            len: U16::new(32),
+        },
+        free_space: NLoc {
+            off: U16::new(0),
+            len: U16::new((BS - 56 - 32 - 40) as u16),
+        },
+        key_free_list: NLoc::default(),
+        val_free_list: NLoc::default(),
+    };
+    ku_block[..56].copy_from_slice(apfuse_core::pod::as_bytes(&hdr));
+    let info = BtreeInfo {
+        fixed: BtreeInfoFixed {
+            flags: U32::new(tree_flag::PHYSICAL),
+            node_size: U32::new(BS as u32),
+            key_size: U32::new(8),
+            val_size: U32::new(24),
+        },
+        longest_key: U32::new(0),
+        longest_val: U32::new(0),
+        key_count: U64::new(0),
+        node_count: U64::new(1),
+    };
+    ku_block[BS - 40..].copy_from_slice(apfuse_core::pod::as_bytes(&info));
+    apfuse_core::checksum::seal(&mut ku_block);
+    txn.stage(ku_paddr, ku_block).unwrap();
+    let (_, cx) = txn.commit().unwrap();
+    cx.record_clean_unmount().unwrap();
+
+    let mut tail_sentinel = [0u8; 0x58];
+    tail_sentinel[0x00..0x08].copy_from_slice(&xid.to_le_bytes()); // +0x420 doc_id_index_xid
+    tail_sentinel[0x08..0x0c].copy_from_slice(&0x10u32.to_le_bytes()); // +0x428 doc_id_index_flags
+    tail_sentinel[0x40..0x48].copy_from_slice(&xid.to_le_bytes()); // +0x460 last_fixup_xid
+    tail_sentinel[0x48..0x50].copy_from_slice(&0x0cu64.to_le_bytes()); // +0x468 fixup_flags
+    tail_sentinel[0x50..0x58].copy_from_slice(&0x400u64.to_le_bytes()); // +0x470 clonegroup_next_id
+
+    let vol_sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+    let mut image = dev.0.lock().unwrap();
+    let block = &mut image[vol_sb_paddr * BS..(vol_sb_paddr + 1) * BS];
+    let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(block).unwrap();
+    sb.incompatible_features = U64::new(sb.incompatible_features.get() | incompat::KEY_UPGRADE_TREE);
+    sb.fs_flags = U64::new(
+        (sb.fs_flags.get() & !fs_flag::CRYPTO_FLAGS) | fs_flag::HYBRID_PFK,
+    );
+    sb.key_upgrade_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+    sb.key_upgrade_tree_oid = U64::new(ku_paddr as u64);
+    sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 1);
+    block[0x420..0x420 + tail_sentinel.len()].copy_from_slice(&tail_sentinel);
+    apfuse_core::checksum::seal(block);
+    (ku_paddr as u64, tail_sentinel)
+}
+
+#[test]
+fn key_upgrade_tree_incompat_0x40_mounts_rw_and_enforces_invariants() {
+    use apfuse_core::jrec::{CRYPTO_SW_ID, FEXT_CRYPTO_FLAG, JKey, RecType, inode_flag};
+    use apfuse_core::pod::as_bytes;
+    use apfuse_fs::btree_write::Edit::Put;
+
+    let dev = formatted_with_quota(0);
+    let (ku_oid, tail_sentinel) = make_hybrid_key_upgrade_volume(&dev);
+    let (session, enclave) = mount_keys(dev.clone());
+
+    // 1. Ordinary VEK file creation and writes succeed and follow VEK extent rules.
+    let vek_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"vek.bin", FILE)
+        })
+        .unwrap();
+    let payload = vec![0x5au8; BS + 123];
+    session
+        .change(Edit::Write { offset: 0, len: payload.len() }, |w, txn| {
+            w.write_at(txn, vek_id, 0, &payload)
+        })
+        .unwrap();
+
+    // 2. Per-file-key (`own_keys`) file creation sets PROT_CLASS_EXPLICIT for class C.
+    let pfk_id = keyed_file(&session, b"pfk.bin");
+    session
+        .change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.write_at(txn, pfk_id, 0, &[0xa5u8; BS])
+        })
+        .unwrap();
+    session.sync().unwrap();
+
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let vek = vol.inode(vek_id).unwrap().unwrap();
+        assert_eq!(vek.val().internal_flags & inode_flag::PROT_CLASS_EXPLICIT, 0);
+        assert_eq!(vek.dstream().unwrap().default_crypto_id.get(), CRYPTO_SW_ID);
+        let mut vek_extents = Vec::new();
+        vol.extents(vek.val().private_id, 0, |e| {
+            vek_extents.push(e);
+            true
+        })
+        .unwrap();
+        assert!(!vek_extents.is_empty());
+        for e in vek_extents {
+            assert_ne!(e.flags & FEXT_CRYPTO_FLAG, 0);
+            assert_eq!(e.crypto_id, e.phys);
+        }
+
+        let pfk = vol.inode(pfk_id).unwrap().unwrap();
+        assert_ne!(pfk.val().internal_flags & inode_flag::PROT_CLASS_EXPLICIT, 0);
+        assert_eq!(pfk.dstream().unwrap().default_crypto_id.get(), pfk_id);
+        let mut got = vec![0u8; BS];
+        assert_eq!(vol.read(&pfk, 0, &mut got).unwrap(), BS);
+        assert_eq!(got, vec![0xa5u8; BS]);
+    }
+
+    // 3. Snapshots are refused on `incompat 0x40` volumes until physical tree copy exists.
+    assert!(matches!(
+        session.create_snapshot(b"snap"),
+        Err(Error::Unsupported { bits, .. }) if bits == incompat::KEY_UPGRADE_TREE
+    ));
+
+    // 4. Mark an inode as actively undergoing key-upgrade rolling (`0x0080_0000`) and
+    // verify mutating data/extent/delete/ResourceFork ops are refused while safe
+    // namespace & unrelated xattr ops remain permitted.
+    session
+        .change(Edit::Attribute { len: 0 }, |w, txn| {
+            let ino = w.reader(txn).inode(pfk_id)?.unwrap();
+            let mut val = ino.val();
+            val.internal_flags |= inode_flag::KEY_UPGRADE_IN_PROGRESS;
+            let encoded = val.encode(ino.val().xfields);
+            w.edit_fs_tree(
+                txn,
+                as_bytes(&JKey::new(pfk_id, RecType::INODE)),
+                Put(&encoded),
+                apfuse_fs::keys::fs_head(pfk_id, RecType::INODE),
+            )
+        })
+        .unwrap();
+    session.sync().unwrap();
+
+    assert!(matches!(
+        session.change(Edit::Write { offset: 0, len: 16 }, |w, txn| {
+            w.write_at(txn, pfk_id, 0, &[1u8; 16])
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.writeback_target(pfk_id, 0, 1, BS as u64),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.truncate(pfk_id, 0),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.allocate(txn, pfk_id, 0, BS as u64, false)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.zero_range(txn, pfk_id, 0, BS as u64, false)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Write { offset: 0, len: BS }, |w, txn| {
+            w.punch_hole(txn, pfk_id, 0, BS as u64)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, pfk_id, 0, vek_id, 0, BS as u64)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Namespace, |w, txn| {
+            w.clone_range(txn, vek_id, 0, pfk_id, 0, BS as u64)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Attribute { len: 16 }, |w, txn| {
+            w.set_xattr(txn, pfk_id, b"com.apple.ResourceFork", &[3u8; 16], 0)
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Unlink, |w, txn| {
+            w.unlink(txn, ROOT_DIR, b"pfk.bin")
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+    assert!(matches!(
+        session.change(Edit::Namespace, |w, txn| {
+            w.rename(txn, ROOT_DIR, b"vek.bin", ROOT_DIR, b"pfk.bin")
+        }),
+        Err(Error::Unsupported { bits, .. }) if bits == inode_flag::KEY_UPGRADE_IN_PROGRESS
+    ));
+
+    // Safe operations on a rolling inode still succeed: rename (source), link,
+    // unlink of a non-last link, and non-ResourceFork xattrs.
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.link(txn, pfk_id, ROOT_DIR, b"pfk-alias.bin")
+        })
+        .unwrap();
+    session
+        .change(Edit::Unlink, |w, txn| {
+            w.unlink(txn, ROOT_DIR, b"pfk-alias.bin")
+        })
+        .unwrap();
+    session
+        .change(Edit::Namespace, |w, txn| {
+            w.rename(txn, ROOT_DIR, b"pfk.bin", ROOT_DIR, b"pfk-moved.bin")
+        })
+        .unwrap();
+    session
+        .change(Edit::Attribute { len: 4 }, |w, txn| {
+            w.set_xattr(txn, pfk_id, b"user.note", b"safe", 0)
+        })
+        .unwrap();
+    session.unmount().unwrap();
+    drop((session, enclave));
+
+    // 5. Cold reopen verifies extended superblock bytes `0x414..0x478` (including
+    // `key_upgrade_tree_oid` and untouched `last_fixup_xid`) and allocation maps.
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    apfuse_fs::allocator::Allocator::check_allocation(&cx).unwrap();
+    let oid = cx.volume_slots()[0].1;
+    let sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+    let image = dev.0.lock().unwrap();
+    let sb_block = &image[sb_paddr * BS..(sb_paddr + 1) * BS];
+    let sb = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(sb_block).unwrap();
+    assert!(sb.has_key_upgrade_tree());
+    assert!(sb.is_hybrid_pfk());
+    assert_eq!(sb.key_upgrade_tree_oid.get(), ku_oid);
+    assert_eq!(&sb_block[0x420..0x420 + tail_sentinel.len()], &tail_sentinel);
+}
+
+#[test]
+fn malformed_key_upgrade_tree_superblocks_are_refused() {
+    use apfuse_core::le::U64;
+
+    // 1. `incompat 0x40` without `fs_flags 0x100` (unencrypted, as `set-incompat40.py` produces):
+    // read-only open still works, while writable open and VolumeWriter refuse.
+    let dev = formatted_with_quota(0);
+    let _ = make_hybrid_key_upgrade_volume(&dev);
+    edit_superblocks(
+        &dev,
+        |_| true,
+        |sb| {
+            sb.fs_flags = U64::new((sb.fs_flags.get() & !fs_flag::CRYPTO_FLAGS) | fs_flag::UNENCRYPTED);
+        },
+    );
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VolumeWriter::open(&cx, oid),
+        Err(Error::Malformed("invalid key-upgrade tree layout"))
+    ));
+
+    // 2. `incompat 0x40` with zero `key_upgrade_tree_oid`.
+    let dev = formatted_with_quota(0);
+    let _ = make_hybrid_key_upgrade_volume(&dev);
+    edit_superblocks(&dev, |_| true, |sb| sb.key_upgrade_tree_oid = U64::new(0));
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
+    let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VolumeWriter::open(&cx, oid),
+        Err(Error::Malformed("invalid key-upgrade tree layout"))
+    ));
+
+    // 3. `fs_flags 0x100` without `incompat 0x40` (and without compact `rocompat 0x2`).
+    let dev = formatted_with_quota(0);
+    let _ = make_hybrid_key_upgrade_volume(&dev);
+    edit_superblocks(
+        &dev,
+        |_| true,
+        |sb| {
+            sb.incompatible_features =
+                U64::new(sb.incompatible_features.get() & !incompat::KEY_UPGRADE_TREE);
+            sb.key_upgrade_tree_oid = U64::new(0);
+        },
+    );
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
+    let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
+    assert!(matches!(
+        VolumeWriter::open(&cx, oid),
+        Err(Error::Malformed("invalid key-upgrade tree layout"))
+    ));
+
+    // 4. Valid `0x40` superblock pointing at a B-tree with wrong subtype.
+    let dev = formatted_with_quota(0);
+    let (ku_oid, _) = make_hybrid_key_upgrade_volume(&dev);
+    {
+        let mut image = dev.0.lock().unwrap();
+        let blk = &mut image[ku_oid as usize * BS..(ku_oid as usize + 1) * BS];
+        let hdr = apfuse_core::pod::read_mut::<apfuse_core::object::ObjPhys>(blk).unwrap();
+        hdr.subtype = apfuse_core::le::U32::new(apfuse_core::object::ObjType::SNAPMETATREE.0);
+        apfuse_core::checksum::seal(blk);
+    }
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
+    let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        VolumeWriter::open(&cx, oid),
+        Err(Error::Malformed("invalid key-upgrade tree header"))
+    ));
 }
 
 #[test]
