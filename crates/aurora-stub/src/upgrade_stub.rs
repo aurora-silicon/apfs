@@ -3916,6 +3916,108 @@ fn script_enrolls_format(text: &str, format: Format) -> bool {
             })
 }
 
+/// The packaged enrollment helper supports both formats. Its caller, not
+/// the presence of the --raw option in the helper's own parser, selects one.
+/// Accept a literal call with a fixed option list. Never execute shell input.
+fn check_enrol_invocation(launcher: &str, expected: Format) -> Result<()> {
+    const HELPER: &str = "aurora-stage1-enrol.sh";
+    let joined = launcher.replace("\\\n", "");
+    let mut seen = false;
+    for line in joined.lines().map(str::trim) {
+        if line.starts_with('#') || !line.contains(HELPER) {
+            continue;
+        }
+        // One invocation per logical line. A second helper after a shell
+        // separator might select a different format, even after redirection.
+        if line.match_indices(HELPER).nth(1).is_some() {
+            refuse!("put each {HELPER} invocation on a separate line in step2.sh");
+        }
+        // Preserve quoted paths such as "Finish Installation.app". Leave
+        // expansion and evaluation to Recovery. Reject computed option lists.
+        let mut quote = None;
+        let mut words = line
+            .split(|ch: char| match quote {
+                Some(q) => {
+                    if q == ch {
+                        quote = None;
+                    }
+                    false
+                }
+                None if matches!(ch, '\'' | '"') => {
+                    quote = Some(ch);
+                    false
+                }
+                None => ch.is_ascii_whitespace(),
+            })
+            .filter(|word| !word.is_empty())
+            .peekable();
+        if words.peek() == Some(&"exec") {
+            words.next();
+        }
+        if matches!(words.peek(), Some(&"sh" | &"/bin/sh" | &"bash" | &"/bin/bash")) {
+            words.next();
+        }
+        let cmd = words.next().unwrap_or_default().trim_matches(['\'', '"']);
+        if cmd.rsplit('/').next() != Some(HELPER) || cmd.contains('=') {
+            refuse!("cannot determine the invocation of {HELPER} in step2.sh");
+        }
+        let mut raw = false;
+        let mut object = false;
+        while let Some(word) = words.next() {
+            if word.starts_with('#') || matches!(word, "||" | "&&" | ";") {
+                break;
+            }
+            // Skip output destinations only. Options after a redirection
+            // are still arguments to the enrollment helper.
+            let output = word.strip_prefix(['1', '2']).unwrap_or(word);
+            if let Some(path) = output.strip_prefix(">>").or_else(|| output.strip_prefix('>')) {
+                let target = if path.is_empty() {
+                    words.next().unwrap_or_default()
+                } else {
+                    path
+                };
+                if target.is_empty() || target.starts_with('-')
+                    || target.starts_with('#') || matches!(target, "||" | "&&" | ";")
+                {
+                    refuse!("missing output destination for {HELPER} in step2.sh");
+                }
+                continue;
+            }
+            match word.trim_matches(['\'', '"']) {
+                "--raw" => raw = true,
+                "--compress" => {}
+                flag @ ("--object" | "--volume" | "--esp-job" | "--owner" | "--group"
+                    | "--sha256" | "--bputil" | "--restore-boot" | "--max-attempts"
+                    | "--timeout" | "--tty" | "--log" | "--pty-helper") => {
+                    let Some(value) = words.next() else {
+                        refuse!("missing {flag} argument for {HELPER}");
+                    };
+                    if value.starts_with("--") || value.contains("$@") || value.contains("$*") {
+                        refuse!("cannot determine the {flag} argument for {HELPER}");
+                    }
+                    object |= flag == "--object";
+                }
+                _ => refuse!("cannot determine {HELPER} mode from step2.sh, use fixed arguments"),
+            }
+        }
+        if quote.is_some() {
+            refuse!("unterminated quote in {HELPER} invocation");
+        }
+        if !object {
+            refuse!("step2.sh must pass --object to {HELPER}");
+        }
+        let actual = if raw { Format::Raw } else { Format::MachO };
+        if actual != expected {
+            refuse!("step2.sh calls {HELPER} in {actual:?} mode for a {expected:?} Stage 1");
+        }
+        seen = true;
+    }
+    if !seen {
+        refuse!("step2.sh has no direct call to {HELPER}");
+    }
+    Ok(())
+}
+
 /// Extract referenced resource filenames ending with any of `suffixes` from
 /// non-comment lines of a launcher shell script.
 fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::BTreeSet<String> {
@@ -3968,6 +4070,16 @@ fn validate_launcher_bundle(
         let Ok(text) = std::str::from_utf8(&c.bytes) else {
             continue;
         };
+        if c.name == "aurora-stage1-enrol.sh"
+            && text.contains("--raw)")
+            && text.contains("kmutil")
+            && text.contains("configure-boot")
+            && enrolling.contains(&c.name)
+        {
+            check_enrol_invocation(enrolling, format)?;
+            enrolling_companions.push((c.name.as_str(), text));
+            continue;
+        }
         if script_enrolls_format(text, format) && enrolling.contains(&c.name) {
             enrolling_companions.push((c.name.as_str(), text));
         }
@@ -7362,6 +7474,97 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn packaged_helper_uses_the_callers_format() {
+        let call = r#"sh "${OBJ%/*}/aurora-stage1-enrol.sh" --object "$OBJ" --volume "$V""#;
+        for (invocation, expected) in [
+            (call.to_string(), Format::MachO),
+            (r#"exec sh "$V/Finish Installation.app/Contents/Resources/aurora-stage1-enrol.sh" --object "$V/Finish Installation.app/Contents/Resources/boot.bin" --volume "/Volumes/Aurora Linux" --raw"#.into(), Format::Raw),
+            (format!("{call} --bputil \"-nc\" --max-attempts 1"), Format::MachO),
+            (format!("{call} || rearm \"failed\""), Format::MachO),
+            (format!("{call} # --raw"), Format::MachO),
+            (format!("{call} --raw"), Format::Raw),
+            (format!("{call} \\\n  '--raw'"), Format::Raw),
+        ] {
+            for format in [Format::Raw, Format::MachO] {
+                assert_eq!(check_enrol_invocation(&invocation, format).is_ok(), format == expected);
+            }
+        }
+        for invocation in [
+            format!("# {call}"),
+            format!("{call} --group \"missing"),
+            format!("{call} $FLAGS"),
+            format!("{call}\n{call} --raw"),
+            "exec /path/aurora-stage1-enrol.sh --owner user".into(),
+        ] {
+            for format in [Format::Raw, Format::MachO] {
+                assert!(check_enrol_invocation(&invocation, format).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_stage1_checks_the_whole_call_with_logging() {
+        let call = r#"sh ./aurora-stage1-enrol.sh --object "$OBJ""#;
+        for suffix in [
+            "2>&1",
+            r#">> "$LOG" 2>&1"#,
+            ">/dev/null",
+            r#"2>>"/Volumes/Aurora Test/install.log" || exit 1"#,
+            r#"> "$LOG" && echo done"#,
+        ] {
+            for (flag, expected) in [("", Format::MachO), ("--raw", Format::Raw)] {
+                let logged = format!("{call} {flag} {suffix}");
+                assert!(check_enrol_invocation(&logged, expected).is_ok(), "{logged}");
+            }
+        }
+        let redirected = format!("{call} 2>&1 --raw");
+        assert!(check_enrol_invocation(&redirected, Format::Raw).is_ok());
+        assert!(check_enrol_invocation(&redirected, Format::MachO).is_err());
+        for bad in [">", "2>> --raw", ">> || exit 1", "2>&1 $MODE"] {
+            let invocation = format!("{call} {bad}");
+            assert!(check_enrol_invocation(&invocation, Format::MachO).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn delegated_stage1_refuses_a_second_same_line_helper() {
+        let call = r#"sh ./aurora-stage1-enrol.sh --object "$OBJ""#;
+        for separator in [" || ", " && ", " ; ", "; ", " 2>&1 || ", " >log && "] {
+            for (first, second, selected) in [
+                ("--raw", "", Format::Raw),
+                ("", "--raw", Format::MachO),
+            ] {
+                let commands = format!("{call} {first}{separator}{call} {second}");
+                assert!(check_enrol_invocation(&commands, selected).is_err(), "{commands}");
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_stage1_format_must_match_the_object() {
+        let env = build_env("launcher-445", "27.2", false);
+        let stub = Stub::open(Arc::new(FileDevice::open(&env.stub_img, true).unwrap())).unwrap();
+        let companion = firmware::LauncherFile {
+            name: "aurora-stage1-enrol.sh".into(),
+            bytes: br#"#!/bin/sh
+case "$1" in
+    --raw) MODE=--raw; shift ;;
+esac
+exec kmutil configure-boot $MODE -c boot.bin
+"#.to_vec(),
+            mode: 0o755,
+        };
+        let files = [companion];
+        for (option, requested) in [("--raw", Format::Raw), ("", Format::MachO)] {
+            let step2 = format!("exec sh ./aurora-stage1-enrol.sh {option} --object boot.bin");
+            for selected in [Format::Raw, Format::MachO] {
+                let result = validate_launcher_bundle(&stub, &step2, &files, selected, b"fixture");
+                assert_eq!(result.is_ok(), requested == selected, "{result:?}");
+            }
+        }
     }
 
     #[test]
