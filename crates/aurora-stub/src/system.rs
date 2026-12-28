@@ -11,6 +11,7 @@ use crate::plist;
 use crate::stub::{Role, Stub};
 
 pub const BOOT_BIN: &str = "Finish Installation.app/Contents/Resources/boot.bin";
+pub const BOOT_MACHO: &str = "Finish Installation.app/Contents/Resources/boot.macho";
 pub const STEP2: &str = "Finish Installation.app/Contents/Resources/step2.sh";
 pub const IAPM: &str = ".IAPhysicalMedia";
 pub const IAPM_OFF: &str = "IAPhysicalMedia-disabled.plist";
@@ -18,6 +19,35 @@ pub const SV: &str = "System/Library/CoreServices/SystemVersion.plist";
 pub const SV_OFF: &str = "System/Library/CoreServices/SystemVersion-disabled.plist";
 pub const PLATFORM: &str = "System/Library/CoreServices/PlatformSupport.plist";
 pub const BOOTCACHES: &str = "usr/standalone/bootcaches.plist";
+
+/// Native macOS Aurora Installer (`Aurora Installer.app`) recovery data paths.
+pub const NATIVE_INSTALL_CONFIG: &str = "Aurora/Recovery/InstallData/install-config.json";
+pub const NATIVE_MANIFEST: &str = "Aurora/Recovery/InstallData/AuraPayloads/manifest.json";
+pub const NATIVE_RAW_STAGE1: &str = "Aurora/Recovery/InstallData/AuraPayloads/raw/aura-raw.bin";
+pub const NATIVE_MACHO_STAGE1: &str =
+    "Aurora/Recovery/InstallData/AuraPayloads/macho/aura-boot.macho";
+pub const NATIVE_RECEIPT: &str = "Aurora/Recovery/State/installation.json";
+pub const NATIVE_PENDING: &str = "Aurora/Recovery/State/installation.pending.json";
+
+/// Files updated when staging a Stage 1 update for `Aurora Installer.app`.
+pub const NATIVE_STAGED_FILES: [&str; 4] = [
+    NATIVE_RAW_STAGE1,
+    NATIVE_MACHO_STAGE1,
+    NATIVE_MANIFEST,
+    NATIVE_INSTALL_CONFIG,
+];
+
+/// Which Stage 1 file on the stub's System volume matches the enrolled `fuos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnrolledStage1Match {
+    /// Legacy `Finish Installation.app` layout: `boot.bin` equals the enrolled payload.
+    BootBin,
+    /// Native `Aurora Installer.app` layout (M1–M3): unpadded `boot.macho` equals the enrolled payload.
+    BootMacho,
+    /// Native `Aurora Installer.app` layout (M4/M5/A18 Pro/Neo): execute-window-expanded
+    /// `boot.macho` equals the enrolled payload.
+    BootMachoExpanded,
+}
 
 /// The suffix of a staged file.
 pub const NEXT: &str = ".next";
@@ -64,6 +94,9 @@ pub struct SystemState {
     pub app_exists: bool,
     pub boot_bin: Option<Vec<u8>>,
     pub boot_bin_next: Option<Vec<u8>>,
+    /// Filled unpadded Mach-O Stage 1 written by the native macOS Aurora Installer.
+    pub boot_macho: Option<Vec<u8>>,
+    pub boot_macho_next: Option<Vec<u8>>,
     pub step2: Option<String>,
     pub step2_next: Option<String>,
     /// ProductVersion and ProductBuildVersion, from whichever SystemVersion
@@ -71,6 +104,8 @@ pub struct SystemState {
     pub version: Option<(String, String)>,
     /// Version metadata staged by `update-firmware`.
     pub staged: Vec<&'static str>,
+    /// Native `Aurora Installer.app` Recovery payload files with `.next` copies staged.
+    pub native_staged: Vec<&'static str>,
 }
 
 /// The System's markers from which marker files exist; nothing else in the
@@ -131,6 +166,12 @@ impl SystemState {
                 staged.push(f);
             }
         }
+        let mut native_staged = Vec::new();
+        for f in NATIVE_STAGED_FILES {
+            if exists(&format!("{f}{NEXT}"))? {
+                native_staged.push(f);
+            }
+        }
         Ok(Self {
             iapm,
             sv,
@@ -144,10 +185,17 @@ impl SystemState {
                 &format!("{BOOT_BIN}{NEXT}"),
                 crate::boot::OBJECT_LIMIT,
             )?,
+            boot_macho: stub.read_optional(Role::System, BOOT_MACHO, crate::boot::OBJECT_LIMIT)?,
+            boot_macho_next: stub.read_optional(
+                Role::System,
+                &format!("{BOOT_MACHO}{NEXT}"),
+                crate::boot::OBJECT_LIMIT,
+            )?,
             step2: text(read(STEP2)?),
             step2_next: text(read(&format!("{STEP2}{NEXT}"))?),
             version,
             staged,
+            native_staged,
         })
     }
 
@@ -157,6 +205,61 @@ impl SystemState {
 
     pub fn build(&self) -> Option<&str> {
         self.version.as_ref().map(|(_, b)| b.as_str())
+    }
+
+    /// Whether the stub's recovery marker launches the native macOS Aurora
+    /// Installer (`Aurora Installer.app`) rather than legacy `Finish Installation.app`.
+    pub fn is_native_installer_app(&self) -> bool {
+        self.app.as_deref() == Some("Aurora Installer.app")
+    }
+
+    /// Whether any Stage 1 replacement file (legacy or native Recovery) is
+    /// currently staged as a `.next` file on System.
+    pub fn has_staged_stage1(&self) -> bool {
+        self.boot_bin_next.is_some()
+            || self.boot_macho_next.is_some()
+            || self.step2_next.is_some()
+            || !self.native_staged.is_empty()
+    }
+
+    /// The primary Stage 1 file on System representing the installed Stage 1:
+    /// `boot.macho` on a native `Aurora Installer.app` stub when present,
+    /// otherwise `boot.bin`.
+    pub fn active_stage1(&self) -> Option<&[u8]> {
+        if self.is_native_installer_app() && self.boot_macho.is_some() {
+            self.boot_macho.as_deref()
+        } else {
+            self.boot_bin.as_deref().or(self.boot_macho.as_deref())
+        }
+    }
+
+    /// Determine which Stage 1 file on System matches the enrolled `fuos`
+    /// payload in Preboot, if any.
+    pub fn enrolled_match(&self, enrolled: &crate::boot::Enrolled) -> Option<EnrolledStage1Match> {
+        if self
+            .boot_bin
+            .as_deref()
+            .is_some_and(|b| crate::hash::sha256(b) == enrolled.payload_sha256)
+        {
+            return Some(EnrolledStage1Match::BootBin);
+        }
+        if let Some(macho) = self.boot_macho.as_deref() {
+            if crate::hash::sha256(macho) == enrolled.payload_sha256 {
+                return Some(EnrolledStage1Match::BootMacho);
+            }
+            if enrolled.effective_payload_len() > macho.len() as u64
+                && crate::window::expanded_sha256(macho) == Some(enrolled.payload_sha256)
+            {
+                return Some(EnrolledStage1Match::BootMachoExpanded);
+            }
+        }
+        None
+    }
+
+    /// Whether the enrolled `fuos` payload matches `boot.bin` or `boot.macho`
+    /// (including execute-window-expanded `boot.macho`).
+    pub fn matches_enrolled(&self, enrolled: &crate::boot::Enrolled) -> bool {
+        self.enrolled_match(enrolled).is_some()
     }
 
     /// Refuse unless Finish Installation is intact and belongs to this stub.

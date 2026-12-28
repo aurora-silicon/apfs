@@ -132,24 +132,43 @@ fn report(s: &Session) -> Result<()> {
     if let Some(b) = &sys.boot_bin_next {
         describe_object("staged boot.bin.next", b);
     }
+    if let Some(m) = &sys.boot_macho {
+        describe_object("boot.macho", m);
+    }
+    if let Some(m) = &sys.boot_macho_next {
+        describe_object("staged boot.macho.next", m);
+    }
     if let Some(script) = &sys.step2 {
-        let vg = system::step2_value(script, "VGID").unwrap_or("none");
-        let pb = system::step2_value(script, "PREBOOT").unwrap_or("none");
-        let raw = m1n1::step2_enrolls(script, m1n1::Format::Raw);
-        println!(
-            "  step2.sh:        VGID {vg} ({}), PREBOOT {pb}, kmutil {}",
-            if vg.eq_ignore_ascii_case(&vgid) {
-                "matches"
-            } else {
-                "DIFFERS"
-            },
-            if raw { "--raw" } else { "without --raw" }
-        );
+        let vg = system::step2_value(script, "VGID");
+        let pb = system::step2_value(script, "PREBOOT");
+        if sys.is_native_installer_app()
+            && vg.is_none()
+            && pb.is_none()
+            && script.contains("Aurora Installer.app")
+        {
+            println!("  step2.sh:        delegates to Aurora Installer.app");
+        } else {
+            let vg = vg.unwrap_or("none");
+            let pb = pb.unwrap_or("none");
+            let raw = m1n1::step2_enrolls(script, m1n1::Format::Raw);
+            println!(
+                "  step2.sh:        VGID {vg} ({}), PREBOOT {pb}, kmutil {}",
+                if vg.eq_ignore_ascii_case(&vgid) {
+                    "matches"
+                } else {
+                    "DIFFERS"
+                },
+                if raw { "--raw" } else { "without --raw" }
+            );
+        }
     }
     if sys.step2_next.is_some() {
         println!("  staged:          step2.sh.next");
     }
     for f in &sys.staged {
+        println!("  staged:          {f}.next");
+    }
+    for f in &sys.native_staged {
         println!("  staged:          {f}.next");
     }
 
@@ -208,6 +227,18 @@ fn report(s: &Session) -> Result<()> {
                     "    equals boot.bin: {}",
                     yes(sha256(b) == e.payload_sha256)
                 );
+            }
+            if let Some(m) = &sys.boot_macho {
+                let status = if sha256(m) == e.payload_sha256 {
+                    "yes"
+                } else if e.effective_payload_len() > m.len() as u64
+                    && crate::window::expanded_sha256(m) == Some(e.payload_sha256)
+                {
+                    "yes (execute-window expanded)"
+                } else {
+                    "NO"
+                };
+                println!("    equals boot.macho: {status}");
             }
         }
         None => println!("  enrolled Stage 1: none"),
@@ -310,8 +341,12 @@ fn report(s: &Session) -> Result<()> {
     if sys.boot_bin_next.is_some() {
         staged.push("a new Stage 1 waits as boot.bin.next");
     }
-    if let (Some(e), Some(b)) = (&enrolled, &sys.boot_bin)
-        && sha256(b) != e.payload_sha256
+    if sys.boot_macho_next.is_some() || !sys.native_staged.is_empty() {
+        staged.push("a new native Stage 1 update is staged");
+    }
+    if let Some(e) = &enrolled
+        && (sys.boot_bin.is_some() || sys.boot_macho.is_some())
+        && !sys.matches_enrolled(e)
     {
         staged.push("boot.bin is not the enrolled Stage 1 (Finish Installation enrolls it)");
     }

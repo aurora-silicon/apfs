@@ -345,6 +345,13 @@ pub fn sync_ops(
 /// `GeneratedUID`. Copying anything less would leave bputil without an owner.
 pub fn check_owner_record(name: &str, bytes: &[u8], owner: &[u8; 16]) -> Result<()> {
     let short = &uuid_text(owner)[..8];
+    if !record_users(name, bytes)?.contains(owner) {
+        refuse!("the macOS Preboot's var/db/{name} has no record for the owner {short}…");
+    }
+    Ok(())
+}
+
+pub(crate) fn record_users(name: &str, bytes: &[u8]) -> Result<std::collections::BTreeSet<[u8; 16]>> {
     let value = crate::plist::parse_any(bytes).map_err(|e| {
         Error::Refused(format!(
             "the macOS Preboot's var/db/{name} is not a property list ({e})"
@@ -353,23 +360,14 @@ pub fn check_owner_record(name: &str, bytes: &[u8], owner: &[u8; 16]) -> Result<
     let Some(entries) = value.as_dict() else {
         refuse!("the macOS Preboot's var/db/{name} is not a dictionary");
     };
-    let is_owner = |text: &str| parse_uuid(text).as_ref() == Some(owner);
-    let found = if name == "CryptoUserInfo.plist" {
-        entries
-            .iter()
-            .any(|(key, record)| is_owner(key) && record.as_dict().is_some())
-    } else {
-        entries.iter().any(|(_, record)| {
-            record
-                .get("GeneratedUID")
-                .and_then(|g| g.as_str())
-                .is_some_and(is_owner)
-        })
-    };
-    if !found {
-        refuse!("the macOS Preboot's var/db/{name} has no record for the owner {short}…");
-    }
-    Ok(())
+    Ok(entries.iter().filter_map(|(key, record)| {
+        if name == "CryptoUserInfo.plist" {
+            record.as_dict()?;
+            parse_uuid(key)
+        } else {
+            parse_uuid(record.get("GeneratedUID")?.as_str()?)
+        }
+    }).collect())
 }
 
 /// A free name in `existing` (the stub's `var/db` names) to keep the

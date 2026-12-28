@@ -8,11 +8,22 @@ untouched.
 
 ## Interactive preview and staging
 
+The shipped table has no qualified in-place upgrade from a 13.5 stub.
+Keep that installation as it is. If you need 27.2, make a separate
+installation alongside it. A successful upgrade from a different starting
+release cannot establish that a 13.5 upgrade works on your model.
+
 Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 `sudo aurora-stub upgrade-aura --dry-run` for a Stage 1 preview. Without
 `--device`, both commands match the booted volume group to a unique APFS
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
+
+For macOS 27.2, automatic target selection uses the running Mac’s board and
+SoC to look up the restore build in the built-in inventory. A missing or
+ambiguous match stops automatic image selection. Use `--ipsw` to supply
+media explicitly. The usual firmware and upgrade qualification checks still
+apply to both paths.
 
 To preview a different stub on the same disk, run
 `sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
@@ -105,10 +116,22 @@ fallback when the file is absent. The other channels are `beta`, `nightly`
 and `edge`. An exact tag such as `v1.0.0b21` or `1.0.0b21.1` resolves within
 the configured channel. Older Aura builds require `--allow-downgrade`.
 
-**Production channel selection is on hold.** This draft has no production
-key fingerprints. Until the distribution ships reviewed pins and matching
-public keys, the list reports unavailability and automatic selection stops.
-The reader verifies a channel-bound Ed25519 signature, validity window,
+For beta packages, run `make -C crates/aurora-stub install-beta DESTDIR="$pkgdir"`
+with an existing package root and the built helper. Ship `/etc/aurora/channel`
+containing `beta` and the complete public bundle under
+`/usr/share/aurora-stub/keys/stage1-metadata/`. Install each file as a regular
+file owned by root:root with mode 0644. Ordinary `make install` leaves channel
+selection alone. Provide OpenSSL 3.5 or newer at `/usr/bin/openssl`.
+
+The helper pins both production root keys. The Ed25519 and ML-DSA-87
+signatures must each verify on the beta certificate and revocation list.
+The certificate binds both signing keys to the channel, purpose and time
+window. Revoking either fingerprint disables the pair. Ship updated
+root-signed revocations through package updates. Both Ed25519 and ML-DSA-65
+signatures on the catalog are mandatory even for an explicit tag such as
+`v1.0.0b23`. Other channels remain disabled.
+
+The reader checks the catalog validity window,
 sequence, tag, SoC, minimum firmware, archive digest and six required member
 digests. A verified download in commit mode records its sequence and manifest
 digest under `/var/lib/aurora-stub/stage1`. A dry run checks the saved sequence
@@ -163,7 +186,9 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      container.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
-     `8192` MiB), extends the partition into contiguous unallocated GPT space
+     `5722` MiB = 5,999,951,872 bytes, the same 6 GB stub aurora-installer
+     creates; a stub already at or above the target is left as is and never
+     shrunk), extends the partition into contiguous unallocated GPT space
      (preserving partition number and PARTUUID, never shrinking Linux or
      creating a sibling stub) and grows the APFS container in place via
      `apfuse_fs::manage::resize_container`.
@@ -223,7 +248,15 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
 
 ## Two-trip fallback (`--two-trip`) and future zero-trip path
 
-- **`--two-trip`**: performs preflight, verified backups, optional growth,
+Automatic selection accepts `--two-trip`, `--step2` and `--launcher-file`
+only for a new stub upgrade. Automatic two-trip mode still needs a verified
+paired fallback and a sealed macOS installation. It cannot retire the only
+paired startup group. It checks for a common owner in all three Preboot
+records before staging and checks the records again before changing startup
+selection. If a record is missing, check `owner-sync` before retrying.
+Only Recovery can confirm that the owner can authorize the stub.
+
+- **`--two-trip`** performs preflight, verified backups, optional growth,
   unified staging, temporary NVRAM default swap, and `policy-retire`, then stops
   without calling `/dev/sep-pnon`. The user authorizes the stub in Fallback
   Recovery (Apple Startup Disk) and then enters paired 1TR on a second hold-power
@@ -248,7 +281,9 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 - A tuple qualifies only when the exact `(soc, board, firmware, build)` matches,
   every expected `fwabi` block is `merged` or `not_applicable`, every expected
   `hardware` check is `pass` or `not_applicable`, `evidence` is non-empty, and
-  `qualified` is `true`. Partial data never qualifies.
+  `qualified` is `true`. Partial data never qualifies. A table containing
+  `release_approvals` is rejected. A version alone cannot qualify a model
+  or another build.
 
 ## Rollback and crash-safety boundaries
 

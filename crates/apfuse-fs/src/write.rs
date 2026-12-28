@@ -309,6 +309,14 @@ pub struct VolumeWriter {
     pub(crate) prealloc: crate::collections::BTreeMap<u64, crate::runs::RunSet>,
 }
 
+/// Management operations can modify a volume without opening a catalog writer.
+pub(crate) fn check_volume_write_features(sb: &ApfsSuperblock) -> Result<()> {
+    if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
+        return Err(Error::ReadOnly);
+    }
+    Ok(())
+}
+
 impl VolumeWriter {
     /// Open one writer and give its allocator access to the selected volume's
     /// reserve. Unbound container transactions protect every volume's reserve.
@@ -323,9 +331,7 @@ impl VolumeWriter {
     #[inline(never)]
     pub fn open(cx: &Container, volume_oid: Oid) -> Result<Self> {
         let sb = crate::Volume::superblock_of(cx, volume_oid, cx.xid())?;
-        if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
-            return Err(Error::ReadOnly);
-        }
+        check_volume_write_features(&sb)?;
         let address = cx.resolve_at(cx.omap(), volume_oid, cx.xid())?;
         let superblock_template = cx.read_checked(address, ObjType::FS)?;
         // An encrypted volume can be written once its key is in hand. A

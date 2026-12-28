@@ -128,6 +128,21 @@ impl Engine {
     ) -> KResult<InodeAttr> {
         let file = new.file()?;
         let attributes = xattrs.iter().map(|(_, value)| value.len() as u64).sum();
+        if self.own_keys && target.is_none() && file.mode & 0o170000 == 0o100000 {
+            // Keep attribute installation and readback in the same rollback
+            // candidate as the key. Never retry a failure with the volume key.
+            return Ok(self.session.change_at(
+                Edit::CreateKeyed { attributes },
+                new.time.stamp()?,
+                |w, txn| {
+                    let inode = w.create_absent_with_file_key(txn, dir, name, file)?;
+                    for &(name, value) in xattrs {
+                        w.set_xattr(txn, inode.id, name, value, 0)?;
+                    }
+                    attr_of(&w.reader(txn), inode.id).map_err(|_| Error::Io)
+                },
+            )?);
+        }
         Ok(self
             .session
             .change_at(Edit::Create { attributes }, new.time.stamp()?, |w, txn| {

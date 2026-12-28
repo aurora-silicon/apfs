@@ -151,7 +151,7 @@ impl Inventory {
             .filter(|i| requested_owner.is_none_or(|id| i.group == id))
             .collect();
         if owners.is_empty() {
-            refuse!("no machine owner found; this Mac can't be upgraded without one");
+            refuse!("no matching sealed macOS installation with paired policies for automatic owner selection");
         }
         let [owner] = owners.as_slice() else {
             refuse!(

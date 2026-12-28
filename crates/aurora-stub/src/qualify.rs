@@ -105,9 +105,6 @@ pub struct QualificationTable {
     pub expected_blocks: Vec<String>,
     pub expected_checks: Vec<String>,
     pub rows: Vec<QualificationRow>,
-    /// Firmware releases approved for every Mac regardless of per-board rows
-    /// (`release_approvals`, optional): `(firmware, approved_by)`.
-    pub release_approvals: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,6 +146,9 @@ impl QualificationTable {
         if schema_version != 1 {
             refuse!("unsupported qualification table schema_version {schema_version} (expected 1)");
         }
+        if doc.get("release_approvals").is_some() {
+            refuse!("qualification requires evidence for the exact SoC, board, version and build");
+        }
         let expected_blocks = parse_unique_strings(&doc, "expected_blocks")?;
         let expected_checks = parse_unique_strings(&doc, "expected_checks")?;
         if expected_blocks.is_empty() {
@@ -181,28 +181,11 @@ impl QualificationTable {
             }
             rows.push(row);
         }
-        let mut release_approvals = Vec::new();
-        if let Some(list) = doc.get("release_approvals") {
-            let Some(items) = list.as_array() else {
-                refuse!("qualification table release_approvals must be an array");
-            };
-            for (idx, item) in items.iter().enumerate() {
-                let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
-                let (Some(firmware), Some(by)) = (field("firmware"), field("approved_by")) else {
-                    refuse!("release_approvals entry {idx} needs string firmware and approved_by");
-                };
-                if firmware.trim().is_empty() || by.trim().is_empty() {
-                    refuse!("release_approvals entry {idx} has an empty field");
-                }
-                release_approvals.push((firmware.trim().to_owned(), by));
-            }
-        }
         Ok(Self {
             schema_version,
             expected_blocks,
             expected_checks,
             rows,
-            release_approvals,
         })
     }
 
@@ -210,29 +193,6 @@ impl QualificationTable {
     /// production upgrade. Partial fwabi or partial hardware data never
     /// qualifies, even if a row sets `"qualified": true`.
     pub fn evaluate(
-        &self,
-        soc: &str,
-        board: &str,
-        firmware: &str,
-        build: Option<&str>,
-    ) -> Evaluation {
-        let mut eval = self.evaluate_rows(soc, board, firmware, build);
-        if !eval.qualified
-            && let Some((_, by)) = self
-                .release_approvals
-                .iter()
-                .find(|(fw, _)| *fw == eval.firmware)
-        {
-            eval.reasons.push(format!(
-                "firmware {} is release-approved for every Mac ({by}); the board evidence above is informational",
-                eval.firmware
-            ));
-            eval.qualified = true;
-        }
-        eval
-    }
-
-    fn evaluate_rows(
         &self,
         soc: &str,
         board: &str,
@@ -574,37 +534,33 @@ mod tests {
     fn builtin_table_parses_and_refuses_unqualified_j316s_and_cross_build_k114s() {
         let table = QualificationTable::builtin().unwrap();
         assert_eq!(table.schema_version, 1);
-        assert_eq!(table.rows.len(), 8);
+        assert_eq!(table.rows.len(), 65);
+        let j516s = table.evaluate("t6030", "j516s", "27.2", Some("26B123"));
+        assert!(j516s.row_found);
+        assert!(!j516s.qualified);
+        assert!(!table.evaluate("t6030", "j516s", "27.2", Some("26B999")).row_found);
 
         // J316s T6000 27.2 lacks merged GPU fwabi and has unknown AVE/ANE.
-        let j316s = table.evaluate_rows("t6000", "j316s", "27.2", Some("26B123"));
+        let j316s = table.evaluate("t6000", "j316s", "27.2", Some("26B123"));
         assert!(j316s.row_found);
         assert!(!j316s.fwabi_ok);
         assert!(!j316s.qualified);
         assert!(j316s.missing_blocks.iter().any(|b| b == "gpu=missing"));
 
         // K114s uses 26B8125 and must never inherit 26B123.
-        let k114s_wrong_build = table.evaluate_rows("t6050", "k114s", "27.2", Some("26B123"));
+        let k114s_wrong_build = table.evaluate("t6050", "k114s", "27.2", Some("26B123"));
         assert!(!k114s_wrong_build.row_found);
         assert!(!k114s_wrong_build.qualified);
         assert!(k114s_wrong_build.reasons[0].contains("26B8125"));
 
-        // Built-in v1 has zero qualified rows until exact-pin hardware receipts land,
-        // but 27.2 is release-approved for every Mac.
+        // Built-in v1 has zero qualified rows until exact-pin hardware receipts land.
         for row in &table.rows {
             assert!(
                 !table
-                    .evaluate_rows(&row.soc, &row.board, &row.firmware, Some(&row.build))
-                    .qualified
-            );
-            assert!(
-                table
                     .evaluate(&row.soc, &row.board, &row.firmware, Some(&row.build))
                     .qualified
             );
         }
-        assert!(table.evaluate("t6000", "j314s", "27.2", None).qualified);
-        assert!(!table.evaluate("t6000", "j314s", "27.3", None).qualified);
     }
 
     #[test]
@@ -641,6 +597,19 @@ mod tests {
           ]
         }"#;
         let table = QualificationTable::parse(json).unwrap();
+        let broad = json.replacen(
+            r#""rows": ["#,
+            r#""release_approvals": [{"firmware":"27.2","approved_by":"test"}], "rows": ["#,
+            1,
+        );
+        assert!(QualificationTable::parse(&broad).is_err());
+        for (soc, board, build) in [
+            ("t6040", "j616s", "26B123a"),
+            ("t6040", "j616c", "26B123"),
+            ("t6030", "j616s", "26B123"),
+        ] {
+            assert!(!table.evaluate(soc, board, "27.2", Some(build)).qualified);
+        }
         let ok = table.evaluate("t6040", "j616s", "27.2", Some("26B123"));
         assert!(ok.qualified && ok.fwabi_ok && ok.hardware_ok);
         assert_eq!(

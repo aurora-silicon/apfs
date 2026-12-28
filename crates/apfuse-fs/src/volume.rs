@@ -179,6 +179,14 @@ impl<'c> Volume<'c> {
         if snap_xid == 0 || snap_xid > cx.xid() || live.snap_meta_tree_oid.get() == 0 {
             return Err(Error::NotFound);
         }
+        // The snapshot shares its blocks with the live volume, whose keys are
+        // changing under them.
+        if live.er_state_oid.get() != 0 {
+            return Err(Error::Unsupported {
+                feature: "encryption rolling in progress",
+                bits: live.er_state_oid.get(),
+            });
+        }
         let pctx = TreeCtx::physical_via(cx.clone());
         let tree = Tree::new(
             &pctx,
