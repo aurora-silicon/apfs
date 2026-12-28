@@ -325,6 +325,7 @@ impl JournalStore<'_> {
 
     fn read_best(&self) -> Result<Option<RelocateJournal>> {
         let mut best: Option<RelocateJournal> = None;
+        let mut checksum_valid_unknown_err: Option<Error> = None;
         let mut buf = vec![0u8; JOURNAL_SLOT_BYTES as usize];
         for slot_idx in 0..2usize {
             let slot_off = (slot_idx as u64) * JOURNAL_SLOT_BYTES;
@@ -338,18 +339,49 @@ impl JournalStore<'_> {
                 JournalStore::External { file } => file.read_exact_at(&mut buf, slot_off),
             };
             read_res?;
-            if let Ok(j) = decode_journal_slot(&buf) {
-                let replace = match &best {
-                    None => true,
-                    Some(prev) => j.generation > prev.generation,
-                };
-                if replace {
-                    best = Some(j);
+            match decode_journal_slot(&buf) {
+                Ok(j) => {
+                    let replace = match &best {
+                        None => true,
+                        Some(prev) => j.generation > prev.generation,
+                    };
+                    if replace {
+                        best = Some(j);
+                    }
                 }
+                Err(e) if is_checksum_valid_unknown_format_slot(&buf, &e) => {
+                    checksum_valid_unknown_err = Some(e);
+                }
+                Err(_) => {}
             }
+        }
+        if let Some(err) = checksum_valid_unknown_err {
+            refuse!(
+                "found a partition-move journal with a valid checksum but an unsupported version or phase ({err}); keeping the disk locked so nothing writes over a partition that may be half-moved. This version can't tell whether the move finished. Keep all volumes unmounted and start a newer Aurora recovery image that supports this journal."
+            );
         }
         Ok(best)
     }
+}
+
+/// True when `slot` carries valid `AURRELOC` magic and SHA-256 over header+payload
+/// but failed decoding because of an unknown version or `RelocatePhase`.
+fn is_checksum_valid_unknown_format_slot(slot: &[u8], err: &Error) -> bool {
+    if slot.len() != JOURNAL_SLOT_BYTES as usize || &slot[0..8] != JOURNAL_MAGIC {
+        return false;
+    }
+    let version = u32::from_le_bytes(slot[8..12].try_into().unwrap());
+    let payload_len = u32::from_le_bytes(slot[12..16].try_into().unwrap()) as usize;
+    if payload_len == 0 || 48 + payload_len > slot.len() {
+        return false;
+    }
+    let mut hash_input = Vec::with_capacity(16 + payload_len);
+    hash_input.extend_from_slice(&slot[0..16]);
+    hash_input.extend_from_slice(&slot[48..48 + payload_len]);
+    if sha256(&hash_input)[..] != slot[16..48] {
+        return false;
+    }
+    version != JOURNAL_VERSION || err.to_string().contains("unknown relocation journal phase")
 }
 
 /// Top-level entry point for `aurora-stub relocate-grow`.
@@ -3448,6 +3480,162 @@ mod tests {
         if let Some(base) = persistent {
             fs::remove_dir_all(base).unwrap();
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksum_valid_unknown_version_or_phase_fails_closed_without_false_lockouts() {
+        let dir = temp_dir("unknown-journal-format");
+        let img = dir.join("disk.img");
+        let ss = 4096u64;
+        let total_sectors = 16384u64;
+        make_gpt_image(
+            &img,
+            ss,
+            total_sectors,
+            [0x51; 16],
+            &[
+                (10, GPT_TYPE_APFS, [0x10; 16], 256, 1024),
+                (11, GPT_TYPE_ESP, [0x11; 16], 1280, 512),
+                (12, GPT_TYPE_LINUX_FS, [0x12; 16], 1792, 512),
+                (13, GPT_TYPE_LINUX_FS, [0x13; 16], 2304, 2048),
+                (
+                    14,
+                    [
+                        0x72, 0x76, 0x63, 0x52, 0, 0, 0xAA, 0x11, 0xAA, 0x11, 0, 0x30, 0x65, 0x43,
+                        0xEC, 0xAC,
+                    ],
+                    [0x14; 16],
+                    6400,
+                    512,
+                ),
+            ],
+        );
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img)
+            .unwrap();
+        let start_opts = RelocateOptions {
+            action: RelocateAction::Start,
+            disk: img.clone(),
+            stub_partition: Some(PathBuf::from(format!("{}p10", img.display()))),
+            target_bytes: Some(8 * 1024 * 1024),
+            move_through: None,
+            chunk_bytes: Some(1024 * 1024),
+            journal_file: None,
+            journal_lba: None,
+            grow_apfs: false,
+            dry_run: false,
+            commit: true,
+            skip_power_check: true,
+            power_supply_root: None,
+            chassis_type: None,
+        };
+        let status_opts = RelocateOptions {
+            action: RelocateAction::Status,
+            stub_partition: None,
+            target_bytes: None,
+            commit: false,
+            ..start_opts.clone()
+        };
+        // Clean disk.
+        run_status(&status_opts).unwrap();
+
+        let mut j = build_relocation_plan(
+            &f,
+            &img,
+            start_opts.stub_partition.as_deref().unwrap(),
+            total_sectors * ss,
+            ss,
+            start_opts.target_bytes.unwrap(),
+            &start_opts,
+        )
+        .unwrap();
+        let store = open_journal_store(&f, &j, None, true).unwrap();
+        let base_off = j.journal_lba * ss;
+        j.generation = 1;
+        j.phase = RelocatePhase::Shifting;
+        persist_journal(&store, &j).unwrap();
+        j.generation = 2;
+        persist_journal(&store, &j).unwrap();
+
+        let mut slot0 = vec![0u8; JOURNAL_SLOT_BYTES as usize];
+        f.read_exact_at(&mut slot0, base_off).unwrap();
+        let plen = u32::from_le_bytes(slot0[12..16].try_into().unwrap()) as usize;
+        let update_checksum = |slot: &mut [u8]| {
+            let mut h = Vec::with_capacity(16 + plen);
+            h.extend_from_slice(&slot[0..16]);
+            h.extend_from_slice(&slot[48..48 + plen]);
+            slot[16..48].copy_from_slice(&sha256(&h));
+        };
+
+        // Checksum-valid v2 journal in both slots must refuse.
+        let mut v2_slot = slot0.clone();
+        v2_slot[8..12].copy_from_slice(&2u32.to_le_bytes());
+        update_checksum(&mut v2_slot);
+        f.write_all_at(&v2_slot, base_off).unwrap();
+        f.write_all_at(&v2_slot, base_off + JOURNAL_SLOT_BYTES)
+            .unwrap();
+        let err = run_status(&status_opts).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported version or phase")
+                && err.contains("can't tell whether the move finished")
+                && err.contains("newer Aurora recovery image"),
+            "{err}"
+        );
+
+        // Valid v1 slot next to a checksum-valid v2 sibling must refuse.
+        f.write_all_at(&slot0, base_off).unwrap();
+        f.write_all_at(&v2_slot, base_off + JOURNAL_SLOT_BYTES)
+            .unwrap();
+        let err = run_status(&status_opts).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported version or phase")
+                && err.contains("can't tell whether the move finished")
+                && err.contains("newer Aurora recovery image"),
+            "{err}"
+        );
+
+        // Valid SHA-256 with unknown phase next to a Completed v1 sibling must refuse.
+        let mut ph9_slot = slot0.clone();
+        ph9_slot[48 + 8] = 9;
+        update_checksum(&mut ph9_slot);
+        j.generation = 17;
+        j.phase = RelocatePhase::Completed;
+        let done_slot = encode_journal_slot(&j).unwrap();
+        f.write_all_at(&done_slot, base_off).unwrap();
+        f.write_all_at(&ph9_slot, base_off + JOURNAL_SLOT_BYTES)
+            .unwrap();
+        let err = run_status(&status_opts).unwrap_err().to_string();
+        assert!(
+            err.contains("unsupported version or phase")
+                && err.contains("can't tell whether the move finished")
+                && err.contains("newer Aurora recovery image"),
+            "{err}"
+        );
+
+        // Checksum-invalid version=0 or 99 in an inactive slot is ignored when sibling is valid.
+        for bad_ver in [0u32, 99u32] {
+            let mut torn = slot0.clone();
+            torn[8..12].copy_from_slice(&bad_ver.to_le_bytes());
+            f.write_all_at(&torn, base_off).unwrap();
+            f.write_all_at(&done_slot, base_off + JOURNAL_SLOT_BYTES)
+                .unwrap();
+            run_status(&status_opts).unwrap();
+        }
+
+        // Stale checksum-invalid AURRELOC+zeros in a GPT gap is ignored.
+        let mut stale = vec![0u8; JOURNAL_SLOT_BYTES as usize];
+        stale[0..8].copy_from_slice(JOURNAL_MAGIC);
+        f.write_all_at(&stale, base_off).unwrap();
+        f.write_all_at(
+            &vec![0u8; JOURNAL_SLOT_BYTES as usize],
+            base_off + JOURNAL_SLOT_BYTES,
+        )
+        .unwrap();
+        run_status(&status_opts).unwrap();
+
         let _ = fs::remove_dir_all(&dir);
     }
 
