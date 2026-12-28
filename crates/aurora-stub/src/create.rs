@@ -44,7 +44,9 @@ use crate::m1n1::{self, Format};
 use crate::plist::{self, Value};
 use crate::stage1;
 use crate::stub::{self, Kind, Role, Stub, uuid_text};
-use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, STEP2, SV, SV_OFF, SystemState};
+use crate::system::{APPS, BOOT_BIN, IAPM, IAPM_OFF, Markers, SV, SV_OFF, SystemState};
+#[cfg(test)]
+use crate::system::STEP2;
 use crate::tss::{self, PersonalizedBoot, TargetIdentity};
 
 /// Minimum volume slots required by an Aurora stub (Data, System, Preboot, Recovery).
@@ -344,6 +346,8 @@ fn build_system_ops(
     });
 
     // Optional recovery app bundle copied from --app.
+    let app_boot_bin = format!("{}/Contents/Resources/boot.bin", args.app_name);
+    let app_step2 = format!("{}/Contents/Resources/step2.sh", args.app_name);
     let override_boot = stage1_bytes.is_some();
     let override_step2 = step2_template.is_some();
     for entry in app_entries {
@@ -355,8 +359,8 @@ fn build_system_ops(
                 }
             }
             AppEntry::File(path, bytes, mode) => {
-                if (override_boot && path.eq_ignore_ascii_case(BOOT_BIN))
-                    || (override_step2 && path.eq_ignore_ascii_case(STEP2))
+                if (override_boot && path.eq_ignore_ascii_case(&app_boot_bin))
+                    || (override_step2 && path.eq_ignore_ascii_case(&app_step2))
                 {
                     continue;
                 }
@@ -377,11 +381,11 @@ fn build_system_ops(
         }
     }
 
-    // Optional Stage 1 boot object and step2.sh under Finish Installation.app.
+    // Optional Stage 1 boot object and step2.sh under the configured app bundle.
     if let Some(bytes) = stage1_bytes {
-        push_parent_dirs(BOOT_BIN, &mut dirs, &mut ops);
+        push_parent_dirs(&app_boot_bin, &mut dirs, &mut ops);
         ops.push(Op::Write {
-            path: BOOT_BIN.into(),
+            path: app_boot_bin,
             content: Content::Bytes(bytes.to_vec()),
             mode: 0o644,
         });
@@ -391,9 +395,9 @@ fn build_system_ops(
             .replace("##DISTRO##", &args.name)
             .replace("##VGID##", vgid_text)
             .replace("##PREBOOT##", preboot_uuid_text);
-        push_parent_dirs(STEP2, &mut dirs, &mut ops);
+        push_parent_dirs(&app_step2, &mut dirs, &mut ops);
         ops.push(Op::Write {
-            path: STEP2.into(),
+            path: app_step2,
             content: Content::Bytes(rendered.into_bytes()),
             mode: 0o755,
         });
@@ -5742,5 +5746,82 @@ mod tests {
             "27.2",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn create_places_stage1_and_step2_overrides_under_configured_app_name() {
+        let tmp = TempDir::new("custom-app-name");
+        let ipsw = tmp.path().join("test.ipsw");
+        let img = tmp.path().join("stub.img");
+        write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
+        blank_image(&img, 32 << 20);
+
+        let m1n1_path = tmp.path().join("m1n1.bin");
+        let mut m1n1_bytes = b"m1n1-hdr##m1n1_ver##v1.4.20\0payload-body".to_vec();
+        m1n1_bytes.extend_from_slice(b"STACKBOT");
+        fs::write(&m1n1_path, &m1n1_bytes).unwrap();
+
+        let step2_path = tmp.path().join("step2.sh");
+        fs::write(
+            &step2_path,
+            "#!/bin/sh\nVGID=##VGID##\nPREBOOT=##PREBOOT##\nDISTRO=\"##DISTRO##\"\nkmutil configure-boot -c boot.bin --raw -v /Volumes/System\n",
+        )
+        .unwrap();
+
+        let app_dir = tmp.path().join("Aurora Installer.app");
+        fs::create_dir_all(app_dir.join("Contents/Resources")).unwrap();
+        fs::write(app_dir.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        fs::write(app_dir.join("Contents/Resources/boot.bin"), b"stale-boot").unwrap();
+        fs::write(app_dir.join("Contents/Resources/step2.sh"), b"stale-step2").unwrap();
+
+        let vgid = stub::parse_uuid("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE").unwrap();
+        let mut args = base_args(img.clone(), &ipsw);
+        args.vgid = Some(vgid);
+        args.no_personalize = true;
+        args.app_name = "Aurora Installer.app".into();
+        args.app_dir = Some(app_dir);
+        args.object = Some(m1n1_path);
+        args.esp_uuid = Some("99999999-8888-7777-6666-555555555555".into());
+        args.step2 = Some(step2_path);
+        args.commit = true;
+
+        run(&args).expect("create --app-name Aurora Installer.app succeeds");
+        refresh_inode(&img);
+
+        let dev: Arc<dyn apfuse_fs::Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let stub = Stub::open(dev).unwrap();
+
+        let custom_boot = stub
+            .read(
+                Role::System,
+                "Aurora Installer.app/Contents/Resources/boot.bin",
+                1 << 20,
+            )
+            .unwrap();
+        assert_eq!(
+            m1n1::variables(&custom_boot).unwrap(),
+            vec![
+                "chosen.asahi,efi-system-partition=99999999-8888-7777-6666-555555555555",
+                "chainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin",
+            ]
+        );
+        let custom_step2 = String::from_utf8(
+            stub.read(
+                Role::System,
+                "Aurora Installer.app/Contents/Resources/step2.sh",
+                1 << 20,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(custom_step2.contains("VGID=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"));
+        assert!(!custom_step2.contains("stale-step2"));
+        assert_eq!(
+            stub.read(Role::System, "Aurora Installer.app/Contents/Info.plist", 1 << 20)
+                .unwrap(),
+            b"<plist/>"
+        );
+        assert!(stub.find(Role::System, BOOT_BIN).unwrap().is_none());
+        assert!(stub.find(Role::System, STEP2).unwrap().is_none());
     }
 }
