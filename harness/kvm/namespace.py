@@ -779,6 +779,24 @@ def test_big_directory(c):
     return f"{scans} listings during the changes"
 
 
+def test_list_and_remove(c):
+    """A directory emptied while it is listed: each call's names are removed
+    before the next call, as `git clean` does, and none may be missed. The
+    names share their first bytes, which a byte-exact volume sorts by."""
+    count = 3000
+    for i in range(count):
+        os.close(os.open(c.p(f"file-{i:05d}"), os.O_CREAT | os.O_WRONLY, 0o644))
+    removed = 0
+    for names in read_checks.getdents_calls(c.root, 4096):
+        for name in names:
+            os.unlink(os.path.join(os.fsencode(c.root), name))
+        removed += len(names)
+    left = len(os.listdir(c.root))
+    check(removed == count and not left,
+          f"the listing reached {removed} of {count} entries, {left} are left")
+    c.want(c.root, type="d", entries=0)
+
+
 def seekdir(path, count):
     """read_checks' telldir/seekdir check, its report folded into ours."""
     said = io.StringIO()
@@ -807,7 +825,8 @@ TESTS = [
     ("attributes", ALL[:1], test_attributes),
     ("birth-time", ALL[:1], test_birth_time),
     ("inode-flags", ALL[:1], test_inode_flags),
-    ("big-directory", ALL[:2], test_big_directory),
+    ("big-directory", ALL, test_big_directory),
+    ("list-and-remove", ALL, test_list_and_remove),
 ]
 
 
