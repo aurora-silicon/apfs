@@ -280,8 +280,22 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 | --- | --- | --- |
 | Preflight refusal | Not needed | Nothing written to disk or NVRAM. |
 | Failure or cancel before SEP commit (including `--two-trip` before Recovery, or definite SEP refusal) | Allowed (verified) | Verifies the recorded pre-upgrade digest (`source_sha256`), exact staged journal digest (`staged_journal_sha256`), and current NVRAM startup selection (refusing to overwrite a third-party default change or roll back with a missing/altered journal). Restores `LocalPolicy.before-upgrade` -> `LocalPolicy`, rolls back all journaled stub transactions, re-verifies the restored baseline digest before restoring the original NVRAM default, and removes the state file. Pre-commit unwind uses the exact same checks as `--rollback`. |
-| SEP commit sent or committed (`policy-commit-sent`, `policy-committed`, `ready-for-recovery` in one-trip mode) | **Refused** | The Secure Enclave local-policy nonce moved. Never blindly restore pre-commit `iSCPreboot` backups; complete the single paired Recovery visit instead. |
-| Unknown commit outcome or post-commit verification failure (`policy-commit-ambiguous`) | **Refused** | **Do not reboot** and do not restore old `iSCPreboot` files. Inspect SEP nonces and `iSCPreboot` first; `--status` reports the exact state. |
+| Commit outcome unknown or post-commit check failed (`policy-commit-sent` or `policy-commit-ambiguous`) | **Refused** | **Do not reboot or restore old policies.** Keep the upgrade record and journal. Check policy status before proceeding. |
+| Commit confirmed but startup handoff incomplete (`policy-committed`) | **Refused** | Check the actual startup selection against the intended default before rebooting. Keep the records and do not repeat the commit. |
+| One-trip handoff recorded (`ready-for-recovery`) | **Refused** | Check the installation markers with `--status`. The saved phase can stay the same after Finish Installation runs. |
+
+For a one-trip upgrade, follow any `ACTION REQUIRED` warning first. Do not
+restore old policies after sending a commit. If the handoff succeeded and
+the saved phase is `ready-for-recovery`, read the `markers` line for the
+same stub.
+
+- **Armed** — Finish Installation is pending. Follow the paired Recovery
+  instructions above.
+- **Installed** — There is no need to repeat Recovery based on the saved
+  phase alone. Check that Linux booted from the upgraded stub and run
+  `--verify`. Keep the records and backups until verification succeeds.
+- **Inconsistent** — Keep the upgrade records and check the stub before
+  rebooting.
 
 ## Companion submodes
 
