@@ -14,6 +14,12 @@ Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
 
+For macOS 27.2, automatic target selection uses the running Mac’s board and
+SoC to look up the restore build in the built-in inventory. A missing or
+ambiguous match stops automatic image selection. Use `--ipsw` to supply
+media explicitly. The usual firmware and upgrade qualification checks still
+apply to both paths.
+
 To preview a different stub on the same disk, run
 `sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
 Use its exact volume name or volume group UUID. An explicit target never
@@ -105,10 +111,22 @@ fallback when the file is absent. The other channels are `beta`, `nightly`
 and `edge`. An exact tag such as `v1.0.0b21` or `1.0.0b21.1` resolves within
 the configured channel. Older Aura builds require `--allow-downgrade`.
 
-**Production channel selection is on hold.** This draft has no production
-key fingerprints. Until the distribution ships reviewed pins and matching
-public keys, the list reports unavailability and automatic selection stops.
-The reader verifies a channel-bound Ed25519 signature, validity window,
+For beta packages, run `make -C crates/aurora-stub install-beta DESTDIR="$pkgdir"`
+with an existing package root and the built helper. Ship `/etc/aurora/channel`
+containing `beta` and the complete public bundle under
+`/usr/share/aurora-stub/keys/stage1-metadata/`. Install each file as a regular
+file owned by root:root with mode 0644. Ordinary `make install` leaves channel
+selection alone. Provide OpenSSL 3.5 or newer at `/usr/bin/openssl`.
+
+The helper pins both production root keys. The Ed25519 and ML-DSA-87
+signatures must each verify on the beta certificate and revocation list.
+The certificate binds both signing keys to the channel, purpose and time
+window. Revoking either fingerprint disables the pair. Ship updated
+root-signed revocations through package updates. Both Ed25519 and ML-DSA-65
+signatures on the catalog are mandatory even for an explicit tag such as
+`v1.0.0b23`. Other channels remain disabled.
+
+The reader checks the catalog validity window,
 sequence, tag, SoC, minimum firmware, archive digest and six required member
 digests. A verified download in commit mode records its sequence and manifest
 digest under `/var/lib/aurora-stub/stage1`. A dry run checks the saved sequence
@@ -163,7 +181,9 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      container.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
-     `8192` MiB), extends the partition into contiguous unallocated GPT space
+     `5722` MiB = 5,999,951,872 bytes, the same 6 GB stub aurora-installer
+     creates; a stub already at or above the target is left as is and never
+     shrunk), extends the partition into contiguous unallocated GPT space
      (preserving partition number and PARTUUID, never shrinking Linux or
      creating a sibling stub) and grows the APFS container in place via
      `apfuse_fs::manage::resize_container`.

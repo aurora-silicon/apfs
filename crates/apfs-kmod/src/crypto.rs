@@ -147,8 +147,8 @@ impl Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: the key came from a C constructor and nothing reads with
-        // it any longer: the mount is gone.
+        // SAFETY: a generated key has never been published. A cached key
+        // stays live until the mount is gone and no I/O can reference it.
         unsafe { apfs_key_free(self.0.as_ptr()) }
     }
 }
@@ -346,7 +346,7 @@ impl Cipher {
         Ok((self.volume.as_ptr(), dun))
     }
 
-    /// A new file's key, from the Secure Enclave, kept under `crypto_id`.
+    /// Ask SEP for a new file key. Only its wrapped record survives this call.
     fn make_file_key(&self, class: u32, crypto_id: u64) -> KResult<apfuse_fs::device::NewFileKey> {
         let Some(files) = &self.files else {
             return Err(Errno::INVAL);
@@ -381,12 +381,10 @@ impl Cipher {
                 )
             }
         })?;
-        let mut files = files.lock().unwrap_or_else(|e| e.into_inner());
-        if files.contains_key(&crypto_id) {
-            crate::kerr!("apfs: file crypto id {crypto_id} is already live");
-            return Err(Errno::FSCORRUPTED);
-        }
-        files.insert(crypto_id, key);
+        // A failed create can reuse the same catalog ID. Discard the
+        // unpublished inline key and let the first I/O unwrap the record
+        // the committed create actually installed.
+        drop(key);
         Ok(apfuse_fs::device::NewFileKey {
             wrapped_ekwk: ekwk[..ekwk_len].to_vec(),
             wrapped_ek: ek[..ek_len].to_vec(),

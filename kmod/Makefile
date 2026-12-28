@@ -15,6 +15,10 @@ DESTDIR ?=
 SBINDIR ?= /sbin
 INITCPIODIR ?= /usr/lib/initcpio
 
+ifeq ($(APFS_OWN_KEYS),1)
+ENGINE_FEATURES := --features own-keys
+endif
+
 ENGINE := $(CURDIR)/../crates/apfs-kmod
 ENGINE_LIB := $(ENGINE)/target/aarch64-unknown-none-softfloat/release/libapfs_kmod.a
 
@@ -27,7 +31,7 @@ all: modules mount.apfs
 # freestanding archive with the engine's own kernel flags instead.
 engine:
 	cd $(ENGINE) && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
-		RUSTC_BOOTSTRAP=1 $(CARGO) build --release --target-dir $(ENGINE)/target
+		RUSTC_BOOTSTRAP=1 $(CARGO) build --release $(ENGINE_FEATURES) --target-dir $(ENGINE)/target
 	cmp -s $(ENGINE_LIB) libapfs_kmod.a || cp $(ENGINE_LIB) libapfs_kmod.a
 
 modules: engine

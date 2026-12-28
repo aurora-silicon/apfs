@@ -3154,6 +3154,66 @@ fn unreserve_zero_len_inside_reserved_range_does_not_split_run() {
 }
 
 #[test]
+fn unlink_after_unshare_preserves_both_clones() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0; 16 * 1024 * 1024])));
+    let cx = format_container(
+        dev.clone(),
+        FormatOptions {
+            initial_volume: Some(VolumeOptions::new("Clones")),
+            ..FormatOptions::default()
+        },
+    )
+    .unwrap();
+    let oid = cx.volume_slots()[0].1;
+    let session = Session::open(cx, oid, None, false).unwrap();
+    let original = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"a", FILE))
+        .unwrap();
+    let bs = session.block_size();
+    let data = vec![0x37; bs];
+    let write = |s: &Session, id, bytes: &[u8]| {
+        s.change(Edit::Write { offset: 0, len: bs }, |w, txn| {
+            w.write_at(txn, id, 0, bytes)
+        })
+        .unwrap()
+    };
+    assert_eq!(write(&session, original, &data), bs);
+    let [b, c] = [b"b", b"c"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| {
+                w.clone_file(txn, original, ROOT_DIR, name)
+            })
+            .unwrap()
+    });
+    session.sync().unwrap();
+    assert_eq!(write(&session, original, &vec![0x48; bs]), bs);
+    session.unlink(ROOT_DIR, b"a").unwrap();
+    session.sync().unwrap();
+    drop(session);
+
+    let cx = Arc::new(Container::open(dev).unwrap());
+    let session = Session::open(cx, oid, None, false).unwrap();
+    let check = |id, expected: &[u8]| {
+        let held = session.read();
+        let vol = held.volume();
+        let inode = vol.inode(id).unwrap().unwrap();
+        let mut got = vec![0; bs];
+        assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), bs);
+        assert_eq!(got, expected);
+    };
+    check(b, &data);
+    check(c, &data);
+    // Keeping the extents without their stream count would let b overwrite c.
+    let update = vec![0x59; bs];
+    assert_eq!(write(&session, b, &update), bs);
+    session.sync().unwrap();
+    check(b, &update);
+    check(c, &data);
+}
+
+#[test]
 fn record_written_unshares_cloned_stream_and_rejects_oversized_size() {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
 

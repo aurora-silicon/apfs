@@ -230,15 +230,7 @@ fn prepare_stage1(args: &CreateArgs) -> Result<Option<Vec<u8>>> {
         }
         return Ok(None);
     };
-    let object = fs::read(object_path)?;
-    if object.len() > stage1::OBJECT_LIMIT {
-        refuse!(
-            "{} is {} bytes; a Stage 1 object is at most {}",
-            object_path.display(),
-            object.len(),
-            stage1::OBJECT_LIMIT
-        );
-    }
+    let object = crate::window::read_local(object_path)?;
     let vars = match &args.esp_uuid {
         Some(raw) => {
             let Some(parsed) = stub::parse_uuid(raw) else {
@@ -1178,6 +1170,21 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
     let mut app_entries = Vec::new();
     if let Some(app_dir) = &args.app_dir {
         collect_app_tree(app_dir, &args.app_name, &mut app_entries)?;
+    }
+    // Check the actual pair selected for the app, including bundled files
+    // when one or both command-line overrides are absent.
+    let resource = |name: &str| {
+        let wanted = format!("{}/Contents/Resources/{name}", args.app_name);
+        app_entries.iter().find_map(|entry| match entry {
+            AppEntry::File(path, bytes, _) if path.eq_ignore_ascii_case(&wanted) => Some(bytes.as_slice()),
+            _ => None,
+        })
+    };
+    if let Some(bytes) = stage1_bytes.as_deref().or_else(|| resource("boot.bin")) {
+        let launcher = step2_template.as_deref().or_else(|| {
+            std::str::from_utf8(resource("step2.sh")?).ok()
+        });
+        crate::window::check(&plan.release.chip, bytes, launcher.unwrap_or_default())?;
     }
     check_stage1_alignment(
         stage1_bytes.as_deref(),
@@ -4386,6 +4393,8 @@ mod tests {
         nsih_hex: &str,
         coih_hex: Option<&str>,
     ) {
+        // Isolate this synthetic write from descriptors inherited by parallel curl tests.
+        refresh_inode(isc);
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
         let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
         let oid = cx.volume_slots()[0].1;
@@ -4428,6 +4437,8 @@ mod tests {
     }
 
     fn rename_synthetic_policy_dir(isc: &Path, from: &str, to: &str) {
+        // Isolate this synthetic write from descriptors inherited by parallel curl tests.
+        refresh_inode(isc);
         let dev: Arc<dyn Device> = Arc::new(FileDevice::open(isc, false).unwrap());
         let cx = Arc::new(Container::open(Arc::clone(&dev)).unwrap());
         let oid = cx.volume_slots()[0].1;
@@ -4704,6 +4715,55 @@ mod tests {
             );
         }
         assert_image_unchanged(&img, &before);
+    }
+
+    #[test]
+    fn check_media_while_armed_and_recheck_the_release_before_staging() {
+        let tmp = TempDir::new("check-media");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let path = ipsw.to_string_lossy().into_owned();
+        let expected = ("13.5", "22G74");
+        let armed = upgrade_session(&tmp, &img, &isc, false);
+        let before = snapshot_image(&img);
+        let check = |target| firmware::check_media(&armed, Some(path.clone()), None, target);
+        check(expected).unwrap();
+        for target in [("13.5", "22G99"), ("27.2", "22G74")] {
+            let msg = check(target).unwrap_err().to_string();
+            assert!(msg.contains("13.5 (22G74)") && msg.contains("expected"), "{msg}");
+        }
+        assert_image_unchanged(&img, &before);
+        let journal = tmp.path().join("firmware.journal");
+        assert!(!journal.exists());
+        drop(armed);
+        refresh_inode(&img);
+
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        drop(s);
+        fs::remove_file(&journal).unwrap();
+        refresh_inode(&img);
+        let before = snapshot_image(&img);
+        // Change the image at the very same path after the successful check.
+        write_synthetic_ipsw(
+            &ipsw,
+            &FixtureOpts {
+                build_version: Some("22G99"),
+                ..Default::default()
+            },
+        );
+        for mode in [firmware::Mode::DryRun, firmware::Mode::Stage] {
+            let mut s = upgrade_session(&tmp, &img, &isc, mode == firmware::Mode::Stage);
+            let args = firmware::Args {
+                ipsw: Some(path.clone()),
+                basesystem: None,
+                mode,
+                personalize: None,
+            };
+            let msg = firmware::stage_release(&mut s, &args, expected).unwrap_err().to_string();
+            assert!(msg.contains("22G99") && msg.contains("expected 13.5 (22G74)"), "{msg}");
+            assert_image_unchanged(&img, &before);
+            assert!(!journal.exists());
+        }
     }
 
     #[test]

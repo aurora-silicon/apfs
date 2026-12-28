@@ -3,6 +3,8 @@
 //! a unique additional stub on that same disk.
 
 use crate::error::{Error, Result, refuse};
+use crate::offer::{self, Stage1Check};
+use crate::session::{Options, Session};
 use crate::stub::{self, Role, Stub, parse_uuid, uuid_text};
 use crate::upgrade_stub::{self, Action, Phase, PolicyMode, UpgradeState};
 use crate::{Args, firmware, json};
@@ -13,10 +15,50 @@ use std::process::Command;
 
 const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
 const ISC: &str = "69646961-6700-11aa-aa11-00306543ecac";
-const IPSW: &str = concat!(
-    "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/",
-    "UniversalMac_27.2_26B123_Restore.ipsw"
-);
+
+// Public restore URLs from aurora-installer macOS/scripts/restore-image-firmware.json.
+// The built-in inventory selects the build. It does not grant upgrade approval.
+const RESTORE_IMAGES: &[(&str, &str)] = &[
+    (
+        "26B7124",
+        "https://updates.cdn-apple.com/2026FallFCS/04f50f4e-1485-4efb-bd81-f3d743fdff4a/UniversalMac_27.2_26B7124_Restore.ipsw",
+    ),
+    (
+        "26B8125",
+        "https://updates.cdn-apple.com/2026FallFCS/b83bb963-ebd8-4608-8b5d-fdc70cb24927/UniversalMac_27.2_26B8125_Restore.ipsw",
+    ),
+    (
+        "26B123",
+        "https://updates.cdn-apple.com/2026FallFCS/c9671975-52db-4fb5-9af2-00217169ba8d/UniversalMac_27.2_26B123_Restore.ipsw",
+    ),
+];
+
+fn set_default_ipsw(args: &mut Args, compatible: &std::path::Path) -> Result<()> {
+    let target = crate::qualify::DEFAULT_TARGET_FIRMWARE;
+    if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or(target) == target {
+        args.ipsw = Some(default_ipsw(&fs::read(compatible)?)?.into());
+    }
+    Ok(())
+}
+
+fn default_ipsw(compatible: &[u8]) -> Result<&'static str> {
+    let Some((soc, board)) = crate::qualify::soc_board_from_compatible(compatible) else {
+        refuse!("cannot identify this Mac for restore image selection");
+    };
+    let table = crate::qualify::QualificationTable::builtin()?;
+    let version = crate::qualify::DEFAULT_TARGET_FIRMWARE;
+    let mut rows = table
+        .rows
+        .iter()
+        .filter(|row| row.soc == soc && row.board == board && row.firmware == version);
+    let (Some(row), None) = (rows.next(), rows.next()) else {
+        refuse!("no unique macOS {version} restore build for {board} ({soc})");
+    };
+    let Some((_, url)) = RESTORE_IMAGES.iter().find(|(build, _)| *build == row.build) else {
+        refuse!("no restore image URL for build {}", row.build);
+    };
+    Ok(url)
+}
 
 #[derive(Debug)]
 struct Target {
@@ -149,43 +191,129 @@ impl Identity {
         }
     }
 
-    fn check_idle(&self) -> Result<()> {
+    /// The booted stub must be idle before another stub is upgraded. A
+    /// journal with no upgrade record is archived only when it is provably
+    /// left over from an older, manually finalized update (see
+    /// [`idle_action`]), and only when `archive` (the commit, after every
+    /// preflight check) is set; a dry run just says it would.
+    fn check_idle(&self, device: &std::path::Path, isc: &std::path::Path, archive: bool) -> Result<()> {
         let state = UpgradeState::load(
             &UpgradeState::default_path(&self.container),
             &self.container,
             &self.group,
         )?;
-        let journal = crate::journal::Journal::load(
-            &crate::journal::default_path(&self.container),
-            self.container,
-        )?;
-        if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
-            || !journal.is_empty()
-        {
-            refuse!(
-                "the booted stub has an unfinished upgrade. Check its --status before upgrading another stub"
-            );
+        let journal_path = crate::journal::default_path(&self.container);
+        let journal = crate::journal::Journal::load(&journal_path, self.container)?;
+        let stale = state.is_none() && !journal.is_empty() && journal_is_stale(device, isc, self.container)?;
+        let record = state.as_ref().map(|s| (s.phase, s.policy_commit_ambiguous));
+        match idle_action(record, journal.is_empty(), stale, archive) {
+            IdleAction::Idle => Ok(()),
+            IdleAction::WouldArchive => {
+                println!(
+                    "  note: the booted stub's journal {} has no upgrade record and no longer matches the stub; it will be archived when the upgrade is committed",
+                    journal_path.display()
+                );
+                Ok(())
+            }
+            IdleAction::Archive => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut kept = journal_path.clone().into_os_string();
+                kept.push(format!(".stale-{stamp}"));
+                std::fs::rename(&journal_path, &kept)?;
+                println!(
+                    "  note: archived a stale journal with no upgrade record to {}",
+                    std::path::Path::new(&kept).display()
+                );
+                Ok(())
+            }
+            IdleAction::Busy => refuse!(
+                "the booted stub has an unfinished update. Check its --status (or finish, disarm or roll it back) before upgrading another stub"
+            ),
         }
-        Ok(())
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IdleAction {
+    Idle,
+    WouldArchive,
+    Archive,
+    Busy,
+}
+
+/// `record` is the booted stub's upgrade record: (phase, ambiguous commit).
+fn idle_action(record: Option<(Phase, bool)>, journal_empty: bool, stale: bool, archive: bool) -> IdleAction {
+    match record {
+        Some((phase, ambiguous)) if phase != Phase::Finalized || ambiguous => IdleAction::Busy,
+        _ if journal_empty => IdleAction::Idle,
+        None if stale && archive => IdleAction::Archive,
+        None if stale => IdleAction::WouldArchive,
+        _ => IdleAction::Busy,
+    }
+}
+
+/// A journal is stale when the stub is installed with nothing staged and no
+/// longer boots what the journal's baseline recorded: its undo steps can no
+/// longer apply (journal.rs), as after a manually finalized older upgrade.
+/// An armed stub, staged files or a matching baseline mean an update is in
+/// progress, so the journal is still the user's undo record.
+fn journal_is_stale(device: &std::path::Path, isc: &std::path::Path, container: [u8; 16]) -> Result<bool> {
+    let s = crate::session::Session::open(
+        crate::session::Options {
+            device: device.to_path_buf(),
+            container: Some(container),
+            journal: None,
+            isc: Some(isc.to_path_buf()),
+            commit: false,
+        },
+        false,
+    )?;
+    session_journal_is_stale(&s)
+}
+
+/// [`journal_is_stale`] for a session that is already open, with whatever
+/// journal path it was opened with.
+pub(crate) fn session_journal_is_stale(s: &crate::session::Session) -> Result<bool> {
+    let sys = crate::system::SystemState::read(&s.stub)?;
+    Ok(stale_verdict(
+        sys.markers() == crate::system::Markers::Installed,
+        sys.boot_bin_next.is_none() && sys.step2_next.is_none() && sys.staged.is_empty()
+            && s.journal.steps.last().is_none_or(|step| step.xid.is_some()),
+        s.journal.baseline.as_ref(),
+        &s.baseline()?,
+    ))
+}
+
+fn stale_verdict(
+    installed: bool,
+    nothing_staged: bool,
+    recorded: Option<&crate::journal::Baseline>,
+    now: &crate::journal::Baseline,
+) -> bool {
+    installed && nothing_staged && recorded.is_some_and(|b| b != now)
 }
 
 #[derive(Debug)]
 pub struct Selection {
     running: Identity,
     running_path: PathBuf,
+    running_isc: PathBuf,
     selected: Identity,
 }
 
 impl Selection {
-    pub fn recheck(&self, target: &Stub) -> Result<()> {
+    /// `archive` is set only on the commit, after every preflight check.
+    pub fn recheck(&self, target: &Stub, archive: bool) -> Result<()> {
         if self.running.group != uuid("apfs-preboot-uuid")?
             || self.running != Identity::read(&self.running_path)?
             || self.selected != Identity::from_stub(target)
         {
             refuse!("the selected or booted stub changed during preflight");
         }
-        self.running.check_idle()
+        self.running.check_idle(&self.running_path, &self.running_isc, archive)
     }
 }
 
@@ -236,6 +364,7 @@ impl Target {
         let selection = Selection {
             running,
             running_path: self.device.clone(),
+            running_isc: self.isc.clone(),
             selected: selected.clone(),
         };
         std::mem::swap(&mut self.device, &mut self.peers[*index]);
@@ -274,6 +403,33 @@ fn discover() -> Result<Target> {
     Ok(target)
 }
 
+/// Read-only look at the booted stub for `offer`: would `upgrade-aura` accept
+/// the Stage 1 that is installed now?
+pub fn check_running_stage1() -> Result<Stage1Check> {
+    let target = discover()?;
+    let state = UpgradeState::load(
+        &UpgradeState::default_path(&target.container),
+        &target.container,
+        &target.group,
+    )?;
+    let s = Session::open(
+        Options {
+            device: target.device,
+            container: Some(target.container),
+            journal: None,
+            isc: Some(target.isc),
+            commit: false,
+        },
+        false,
+    )?;
+    if state.is_some_and(|s| s.phase != Phase::Finalized || s.policy_commit_ambiguous)
+        || !s.journal.is_empty()
+    {
+        return Ok(Stage1Check::InProgress);
+    }
+    offer::check_stage1(&s)
+}
+
 pub fn confirm(message: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         refuse!("an interactive terminal is required for confirmation");
@@ -283,6 +439,15 @@ pub fn confirm(message: &str) -> Result<bool> {
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     Ok(answer.trim() == "yes")
+}
+
+/// The hint names no full command: one without the person's own flags, such as
+/// --dry-run, would do more than they asked for.
+fn require_root(command: &str, euid: libc::uid_t) -> Result<()> {
+    if euid != 0 {
+        refuse!("aurora-stub {command} must run as root. Run the same command again with sudo");
+    }
+    Ok(())
 }
 
 pub fn configure(args: &mut Args) -> Result<()> {
@@ -327,6 +492,9 @@ pub fn configure(args: &mut Args) -> Result<()> {
     if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
         refuse!("development qualification overrides apply only to a new stub upgrade");
     }
+    // Without root no stub can be read, which discovery would report as an
+    // unidentified stub.
+    require_root(&args.command, unsafe { libc::geteuid() })?;
     let mut target = discover()?;
     println!(
         "Booted stub {:?} on {}",
@@ -342,7 +510,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
             uuid_text(&target.group)
         );
         if staging && let Some(selection) = &args.selection {
-            selection.running.check_idle()?;
+            selection.running.check_idle(&selection.running_path, &selection.running_isc, false)?;
         }
     }
     if staging {
@@ -350,9 +518,7 @@ pub fn configure(args: &mut Args) -> Result<()> {
             args.from_this_stub = args.selection.is_none();
             args.disk = Some(target.disk);
             args.peers = Some(target.peers);
-            if args.ipsw.is_none() && args.firmware.as_deref().unwrap_or("27.2") == "27.2" {
-                args.ipsw = Some(IPSW.into());
-            }
+            set_default_ipsw(args, std::path::Path::new("/proc/device-tree/compatible"))?;
         }
         if args.mode != Some(firmware::Mode::DryRun) {
             args.interactive = true;
@@ -429,7 +595,106 @@ pub(super) fn may_finish(st: &UpgradeState, group: [u8; 16]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_a_provably_stale_journal_is_archived_and_only_on_commit() {
+        use crate::journal::Baseline;
+        let then = Baseline { active: "A".into(), enrolled: "E1".into() };
+        let moved = Baseline { active: "B".into(), enrolled: "E2".into() };
+        // Installed, nothing staged, booting something else than the journal recorded.
+        assert!(stale_verdict(true, true, Some(&then), &moved));
+        // Armed stub (aurora-stub arm), staged files, a matching baseline or
+        // no baseline keep the journal as the undo record.
+        assert!(!stale_verdict(false, true, Some(&then), &moved));
+        assert!(!stale_verdict(true, false, Some(&then), &moved));
+        assert!(!stale_verdict(true, true, Some(&then), &then));
+        assert!(!stale_verdict(true, true, None, &moved));
+
+        assert_eq!(idle_action(None, true, false, true), IdleAction::Idle);
+        // A dry run never moves the journal.
+        assert_eq!(idle_action(None, false, true, false), IdleAction::WouldArchive);
+        assert_eq!(idle_action(None, false, true, true), IdleAction::Archive);
+        // Not provably stale: refuse and leave it for disarm or rollback.
+        assert_eq!(idle_action(None, false, false, true), IdleAction::Busy);
+        assert_eq!(idle_action(None, false, false, false), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::ReadyForRecovery, false)), true, true, true), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::Finalized, false)), true, false, true), IdleAction::Idle);
+        assert_eq!(idle_action(Some((Phase::Finalized, false)), false, true, true), IdleAction::Busy);
+        assert_eq!(idle_action(Some((Phase::Finalized, true)), true, false, true), IdleAction::Busy);
+    }
+
     use super::*;
+
+    #[test]
+    fn upgrades_without_root_say_so_before_looking_for_a_stub() {
+        for command in ["upgrade-stub", "upgrade-aura"] {
+            let e = require_root(command, 1000).unwrap_err().to_string();
+            assert!(e.contains(&format!("aurora-stub {command} must run as root")), "{e}");
+            assert!(e.contains("again with sudo") && !e.contains("cannot identify"), "{e}");
+            require_root(command, 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn default_images_cover_the_shipped_restore_inventory() {
+        assert_eq!(crate::qualify::DEFAULT_TARGET_FIRMWARE, "27.2");
+        for (build, url) in RESTORE_IMAGES {
+            assert_ne!(*build, "26B131");
+            assert!(
+                url.ends_with(&format!("/UniversalMac_27.2_{build}_Restore.ipsw")),
+                "default restore inventory must list 27.2 images only: {url}"
+            );
+        }
+        let table = crate::qualify::QualificationTable::builtin().unwrap();
+        let mut builds = std::collections::BTreeSet::new();
+        for row in &table.rows {
+            assert_eq!(
+                row.firmware,
+                crate::qualify::DEFAULT_TARGET_FIRMWARE,
+                "built-in qualification table must target 27.2 only ({})",
+                row.board
+            );
+            assert_ne!(row.build, "26B131", "{}", row.board);
+            let dt = format!(
+                "apple,{}\0apple,{}\0apple,arm-platform\0",
+                row.board, row.soc
+            );
+            let url = default_ipsw(dt.as_bytes()).unwrap();
+            assert!(url.starts_with("https://updates.cdn-apple.com/"));
+            assert!(url.ends_with(&format!(
+                "/UniversalMac_27.2_{}_Restore.ipsw",
+                row.build
+            )));
+            builds.insert(&row.build);
+        }
+        assert_eq!(builds.len(), RESTORE_IMAGES.len());
+    }
+
+    #[test]
+    fn default_image_requires_a_matching_board_and_soc() {
+        for dt in ["", "apple,j516s", "apple,t6030", "apple,j516s\0apple,t6050"] {
+            assert!(default_ipsw(dt.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_media_and_other_versions_do_not_need_device_tree_lookup() {
+        let missing = std::path::Path::new("");
+        let mut args = Args {
+            ipsw: Some("local.ipsw".into()),
+            ..Default::default()
+        };
+        set_default_ipsw(&mut args, missing).unwrap();
+        assert_eq!(args.ipsw.as_deref(), Some("local.ipsw"));
+        args.ipsw = None;
+        args.firmware = Some("13.5".into());
+        set_default_ipsw(&mut args, missing).unwrap();
+        assert!(args.ipsw.is_none());
+        args.firmware = Some("27.2".into());
+        assert!(set_default_ipsw(&mut args, missing).is_err());
+        assert!(args.ipsw.is_none());
+    }
+
     fn running() -> Target {
         Target {
             device: "/dev/boot".into(),

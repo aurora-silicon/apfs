@@ -424,7 +424,7 @@ int apfs_crypt_map(struct iomap *iomap, const struct apfs_key *key, u64 dun)
 	return 0;
 }
 
-void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops)
+void apfs_crypt_read_folio(struct folio *folio, apfs_iomap_t map_next)
 {
 	struct apfs_crypt_map map = {};
 	struct iomap_read_folio_ctx ctx = {
@@ -432,11 +432,11 @@ void apfs_crypt_read_folio(struct folio *folio, const struct iomap_ops *ops)
 		.cur_folio	= folio,
 	};
 
-	iomap_read_folio(ops, &ctx, &map);
+	iomap_read_folio(map_next, &ctx, &map);
 }
 
 void apfs_crypt_readahead(struct readahead_control *rac,
-			  const struct iomap_ops *ops)
+			  apfs_iomap_t map_next)
 {
 	struct apfs_crypt_map map = {};
 	struct iomap_read_folio_ctx ctx = {
@@ -444,7 +444,7 @@ void apfs_crypt_readahead(struct readahead_control *rac,
 		.rac	= rac,
 	};
 
-	iomap_readahead(ops, &ctx, &map);
+	iomap_readahead(map_next, &ctx, &map);
 }
 
 /*

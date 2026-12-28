@@ -133,13 +133,27 @@ pub fn decompress(src: &[u8], out: &mut [u8]) -> Result<usize> {
 /// Returns the number of bytes written (equal to `out.len()` for a well-formed
 /// stream whose length matches the caller's expectation).
 pub fn decompress_with(src: &[u8], out: &mut [u8], ws: &mut Workspace) -> Result<usize> {
+    decode(src, out, ws).map(|(written, _)| written)
+}
+
+/// Decode exactly one stream. Reject trailing data and any output length
+/// other than the declared size supplied by the enclosing format.
+pub fn decompress_exact(src: &[u8], out: &mut [u8]) -> Result<()> {
+    let (written, consumed) = decode(src, out, &mut Workspace::default())?;
+    if written != out.len() || consumed != src.len() {
+        return Err(Error::Malformed("LZFSE stream length mismatch"));
+    }
+    Ok(())
+}
+
+fn decode(src: &[u8], out: &mut [u8], ws: &mut Workspace) -> Result<(usize, usize)> {
     let mut pos = 0usize;
     let mut at = 0usize;
 
     loop {
         let magic = read_u32(src, pos)?;
         match magic {
-            MAGIC_EOS => return Ok(at),
+            MAGIC_EOS => return Ok((at, pos + 4)),
             MAGIC_RAW => {
                 let n_raw = read_u32(src, pos.checked_add(4).ok_or(Error::Truncated)?)? as usize;
                 let data_start = pos.checked_add(8).ok_or(Error::Truncated)?;
@@ -659,6 +673,20 @@ fn read_u16(src: &[u8], at: usize) -> Result<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_stream_checks_both_boundaries() {
+        let src = b"bvx-\x03\0\0\0abcbvx$";
+        let mut out = [0; 3];
+        super::decompress_exact(src, &mut out).unwrap();
+        assert_eq!(&out, b"abc");
+        assert!(super::decompress_exact(src, &mut [0; 2]).is_err());
+        assert!(super::decompress_exact(src, &mut [0; 4]).is_err());
+        assert!(super::decompress_exact(&src[..src.len() - 1], &mut out).is_err());
+        let extra = b"bvx-\x03\0\0\0abcbvx$bvx$";
+        assert!(super::decompress_exact(extra, &mut out).is_err());
+        assert_eq!(super::decompress(extra, &mut out).unwrap(), 3);
+    }
+
     use super::*;
     use alloc::{vec, vec::Vec};
 
