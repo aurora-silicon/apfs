@@ -216,16 +216,10 @@ impl Identity {
                 Ok(())
             }
             IdleAction::Archive => {
-                let stamp = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let mut kept = journal_path.clone().into_os_string();
-                kept.push(format!(".stale-{stamp}"));
-                std::fs::rename(&journal_path, &kept)?;
+                let kept = crate::journal::archive_stale(&journal_path)?;
                 println!(
                     "  note: archived a stale journal with no upgrade record to {}",
-                    std::path::Path::new(&kept).display()
+                    kept.display()
                 );
                 Ok(())
             }

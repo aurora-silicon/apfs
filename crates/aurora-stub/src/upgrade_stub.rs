@@ -1046,22 +1046,13 @@ fn stale_own_journal(ro: &Session, previous: Option<&UpgradeState>) -> Result<bo
     crate::upgrade_host::session_journal_is_stale(ro)
 }
 
-/// Keep a stale journal beside its path as `<journal>.stale-<seconds>`. Only
+/// Keep a stale journal beside its path under a unique dated name. Only
 /// called on a commit, after the preflight checks, just before the first write.
 fn archive_stale_journal(path: &Path) -> Result<()> {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let mut kept = path.as_os_str().to_owned();
-    kept.push(format!(".stale-{stamp}"));
-    fs::rename(path, &kept)?;
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        File::open(dir)?.sync_all()?;
-    }
+    let kept = crate::journal::archive_stale(path)?;
     println!(
         "  note: archived a stale journal from an earlier finished update to {}",
-        Path::new(&kept).display()
+        kept.display()
     );
     Ok(())
 }
@@ -5911,6 +5902,23 @@ mod tests {
             args.stage1_manifest = manifest.clone();
             fs::write(env.tmp.0.join("aura-slim.bin"), b"wrong release").unwrap();
         }
+    }
+
+    #[test]
+    fn stale_archives_preserve_serialized_history() {
+        let tmp = TestDir::new("stale-history");
+        let path = tmp.0.join("upgrade.journal");
+        for history in ["first", "second", "third"] {
+            fs::write(&path, history).unwrap();
+            archive_stale_journal(&path).unwrap();
+            assert!(!path.exists());
+        }
+        let mut saved: Vec<_> = fs::read_dir(&tmp.0)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        saved.sort();
+        assert_eq!(saved, ["first", "second", "third"]);
     }
 
     #[test]

@@ -394,6 +394,37 @@ fn parse_op(f: &[&str]) -> Option<Done> {
     })
 }
 
+/// Keep every stale journal, even when the clock repeats a second.
+/// Only called at commit after the caller has established staleness.
+pub(crate) fn archive_stale(path: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    archive_stale_at(path, stamp)
+}
+
+fn archive_stale_at(path: &Path, stamp: u64) -> Result<PathBuf> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".stale-{stamp}"));
+    let mut kept = PathBuf::from(&name);
+    let mut suffix = 0u64;
+    loop {
+        match archive_exclusive(path, &kept) {
+            Ok(()) => {
+                sync_dir(path)?;
+                return Ok(kept);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.checked_add(1).ok_or(e)?;
+                let mut next = name.clone();
+                next.push(format!(".{suffix}"));
+                kept = next.into();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -450,6 +481,32 @@ mod tests {
             Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_archive_retries_collisions_but_not_a_missing_source() {
+        let dir = std::env::temp_dir().join(format!("stale-archive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let live = dir.join("update.journal");
+        let first = dir.join("update.journal.stale-42");
+        let second = dir.join("update.journal.stale-42.1");
+        let third = dir.join("update.journal.stale-42.2");
+        fs::write(&live, b"first").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), first);
+        fs::write(&live, b"second").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), second);
+        fs::write(&live, b"third").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), third);
+
+        // Restart after the move, before any new journal was created.
+        assert!(!live.exists());
+        assert!(matches!(archive_stale_at(&live, 42),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(second).unwrap(), b"second");
+        assert_eq!(fs::read(third).unwrap(), b"third");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 
