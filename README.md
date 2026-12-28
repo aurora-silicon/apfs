@@ -57,22 +57,25 @@ Encrypted volumes
   **Unlocking a macOS FileVault Data volume with the user's login password
   is untested on hardware.**
 - **Writing to volumes with a key for each file** (how FileVault keeps a
-  Data volume on Apple silicon) is **untested on hardware**. New regular
-  files default to protection class C under the volume key. An
+  Data volume on Apple silicon): new regular files default to protection
+  class C under the volume key, and extended attributes too large to keep
+  inline are written under the volume key too (`crates/apfuse-fs/tests/file_keys.rs`).
+  Cloning a whole file is refused on these volumes, and so is cloning a range
+  of a file's own-key extents to a different offset; volume-key extents clone
+  normally (`ops.rs` `clone_file`, `data.rs`). On a MacBook Air M2 (J413,
+  System Firmware `20457.41.3`), volume-key (`-o rw,experiment`) writes to a
+  disposable macOS 27.2.1 (`26B131`) SEP-encrypted hybrid volume
+  (`incompat 0x41`, `fs_flags 0x100`) — create, 256 KiB writeback, sparse,
+  overwrite + truncate, shifted-offset `FICLONERANGE`, inline and 16 KiB
+  out-of-line xattrs, hardlink, symlink, rename, and unlink — passed cold
+  Linux remount, `apfuse space --check-allocation`, offline macOS 27.2.1
+  `fsck_apfs -n -x` (exit code 0, 0 errors/warnings), and bit-for-bit content
+  and xattr read-back in macOS, with xART unchanged. An
   [experimental build option](docs/encrypted-volume-read-path.md#experimental-file-key-creation)
-  permits requesting a fresh key from the Secure Enclave at creation.
-  Extended attributes too large to keep inline are written under the
-  volume key too (`crates/apfuse-fs/tests/file_keys.rs`). Cloning a whole
-  file is refused on these volumes, and so is cloning a range of a file's
-  own-key extents to a different offset; volume-key extents clone normally
-  (`ops.rs` `clone_file`, `data.rs`). These rules are tested against a
-  software stand-in for the enclave (`tests/file_keys.rs`). The one
-  hardware receipt is partial: on a J413, before this repository's history
-  starts (apfs-linux-rs#6, private archive), macOS 27.2.1 `fsck_apfs` found
-  0 errors and 0 warnings and read back bit for bit the files, symlink and
-  xattrs Linux had written on two disposable volumes, one with a hardware
-  key and one with a passphrase. That run predated `incompat 0x40` support
-  and `apfs-linux-rs#37`, so it does not cover the current code.
+  permits requesting a fresh key from the Secure Enclave at creation; that
+  `own_keys` path is still **untested against macOS on hardware** (blocked on
+  the kernel `apple_sep` driver returning `NEW_PFK class 3 status -2` on this
+  volume, with clean rollback and unchanged xART).
 - A writable kernel mount of an encrypted volume whose keys the platform
   cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
 - **Snapshots of encrypted volumes** mount read-only with the live volume's
@@ -90,9 +93,9 @@ Other limits
   `-o experiment`. The writer validates and preserves the physical key-upgrade
   tree, refuses mutating files marked `KEY_UPGRADE_IN_PROGRESS`, and refuses
   creating or deleting snapshots on these volumes. Volumes with an unsupported
-  `0x40`/`0x100` layout fall back to read-only. Hardware macOS `fsck_apfs`
-  round-trip testing on a disposable macOS 27.2.1 encrypted volume is still
-  pending.
+  `0x40`/`0x100` layout fall back to read-only. Verified on a disposable
+  macOS 27.2.1 (`26B131`, System Firmware `20457.41.3`) SEP-encrypted volume on
+  J413 with offline `fsck_apfs -n -x` (exit code 0) and bit-for-bit read-back.
 - **Sealed System volumes** are read-only; writing one is refused.
 - **Snapshots made by Linux are new.** Creating and deleting snapshots from
   Linux is covered by the KVM suites and checked with macOS's `fsck_apfs`
