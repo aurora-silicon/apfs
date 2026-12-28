@@ -146,6 +146,9 @@ impl QualificationTable {
         if schema_version != 1 {
             refuse!("unsupported qualification table schema_version {schema_version} (expected 1)");
         }
+        if doc.get("release_approvals").is_some() {
+            refuse!("qualification requires evidence for the exact SoC, board, version and build");
+        }
         let expected_blocks = parse_unique_strings(&doc, "expected_blocks")?;
         let expected_checks = parse_unique_strings(&doc, "expected_checks")?;
         if expected_blocks.is_empty() {
@@ -594,6 +597,19 @@ mod tests {
           ]
         }"#;
         let table = QualificationTable::parse(json).unwrap();
+        let broad = json.replacen(
+            r#""rows": ["#,
+            r#""release_approvals": [{"firmware":"27.2","approved_by":"test"}], "rows": ["#,
+            1,
+        );
+        assert!(QualificationTable::parse(&broad).is_err());
+        for (soc, board, build) in [
+            ("t6040", "j616s", "26B123a"),
+            ("t6040", "j616c", "26B123"),
+            ("t6030", "j616s", "26B123"),
+        ] {
+            assert!(!table.evaluate(soc, board, "27.2", Some(build)).qualified);
+        }
         let ok = table.evaluate("t6040", "j616s", "27.2", Some("26B123"));
         assert!(ok.qualified && ok.fwabi_ok && ok.hardware_ok);
         assert_eq!(

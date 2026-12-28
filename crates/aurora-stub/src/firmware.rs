@@ -1161,13 +1161,13 @@ fn require_live_floor(
     let required = numeric(Some(target), "target firmware", false)?;
     let system = numeric(running, "running system firmware", false)?;
     if version_slices_gt(&required, &system) {
-        refuse!("running system firmware is below {target}; update system firmware first");
+        refuse!("running system firmware is below {target}. Update macOS to {target} or later with Software Update before retrying");
     }
     let minimum = numeric(target_iboot, "target iBoot", true)?;
     let current = numeric(iboot1, "system iBoot1", true)?;
     if version_slices_gt(&minimum, &current) {
         refuse!(
-            "system iBoot1 {} is below target {}; update system firmware first",
+            "system iBoot1 {} is below target {}. Check for macOS updates in Software Update before retrying",
             iboot1.unwrap_or_default(),
             target_iboot.unwrap_or_default()
         );

@@ -8,6 +8,11 @@ untouched.
 
 ## Interactive preview and staging
 
+The shipped table has no qualified in-place upgrade from a 13.5 stub.
+Keep that installation as it is. If you need 27.2, make a separate
+installation alongside it. A successful upgrade from a different starting
+release cannot establish that a 13.5 upgrade works on your model.
+
 Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 `sudo aurora-stub upgrade-aura --dry-run` for a Stage 1 preview. Without
 `--device`, both commands match the booted volume group to a unique APFS
@@ -243,7 +248,15 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
 
 ## Two-trip fallback (`--two-trip`) and future zero-trip path
 
-- **`--two-trip`**: performs preflight, verified backups, optional growth,
+Automatic selection accepts `--two-trip`, `--step2` and `--launcher-file`
+only for a new stub upgrade. Automatic two-trip mode still needs a verified
+paired fallback and a sealed macOS installation. It cannot retire the only
+paired startup group. It checks for a common owner in all three Preboot
+records before staging and checks the records again before changing startup
+selection. If a record is missing, check `owner-sync` before retrying.
+Only Recovery can confirm that the owner can authorize the stub.
+
+- **`--two-trip`** performs preflight, verified backups, optional growth,
   unified staging, temporary NVRAM default swap, and `policy-retire`, then stops
   without calling `/dev/sep-pnon`. The user authorizes the stub in Fallback
   Recovery (Apple Startup Disk) and then enters paired 1TR on a second hold-power
@@ -268,7 +281,9 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 - A tuple qualifies only when the exact `(soc, board, firmware, build)` matches,
   every expected `fwabi` block is `merged` or `not_applicable`, every expected
   `hardware` check is `pass` or `not_applicable`, `evidence` is non-empty, and
-  `qualified` is `true`. Partial data never qualifies.
+  `qualified` is `true`. Partial data never qualifies. A table containing
+  `release_approvals` is rejected. A version alone cannot qualify a model
+  or another build.
 
 ## Rollback and crash-safety boundaries
 

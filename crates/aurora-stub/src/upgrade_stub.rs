@@ -1114,14 +1114,19 @@ fn run_aura<S: StartupControl>(args: &Args, startup: &mut S) -> Result<()> {
         refuse!("cannot confirm the system firmware floor");
     };
     let sfr = firmware::validate_version(&sfr)?;
+    let minimum = if firmware::version_gt(&installed.version, "27.2") {
+        installed.version.as_str()
+    } else {
+        "27.2"
+    };
+    if firmware::version_gt(minimum, &sfr) {
+        refuse!("system firmware {sfr} is below the required floor of {minimum}. Update macOS to {minimum} or later with Software Update before retrying");
+    }
     if !ro.is_image {
         let facts = crate::sysfw::gather(Some(&args.isc), Path::new("/proc/device-tree/chosen"), Path::new("/sys/class/mtd"));
-        if !facts.running_firmware_meets("27.2") {
+        if !facts.running_firmware_meets(minimum) {
             refuse!("cannot confirm running system firmware and iBoot1 for Stage 1");
         }
-    }
-    if firmware::version_gt(&installed.version, &sfr) || firmware::version_gt("27.2", &sfr) {
-        refuse!("the system firmware is below the required floor");
     }
     let Some(active) = boot::active(&ro.stub, Role::Preboot)? else {
         refuse!("no active boot directory");
@@ -2496,6 +2501,13 @@ where
 
     // Read-only owner record check on stub Preboot.
     let missing_owner_files = check_stub_owner_files(&ro.stub)?;
+    // Automatic two-trip selection has no owner-sync step. Recovery
+    // will need an existing owner on the target even with a fallback.
+    let two_trip_owner = if args.peers.is_some() && args.policy_mode == PolicyMode::TwoTrip {
+        Some(two_trip_owner_records(&ro.stub, args.owner)?)
+    } else {
+        None
+    };
     if missing_owner_files.is_empty() {
         println!("  owner records: present on stub Preboot");
     } else {
@@ -2877,6 +2889,11 @@ where
             },
             false,
         )?;
+        if let Some(before) = two_trip_owner
+            && two_trip_owner_records(&ro_after.stub, args.owner)? != before
+        {
+            refuse!("owner records changed during staging. Keep the upgrade records and do not reboot");
+        }
         firmware::policy_preflight(&ro_after.stub, &args.isc)?
     };
 
@@ -4047,6 +4064,29 @@ fn owner_refresh_needed(stub: &Stub, user: &[u8; 16]) -> Result<bool> {
     Ok(false)
 }
 
+/// Check record agreement only. Authorization still happens in Recovery.
+fn two_trip_owner_records(stub: &Stub, requested: Option<[u8; 16]>) -> Result<[u8; 32]> {
+    use std::collections::BTreeSet;
+    let mut common: Option<BTreeSet<[u8; 16]>> = None;
+    let mut digest = Sha256::new();
+    for name in owner::OWNER_FILES {
+        let path = format!("{}/var/db/{name}", stub.vgid_text());
+        let Some(bytes) = stub.read_optional(Role::Preboot, &path, 1 << 20)? else {
+            refuse!("missing {name} on stub Preboot. Complete owner-sync before a two-trip upgrade");
+        };
+        let users = owner::record_users(name, &bytes)?;
+        common = Some(match common {
+            None => users,
+            Some(prior) => prior.intersection(&users).copied().collect(),
+        });
+        digest.update(&sha256(&bytes));
+    }
+    if !common.is_some_and(|users| users.iter().any(|id| requested.is_none_or(|want| want == *id))) {
+        refuse!("no matching owner across all three stub Preboot records. Check owner-sync before upgrading");
+    }
+    Ok(digest.finish())
+}
+
 fn check_stub_owner_files(stub: &Stub) -> Result<Vec<&'static str>> {
     let vgid = stub.vgid_text();
     let mut missing = Vec::new();
@@ -4598,6 +4638,7 @@ fn yes(b: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod automatic_two_trip;
     use super::*;
     use crate::bootpolicy::{HEADER_LEN, REPLY_MAGIC, REQUEST_MAGIC, Transport};
     use crate::hash::{hex_upper, sha384};

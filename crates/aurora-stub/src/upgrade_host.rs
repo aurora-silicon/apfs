@@ -465,11 +465,8 @@ pub fn configure(args: &mut Args) -> Result<()> {
         || args.owner_container.is_some()
         || args.owner_mount.is_some()
         || args.allow_stub_owner
-        || args.step2.is_some()
-        || !args.launcher_files.is_empty()
         || args.poweroff
         || args.fallback_default
-        || args.two_trip
         || args.qualified_data.is_some()
         || args.apticket.is_some()
         || args.tss_url.is_some()
@@ -483,6 +480,11 @@ pub fn configure(args: &mut Args) -> Result<()> {
         && !args.upgrade_rollback
         && !args.upgrade_verify
         && args.mode != Some(firmware::Mode::Finalize);
+    if (args.two_trip || args.step2.is_some() || !args.launcher_files.is_empty())
+        && (!staging || args.command != "upgrade-stub")
+    {
+        refuse!("Recovery and launcher options apply only to a new stub upgrade");
+    }
     if args.dev_allow_unqualified && (!staging || args.command != "upgrade-stub") {
         refuse!("development qualification overrides apply only to a new stub upgrade");
     }
