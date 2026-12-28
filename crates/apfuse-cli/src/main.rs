@@ -61,7 +61,7 @@ fn usage() -> ExitCode {
          snapshot list <image>            what the volume has been frozen as\n  \
          snapshot create <name> <image>   freeze the volume under a name\n  \
          snapshot delete <name> <image>   let a snapshot go\n  \
-         format [--name=N] [--role=R] [--case-sensitive] [--block-size=B] [--blocks=N] [--max-volumes=M] [--uuid=U] <image>\n  \
+         format [--name=N] [--role=R] [--case-sensitive] [--block-size=B] [--blocks=N] [--max-volumes=M] [--uuid=U] [--force] <image>\n  \
          volume create <name> [--role=R] [--group=U|--group-with=S|U] [--case-sensitive] [--reserve=N] [--quota=N] [--uuid=U] <image>\n  \
          volume delete (--volume=SLOT|--volume_uuid=UUID) <image>\n  \
          resize <blocks> <image>          grow or shrink a container to <blocks> blocks\n"
@@ -170,6 +170,7 @@ fn main() -> ExitCode {
                 (cmd == "format" || (cmd == "volume" && volume_subcmd == Some("create")))
                     && value.is_none()
             }
+            "force" => cmd == "format" && value.is_none(),
             "group" | "group-with" | "reserve" | "quota" => {
                 cmd == "volume"
                     && volume_subcmd == Some("create")
@@ -401,7 +402,7 @@ fn main() -> ExitCode {
                 max_file_systems,
                 initial_volume,
             };
-            format_cmd(dev, opts)
+            format_cmd(dev, opts, has("force"))
         }
         "volume" => match volume_subcmd {
             Some("create") => {
@@ -1849,10 +1850,39 @@ fn snapshot_delete(target: VolumeTarget, name: String) -> apfuse_core::Result<()
     Ok(())
 }
 
+/// What the start of a device already holds, if anything.
+///
+/// Partition tables, volume headers and file systems all keep something in the
+/// first 128 KiB, the furthest being the btrfs superblock at 64 KiB.
+fn contents(dev: &dyn Device) -> apfuse_core::Result<Option<&'static str>> {
+    let len = dev.size().unwrap_or(0).min(128 * 1024) as usize;
+    let mut head = vec![0u8; len];
+    dev.read_at(0, &mut head)
+        .map_err(|_| apfuse_core::Error::Io)?;
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    Ok(if at(32, b"NXSB") {
+        Some("an APFS container")
+    } else if at(512, b"EFI PART") || at(4096, b"EFI PART") {
+        Some("a partition table")
+    } else if head.iter().any(|&b| b != 0) {
+        Some("data")
+    } else {
+        None
+    })
+}
+
 fn format_cmd(
     dev: Arc<dyn Device>,
     opts: apfuse_fs::manage::FormatOptions,
+    force: bool,
 ) -> apfuse_core::Result<()> {
+    if !force && let Some(what) = contents(&*dev)? {
+        eprintln!(
+            "apfuse: this device already holds {what}, and formatting it would destroy that; \
+             pass --force if that is what you want"
+        );
+        return Err(apfuse_core::Error::Exists);
+    }
     let cx = apfuse_fs::manage::format_container(dev, opts)?;
     println!(
         "formatted container {} ({} blocks of {} bytes, {} volumes)",
@@ -1953,6 +1983,50 @@ mod tests {
         }
         fn flush(&self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[test]
+    fn format_leaves_a_device_that_holds_something_alone() {
+        let apfs = {
+            let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 4 << 20])));
+            format_cmd(
+                Arc::clone(&dev) as Arc<dyn Device>,
+                FormatOptions::default(),
+                false,
+            )
+            .expect("an empty device is formatted");
+            dev.0.lock().unwrap().clone()
+        };
+        let with = |offset: usize, magic: &[u8]| {
+            let mut image = vec![0u8; 4 << 20];
+            image[offset..offset + magic.len()].copy_from_slice(magic);
+            image
+        };
+        for (what, image) in [
+            ("an APFS container", apfs),
+            ("a partition table", with(512, b"EFI PART")),
+            ("a partition table", with(4096, b"EFI PART")),
+            ("data", with(0, b"LUKS\xba\xbe")),
+            ("data", with(1080, &[0x53, 0xef])),
+            ("data", with(65600, b"_BHRfS_M")),
+        ] {
+            let dev = Arc::new(MemDev(Mutex::new(image.clone())));
+            assert_eq!(contents(&*dev).expect("readable"), Some(what));
+            assert_eq!(
+                format_cmd(
+                    Arc::clone(&dev) as Arc<dyn Device>,
+                    FormatOptions::default(),
+                    false
+                ),
+                Err(apfuse_core::Error::Exists),
+                "{what}"
+            );
+            assert!(
+                *dev.0.lock().unwrap() == image,
+                "{what}: a refusal writes nothing"
+            );
+            format_cmd(dev, FormatOptions::default(), true).expect("--force formats it");
         }
     }
 
