@@ -702,3 +702,33 @@ case-sensitive volume — device nodes, fifos, set-user-ID binaries, capability
 attributes, access control lists, five hundred entries — leaves a volume that
 `fsck_apfs` still calls clean, and macOS lists the Linux attributes alongside
 its own.
+
+## Hybrid per-file-key volumes and the key-upgrade tree (`incompat 0x40`)
+
+Modern encrypted macOS volumes use a hybrid encryption mode flagged by
+`apfs_fs_flags & 0x100` (`HYBRID_PFK`, part of the mutually exclusive 3-bit
+encryption mode `apfs_fs_flags & 0x109` alongside `UNENCRYPTED` `0x1` and
+`ONEKEY` `0x8`). Unless the compact-footprint read-only-compatible feature
+(`0x2`) is set, every `HYBRID_PFK` volume also sets
+`apfs_incompatible_features & 0x40` (`KEY_UPGRADE_TREE`) and owns a physical
+fixed-KV B-tree (`key_upgrade_tree_type` at `+0x414 = 0x40000002`,
+`key_upgrade_tree_oid` at `+0x418 != 0`, subtype `0x20`, 8-byte inode
+`private_id` key, 24-byte rolling progress value) that tracks background
+re-encryption of volume-keyed extents to per-file-keyed extents.
+
+On a `HYBRID_PFK` volume:
+
+* Ordinary regular files and out-of-line extended attributes use the volume
+  encryption key (`default_crypto_id = 4`, `PROT_CLASS_EXPLICIT` clear) with
+  `FEXT_CRYPTO_FLAG` set and `fext.crypto_id = fext.phys_block_num`.
+* Per-file-keyed files (`default_crypto_id >= 16`, version 6.0 two-tier
+  wrapped keys) in protection classes 3, 4 or 7 must carry
+  `PROT_CLASS_EXPLICIT` (`0x8`) unless `KEY_UPGRADE_IN_PROGRESS` (`0x00800000`)
+  is set.
+* An inode carrying `KEY_UPGRADE_IN_PROGRESS` has an active entry in the
+  key-upgrade tree; writers that do not update that tree must refuse data,
+  extent, `ResourceFork` xattr, clone and last-link removal mutations on it.
+* Because the key-upgrade tree is `OBJ_PHYSICAL` rather than omap-mapped, its
+  blocks are preserved across checkpoints (along with extended superblock bytes
+  `+0x420..+0x478`), reclaimed on volume deletion, and snapshots must deep-copy
+  or refuse the volume rather than sharing the physical tree root.

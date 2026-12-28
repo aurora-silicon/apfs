@@ -62,12 +62,6 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             Some("writing an encrypted volume is experimental (-o experiment)")
         }
         apfuse_core::Error::Unsupported {
-            feature: "volume incompatible",
-            bits,
-        } if *bits == apfuse_core::volume::incompat::RESERVED_40 => Some(
-            "it carries macOS 27's incompatible feature 0x40, which is not understood for writing",
-        ),
-        apfuse_core::Error::Unsupported {
             feature: "container read-only compatible",
             ..
         } => Some("the container carries an unsupported read-only-compatible feature"),
@@ -260,14 +254,7 @@ mod tests {
         assert!(
             read_only_reason(&Error::Unsupported {
                 feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40,
-            })
-            .is_some()
-        );
-        assert!(
-            read_only_reason(&Error::Unsupported {
-                feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40 | 0x80,
+                bits: 0x80,
             })
             .is_none()
         );

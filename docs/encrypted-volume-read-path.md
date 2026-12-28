@@ -16,11 +16,17 @@ volumes with a key for each file, not yet tried on hardware.**
   passphrase, as a FileVault volume should, and was left alone.
 - A volume with a key for each file, which is how FileVault keeps a Data
   volume on Apple silicon, can be mounted for writing with `-o experiment`
-  (without it, it mounts read-only), unless macOS 27 made it: macOS 27 sets
-  incompatible feature 0x40, which the write path does not understand yet,
-  so such a volume mounts read-only. By default new regular files
+  (without it, it mounts read-only), including modern hybrid per-file-key
+  volumes carrying `fs_flags 0x100` and `incompat 0x40` (the physical
+  key-upgrade rolling B-tree at superblock `+0x418`). The writer validates the
+  `0x40`/`0x100` coupling and key-upgrade tree header at open, preserves the
+  physical tree and extended superblock fields across checkpoints, refuses
+  mutating inodes actively marked `KEY_UPGRADE_IN_PROGRESS` (`0x00800000`), and
+  refuses snapshot creation/deletion on `0x40` volumes until physical tree
+  deep-copy is implemented. By default new regular files
   are created as protection class C and written under the volume key
-  (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`), and the module logs that it does so
+  (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`, `PROT_CLASS_EXPLICIT` clear), and the
+  module logs that it does so
   (`crates/apfuse-fs/src/ops.rs`, `crates/apfs-kmod/src/mount.rs`).
   Extended attributes too large to keep inline are written under the volume
   key as well. Cloning
@@ -41,9 +47,9 @@ It requires `rw,experiment,own_keys` together, a writable live encrypted
 volume with `ONEKEY` clear, a unique nonzero volume UUID, 4096-byte blocks
 and SEP-backed keys. An unsupported request fails before orphan recovery.
 Shared mounts must agree on the policy and remounts cannot enable it.
-Incompatible feature `0x40` still prevents writes.
 
-Each new regular file gets an empty stream, a stream reference and a
+Each new regular file gets an empty stream, a stream reference,
+`PROT_CLASS_EXPLICIT` (required on `0x100` volumes for classes 3, 4 and 7) and a
 `CRYPTO_STATE` under its inode ID in one transaction. The key returned by
 `apfs_sep_new_file_key` is discarded after wrapping. The first I/O unwraps the
 stored record through the normal read path. This lets a failed create reuse
@@ -53,9 +59,9 @@ usual policy. Own-key extents use logical block numbers as tweaks.
 
 **This layout still needs macOS validation.** Before any hardware write,
 compare a macOS-created empty keyed file and its first extent on an isolated
-disposable container. Check the inode ID, stream records, class C without
+disposable container. Check the inode ID, stream records, class C with
 `PROT_CLASS_EXPLICIT`, version 6.0, zero cpflags, metadata OS version,
-revision 1 and the descriptor and extent reference counts. Validate
+revision and the descriptor and extent reference counts. Validate
 synchronous I/O and page-cache writeback, a cold reopen from each OS,
 content hashes and offline filesystem checks before considering wider use.
 A revert cannot remove records already written to disk.
@@ -132,10 +138,10 @@ state of each file with its own key, so a file since deleted from the live
 volume still opens.
 
 The unlock follows the live superblock. A frozen superblock that differs from
-it in whether the volume is encrypted, or in whether it has one key
-(`ONEKEY`), is refused as malformed. While the live volume has an encryption
-rolling state its snapshots are refused, as the volume is. Mounting a snapshot
-through the Secure Enclave has not been tried on hardware yet.
+it in its encryption mode (`UNENCRYPTED`, `ONEKEY`, or `HYBRID_PFK`), is
+refused as malformed. While the live volume has an encryption rolling state its
+snapshots are refused, as the volume is. Mounting a snapshot through the Secure
+Enclave has not been tried on hardware yet.
 
 ### Writing
 

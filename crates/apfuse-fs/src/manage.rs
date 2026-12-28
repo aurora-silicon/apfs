@@ -1487,6 +1487,30 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         }
     }
 
+    // Per-file-key upgrade rolling tree (physical, present on `incompat 0x40` volumes).
+    let key_upgrade_root = sb.key_upgrade_tree_oid.get() as Paddr;
+    if key_upgrade_root != 0 {
+        for node_paddr in crate::write::physical_tree_nodes(key_upgrade_root, |at| {
+            let expected = if at == key_upgrade_root {
+                ObjType::BTREE
+            } else {
+                ObjType::BTREE_NODE
+            };
+            let blk = cx.read_checked(at, expected)?;
+            let hdr = pod::read::<ObjPhys>(&blk)
+                .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+            if !hdr.storage().is_physical()
+                || hdr.oid.get() != at as u64
+                || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+            {
+                return Err(Error::Malformed("invalid key-upgrade tree node"));
+            }
+            Ok(blk)
+        })? {
+            add_run(node_paddr as u64, 1)?;
+        }
+    }
+
     // Sealed/fext physical tree and every non-hole file extent recorded inside.
     let has_fext_tree = sb.fext_tree_oid.get() != 0
         && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL;
@@ -3378,10 +3402,95 @@ mod tests {
     }
 
     #[test]
+    fn delete_volume_reclaims_key_upgrade_tree_blocks() {
+        use apfuse_core::btree::{BtreeNodeHeader, NLoc, btnode};
+
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone(),
+            FormatOptions {
+                max_file_systems: Some(3),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .unwrap();
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Hybrid")).unwrap();
+        let bs = cx.block_size() as usize;
+        let mut txn = cx.begin().unwrap();
+        let ku_root = txn.alloc(1).unwrap();
+        let mut block = txn.take_block();
+        let xid = txn.xid();
+        let hdr = BtreeNodeHeader {
+            o: ObjPhys {
+                cksum: U64::new(0),
+                oid: U64::new(ku_root as u64),
+                xid: U64::new(xid),
+                ty: U32::new(Storage::PHYSICAL | ObjType::BTREE.0),
+                subtype: U32::new(ObjType::KEY_UPGRADE_TREE.0),
+            },
+            flags: U16::new(btnode::ROOT | btnode::LEAF | btnode::FIXED_KV_SIZE),
+            level: U16::new(0),
+            nkeys: U32::new(0),
+            table_space: NLoc {
+                off: U16::new(0),
+                len: U16::new(32),
+            },
+            free_space: NLoc {
+                off: U16::new(0),
+                len: U16::new((bs - 56 - 32 - 40) as u16),
+            },
+            key_free_list: NLoc::default(),
+            val_free_list: NLoc::default(),
+        };
+        block[..56].copy_from_slice(pod::as_bytes(&hdr));
+        let info = BtreeInfo {
+            fixed: BtreeInfoFixed {
+                flags: U32::new(tree_flag::PHYSICAL),
+                node_size: U32::new(bs as u32),
+                key_size: U32::new(8),
+                val_size: U32::new(24),
+            },
+            longest_key: U32::new(0),
+            longest_val: U32::new(0),
+            key_count: U64::new(0),
+            node_count: U64::new(1),
+        };
+        block[bs - 40..].copy_from_slice(pod::as_bytes(&info));
+        checksum::seal(&mut block);
+        txn.stage(ku_root, block).unwrap();
+        let (_, cx) = txn.commit().unwrap();
+        cx.record_clean_unmount().unwrap();
+
+        let sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+        let mut image = dev.snapshot();
+        let sb_blk = &mut image[sb_paddr * bs..(sb_paddr + 1) * bs];
+        let sb = pod::read_mut::<ApfsSuperblock>(sb_blk).unwrap();
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | vol_incompat::KEY_UPGRADE_TREE);
+        sb.fs_flags = U64::new(
+            (sb.fs_flags.get() & !fs_flag::CRYPTO_FLAGS)
+                | fs_flag::HYBRID_PFK
+                | fs_flag::ALWAYS_CHECK_EXTENTREF,
+        );
+        sb.key_upgrade_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+        sb.key_upgrade_tree_oid = U64::new(ku_root as u64);
+        sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 1);
+        checksum::seal(sb_blk);
+
+        let dev = MemDev::from_bytes(image);
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        assert!(is_block_allocated(&cx, ku_root as u64));
+        let next = delete_volume(&cx, slot_sel(1)).unwrap();
+        let next = push_commits(next, 6);
+        assert!(!is_block_allocated(&next, ku_root as u64));
+        check_invariants(&next);
+    }
+
+    #[test]
     fn delete_volume_refuses_unsupported_features() {
         for (incompat, rocompat, locked) in [
-            (vol_incompat::RESERVED_40, 0, true),
             (0x80, 0, true),
+            (0x100, 0, true),
             (0, 1, false),
         ] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, locked);
@@ -3393,7 +3502,7 @@ mod tests {
 
     #[test]
     fn group_with_refuses_to_rewrite_unsupported_peer() {
-        for (incompat, rocompat) in [(vol_incompat::RESERVED_40, 0), (0, 1)] {
+        for (incompat, rocompat) in [(0x80, 0), (0, 1)] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, false);
             let mut opts = VolumeOptions::new("New");
             opts.group_with = Some(slot_sel(1));

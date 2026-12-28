@@ -247,6 +247,12 @@ impl VolumeWriter {
     #[cfg(feature = "rw")]
     pub fn create_snapshot(&mut self, txn: &mut Transaction, name: &[u8]) -> Result<Xid> {
         txn.select_volume_space(&self.sb)?;
+        if self.sb.has_key_upgrade_tree() || self.sb.key_upgrade_tree_oid.get() != 0 {
+            return Err(Error::Unsupported {
+                feature: "snapshots on a volume with a key-upgrade tree",
+                bits: apfuse_core::volume::incompat::KEY_UPGRADE_TREE,
+            });
+        }
         if name.is_empty() || name.len() > 255 || name.contains(&0) {
             return Err(Error::Invalid("snapshot name"));
         }
@@ -481,6 +487,12 @@ impl VolumeWriter {
     /// stays, which is what the merge below works out.
     pub fn delete_snapshot(&mut self, txn: &mut Transaction, name: &[u8]) -> Result<()> {
         txn.select_volume_space(&self.sb)?;
+        if self.sb.has_key_upgrade_tree() || self.sb.key_upgrade_tree_oid.get() != 0 {
+            return Err(Error::Unsupported {
+                feature: "snapshots on a volume with a key-upgrade tree",
+                bits: apfuse_core::volume::incompat::KEY_UPGRADE_TREE,
+            });
+        }
         let all = self.snapshots_here(txn)?;
         let Some(at) = all.iter().position(|s| s.name == name) else {
             return Err(Error::NotFound);

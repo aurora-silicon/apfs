@@ -175,7 +175,7 @@ obj_types! {
     SNAP_META_EXT      = 0x1d, "snap_meta_ext";
     INTEGRITY_META     = 0x1e, "integrity_meta";
     FEXT_TREE          = 0x1f, "fext_tree";
-    RESERVED_20        = 0x20, "reserved_20";
+    KEY_UPGRADE_TREE   = 0x20, "key_upgrade_tree";
     TEST               = 0xff, "test";
 }
 

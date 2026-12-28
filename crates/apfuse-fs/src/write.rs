@@ -314,6 +314,9 @@ pub(crate) fn check_volume_write_features(sb: &ApfsSuperblock) -> Result<()> {
     if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
         return Err(Error::ReadOnly);
     }
+    if !sb.valid_key_upgrade_layout() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
     Ok(())
 }
 
@@ -360,6 +363,29 @@ impl VolumeWriter {
                 feature: "encryption rolling in progress",
                 bits: sb.er_state_oid.get(),
             });
+        }
+        if sb.has_key_upgrade_tree() {
+            let paddr = sb.key_upgrade_tree_oid.get() as Paddr;
+            let block = cx.read_checked(paddr, ObjType::BTREE)?;
+            let hdr = pod::read::<ObjPhys>(&block)
+                .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+            if !hdr.storage().is_physical()
+                || hdr.oid.get() != sb.key_upgrade_tree_oid.get()
+                || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+            {
+                return Err(Error::Malformed("invalid key-upgrade tree header"));
+            }
+            let node = apfuse_core::btree::Node::new(&block, 8, 24)
+                .ok_or(Error::Malformed("invalid key-upgrade tree node"))?;
+            let Some(info) = node.info() else {
+                return Err(Error::Malformed("key-upgrade tree root missing info"));
+            };
+            if !node.is_fixed()
+                || info.fixed.key_size.get() != 8
+                || info.fixed.val_size.get() != 24
+            {
+                return Err(Error::Malformed("invalid key-upgrade tree layout"));
+            }
         }
         let omap_header = sb.omap_oid.get() as Paddr;
         let omap = cx.load_omap(omap_header)?;
