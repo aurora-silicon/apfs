@@ -11,8 +11,11 @@ use crate::Error;
 
 const MARKER: &[u8] = b"STACKBOT";
 const VERSION: &[u8] = b"##m1n1_ver##";
+const AURA_VERSION: &[u8] = b"##aura_ver##";
 const AURA_STAGE1_VERSION: &[u8] = b"chosen.aurora,aura-stage1-version=";
 const MACHO_MAGIC: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+const AURA_SIG_TRAILER_MAGIC: &[u8] = b"AURSIGT1";
+const AURA_SIG_HEADER_MAGIC: &[u8] = b"aura_sig";
 
 const CFG_MAGIC: &[u8; 16] = b"AURORA-S1-CFG01\0";
 const CFG_VERSION: u32 = 1;
@@ -53,6 +56,46 @@ pub fn version(object: &[u8]) -> Option<String> {
     let text = &object[i + AURA_STAGE1_VERSION.len()..];
     let end = text.iter().position(|&b| b == 0)?;
     (end > 0).then(|| String::from_utf8_lossy(&text[..end]).into_owned())
+}
+
+/// Strip an optional `AURSIGT1` signature trailer from a composed Stage 2 image.
+pub fn strip_aura_sig_trailer(image: &[u8]) -> &[u8] {
+    if image.len() >= 16 && &image[image.len() - 8..] == AURA_SIG_TRAILER_MAGIC {
+        let raw_off = u64::from_le_bytes(
+            image[image.len() - 16..image.len() - 8]
+                .try_into()
+                .unwrap_or([0; 8]),
+        );
+        if let Some(end_u64) = raw_off.checked_add(8)
+            && let (Ok(off), Ok(end)) = (usize::try_from(raw_off), usize::try_from(end_u64))
+            && end <= image.len() - 16
+            && &image[off..end] == AURA_SIG_HEADER_MAGIC
+        {
+            return &image[..off];
+        }
+    }
+    image
+}
+
+/// Extract the `##aura_ver##` version marker from a Stage 2 image, if present.
+pub fn aura_stage2_version(object: &[u8]) -> Option<String> {
+    let body = strip_aura_sig_trailer(object);
+    let i = find(body, AURA_VERSION)?;
+    let text = &body[i + AURA_VERSION.len()..];
+    let limit = text.len().min(129);
+    let end = text[..limit].iter().position(|&b| b == 0)?;
+    if end == 0 {
+        return None;
+    }
+    let tag = &text[..end];
+    tag.iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        .then(|| String::from_utf8_lossy(tag).into_owned())
+}
+
+/// Extract the Stage 2 version marker (`##aura_ver##`, falling back to legacy `##m1n1_ver##`).
+pub fn stage2_version(object: &[u8]) -> Option<String> {
+    aura_stage2_version(object).or_else(|| version(strip_aura_sig_trailer(object)))
 }
 
 /// The variables carried by `object`, from an `AURORA-S1-CFG01` in-image

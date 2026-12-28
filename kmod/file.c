@@ -148,9 +148,7 @@ mapped:
 	return 0;
 }
 
-const struct iomap_ops apfs_iomap_ops = {
-	.iomap_begin	= apfs_iomap_begin,
-};
+APFS_DEFINE_IOMAP(apfs_iomap_next, apfs_iomap_begin, NULL)
 
 static bool apfs_iomap_valid(struct inode *inode, const struct iomap *iomap)
 {
@@ -335,7 +333,7 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to)
 	err = apfs_reserve_hold(inode, &hold, from, end - from);
 	if (err)
 		return err;
-	err = iomap_zero_range(inode, from, end - from, &did_zero, &apfs_iomap_ops,
+	err = iomap_zero_range(inode, from, end - from, &did_zero, apfs_iomap_next,
 			       &apfs_write_ops, &(struct apfs_crypt_map){});
 	if (err || !did_zero) {
 		apfs_unreserve_release(inode, &hold, round_down(from, bs), end);
@@ -356,18 +354,18 @@ static bool apfs_compressed(const struct inode *inode);
 static int apfs_read_folio(struct file *file, struct folio *folio)
 {
 	if (apfs_encrypted(folio->mapping->host))
-		apfs_crypt_read_folio(folio, &apfs_iomap_ops);
+		apfs_crypt_read_folio(folio, apfs_iomap_next);
 	else
-		iomap_bio_read_folio(folio, &apfs_iomap_ops);
+		iomap_bio_read_folio(folio, apfs_iomap_next);
 	return 0;
 }
 
 static void apfs_readahead(struct readahead_control *rac)
 {
 	if (apfs_encrypted(rac->mapping->host))
-		apfs_crypt_readahead(rac, &apfs_iomap_ops);
+		apfs_crypt_readahead(rac, apfs_iomap_next);
 	else
-		iomap_bio_readahead(rac, &apfs_iomap_ops);
+		iomap_bio_readahead(rac, apfs_iomap_next);
 }
 
 /* An encrypted file's blocks are of no use to anything that reads them raw. */
@@ -375,7 +373,7 @@ static sector_t apfs_bmap(struct address_space *mapping, sector_t block)
 {
 	if (apfs_encrypted(mapping->host))
 		return 0;
-	return iomap_bmap(mapping, block, &apfs_iomap_ops);
+	return iomap_bmap(mapping, block, apfs_iomap_next);
 }
 
 /*
@@ -713,9 +711,7 @@ static int apfs_swap_iomap_begin(struct inode *inode, loff_t pos, loff_t length,
 	return ret;
 }
 
-static const struct iomap_ops apfs_swap_iomap_ops = {
-	.iomap_begin	= apfs_swap_iomap_begin,
-};
+APFS_DEFINE_IOMAP(apfs_swap_iomap_next, apfs_swap_iomap_begin, NULL)
 
 /*
  * Swap writes directly to the block device, bypassing APFS encryption and
@@ -736,7 +732,7 @@ static int apfs_swap_activate(struct swap_info_struct *sis, struct file *file,
 		return -EINVAL;
 	apfs_flush_reaps(inode->i_sb);
 	guard(rwsem_read)(&sbi->swap_lock);
-	ret = iomap_swapfile_activate(sis, file, span, &apfs_swap_iomap_ops);
+	ret = iomap_swapfile_activate(sis, file, span, apfs_swap_iomap_next);
 	if (ret >= 0)
 		atomic_inc(&sbi->swapfiles);
 	return ret;
@@ -918,7 +914,7 @@ static ssize_t apfs_buffered_write(struct kiocb *iocb, struct iov_iter *from)
 	if (err)
 		return err;
 	iov_iter_truncate(from, len);
-	ret = iomap_file_buffered_write(iocb, from, &apfs_iomap_ops, &apfs_write_ops,
+	ret = iomap_file_buffered_write(iocb, from, apfs_iomap_next, &apfs_write_ops,
 					&(struct apfs_crypt_map){});
 	iov_iter_reexpand(from, iov_iter_count(from) + count - len);
 	if (ret < 0 || (size_t)ret < len) {
@@ -1077,10 +1073,7 @@ static int apfs_dio_write_end(struct inode *inode, loff_t pos, loff_t length,
 	return 0;
 }
 
-static const struct iomap_ops apfs_dio_write_iomap_ops = {
-	.iomap_begin	= apfs_dio_write_begin,
-	.iomap_end	= apfs_dio_write_end,
-};
+APFS_DEFINE_IOMAP(apfs_dio_write_iomap_next, apfs_dio_write_begin, apfs_dio_write_end)
 
 static void apfs_dio_finish_inflight(struct super_block *sb,
 				     struct apfs_dio_ctx *ctx)
@@ -1186,7 +1179,7 @@ static ssize_t apfs_direct_write(struct kiocb *iocb, struct iov_iter *from)
 
 	iov_iter_truncate(from, len);
 	ai->dio_ctx = &ctx;
-	ret = iomap_dio_rw(iocb, from, &apfs_dio_write_iomap_ops,
+	ret = iomap_dio_rw(iocb, from, apfs_dio_write_iomap_next,
 			   &apfs_dio_ops,
 			   IOMAP_DIO_FORCE_WAIT | IOMAP_DIO_FSBLOCK_ALIGNED,
 			   NULL, 0);
@@ -1220,7 +1213,7 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (apfs_can_direct_io(inode)) {
 		file_accessed(iocb->ki_filp);
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, &apfs_iomap_ops, NULL,
+		ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
 				   IOMAP_DIO_FORCE_WAIT, NULL, 0);
 		inode_unlock_shared(inode);
 		return ret;
@@ -1326,7 +1319,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 			     round_up(size, i_blocksize(inode)) - pos);
 		err = apfs_reserve_hold(inode, &hold, pos, rlen);
 	}
-	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, &apfs_iomap_ops,
+	ret = err ? vmf_fs_error(err) : iomap_page_mkwrite(vmf, apfs_iomap_next,
 							    &(struct apfs_crypt_map){});
 	if (!err && rlen) {
 		if (ret != VM_FAULT_LOCKED)
@@ -1578,7 +1571,7 @@ static int apfs_fiemap(struct inode *inode, struct fiemap_extent_info *fi,
 {
 	if (apfs_compressed(inode))
 		return -EOPNOTSUPP;
-	return iomap_fiemap(inode, fi, start, len, &apfs_iomap_ops);
+	return iomap_fiemap(inode, fi, start, len, apfs_iomap_next);
 }
 
 /*
@@ -1599,9 +1592,9 @@ static loff_t apfs_llseek(struct file *file, loff_t offset, int whence)
 		if (whence == SEEK_HOLE)
 			offset = size;
 	} else if (whence == SEEK_HOLE) {
-		offset = iomap_seek_hole(inode, offset, &apfs_iomap_ops);
+		offset = iomap_seek_hole(inode, offset, apfs_iomap_next);
 	} else {
-		offset = iomap_seek_data(inode, offset, &apfs_iomap_ops);
+		offset = iomap_seek_data(inode, offset, apfs_iomap_next);
 	}
 	if (offset < 0)
 		return offset;

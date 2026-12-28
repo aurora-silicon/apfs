@@ -44,6 +44,7 @@ struct apfs_mount_args {
 	const u8 *passphrase;	/* what unlocks an encrypted volume, or NULL */
 	size_t passphrase_len;
 	bool experiment;	/* writing an encrypted volume is allowed */
+	bool own_keys;		/* require SEP keys for new regular files */
 };
 
 /* Names are compared in a normal form, so the dcache must compare them too. */
@@ -58,6 +59,7 @@ struct apfs_mount_args {
 #define APFS_VOL_UNIQUE_UUID	BIT(4)
 /* The engine fell back to reading: the mount must be read-only. */
 #define APFS_VOL_READ_ONLY	BIT(5)
+#define APFS_VOL_OWN_KEYS	BIT(6)
 
 struct apfs_volume_info {
 	u32 block_size;

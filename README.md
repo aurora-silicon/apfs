@@ -58,10 +58,10 @@ Encrypted volumes
   is untested on hardware.**
 - **Writing to volumes with a key for each file** (how FileVault keeps a
   Data volume on Apple silicon) is **untested on hardware**. New regular
-  files are created as protection class C under the volume key, not with a
-  key of their own from the Secure Enclave as macOS makes them
-  (`crates/apfuse-fs/src/ops.rs`; the kernel logs "new files use the volume
-  key"). Extended attributes too large to keep inline are written under the
+  files default to protection class C under the volume key. An
+  [experimental build option](docs/encrypted-volume-read-path.md#experimental-file-key-creation)
+  permits requesting a fresh key from the Secure Enclave at creation.
+  Extended attributes too large to keep inline are written under the
   volume key too (`crates/apfuse-fs/tests/file_keys.rs`). Cloning a whole
   file is refused on these volumes, and so is cloning a range of a file's
   own-key extents to a different offset; volume-key extents clone normally
@@ -76,9 +76,9 @@ Encrypted volumes
   code.
 - A writable kernel mount of an encrypted volume whose keys the platform
   cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
-- **Snapshots of encrypted volumes** cannot be mounted yet; the kernel
-  module refuses them with `EOPNOTSUPP` (`crates/apfs-kmod/src/mount.rs`,
-  `select`).
+- **Snapshots of encrypted volumes** mount read-only with the live volume's
+  passphrase or Secure Enclave keys. One that was encrypted another way than
+  the live volume is now, or whose volume is changing keys, is refused.
 
 Other limits
 - **Compression:** zlib, LZVN and LZFSE files are read; LZBITMAP and other
@@ -299,8 +299,9 @@ return an unsupported-format error. Nothing is written compressed.
 The kernel and userspace readers support SHA-256 sealed System volumes
 read-only. They verify the catalog root, child nodes, and logical file data.
 The `seal_sha256=<64 hex digits>` mount option binds a mount to a supplied
-root. Both frontends can select an unencrypted named snapshot with
-`snapshot=<name>`. Apple boot policy and signing are separate from this file reader.
+root. Both frontends can select a named snapshot, of an encrypted volume too,
+with `snapshot=<name>`. Apple boot policy and signing are separate from this
+file reader.
 [Sealed-volume validation](docs/kmod.md#sealed-system-volumes).
 
 ## FUSE transport

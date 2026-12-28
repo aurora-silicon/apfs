@@ -4,8 +4,10 @@
 //! Downloaded objects and archives retain their separate limits.
 
 use crate::error::{Result, refuse};
+use crate::hash::Sha256;
 use crate::m1n1::PAGE;
 use crate::stage1::OBJECT_LIMIT;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -15,6 +17,12 @@ const CODE: usize = 2 * HEADER;
 const SLOT: usize = 16 << 20;
 const EXEC: usize = SLOT + (2 << 20) - PAGE + (128 << 20);
 const SIZE: usize = CODE + EXEC + 3 * PAGE;
+const RAW_ENTRY_OFFSET: u64 = 0x800;
+const LOAD_HEADER_OFFSET: usize = 0x808;
+/// Maximum unpadded Mach-O Stage 1 size accepted by Recovery (`Stage1Reenrollment.maximumBytes`).
+pub const UNPADDED_LIMIT: usize = 64 << 20;
+/// Execute window size recorded in native Recovery receipts (`ExecuteWindow.size`).
+pub const EXECUTE_WINDOW_SIZE: u64 = 128 << 20;
 
 pub fn read_local(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::OpenOptions::new()
@@ -155,11 +163,17 @@ fn compressed_launcher(template: &str) -> bool {
     found
 }
 
+/// Whether this chip requires a padded execute-window Mach-O Stage 1
+/// (`AuraStage1Format.usesExecuteWindow` / `data/execute-window.json` v1).
+pub fn uses_execute_window(chip: &str) -> Result<bool> {
+    let id = crate::tss::parse_u64(chip, "ApChipID")?;
+    Ok(matches!(id, 0x8130..=0x8fff | 0x6040..=0x6fff))
+}
+
 pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
     // Offline targets expose ApChipID but no live execute-window probe.
     // Use Aura data/execute-window.json v1 (b8c198bd) for the target.
-    let id = crate::tss::parse_u64(chip, "ApChipID")?;
-    if matches!(id, 0x8130..=0x8fff | 0x6040..=0x6fff) {
+    if uses_execute_window(chip)? {
         if !valid_object(bytes) {
             refuse!("chip {chip} requires a configured Aura Mach-O built with --execute-window");
         }
@@ -172,6 +186,372 @@ pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
         refuse!("chip {chip} does not use the Aura execute-window layout");
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MachOSegment {
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+}
+
+fn checked_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn checked_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    let slice = bytes.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+    bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+    bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn seg_name(bytes: &[u8], at: usize) -> Option<String> {
+    let raw = bytes.get(at..at.checked_add(16)?)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+}
+
+/// Validate the 64-bit arm64 Mach-O boot object layout matching
+/// `aurora-installer`'s `MachOBootObject.layout`.
+fn macho_layout(bytes: &[u8], file_size: u64) -> Result<(BTreeMap<String, MachOSegment>, u64)> {
+    let bad = |why: &str| crate::Error::Refused(format!("invalid Mach-O Stage 1: {why}"));
+    if bytes.len() < 32 {
+        return Err(bad("truncated Mach-O header"));
+    }
+    if checked_u32(bytes, 0) != Some(0xfeed_facf) || checked_u32(bytes, 4) != Some(0x0100_000c) {
+        return Err(bad("not a 64-bit arm64 Mach-O"));
+    }
+    let filetype = checked_u32(bytes, 12).unwrap_or(0);
+    if !matches!(filetype, 2 | 12) {
+        return Err(bad("unsupported Mach-O filetype"));
+    }
+    let ncmds = checked_u32(bytes, 16).unwrap_or(0) as usize;
+    let sizeofcmds = checked_u32(bytes, 20).unwrap_or(0) as usize;
+    let cmds_end = 32usize
+        .checked_add(sizeofcmds)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| bad("load commands exceed header"))?;
+
+    let mut segments = BTreeMap::new();
+    let mut entry = None;
+    let mut offset = 32usize;
+    for _ in 0..ncmds {
+        let cmd = checked_u32(bytes, offset).ok_or_else(|| bad("malformed load command"))?;
+        let len = checked_u32(bytes, offset + 4).ok_or_else(|| bad("malformed load command"))?
+            as usize;
+        if len < 8 || len % 8 != 0 || offset.checked_add(len).is_none_or(|e| e > cmds_end) {
+            return Err(bad("malformed load command"));
+        }
+        if cmd == 0x19 {
+            // LC_SEGMENT_64
+            if len < 72 {
+                return Err(bad("malformed segment"));
+            }
+            let name = seg_name(bytes, offset + 8).ok_or_else(|| bad("malformed segment"))?;
+            if segments.contains_key(&name) {
+                return Err(bad("duplicate segment"));
+            }
+            segments.insert(
+                name,
+                MachOSegment {
+                    vmaddr: checked_u64(bytes, offset + 24).unwrap(),
+                    vmsize: checked_u64(bytes, offset + 32).unwrap(),
+                    fileoff: checked_u64(bytes, offset + 40).unwrap(),
+                    filesize: checked_u64(bytes, offset + 48).unwrap(),
+                },
+            );
+        } else if cmd == 0x5 {
+            // LC_UNIXTHREAD
+            if len < 16 + 34 * 8 || checked_u32(bytes, offset + 8) != Some(6) {
+                return Err(bad("malformed entry thread"));
+            }
+            entry = checked_u64(bytes, offset + 16 + 32 * 8);
+        }
+        offset += len;
+    }
+    if offset != cmds_end {
+        return Err(bad("load command sizes disagree"));
+    }
+    if let Some(boot) = segments.get("__TEXT_BOOT_EXEC")
+        && (boot.vmsize != 0 || boot.filesize != 0)
+    {
+        return Err(bad("it has __TEXT_BOOT_EXEC, so iBoot would start SPTM"));
+    }
+    for req in ["__TEXT", "__TEXT_EXEC", "__PRELINK_INFO"] {
+        if !segments.contains_key(req) {
+            return Err(bad("missing required Mach-O segment"));
+        }
+    }
+    let text = segments["__TEXT"];
+    if text.fileoff != 0 {
+        return Err(bad("__TEXT is not at offset 0"));
+    }
+    let base = text.vmaddr;
+    for seg in segments.values().filter(|s| s.vmsize != 0) {
+        if seg.vmaddr < base
+            || seg.fileoff != seg.vmaddr - base
+            || seg.filesize != seg.vmsize
+            || seg.fileoff > file_size
+            || seg.filesize > file_size - seg.fileoff
+        {
+            return Err(bad("segment is not file-backed at its virtual offset"));
+        }
+    }
+    let code = segments["__TEXT_EXEC"];
+    let Some(entry) = entry else {
+        return Err(bad("missing entry point"));
+    };
+    if entry < code.vmaddr || entry - code.vmaddr >= code.vmsize {
+        return Err(bad("entry point is outside __TEXT_EXEC"));
+    }
+    Ok((segments, entry))
+}
+
+/// Validate an unpadded Mach-O Stage 1 boot object (`<= 64 MiB`).
+pub fn validate_unpadded_macho(object: &[u8]) -> Result<()> {
+    if object.is_empty() || object.len() > UNPADDED_LIMIT {
+        refuse!(
+            "Mach-O Stage 1 must be non-empty and within {UNPADDED_LIMIT} bytes (got {})",
+            object.len()
+        );
+    }
+    let (segments, entry) = macho_layout(object, object.len() as u64)?;
+    let code = segments["__TEXT_EXEC"];
+    if entry - code.vmaddr != RAW_ENTRY_OFFSET {
+        refuse!("invalid Mach-O Stage 1: does not enter at raw Stage 1 entry point");
+    }
+    Ok(())
+}
+
+/// Fill an unpadded Mach-O boot object `object` carrying `raw` with `filled`,
+/// matching `aurora-installer`'s `MachOBootObject.fill`.
+pub fn fill_macho(object: &[u8], raw: &[u8], filled: &[u8]) -> Result<Vec<u8>> {
+    validate_unpadded_macho(object)?;
+    let (segments, _) = macho_layout(object, object.len() as u64)?;
+    let code = segments["__TEXT_EXEC"];
+    if raw.is_empty() || filled.len() != raw.len() || raw.len() as u64 > code.filesize {
+        refuse!("Mach-O Stage 1 does not carry this raw Stage 1");
+    }
+    let start = usize::try_from(code.fileoff)
+        .map_err(|_| crate::Error::Refused("Mach-O __TEXT_EXEC offset overflow".into()))?;
+    let end = start
+        .checked_add(raw.len())
+        .ok_or_else(|| crate::Error::Refused("Mach-O __TEXT_EXEC end overflow".into()))?;
+    let seg_end = start
+        .checked_add(code.filesize as usize)
+        .ok_or_else(|| crate::Error::Refused("Mach-O __TEXT_EXEC size overflow".into()))?;
+    if object.get(start..end) != Some(raw)
+        || !object[end..seg_end].iter().all(|&b| b == 0)
+    {
+        refuse!("Mach-O Stage 1 __TEXT_EXEC does not match the paired raw Stage 1");
+    }
+    let mut out = object.to_vec();
+    out[start..end].copy_from_slice(filled);
+    Ok(out)
+}
+
+/// Extract the embedded raw Aura Stage 1 image from `__TEXT_EXEC` of a Mach-O
+/// Stage 1 boot object, matching `aurora-installer`'s `MachOBootObject.extractRaw`.
+pub fn extract_macho_raw(object: &[u8]) -> Result<Vec<u8>> {
+    validate_unpadded_macho(object)?;
+    let (segments, _) = macho_layout(object, object.len() as u64)?;
+    let code = segments["__TEXT_EXEC"];
+    let start = usize::try_from(code.fileoff)
+        .map_err(|_| crate::Error::Refused("Mach-O __TEXT_EXEC offset overflow".into()))?;
+    let len = usize::try_from(code.filesize)
+        .map_err(|_| crate::Error::Refused("Mach-O __TEXT_EXEC size overflow".into()))?;
+    let slice = object
+        .get(start..start.checked_add(len).unwrap_or(usize::MAX))
+        .ok_or_else(|| crate::Error::Refused("Mach-O __TEXT_EXEC is truncated".into()))?;
+    let trailer = b"STACKBOT";
+    let Some(pos) = slice.windows(trailer.len()).rposition(|w| w == trailer) else {
+        refuse!("Mach-O Stage 1 has no STACKBOT trailer in __TEXT_EXEC");
+    };
+    let raw_end = pos + trailer.len();
+    if !slice[raw_end..].iter().all(|&b| b == 0) {
+        refuse!("Mach-O Stage 1 has unexpected non-zero bytes after STACKBOT");
+    }
+    let raw = &slice[..raw_end];
+    let magic = b"AURORA-S1-CFG01\0";
+    let block_len = magic.len() + 244;
+    let Some(first) = raw.windows(magic.len()).position(|w| w == magic) else {
+        refuse!("Mach-O Stage 1 has no AURORA-S1-CFG01 block");
+    };
+    if raw[first + magic.len()..]
+        .windows(magic.len())
+        .any(|w| w == magic)
+        || first + block_len + trailer.len() > raw.len()
+        || raw.get(first + magic.len()..first + magic.len() + 4) != Some(&[1, 0, 0, 0])
+    {
+        refuse!("Mach-O Stage 1 has an invalid AURORA-S1-CFG01 block");
+    }
+    Ok(raw.to_vec())
+}
+
+fn expand_parts(object: &[u8]) -> Option<(Vec<u8>, u64, &[u8], u64)> {
+    let (segments, _) = macho_layout(object, object.len() as u64).ok()?;
+    let code = segments["__TEXT_EXEC"];
+    let start = usize::try_from(code.fileoff).ok()?;
+    let load_hdr = start.checked_add(LOAD_HEADER_OFFSET)?;
+    if object.get(load_hdr..load_hdr.checked_add(8)?)? != b"AURALOAD" {
+        return None;
+    }
+    let load_size = checked_u64(object, start.checked_add(LOAD_HEADER_OFFSET + 16)?)?;
+    if load_size > SLOT as u64 || code.vmsize > SLOT as u64 {
+        return None;
+    }
+    let code_size = EXEC as u64;
+    let growth = code_size.checked_sub(code.vmsize)?;
+    let code_end = code.vmaddr.checked_add(code.vmsize)?;
+    let file_end = code.fileoff.checked_add(code.filesize)?;
+    if file_end % PAGE as u64 != 0 || code.vmaddr % PAGE as u64 != 0 {
+        return None;
+    }
+    let file_end_usize = usize::try_from(file_end).ok()?;
+    if file_end_usize > object.len() {
+        return None;
+    }
+
+    let moved32 = |off: u32| -> Option<u32> {
+        u32::try_from(u64::from(off).checked_add(growth)?).ok()
+    };
+
+    let mut head = object[..file_end_usize].to_vec();
+    let tail = &object[file_end_usize..];
+    let total_size = u64::try_from(head.len()).ok()?
+        .checked_add(growth)?
+        .checked_add(u64::try_from(tail.len()).ok()?)?;
+
+    let mut headers = vec![0usize];
+    let mut seen = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < headers.len() {
+        let hdr = headers[idx];
+        idx += 1;
+        if !seen.insert(hdr) {
+            return None;
+        }
+        if checked_u32(&head, hdr)? != 0xfeed_facf {
+            return None;
+        }
+        let ncmds = checked_u32(&head, hdr.checked_add(16)?)? as usize;
+        let mut offset = hdr.checked_add(32)?;
+        for _ in 0..ncmds {
+            let cmd = checked_u32(&head, offset)?;
+            let len = checked_u32(&head, offset.checked_add(4)?)? as usize;
+            if len < 8 || offset.checked_add(len)? > head.len() {
+                return None;
+            }
+            match cmd {
+                0x19 => {
+                    // LC_SEGMENT_64
+                    if len < 72 {
+                        return None;
+                    }
+                    let vmaddr = checked_u64(&head, offset + 24)?;
+                    let vmsize = checked_u64(&head, offset + 32)?;
+                    let name = seg_name(&head, offset + 8)?;
+                    if name == "__TEXT_EXEC" {
+                        if vmaddr != code.vmaddr || vmsize != code.vmsize {
+                            return None;
+                        }
+                        put_u64(&mut head, offset + 32, code_size);
+                        put_u64(&mut head, offset + 48, code_size);
+                    } else if vmaddr >= code_end {
+                        put_u64(&mut head, offset + 24, vmaddr.checked_add(growth)?);
+                        let fo = checked_u64(&head, offset + 40)?;
+                        put_u64(&mut head, offset + 40, fo.checked_add(growth)?);
+                        let nsects = checked_u32(&head, offset + 64)? as usize;
+                        if len != 72usize.checked_add(80usize.checked_mul(nsects)?)? {
+                            return None;
+                        }
+                        for s in 0..nsects {
+                            let entry = offset + 72 + 80 * s;
+                            let saddr = checked_u64(&head, entry + 32)?;
+                            put_u64(&mut head, entry + 32, saddr.checked_add(growth)?);
+                            let soff = checked_u32(&head, entry + 48)?;
+                            if soff != 0 {
+                                put_u32(&mut head, entry + 48, moved32(soff)?);
+                            }
+                        }
+                    } else if vmaddr.checked_add(vmsize)? > code.vmaddr {
+                        return None;
+                    }
+                }
+                0x8000_0034 => {
+                    // LC_DYLD_CHAINED_FIXUPS
+                    let data = checked_u32(&head, offset + 8)?;
+                    let data_usize = data as usize;
+                    let starts_rel = checked_u32(object, data_usize.checked_add(4)?)? as usize;
+                    let starts = data_usize.checked_add(starts_rel)?;
+                    let seg_count = checked_u32(object, starts)? as usize;
+                    for seg in 0..seg_count {
+                        let slot = starts.checked_add(4usize.checked_add(4usize.checked_mul(seg)?)?)?;
+                        if checked_u32(object, slot)? != 0 {
+                            return None;
+                        }
+                    }
+                    if u64::from(data) >= file_end {
+                        put_u32(&mut head, offset + 8, moved32(data)?);
+                    }
+                }
+                0x8000_0035 => {
+                    // LC_FILESET_ENTRY
+                    let entry_vm = checked_u64(&head, offset + 8)?;
+                    let entry_fo = checked_u64(&head, offset + 16)?;
+                    if entry_vm >= code.vmaddr || entry_fo >= code.fileoff {
+                        return None;
+                    }
+                    headers.push(usize::try_from(entry_fo).ok()?);
+                }
+                0x2 | 0xb => {
+                    // LC_SYMTAB, LC_DYSYMTAB
+                    if !head[offset + 8..offset + len].iter().all(|&b| b == 0) {
+                        return None;
+                    }
+                }
+                0x5 | 0x1b | 0x32 => {
+                    // LC_UNIXTHREAD, LC_UUID, LC_BUILD_VERSION
+                }
+                _ => return None,
+            }
+            offset += len;
+        }
+    }
+
+    macho_layout(&head, total_size).ok()?;
+    Some((head, growth, tail, total_size))
+}
+
+/// Compute the SHA-256 and total byte size of `object` after applying
+/// `aurora-installer`'s `MachOBootObject.expandExecuteWindow` (128 MiB execute
+/// window), streaming the zero padding without allocating ~153 MiB.
+pub fn expanded_sha256_and_size(object: &[u8]) -> Option<([u8; 32], u64)> {
+    let (head, growth, tail, total_size) = expand_parts(object)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&head);
+    let zeros = [0u8; 64 << 10];
+    let mut rem = growth;
+    while rem > 0 {
+        let chunk = usize::try_from(rem.min(zeros.len() as u64)).unwrap();
+        hasher.update(&zeros[..chunk]);
+        rem -= chunk as u64;
+    }
+    hasher.update(tail);
+    Some((hasher.finish(), total_size))
+}
+
+pub fn expanded_sha256(object: &[u8]) -> Option<[u8; 32]> {
+    expanded_sha256_and_size(object).map(|(sha, _)| sha)
 }
 
 #[cfg(test)]
@@ -318,4 +698,232 @@ mod tests {
             check(chip, &[0; PAGE], "").unwrap();
         }
     }
+
+    #[test]
+    fn fill_extract_and_expand_macho_match_native_installer_layout() {
+        use crate::m1n1::{self, Format};
+
+        let mut raw = vec![0u8; 0x18000];
+        let raw_len = raw.len();
+        raw[0x808..0x810].copy_from_slice(b"AURALOAD");
+        raw[0x810..0x814].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x814..0x818].copy_from_slice(&1u32.to_le_bytes());
+        raw[0x818..0x820].copy_from_slice(&(raw_len as u64).to_le_bytes());
+        let ver = b"chosen.aurora,aura-stage1-version=1.0.0b23\0";
+        raw[0x900..0x900 + ver.len()].copy_from_slice(ver);
+        raw[0x1000..0x1010].copy_from_slice(b"AURORA-S1-CFG01\0");
+        raw[0x1010..0x1014].copy_from_slice(&1u32.to_le_bytes());
+        raw[raw_len - 8..].copy_from_slice(b"STACKBOT");
+
+        let unfilled_macho = build_test_aura_macho(&raw);
+        validate_unpadded_macho(&unfilled_macho).unwrap();
+        assert_eq!(extract_macho_raw(&unfilled_macho).unwrap(), raw);
+
+        let uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let vars = [
+            format!("chosen.asahi,efi-system-partition={uuid}"),
+            format!("chainload={uuid};m1n1/boot-ctxr.bin"),
+        ];
+        let filled_raw = m1n1::prepare(&raw, Format::Raw, &vars).unwrap();
+        let filled_macho = fill_macho(&unfilled_macho, &raw, &filled_raw).unwrap();
+        assert_eq!(extract_macho_raw(&filled_macho).unwrap(), filled_raw);
+        assert_eq!(m1n1::variables(&filled_macho).unwrap(), vars);
+        assert_eq!(m1n1::version(&filled_macho).as_deref(), Some("1.0.0b23"));
+
+        // Mismatched raw refused.
+        let mut wrong_raw = raw.clone();
+        wrong_raw[0x900] ^= 1;
+        assert!(fill_macho(&unfilled_macho, &wrong_raw, &filled_raw).is_err());
+
+        // Execute-window streaming hash matches exact expected total size and
+        // fails closed when fixups or non-zero padding corrupt the object.
+        let (exp_sha, exp_size) = expanded_sha256_and_size(&filled_macho).unwrap();
+        assert_eq!(exp_size, SIZE as u64);
+        assert_ne!(exp_sha, crate::hash::sha256(&filled_macho));
+
+        let mut bad_fixup = filled_macho.clone();
+        let linkedit = 0x10000 + raw.len() + 0x8000;
+        // Set segment 2 fixup offset to non-zero (word index 10 in fixup table).
+        bad_fixup[linkedit + 40..linkedit + 44].copy_from_slice(&1u32.to_le_bytes());
+        assert!(expanded_sha256_and_size(&bad_fixup).is_none());
+    }
+}
+
+/// Build a realistic Mach-O boot object matching `aura`'s `macho_boot_object.py`
+/// and `aurora-installer`'s `MachOBootObjectCheck.auraObject(raw:)`.
+#[cfg(test)]
+pub(crate) fn build_test_aura_macho(raw: &[u8]) -> Vec<u8> {
+    const BASE: u64 = 0xffff_fe00_0700_4000;
+    fn cmd_seg(name: &str, offset: u64, size: u64, section: Option<(&str, u64)>) -> Vec<u8> {
+        let mut out = Vec::new();
+        let cmd_len: u32 = if section.is_some() { 72 + 80 } else { 72 };
+        out.extend_from_slice(&0x19u32.to_le_bytes());
+        out.extend_from_slice(&cmd_len.to_le_bytes());
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        out.extend_from_slice(&n);
+        out.extend_from_slice(&(BASE + offset).to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&u32::from(section.is_some()).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        if let Some((sec_name, sec_size)) = section {
+            let mut sn = [0u8; 16];
+            sn[..sec_name.len()].copy_from_slice(sec_name.as_bytes());
+            out.extend_from_slice(&sn);
+            out.extend_from_slice(&n);
+            out.extend_from_slice(&(BASE + offset).to_le_bytes());
+            out.extend_from_slice(&sec_size.to_le_bytes());
+            out.extend_from_slice(&(offset as u32).to_le_bytes());
+            out.extend_from_slice(&[0u8; 28]);
+        }
+        out
+    }
+    fn hdr(filetype: u32, cmds: &[Vec<u8>]) -> Vec<u8> {
+        let payload: Vec<u8> = cmds.iter().flat_map(|c| c.iter().copied()).collect();
+        let mut out = Vec::new();
+        out.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        out.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        out.extend_from_slice(&0xc000_0002u32.to_le_bytes());
+        out.extend_from_slice(&filetype.to_le_bytes());
+        out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    let size = raw.len() as u64;
+    let info = 0x10000 + size;
+    let data = info + 0x4000;
+    let linkedit = data + 0x4000;
+
+    let mut thread = Vec::new();
+    thread.extend_from_slice(&5u32.to_le_bytes());
+    thread.extend_from_slice(&(16u32 + 34 * 8).to_le_bytes());
+    thread.extend_from_slice(&6u32.to_le_bytes());
+    thread.extend_from_slice(&0x44u32.to_le_bytes());
+    let mut regs = [0u64; 34];
+    regs[16] = BASE + 0x10000;
+    regs[32] = BASE + 0x10800;
+    for r in regs {
+        thread.extend_from_slice(&r.to_le_bytes());
+    }
+    let mut uuid_cmd = Vec::new();
+    uuid_cmd.extend_from_slice(&0x1bu32.to_le_bytes());
+    uuid_cmd.extend_from_slice(&24u32.to_le_bytes());
+    uuid_cmd.extend_from_slice(&[0x5au8; 16]);
+    let mut build_cmd = Vec::new();
+    build_cmd.extend_from_slice(&0x32u32.to_le_bytes());
+    build_cmd.extend_from_slice(&24u32.to_le_bytes());
+    build_cmd.extend_from_slice(&[0u8; 16]);
+    let code = cmd_seg("__TEXT_EXEC", 0x10000, size, None);
+    let data_seg = cmd_seg("__DATA", data, 0x4000, None);
+    let linkedit_seg = cmd_seg("__LINKEDIT", linkedit, 0x4000, None);
+    let mut member = b"com.apple.kernel".to_vec();
+    member.extend_from_slice(&[0u8; 8]);
+    let mut fileset = Vec::new();
+    fileset.extend_from_slice(&0x8000_0035u32.to_le_bytes());
+    fileset.extend_from_slice(&(32 + member.len() as u32).to_le_bytes());
+    fileset.extend_from_slice(&(BASE + 0x8000).to_le_bytes());
+    fileset.extend_from_slice(&0x8000u64.to_le_bytes());
+    fileset.extend_from_slice(&32u32.to_le_bytes());
+    fileset.extend_from_slice(&0u32.to_le_bytes());
+    fileset.extend_from_slice(&member);
+    let mut fixups = Vec::new();
+    fixups.extend_from_slice(&0x8000_0034u32.to_le_bytes());
+    fixups.extend_from_slice(&16u32.to_le_bytes());
+    fixups.extend_from_slice(&(linkedit as u32).to_le_bytes());
+    fixups.extend_from_slice(&56u32.to_le_bytes());
+
+    let outer = hdr(
+        12,
+        &[
+            uuid_cmd.clone(),
+            build_cmd.clone(),
+            thread.clone(),
+            fixups,
+            cmd_seg("__TEXT", 0, 0x8000, None),
+            cmd_seg("__PRELINK_TEXT", 0x8000, 0x8000, Some(("__text", 0x8000))),
+            code.clone(),
+            cmd_seg("__PRELINK_INFO", info, 0x4000, Some(("__info", 0x20))),
+            data_seg.clone(),
+            linkedit_seg.clone(),
+            fileset,
+        ],
+    );
+    let mut symtab = vec![0u8; 24];
+    symtab[..4].copy_from_slice(&2u32.to_le_bytes());
+    symtab[4..8].copy_from_slice(&24u32.to_le_bytes());
+    let mut dysymtab = vec![0u8; 80];
+    dysymtab[..4].copy_from_slice(&0xbu32.to_le_bytes());
+    dysymtab[4..8].copy_from_slice(&80u32.to_le_bytes());
+    let primary = hdr(
+        2,
+        &[
+            cmd_seg("__TEXT", 0x8000, 0x8000, None),
+            code,
+            data_seg,
+            linkedit_seg,
+            symtab,
+            dysymtab,
+            uuid_cmd,
+            build_cmd,
+            thread,
+        ],
+    );
+    let mut out = vec![0u8; (linkedit + 0x4000) as usize];
+    out[..outer.len()].copy_from_slice(&outer);
+    out[0x8000..0x8000 + primary.len()].copy_from_slice(&primary);
+    out[0x10000..0x10000 + raw.len()].copy_from_slice(raw);
+    out[info as usize..info as usize + 4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let table: [u32; 14] = [0, 28, 56, 56, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+    for (i, word) in table.iter().enumerate() {
+        out[linkedit as usize + i * 4..linkedit as usize + (i + 1) * 4]
+            .copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Encode the execute-window expansion of `object` as a valid LZFSE stream
+/// (raw `bvx-` blocks for `head`/`tail` + a `bvxn` LZVN zero-run block for
+/// the zero padding + `bvx$`), returning `(compressed_bytes, total_size)`.
+#[cfg(test)]
+pub(crate) fn test_expand_macho_lzfse(object: &[u8]) -> (Vec<u8>, u64) {
+    let (head, growth, tail, total_size) = expand_parts(object).expect("expandable Mach-O");
+    let growth_u32 = u32::try_from(growth).expect("growth fits in u32");
+    assert!(growth >= 4);
+    let mut lzvn = Vec::with_capacity((growth as usize / 271) * 2 + 24);
+    // 1 literal 0x00, then 3-byte match at distance 1 (sets dist = 1).
+    lzvn.extend_from_slice(&[0xe1, 0x00, 0x00, 0x01]);
+    let mut rem = growth as usize - 4;
+    while rem >= 271 {
+        lzvn.extend_from_slice(&[0xf0, 0xff]);
+        rem -= 271;
+    }
+    if rem >= 16 {
+        lzvn.extend_from_slice(&[0xf0, (rem - 16) as u8]);
+    } else if rem > 0 {
+        lzvn.push(0xf0 | (rem as u8));
+    }
+    // End-of-stream opcode (8 bytes).
+    lzvn.extend_from_slice(&[0x06, 0, 0, 0, 0, 0, 0, 0]);
+
+    let mut out = Vec::with_capacity(head.len() + tail.len() + lzvn.len() + 32);
+    out.extend_from_slice(b"bvx-");
+    out.extend_from_slice(&(head.len() as u32).to_le_bytes());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(b"bvxn");
+    out.extend_from_slice(&growth_u32.to_le_bytes());
+    out.extend_from_slice(&(lzvn.len() as u32).to_le_bytes());
+    out.extend_from_slice(&lzvn);
+    out.extend_from_slice(b"bvx-");
+    out.extend_from_slice(&(tail.len() as u32).to_le_bytes());
+    out.extend_from_slice(tail);
+    out.extend_from_slice(b"bvx$");
+    (out, total_size)
 }

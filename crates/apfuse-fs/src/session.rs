@@ -103,6 +103,8 @@ pub enum Edit {
     /// inherited access control list, of `attributes` bytes in all. Fails
     /// the way a namespace change does, so it is afforded all at once.
     Create { attributes: u64 },
+    /// Create a regular file and its own key in one rollback candidate.
+    CreateKeyed { attributes: u64 },
     /// Sets an attribute of `len` bytes, perhaps along with the inode's
     /// fields, as a change of mode with its access control list. One too
     /// big to sit in its record takes a stream of its own.
@@ -611,7 +613,8 @@ impl Session {
 
         let open = st.open.as_ref().expect("just opened");
         let limited = open.writer.sb.space_policy().quota != 0;
-        let isolated = limited
+        let keyed_create = matches!(edit, Edit::CreateKeyed { .. });
+        let isolated = keyed_create || limited
             || match edit {
                 Edit::Expand { inode }
                 | Edit::Punch { inode }
@@ -639,7 +642,7 @@ impl Session {
         // Preserve earlier accepted edits if the candidate exceeds its quota
         // after COW. Keep the staged index small enough to copy; publish a
         // larger batch before beginning a separate candidate.
-        let branch = limited
+        let branch = (keyed_create || limited)
             && !matches!(edit, Edit::SnapshotCreate | Edit::SnapshotDelete)
             && open.txn.staged().len() <= MAX_BRANCH_BLOCKS;
         // On a full volume (`available_data() == 0`), repeated zero-growth
@@ -701,8 +704,10 @@ impl Session {
                 .fallocate_space_budget(&open.txn, inode, offset, len, keep_size, zero)?,
             Edit::Data | Edit::Namespace | Edit::Expand { .. } => (1, 0),
             Edit::SnapshotCreate => (8, 0),
-            Edit::Create { attributes } => {
-                let n = 1 + attribute_room(attributes, self.block_size as u64, false);
+            Edit::Create { attributes } | Edit::CreateKeyed { attributes } => {
+                // Allow a leaf split for each of CRYPTO_STATE and DSTREAM_ID.
+                let n = 1 + 2 * u64::from(keyed_create)
+                    + attribute_room(attributes, self.block_size as u64, false);
                 (n, 0)
             }
             Edit::Attribute { len } => {
@@ -751,7 +756,9 @@ impl Session {
             }
             Ok(out)
         };
-        let result = if branch && before != 0 {
+        // Minting can fail after advancing the writer's next object ID but
+        // before staging any blocks. Fork even an empty batch for this case.
+        let result = if keyed_create || (branch && before != 0) {
             open.txn.attempt_volume_edit(&mut open.writer, apply)
         } else {
             apply(&mut open.writer, &mut open.txn)

@@ -91,7 +91,7 @@ impl PrivateDirectory for OrphanTree<'_> {
     }
     fn edit_marker(&mut self, orphan: Orphan, name: &[u8], add: bool) -> Result<()> {
         if add {
-            let key = self.writer.new_drec_key(ino::PRIV_DIR, name)?;
+            let key = self.writer.new_drec_key(self.txn, ino::PRIV_DIR, name)?;
             self.writer
                 .put_drec(self.txn, key, orphan.id(), orphan.kind(), self.writer.now(), None)
         } else {
@@ -118,10 +118,21 @@ impl VolumeWriter {
     }
 
     /// Prepare the destination before allocating an object or changing links.
-    fn new_drec_key(&self, parent: u64, name: &[u8]) -> Result<Vec<u8>> {
+    fn new_drec_key(&self, txn: &Transaction, parent: u64, name: &[u8]) -> Result<Vec<u8>> {
         let hashed = self.hashed();
         let word = apfuse_core::directory::new_name_word(name, hashed, self.fold())
             .map_err(Error::FileName)?;
+
+        // Check the current tree before allocating the child, which could
+        // itself get this ID.
+        let key = keys::inode_head(parent).ok_or(Error::NotFound)?;
+        let is_dir = self.inspect_record(txn, key, |record| {
+            let inode = InodeVal::parse(record).ok_or(Error::Malformed("short inode record"))?;
+            Ok(inode.is_dir())
+        })?;
+        if !is_dir.ok_or(Error::NotFound)? {
+            return Err(Error::NotDir);
+        }
         Ok(DrecKey::encode(parent, name, hashed.then_some(word)))
     }
 
@@ -214,9 +225,8 @@ impl VolumeWriter {
     }
 
     fn inode_record(&self, txn: &Transaction, id: u64) -> Result<Vec<u8>> {
-        let record = self
-            .find_record(txn, keys::fs_head(id, RecType::INODE))?
-            .ok_or(Error::NotFound)?;
+        let key = keys::inode_head(id).ok_or(Error::NotFound)?;
+        let record = self.find_record(txn, key)?.ok_or(Error::NotFound)?;
         let fields = record
             .get(apfuse_core::inode_record::J_INODE_VAL_LEN..)
             .ok_or(Error::Malformed("short inode record"))?;
@@ -271,11 +281,11 @@ impl VolumeWriter {
         name: &[u8],
         attrs: NewFile,
     ) -> Result<u64> {
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
-        self.create_with_key(txn, parent, name, key, attrs, None)
+        self.create_with_key(txn, parent, name, key, attrs, false, None)
     }
 
     /// As [`create`](Self::create), for a caller that holds the directory and
@@ -293,12 +303,41 @@ impl VolumeWriter {
         name: &[u8],
         attrs: NewFile,
     ) -> Result<crate::inode::Inode> {
-        let key = self.new_drec_key(parent, name)?;
+        self.create_absent_inner(txn, parent, name, attrs, false)
+    }
+
+    /// Like create_absent, but require a fresh key for a regular file.
+    /// Use Edit::CreateKeyed so any error rolls back the entire creation,
+    /// including initial attributes and the catalog ID reservation.
+    #[cfg(feature = "encryption")]
+    pub fn create_absent_with_file_key(
+        &mut self,
+        txn: &mut Transaction,
+        parent: u64,
+        name: &[u8],
+        attrs: NewFile,
+    ) -> Result<crate::inode::Inode> {
+        if !self.file_keys() || attrs.mode & 0xf000 != 0x8000 {
+            return Err(Error::Invalid("own key requires a regular file on a per-file-key volume"));
+        }
+        self.create_absent_inner(txn, parent, name, attrs, true)
+    }
+
+    fn create_absent_inner(
+        &mut self,
+        txn: &mut Transaction,
+        parent: u64,
+        name: &[u8],
+        attrs: NewFile,
+        own_key: bool,
+    ) -> Result<crate::inode::Inode> {
+        let key = self.new_drec_key(txn, parent, name)?;
         let mut record = Vec::new();
-        let id = self.create_with_key(txn, parent, name, key, attrs, Some(&mut record))?;
+        let id = self.create_with_key(txn, parent, name, key, attrs, own_key, Some(&mut record))?;
         crate::inode::Inode::detached(id, &record)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_with_key(
         &mut self,
         txn: &mut Transaction,
@@ -306,6 +345,7 @@ impl VolumeWriter {
         name: &[u8],
         key: Vec<u8>,
         attrs: NewFile,
+        own_key: bool,
         written: Option<&mut Vec<u8>>,
     ) -> Result<u64> {
         let device = matches!(attrs.mode & 0xf000, 0x2000 | 0x6000);
@@ -336,6 +376,20 @@ impl VolumeWriter {
         // `CRYPTO_SW_ID`), without `PROT_CLASS_EXPLICIT` or a per-file key.
         if self.file_keys() && attrs.mode & 0xF000 == 0x8000 {
             val.default_protection_class = crate::data::VOLUME_FILE_PROTECTION_CLASS;
+        }
+        if own_key {
+            #[cfg(not(feature = "encryption"))]
+            return Err(Error::NeedsKey);
+            #[cfg(feature = "encryption")]
+            {
+                self.new_crypto_state_at(txn, val.default_protection_class, id)?;
+                self.put_dstream_id(txn, id, 1)?;
+                let stream = apfuse_core::jrec::JDstream {
+                    default_crypto_id: U64::new(id),
+                    ..Default::default()
+                };
+                xf.push(ino_ext::DSTREAM, xf_flag::SYSTEM_FIELD, pod::as_bytes(&stream));
+            }
         }
         let fields = xf.try_finish().map_err(|_| Error::Invalid("inode fields"))?;
         let record = val.encode(&fields);
@@ -586,11 +640,12 @@ impl VolumeWriter {
         xfields: &[u8],
     ) -> Result<()> {
         self.drop_xattrs(txn, id)?;
-        // A file macOS cloned shares its stream, and the original's stream is
-        // numbered the same as the original's inode. Sweeping every record
-        // under that number would take the extents and the count with it,
-        // leaving the other readers with nothing.
-        let stream_lives = self.drop_stream(txn, val.private_id)? && val.private_id == id;
+        // Only drop_stream can retire a stream's extents and reference count.
+        // After the original inode unshares, its old stream still has the
+        // inode's ID but belongs to the clones. Dropping its new private_id
+        // tells us nothing about the lifetime of that old stream.
+        let shared = self.drop_stream(txn, val.private_id)?;
+        let keep_stream_records = shared || val.private_id != id;
         if self.file_keys()
             && let Ok(fields) = Fields::parse(xfields)
             && let Some(dstream_bytes) = fields.get(ino_ext::DSTREAM)
@@ -606,7 +661,7 @@ impl VolumeWriter {
             let mut leftovers: Vec<Vec<u8>> = Vec::new();
             self.walk_object(txn, id, |key, value| {
                 let keep = apfuse_core::jrec::key_header(key).is_some_and(|h| match h.rec_type() {
-                    RecType::FILE_EXTENT | RecType::DSTREAM_ID => stream_lives,
+                    RecType::FILE_EXTENT | RecType::DSTREAM_ID => keep_stream_records,
                     // On per-file-key volumes, macOS stores CRYPTO_STATE under
                     // the original inode's id. `release_crypto_state` removes it
                     // once refcnt reaches 0; keep it whenever any clone or
@@ -883,7 +938,7 @@ impl VolumeWriter {
 
     /// Give an existing file another name.
     pub fn link(&mut self, txn: &mut Transaction, id: u64, parent: u64, name: &[u8]) -> Result<()> {
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -982,7 +1037,7 @@ impl VolumeWriter {
                 bits: 0,
             });
         }
-        let key = self.new_drec_key(parent, name)?;
+        let key = self.new_drec_key(txn, parent, name)?;
         if self.lookup(txn, parent, name)?.is_some() {
             return Err(Error::Exists);
         }
@@ -1154,7 +1209,7 @@ impl VolumeWriter {
         if how == Rename::Exchange {
             return self.exchange(txn, from, from_name, to, to_name).map(|_| None);
         }
-        let destination = self.new_drec_key(to, to_name)?;
+        let destination = self.new_drec_key(txn, to, to_name)?;
         let (from_key, record) = self
             .stored_drec(txn, from, from_name)?
             .ok_or(Error::NotFound)?;
@@ -1438,7 +1493,8 @@ impl VolumeWriter {
         let flags = apfuse_core::xattr_stream::storage_flags(previous_flags | storage_flags, streamed);
         let record = if streamed {
             let stream_id = self.take_catalog_ids(1, false)?;
-            let stream = self.write_stream(txn, stream_id, value)?;
+            let crypto = old_stream.map_or(0, |(_, crypto)| crypto);
+            let stream = self.write_stream(txn, stream_id, value, crypto)?;
             let descriptor = apfuse_core::xattr_stream::descriptor(
                 stream_id,
                 stream.size,
@@ -1452,7 +1508,13 @@ impl VolumeWriter {
         let key = XattrKey::encode(id, name);
         self.edit_fs_tree(txn, &key, Edit::Put(&record), keys::xattr(id, name))?;
         if let Some((old, old_crypto)) = old_stream {
-            self.drop_xattr_stream(txn, old, old_crypto)?;
+            // A replacement stream inherits the descriptor's key reference.
+            // Its extents have their own references, as did the old ones.
+            if streamed {
+                self.drop_stream(txn, old)?;
+            } else {
+                self.drop_xattr_stream(txn, old, old_crypto)?;
+            }
         }
         let fork = (name == crate::decmpfs::RESOURCE_FORK).then_some(true);
         self.update_xattr_inode(txn, id, inode, fork)
@@ -2476,16 +2538,16 @@ mod xattr_crypto_tests {
         // Case 2: macOS-style shared-stream clone (shared private_id == src2, shared CRYPTO_STATE == src2).
         let payload2: Vec<u8> = (0..BS).map(|i| ((i * 31 + 11) % 251) as u8).collect();
         let src2 = seed_macos_pfk(&session, b"src2", &payload2);
-        let dst2 = session
+        let shared_clone = |src, name: &[u8]| session
             .change(SessionEdit::Namespace, |w, txn| {
-                let dst2 = w.create(txn, ROOT_DIR, b"dst2", file)?;
-                let (src_ino, src_blob) = w.read_inode(txn, src2)?;
+                let dst = w.create(txn, ROOT_DIR, name, file)?;
+                let (src_ino, src_blob) = w.read_inode(txn, src)?;
                 let src_fields = super::Fields::parse(&src_blob)?;
                 let ds_bytes = src_fields
                     .get(ino_ext::DSTREAM)
-                    .expect("src2 dstream xfield")
+                    .expect("src dstream xfield")
                     .to_vec();
-                let (mut dst_ino, dst_blob) = w.read_inode(txn, dst2)?;
+                let (mut dst_ino, dst_blob) = w.read_inode(txn, dst)?;
                 let mut dst_fields = super::Fields::parse(&dst_blob)?;
                 dst_ino.private_id = src_ino.private_id;
                 dst_ino.default_protection_class = src_ino.default_protection_class;
@@ -2494,12 +2556,13 @@ mod xattr_crypto_tests {
                     apfuse_core::xfield::xf_flag::SYSTEM_FIELD,
                     &ds_bytes,
                 );
-                w.put_inode(txn, dst2, &dst_ino, &dst_fields.encode()?)?;
+                w.put_inode(txn, dst, &dst_ino, &dst_fields.encode()?)?;
                 w.put_dstream_id(txn, src_ino.private_id, 2)?;
-                w.retain_crypto_state(txn, src2)?;
-                Ok(dst2)
+                w.retain_crypto_state(txn, src)?;
+                Ok(dst)
             })
             .expect("seed macos shared-stream PFK clone");
+        let dst2 = shared_clone(src2, b"dst2");
         session.sync().expect("sync shared-stream clone");
         assert_eq!(
             session
@@ -2532,6 +2595,40 @@ mod xattr_crypto_tests {
             .expect("unlink dst2");
         session.sync().expect("sync unlink dst2");
         assert!(session.read().volume().crypto_state(src2).is_err());
+
+        // The original leaves its stream behind when it shrinks. The clone
+        // still owns that stream, including the extent under the original ID.
+        let src3 = seed_macos_pfk(&session, b"src3", &payload2);
+        let dst3 = shared_clone(src3, b"dst3");
+        session.truncate(src3, 0).unwrap();
+        session.sync().unwrap();
+        let truncated = session.read().volume().inode(src3).unwrap().unwrap();
+        assert_ne!(truncated.val().private_id, src3);
+        session.unlink(ROOT_DIR, b"src3").unwrap();
+        session.sync().unwrap();
+        drop(session);
+
+        let mut cx = Container::open(dev.clone()).unwrap();
+        cx.unlock_external(Arc::new(InodeKeyPfkEnclave(dev)));
+        let session = Session::open(Arc::new(cx), vol_oid, None, false).unwrap();
+        {
+            let held = session.read();
+            let vol = held.volume();
+            assert!(vol.inode(src3).unwrap().is_none());
+            assert_eq!(vol.crypto_state(src3).unwrap().refcnt, 2);
+            let clone = vol.inode(dst3).unwrap().unwrap();
+            assert_eq!(clone.val().private_id, src3);
+            assert_eq!(vol.extent_map(src3).unwrap().len(), 1);
+            let mut got = vec![0; BS];
+            assert_eq!(vol.read(&clone, 0, &mut got).unwrap(), BS);
+            assert_eq!(got, payload2);
+        }
+        session.unlink(ROOT_DIR, b"dst3").unwrap();
+        session.sync().unwrap();
+        assert!(matches!(
+            session.read().volume().crypto_state(src3),
+            Err(Error::NoMapping { .. })
+        ));
     }
 
     #[test]

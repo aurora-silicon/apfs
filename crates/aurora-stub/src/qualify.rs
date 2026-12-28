@@ -531,7 +531,11 @@ mod tests {
     fn builtin_table_parses_and_refuses_unqualified_j316s_and_cross_build_k114s() {
         let table = QualificationTable::builtin().unwrap();
         assert_eq!(table.schema_version, 1);
-        assert_eq!(table.rows.len(), 8);
+        assert_eq!(table.rows.len(), 65);
+        let j516s = table.evaluate("t6030", "j516s", "27.2", Some("26B123"));
+        assert!(j516s.row_found);
+        assert!(!j516s.qualified);
+        assert!(!table.evaluate("t6030", "j516s", "27.2", Some("26B999")).row_found);
 
         // J316s T6000 27.2 lacks merged GPU fwabi and has unknown AVE/ANE.
         let j316s = table.evaluate("t6000", "j316s", "27.2", Some("26B123"));
