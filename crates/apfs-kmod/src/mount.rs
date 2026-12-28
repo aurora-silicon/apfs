@@ -143,6 +143,8 @@ impl Engine {
                 Some("a Fusion container cannot be written")
             } else if sb.unsupported_rocompat() != 0 {
                 Some("the volume carries an unsupported read-only-compatible feature")
+            } else if !sb.valid_key_upgrade_layout() {
+                Some("the volume's key-upgrade feature layout is not supported for writing")
             } else {
                 None
             };

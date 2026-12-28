@@ -1433,7 +1433,8 @@ fn key_upgrade_tree_incompat_0x40_mounts_rw_and_enforces_invariants() {
 fn malformed_key_upgrade_tree_superblocks_are_refused() {
     use apfuse_core::le::U64;
 
-    // 1. `incompat 0x40` without `fs_flags 0x100` (unencrypted).
+    // 1. `incompat 0x40` without `fs_flags 0x100` (unencrypted, as `set-incompat40.py` produces):
+    // read-only open still works, while writable open and VolumeWriter refuse.
     let dev = formatted_with_quota(0);
     let _ = make_hybrid_key_upgrade_volume(&dev);
     edit_superblocks(
@@ -1445,6 +1446,14 @@ fn malformed_key_upgrade_tree_superblocks_are_refused() {
     );
     let cx = Arc::new(Container::open(dev.clone()).unwrap());
     let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
     assert!(matches!(
         VolumeWriter::open(&cx, oid),
         Err(Error::Malformed("invalid key-upgrade tree layout"))
@@ -1454,8 +1463,23 @@ fn malformed_key_upgrade_tree_superblocks_are_refused() {
     let dev = formatted_with_quota(0);
     let _ = make_hybrid_key_upgrade_volume(&dev);
     edit_superblocks(&dev, |_| true, |sb| sb.key_upgrade_tree_oid = U64::new(0));
-    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
     let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
     assert!(matches!(
         VolumeWriter::open(&cx, oid),
         Err(Error::Malformed("invalid key-upgrade tree layout"))
@@ -1473,8 +1497,23 @@ fn malformed_key_upgrade_tree_superblocks_are_refused() {
             sb.key_upgrade_tree_oid = U64::new(0);
         },
     );
-    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
     let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        Session::open(cx.clone(), oid, None, false),
+        Err(Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        })
+    ));
     assert!(matches!(
         VolumeWriter::open(&cx, oid),
         Err(Error::Malformed("invalid key-upgrade tree layout"))
@@ -1497,7 +1536,9 @@ fn malformed_key_upgrade_tree_superblocks_are_refused() {
         fail_next: AtomicBool::new(false),
         fail_second_block: AtomicBool::new(false),
     }));
+    let cx = Arc::new(cx);
     let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
     assert!(matches!(
         VolumeWriter::open(&cx, oid),
         Err(Error::Malformed("invalid key-upgrade tree header"))

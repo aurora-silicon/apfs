@@ -247,9 +247,6 @@ impl<'c> Volume<'c> {
                 bits: unsupported,
             });
         }
-        if !sb.valid_key_upgrade_layout() {
-            return Err(Error::Malformed("invalid key-upgrade tree layout"));
-        }
         // Say so plainly rather than failing later on a block that decrypts to
         // noise and looks like a checksum error.
         if sb.is_encrypted() {

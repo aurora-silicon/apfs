@@ -73,6 +73,10 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             feature: "volume read-only compatible",
             ..
         } => Some("the volume carries an unsupported read-only-compatible feature"),
+        apfuse_core::Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        } => Some("the volume's key-upgrade feature layout is not supported for writing"),
         // Session::open refuses a writable sealed volume with this.
         apfuse_core::Error::ReadOnly => Some("a sealed system volume cannot be written"),
         _ => None,
@@ -248,6 +252,13 @@ mod tests {
             read_only_reason(&Error::Unsupported {
                 feature: ENCRYPTED_WRITES,
                 bits: 0,
+            })
+            .is_some()
+        );
+        assert!(
+            read_only_reason(&Error::Unsupported {
+                feature: "writing a volume with an unsupported key-upgrade layout",
+                bits: apfuse_core::volume::incompat::KEY_UPGRADE_TREE,
             })
             .is_some()
         );

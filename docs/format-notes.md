@@ -705,6 +705,10 @@ its own.
 
 ## Hybrid per-file-key volumes and the key-upgrade tree (`incompat 0x40`)
 
+Observed across 18 live macOS 27.2.1 volumes spanning five Apple silicon APFS
+containers (system boot, macOS System/Data, Recovery, and encrypted per-file-key
+test containers) and cross-checked by clean-room format analysis.
+
 Modern encrypted macOS volumes use a hybrid encryption mode flagged by
 `apfs_fs_flags & 0x100` (`HYBRID_PFK`, part of the mutually exclusive 3-bit
 encryption mode `apfs_fs_flags & 0x109` alongside `UNENCRYPTED` `0x1` and
