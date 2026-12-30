@@ -3,8 +3,13 @@
 `aurora-stub upgrade-stub` upgrades an existing Aurora macOS boot stub in place
 from Linux in a single command: it updates the stub's OS firmware (default
 `27.2`, gated by data-driven qualification) and stages a verified replacement
-Stage 1 Aura bootloader, leaving macOS volumes and the Linux root filesystem
-untouched.
+Stage 1 Aura bootloader. Your files in macOS and Linux stay as they are.
+
+**The boot policies of every system on the Mac, macOS included, are signed
+again.** They share one nonce in the Secure Enclave, and a new policy for the
+stub moves it. After that there is no way back to the old firmware: finish the
+upgrade in Recovery, and never copy an old iSCPreboot backup back. If nothing
+starts any more, revive the Mac from a second one ("Revive", not "Restore").
 
 ## Interactive preview and staging
 
