@@ -785,5 +785,20 @@ fn fusion_rejects_oversized_main_block_count_and_checkpoint_clearing_fusion_flag
     cp_blk[..1408].copy_from_slice(pod::as_bytes(&cp_sb));
     checksum::seal(&mut cp_blk);
     cleared_cp_t0.write_block(desc_base + u64::from(sb_slot), &cp_blk);
-    assert!(Container::open_fusion(Arc::new(cleared_cp_t0), Arc::new(tier2)).is_err());
+    assert!(Container::open_fusion(Arc::new(cleared_cp_t0), Arc::new(tier2.clone())).is_err());
+
+    // 3. A Fusion middle-tree OID pointing into tier-2 address space must be
+    //    rejected before any tier-2 read can enter the block cache.
+    let t2_mt_t0 = MemDevice(Arc::new(Mutex::new(tier0.0.lock().unwrap().clone())));
+    let t2_mt_t2 = MemDevice(Arc::new(Mutex::new(tier2.0.lock().unwrap().clone())));
+    // Copy the valid middle-tree root block onto tier-2 local block 50.
+    let mt_blk = t2_mt_t0.read_block(1900);
+    t2_mt_t2.write_block(50, &mt_blk);
+    let mut sb_blk = t2_mt_t0.read_block(desc_base + u64::from(sb_slot));
+    let mut mt_sb = pod::get::<NxSuperblock>(&sb_blk).unwrap();
+    mt_sb.fusion_mt_oid = U64::new(base | 50);
+    sb_blk[..1408].copy_from_slice(pod::as_bytes(&mt_sb));
+    checksum::seal(&mut sb_blk);
+    t2_mt_t0.write_block(desc_base + u64::from(sb_slot), &sb_blk);
+    assert!(Container::open_fusion(Arc::new(t2_mt_t0), Arc::new(t2_mt_t2)).is_err());
 }

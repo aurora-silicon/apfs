@@ -12,10 +12,11 @@
 //! 3. The underlying tier-2 device itself.
 
 #[allow(unused_imports)]
-use alloc::{vec, vec::Vec};
+use alloc::{collections::BTreeMap, vec, vec::Vec};
 
 use apfuse_core::fusion::{
-    FUSION_WBC_VERSION, FusionWbcPhys, parse_mt_record, parse_wbc_entry, wbc_list_slices,
+    AddressBounds, FUSION_WBC_VERSION, FusionWbcPhys, parse_mt_record, parse_wbc_entry,
+    wbc_list_slices,
 };
 use apfuse_core::object::{ObjType, Paddr};
 use apfuse_core::pod;
@@ -30,6 +31,11 @@ use crate::tree::{ChildKind, Tree};
 const MAX_WBC_LIST_BLOCKS: u32 = 1024;
 /// Upper bound on total redirect intervals held in memory.
 const MAX_FUSION_REDIRECTS: usize = 262_144;
+/// Upper bound on total middle-tree records visited at mount (even when
+/// contiguous records coalesce into fewer intervals).
+const MAX_FUSION_MT_RECORDS: usize = MAX_FUSION_REDIRECTS;
+/// Upper bound on total WBC list entries processed at mount.
+const MAX_FUSION_WBC_ENTRIES: usize = MAX_FUSION_REDIRECTS;
 
 /// One contiguous run of tier-2 local blocks redirected to tier 1 (main SSD).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,15 +71,6 @@ pub(crate) struct FusionState {
 }
 
 impl FusionState {
-    pub(crate) fn new(tier2: Arc<dyn Device>, tier2_blocks: u64, block_size: u64) -> Self {
-        Self {
-            tier2,
-            tier2_blocks,
-            block_size,
-            redirects: Vec::new(),
-        }
-    }
-
     pub(crate) fn with_redirects(
         tier2: Arc<dyn Device>,
         tier2_blocks: u64,
@@ -159,73 +156,111 @@ impl FusionState {
     }
 }
 
-/// Overlay `new` on top of a sorted, non-overlapping slice of [`Redirect`]s,
-/// splitting or trimming any existing entries that overlap it.
-pub(crate) fn overlay_redirect(redirects: &mut Vec<Redirect>, new: Redirect) -> Result<()> {
+/// Overlay `new` on top of a `BTreeMap` of non-overlapping [`Redirect`]s
+/// keyed by `tier2_start`, splitting, trimming, and coalescing in O(log N)
+/// amortized time.
+pub(crate) fn overlay_redirect(
+    redirects: &mut BTreeMap<u64, Redirect>,
+    new: Redirect,
+) -> Result<()> {
     if new.blocks == 0 {
         return Ok(());
     }
     let start = new.tier2_start;
     let end = new.tier2_end();
 
-    // First entry whose end exceeds `start` (could overlap `new`).
-    let lo = redirects.partition_point(|r| r.tier2_end() <= start);
-    // First entry whose start is at or beyond `end` (cannot overlap `new`).
-    let hi = redirects.partition_point(|r| r.tier2_start < end);
+    let mut left_piece: Option<Redirect> = None;
+    let mut right_piece: Option<Redirect> = None;
+    let mut to_remove: Vec<u64> = Vec::new();
 
-    let mut replacement: Vec<Redirect> = Vec::with_capacity(3);
-    if lo < hi {
-        let first = redirects[lo];
-        if first.tier2_start < start {
-            replacement.push(Redirect {
-                tier2_start: first.tier2_start,
-                blocks: start - first.tier2_start,
-                tier0_start: first.tier0_start,
-            });
-        }
-    }
-    replacement.push(new);
-    if lo < hi {
-        let last = redirects[hi - 1];
-        if last.tier2_end() > end {
-            let skip = end - last.tier2_start;
-            replacement.push(Redirect {
+    if let Some((&k, &r)) = redirects.range(..start).next_back()
+        && r.tier2_end() > start
+    {
+        to_remove.push(k);
+        left_piece = Some(Redirect {
+            tier2_start: r.tier2_start,
+            blocks: start - r.tier2_start,
+            tier0_start: r.tier0_start,
+        });
+        if r.tier2_end() > end {
+            let skip = end - r.tier2_start;
+            right_piece = Some(Redirect {
                 tier2_start: end,
-                blocks: last.tier2_end() - end,
-                tier0_start: last.tier0_start + skip,
+                blocks: r.tier2_end() - end,
+                tier0_start: r.tier0_start + skip,
+            });
+        }
+    }
+    for (&k, &r) in redirects.range(start..end) {
+        to_remove.push(k);
+        if r.tier2_end() > end {
+            let skip = end - r.tier2_start;
+            right_piece = Some(Redirect {
+                tier2_start: end,
+                blocks: r.tier2_end() - end,
+                tier0_start: r.tier0_start + skip,
             });
         }
     }
 
-    let new_len = redirects.len() - (hi - lo) + replacement.len();
-    if new_len > MAX_FUSION_REDIRECTS {
+    let added = 1 + usize::from(left_piece.is_some()) + usize::from(right_piece.is_some());
+    if redirects.len() - to_remove.len() + added > MAX_FUSION_REDIRECTS {
         return Err(Error::Malformed("too many Fusion redirect entries"));
     }
-    redirects.splice(lo..hi, replacement);
-
-    // Coalesce adjacent contiguous runs around the splice point.
-    let mut i = lo.saturating_sub(1);
-    while i + 1 < redirects.len() && i <= lo + 3 {
-        if redirects[i].tier2_end() == redirects[i + 1].tier2_start
-            && redirects[i].tier0_end() == redirects[i + 1].tier0_start
-        {
-            redirects[i].blocks += redirects[i + 1].blocks;
-            redirects.remove(i + 1);
-        } else {
-            i += 1;
-        }
+    for k in to_remove {
+        redirects.remove(&k);
     }
+
+    let mut merged = new;
+    if let Some(lp) = left_piece {
+        if lp.tier2_end() == merged.tier2_start && lp.tier0_end() == merged.tier0_start {
+            merged = Redirect {
+                tier2_start: lp.tier2_start,
+                blocks: lp.blocks + merged.blocks,
+                tier0_start: lp.tier0_start,
+            };
+        } else {
+            redirects.insert(lp.tier2_start, lp);
+        }
+    } else if let Some((&pk, &prev)) = redirects.range(..merged.tier2_start).next_back()
+        && prev.tier2_end() == merged.tier2_start
+        && prev.tier0_end() == merged.tier0_start
+    {
+        redirects.remove(&pk);
+        merged = Redirect {
+            tier2_start: prev.tier2_start,
+            blocks: prev.blocks + merged.blocks,
+            tier0_start: prev.tier0_start,
+        };
+    }
+
+    if let Some(rp) = right_piece {
+        if merged.tier2_end() == rp.tier2_start && merged.tier0_end() == rp.tier0_start {
+            merged.blocks += rp.blocks;
+        } else {
+            redirects.insert(rp.tier2_start, rp);
+        }
+    } else if let Some(&next) = redirects.get(&merged.tier2_end())
+        && merged.tier0_end() == next.tier0_start
+    {
+        let nk = next.tier2_start;
+        redirects.remove(&nk);
+        merged.blocks += next.blocks;
+    }
+
+    redirects.insert(merged.tier2_start, merged);
     Ok(())
 }
 
 /// Load the Fusion middle tree and write-back cache overlays from `cx`.
 ///
-/// Called during `Container::open_fusion` after ephemeral checkpoint objects
-/// have been loaded and before virtual object maps are resolved.
-pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
-    let bounds = cx.address_bounds();
+/// Called during `Container::open_fusion` while `cx.fusion` is still `None`
+/// (so every metadata block fetched by this function is strictly constrained to
+/// tier 1 and cannot poison `cx.cache` with pre-redirect tier-2 data).
+pub(crate) fn load_redirects(cx: &Container, tier2_blocks: u64) -> Result<Vec<Redirect>> {
+    let bounds = AddressBounds::fusion(cx.block_size() as u64, cx.block_count(), tier2_blocks);
     let sb = cx.superblock();
-    let mut redirects: Vec<Redirect> = Vec::new();
+    let mut redirects: BTreeMap<u64, Redirect> = BTreeMap::new();
 
     // 1. Fusion middle tree (lower precedence than WBC).
     let mt_oid = sb.fusion_mt_oid.get();
@@ -235,13 +270,18 @@ pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
         let tree = Tree::new(&pctx, root, ChildKind::Physical)?
             .with_physical_layout(ObjType::FUSION_MIDDLE_TREE);
         let mut prev_end: Option<u64> = None;
+        let mut mt_records = 0usize;
         if let Some(mut cur) = tree.first()? {
             loop {
                 let Some((k, v)) = cur.entry()? else {
                     break;
                 };
-                let (tier2_start, blocks, tier0_start, _flags) =
-                    parse_mt_record(k, v, bounds).ok_or(Error::Malformed("invalid fusion middle-tree record"))?;
+                mt_records += 1;
+                if mt_records > MAX_FUSION_MT_RECORDS {
+                    return Err(Error::Malformed("too many Fusion middle-tree records"));
+                }
+                let (tier2_start, blocks, tier0_start, _flags) = parse_mt_record(k, v, bounds)
+                    .ok_or(Error::Malformed("invalid fusion middle-tree record"))?;
                 if let Some(prev) = prev_end
                     && tier2_start < prev
                 {
@@ -250,20 +290,27 @@ pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
                     ));
                 }
                 prev_end = Some(tier2_start + blocks);
-                if redirects.len() >= MAX_FUSION_REDIRECTS {
-                    return Err(Error::Malformed("too many Fusion redirect entries"));
-                }
-                if let Some(last) = redirects.last_mut()
+                let coalesced = if let Some((_, last)) = redirects.iter_mut().next_back()
                     && last.tier2_end() == tier2_start
                     && last.tier0_end() == tier0_start
                 {
                     last.blocks += blocks;
+                    true
                 } else {
-                    redirects.push(Redirect {
+                    false
+                };
+                if !coalesced {
+                    if redirects.len() >= MAX_FUSION_REDIRECTS {
+                        return Err(Error::Malformed("too many Fusion redirect entries"));
+                    }
+                    redirects.insert(
                         tier2_start,
-                        blocks,
-                        tier0_start,
-                    });
+                        Redirect {
+                            tier2_start,
+                            blocks,
+                            tier0_start,
+                        },
+                    );
                 }
                 if !cur.next()? {
                     break;
@@ -310,6 +357,7 @@ pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
             } else {
                 return Err(Error::Malformed("invalid fusion wbc list oid range"));
             };
+            let mut wbc_entries = 0usize;
             for oid in head_oid..=end_oid {
                 let list_block = match cx.ephemeral(oid) {
                     Some(b) => b,
@@ -318,6 +366,10 @@ pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
                 let (first, second) =
                     wbc_list_slices(&list_block).map_err(Error::Malformed)?;
                 for entry in first.iter().chain(second.iter()) {
+                    wbc_entries += 1;
+                    if wbc_entries > MAX_FUSION_WBC_ENTRIES {
+                        return Err(Error::Malformed("too many Fusion WBC entries"));
+                    }
                     let (tier2_start, blocks, tier0_start) = parse_wbc_entry(entry, bounds)
                         .ok_or(Error::Malformed("invalid fusion wbc list entry"))?;
                     overlay_redirect(
@@ -333,7 +385,7 @@ pub(crate) fn load_redirects(cx: &Container) -> Result<Vec<Redirect>> {
         }
     }
 
-    Ok(redirects)
+    Ok(redirects.into_values().collect())
 }
 
 #[cfg(test)]
@@ -342,11 +394,15 @@ mod tests {
 
     #[test]
     fn overlay_splits_trims_and_coalesces_redirects() {
-        let mut r = vec![Redirect {
-            tier2_start: 10,
-            blocks: 10,
-            tier0_start: 100,
-        }];
+        let mut r = BTreeMap::new();
+        r.insert(
+            10,
+            Redirect {
+                tier2_start: 10,
+                blocks: 10,
+                tier0_start: 100,
+            },
+        );
         // Split middle [13..16) -> tier0 200..203
         overlay_redirect(
             &mut r,
@@ -358,7 +414,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            r,
+            r.values().copied().collect::<Vec<_>>(),
             vec![
                 Redirect {
                     tier2_start: 10,
@@ -388,7 +444,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            r,
+            r.values().copied().collect::<Vec<_>>(),
             vec![
                 Redirect {
                     tier2_start: 10,
@@ -407,5 +463,61 @@ mod tests {
                 },
             ]
         );
+        // Overwrite [11..18) back to its original contiguous tier0 mapping 101..108
+        // and verify full predecessor + successor coalescing back to [10..20) -> 100.
+        overlay_redirect(
+            &mut r,
+            Redirect {
+                tier2_start: 11,
+                blocks: 7,
+                tier0_start: 101,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r.values().copied().collect::<Vec<_>>(),
+            vec![Redirect {
+                tier2_start: 10,
+                blocks: 10,
+                tier0_start: 100,
+            }]
+        );
+    }
+
+    #[test]
+    fn overlay_stays_logarithmic_at_front_of_large_map() {
+        let mut r = BTreeMap::new();
+        for i in 0..20_000u64 {
+            let start = 1000 + i * 4;
+            r.insert(
+                start,
+                Redirect {
+                    tier2_start: start,
+                    blocks: 2,
+                    tier0_start: 500_000 + i * 2,
+                },
+            );
+        }
+        for i in 0..20_000u64 {
+            overlay_redirect(
+                &mut r,
+                Redirect {
+                    tier2_start: 0,
+                    blocks: 4,
+                    tier0_start: 100,
+                },
+            )
+            .unwrap();
+            overlay_redirect(
+                &mut r,
+                Redirect {
+                    tier2_start: 1,
+                    blocks: 2,
+                    tier0_start: 200 + (i % 16),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(r.len(), 20_003);
     }
 }

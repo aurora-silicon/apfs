@@ -490,11 +490,10 @@ impl Container {
             #[cfg(feature = "encryption")]
             keyed: None,
             omap: None,
-            fusion: Some(Arc::new(crate::fusion::FusionState::new(
-                Arc::clone(&tier2_dev),
-                tier2_blocks,
-                block_size as u64,
-            ))),
+            // Keep `fusion` unset until checkpoint, ephemeral, middle-tree, and
+            // WBC metadata are loaded from tier 1 so no pre-redirect tier-2
+            // block can ever enter `cx.cache`.
+            fusion: None,
         };
 
         let (nxsb, desc_index, desc_len) = cx.latest_checkpoint()?;
@@ -516,7 +515,7 @@ impl Container {
         }
 
         cx.load_ephemeral(desc_index, desc_len)?;
-        let redirects = crate::fusion::load_redirects(&cx)?;
+        let redirects = crate::fusion::load_redirects(&cx, tier2_blocks)?;
         cx.fusion = Some(Arc::new(crate::fusion::FusionState::with_redirects(
             tier2_dev,
             tier2_blocks,
