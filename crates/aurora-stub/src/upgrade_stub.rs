@@ -1433,6 +1433,9 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         for reason in &eval.reasons {
             println!("    note: {reason}");
         }
+        if !eval.open_points.is_empty() {
+            println!("    not recorded as working yet: {}", eval.open_points.join(", "));
+        }
     }
 
     match state {
@@ -6492,18 +6495,18 @@ mod tests {
 
     #[test]
     fn preflight_refusals_cover_qualification_sysfw_and_repeat_upgrade() {
-        // 1. Built-in qualification refuses J316s T6000 27.2 (missing GPU fwabi).
+        // 1. Built-in qualification refuses a model whose fresh installs are paused.
         let env = build_env("refuse-qual", "27.2", false);
         let mut args = base_upgrade_args(&env);
         args.qualified_data = None; // use built-in table
-        args.soc = Some("t6000".into());
-        args.board = Some("j316s".into());
+        args.soc = Some("t6021".into());
+        args.board = Some("j414c".into());
         args.commit = false;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("NOT qualified") && err.contains("gpu=missing"), "{err}");
+        assert!(err.contains("NOT qualified") && err.contains("paused for j414c"), "{err}");
 
         // 2. System firmware below target is HARD REFUSED even with --dev-allow-unqualified.
         let env_low = build_env("refuse-sfr", "13.5", false);
