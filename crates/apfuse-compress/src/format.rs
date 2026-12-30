@@ -33,6 +33,45 @@ const MAX_RATIO: u64 = 1032;
 /// up to 64 MiB per open file.
 pub const MAX_INLINE_STORED: usize = 3804;
 
+/// Maximum total byte length of an inline `com.apple.decmpfs` attribute
+/// (16-byte header plus payload) written by macOS before switching to a
+/// resource fork.
+pub const MAX_INLINE_WRITE: usize = 3802;
+
+/// Encode a 16-byte `com.apple.decmpfs` header (`"fpmc"`, kind, size).
+pub fn encode_header(kind: u32, size: u64) -> [u8; HEADER_LEN] {
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&kind.to_le_bytes());
+    hdr[8..16].copy_from_slice(&size.to_le_bytes());
+    hdr
+}
+
+/// Compress a single `decmpfs` LZVN chunk (types 7 and 8) into `out`, which
+/// must be at least `src.len() + 1` bytes long.
+///
+/// Falls back to a `0x06`-prefixed uncompressed chunk whenever LZVN does not
+/// shrink `src` (or would begin with `0x06`, which decmpfs reserves for raw
+/// stored chunks). Returns the number of bytes written to `out`.
+pub fn compress_lzvn_chunk(
+    src: &[u8],
+    out: &mut [u8],
+    ws: &mut lzvn::CompressWorkspace,
+) -> usize {
+    assert!(out.len() >= src.len() + 1);
+    if !src.is_empty()
+        && let Some(n) = lzvn::compress_with(src, &mut out[..src.len()], ws)
+        && n > 0
+        && n < src.len()
+        && out[0] != 0x06
+    {
+        return n;
+    }
+    out[0] = 0x06;
+    out[1..1 + src.len()].copy_from_slice(src);
+    src.len() + 1
+}
+
 /// The most an inline payload can expand to. It is the attribute APFS embeds
 /// in its record, at most 3804 bytes, and it is expanded whole into one
 /// buffer sized from the header.
@@ -566,5 +605,36 @@ mod tests {
             ForkTable::default().piece(&c14, held, 0, read).unwrap(),
             (8, CHUNK + 22)
         );
+    }
+
+    #[test]
+    fn compress_lzvn_chunk_handles_compressible_and_incompressible() {
+        let mut cws = lzvn::CompressWorkspace::default();
+        let mut dws = Workspace::default();
+        let mut comp = [0u8; 4097];
+        let mut plain = [0u8; 4096];
+
+        // Compressible data shrinks and does not use 0x06 stored fallback.
+        let rep = [b'Z'; 4096];
+        let n = compress_lzvn_chunk(&rep, &mut comp, &mut cws);
+        assert!(n < 64 && comp[0] != 0x06);
+        let c = parse(&encode_header(7, rep.len() as u64)).unwrap();
+        c.expand(&comp[..n], &mut plain, &mut dws).unwrap();
+        assert_eq!(&plain, &rep);
+
+        // Incompressible data falls back cleanly to 0x06 + raw bytes.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut rand = [0u8; 4096];
+        for b in &mut rand {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let n = compress_lzvn_chunk(&rand, &mut comp, &mut cws);
+        assert_eq!(n, rand.len() + 1);
+        assert_eq!(comp[0], 0x06);
+        c.expand(&comp[..n], &mut plain, &mut dws).unwrap();
+        assert_eq!(&plain, &rand);
     }
 }

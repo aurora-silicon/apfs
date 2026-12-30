@@ -863,6 +863,26 @@ void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr)
 }
 
 /*
+ * The engine compressed the file into decmpfs form: route future page reads
+ * through the engine decoder and require expansion before any future write.
+ * Called with the readers held off.
+ */
+void apfs_after_compress(struct inode *inode, const struct apfs_inode_attr *attr)
+{
+	struct apfs_inode_info *ai = APFS_I(inode);
+
+	if (!(attr->flags & APFS_INODE_COMPRESSED))
+		return;
+	if (ai->reader) {
+		scoped_guard(apfs_nofs)
+			apfs_engine_reader_close(ai->reader);
+		ai->reader = NULL;
+	}
+	inode->i_mapping->a_ops = &apfs_copy_aops;
+	WRITE_ONCE(ai->writable, false);
+}
+
+/*
  * Ready a file for the page cache to write: the engine expands one macOS
  * compressed, and gives one sharing a data stream with a clone a stream of
  * its own. Nothing makes a file need either again, so it is asked once for
@@ -1213,10 +1233,13 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (apfs_can_direct_io(inode)) {
 		file_accessed(iocb->ki_filp);
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
-				   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		if (apfs_can_direct_io(inode)) {
+			ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
+					   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+			inode_unlock_shared(inode);
+			return ret;
+		}
 		inode_unlock_shared(inode);
-		return ret;
 	}
 	/* Encrypted, compressed or sealed: flush dirty data and read cached. */
 	ret = filemap_write_and_wait_range(inode->i_mapping, iocb->ki_pos,

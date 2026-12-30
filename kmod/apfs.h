@@ -199,6 +199,7 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to);
 void apfs_hold_readers(struct inode *inode);
 void apfs_release_readers(struct inode *inode);
 void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr);
+void apfs_after_compress(struct inode *inode, const struct apfs_inode_attr *attr);
 int apfs_make_writable(struct inode *inode);
 int apfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 void apfs_end_io(struct work_struct *work);

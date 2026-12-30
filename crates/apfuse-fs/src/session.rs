@@ -132,6 +132,9 @@ pub enum Edit {
     /// readies it to be written. On a compressed file that rewrites the file,
     /// so it runs in a transaction of its own.
     Expand { inode: u64 },
+    /// Compresses a regular file into `decmpfs` form. Runs in an isolated
+    /// transaction so an `ENOSPC` mid-compression reverts cleanly.
+    Compress { inode: u64 },
     /// Sets an extended attribute on `inode`, tracking both whether the
     /// attribute expands a compressed file and whether it is stored in a
     /// stream of its own (e.g. `com.apple.ResourceFork` or values larger than
@@ -642,7 +645,7 @@ impl Session {
                 } => {
                     streamed || (expands && open.writer.reader(&open.txn).is_compressed(inode)?)
                 }
-                Edit::SnapshotCreate | Edit::SnapshotDelete => true,
+                Edit::SnapshotCreate | Edit::SnapshotDelete | Edit::Compress { .. } => true,
                 _ => false,
             };
         // Preserve earlier accepted edits if the candidate exceeds its quota
@@ -708,7 +711,7 @@ impl Session {
             } => open
                 .writer
                 .fallocate_space_budget(&open.txn, inode, offset, len, keep_size, zero)?,
-            Edit::Data | Edit::Namespace | Edit::Expand { .. } => (1, 0),
+            Edit::Data | Edit::Namespace | Edit::Expand { .. } | Edit::Compress { .. } => (1, 0),
             Edit::SnapshotCreate => (8, 0),
             Edit::Create { attributes } | Edit::CreateKeyed { attributes } => {
                 // Allow a leaf split for each of CRYPTO_STATE and DSTREAM_ID.

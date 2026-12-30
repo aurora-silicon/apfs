@@ -2607,3 +2607,108 @@ fn a_snapshot_is_refused_while_the_live_volume_changes_keys() {
         })
     ));
 }
+
+#[test]
+fn compress_refuses_per_file_keyed_files_without_downgrading_encryption() {
+    let dev = formatted_with_quota(0);
+    assert_ne!(mark_per_file(&mut dev.0.lock().unwrap()), 0);
+    let (session, enclave) = mount_keys(dev.clone());
+
+    // Test both small (would become inline kind 7) and large (would become
+    // kind-8 ResourceFork) per-file-keyed files: both must fail closed with
+    // `Error::Unsupported` so payloads are never downgraded to metadata/volume
+    // encryption.
+    for (name, data) in [
+        (&b"keyed_small"[..], b"encrypted compressible payload -- ".repeat(100)),
+        (&b"keyed_large"[..], b"encrypted large fork payload -- ".repeat(3000)),
+    ] {
+        let id = session
+            .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+                Ok(w.create_absent_with_file_key(txn, ROOT_DIR, name, FILE)?.id)
+            })
+            .unwrap();
+        let original_key = session.read().volume().crypto_state(id).unwrap();
+        assert_eq!(original_key.refcnt, 1);
+
+        session
+            .change(
+                Edit::Write {
+                    offset: 0,
+                    len: data.len(),
+                },
+                |w, txn| w.write_at(txn, id, 0, &data),
+            )
+            .unwrap();
+        session.sync().unwrap();
+        assert_eq!(session.read().volume().crypto_state(id).unwrap().refcnt, 2);
+
+        let err = session
+            .change(Edit::Compress { inode: id }, |w, txn| {
+                w.compress_file(txn, id)
+            })
+            .expect_err("must refuse compressing per-file-keyed files");
+        assert!(matches!(
+            err,
+            Error::Unsupported {
+                feature: "compressing a file with its own encryption key",
+                bits: 0,
+            }
+        ));
+        session.sync().unwrap();
+
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().unwrap();
+        assert!(vol.compression(&ino).unwrap().is_none());
+        assert_eq!(ino.dstream().unwrap().default_crypto_id.get(), id);
+        let st = vol.crypto_state(id).unwrap();
+        assert_eq!(st.refcnt, 2);
+        assert_eq!(st.wrapped_ekwk, original_key.wrapped_ekwk);
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(
+            vol.read_stream(ino.val().private_id, data.len() as u64, 0, &mut out)
+                .unwrap(),
+            data.len()
+        );
+        assert_eq!(out, data);
+        assert_eq!(enclave.made.lock().unwrap()[&id].0, 1);
+    }
+
+    // Also refuse compressing an ordinary (volume-keyed) inode that received
+    // a per-file-keyed extent via same-offset `clone_range`.
+    let keyed_src = session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+            Ok(w.create_absent_with_file_key(txn, ROOT_DIR, b"keyed_src", FILE)?.id)
+        })
+        .unwrap();
+    let src_data = vec![b'K'; 8192];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: src_data.len(),
+            },
+            |w, txn| w.write_at(txn, keyed_src, 0, &src_data),
+        )
+        .unwrap();
+    let cloned_dst = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let dst = w.create(txn, ROOT_DIR, b"cloned_from_keyed", FILE)?;
+            w.clone_range(txn, keyed_src, 0, dst, 0, src_data.len() as u64)?;
+            Ok(dst)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    let err = session
+        .change(Edit::Compress { inode: cloned_dst }, |w, txn| {
+            w.compress_file(txn, cloned_dst)
+        })
+        .expect_err("must refuse compressing file with cloned per-file-keyed extents");
+    assert!(matches!(
+        err,
+        Error::Unsupported {
+            feature: "compressing a file with its own encryption key",
+            bits: 0,
+        }
+    ));
+}

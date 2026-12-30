@@ -204,6 +204,9 @@ ssize_t apfs_engine_getxattr(const struct apfs_engine *engine, u64 ino,
 int apfs_engine_setattr(const struct apfs_engine *engine, u64 ino,
 			const struct apfs_setattr *attr,
 			struct apfs_inode_attr *out);
+int apfs_engine_set_compressed(const struct apfs_engine *engine, u64 ino,
+			       bool compress, struct apfs_time ctime,
+			       struct apfs_inode_attr *out);
 int apfs_engine_setxattr(const struct apfs_engine *engine, u64 ino,
 			 const char *name, size_t name_len, const void *value,
 			 size_t len, u32 flags, struct apfs_time ctime,
