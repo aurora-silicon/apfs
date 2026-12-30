@@ -1433,6 +1433,9 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         for reason in &eval.reasons {
             println!("    note: {reason}");
         }
+        if !eval.open_points.is_empty() {
+            println!("    not recorded as working yet: {}", eval.open_points.join(", "));
+        }
     }
 
     match state {
@@ -3907,6 +3910,33 @@ fn script_enrolls_format(text: &str, format: Format) -> bool {
             })
 }
 
+/// Drop the shell expansions that only cut or replace text, such as Asahi's
+/// `${self%%step2.sh}`. Their pattern isn't a file the script uses.
+fn without_pattern_expansions(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("${") {
+        let body = &rest[start + 2..];
+        let name = body
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(body.len());
+        let end = body.find('}');
+        out.push_str(&rest[..start]);
+        match end {
+            Some(end) if name > 0 && name < end && body[name..].starts_with(['%', '#', '/']) => {
+                out.push(' ');
+                rest = &body[end + 1..];
+            }
+            _ => {
+                out.push_str("${");
+                rest = body;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extract referenced resource filenames ending with any of `suffixes` from
 /// non-comment lines of a launcher shell script.
 fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::BTreeSet<String> {
@@ -3916,6 +3946,7 @@ fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let line = without_pattern_expansions(line);
         // Strip inline `# ...` comments outside quotes simply by splitting tokens.
         for tok in line.split(|c: char| {
             c.is_ascii_whitespace()
@@ -6492,18 +6523,18 @@ mod tests {
 
     #[test]
     fn preflight_refusals_cover_qualification_sysfw_and_repeat_upgrade() {
-        // 1. Built-in qualification refuses J316s T6000 27.2 (missing GPU fwabi).
+        // 1. Built-in qualification refuses a model whose fresh installs are paused.
         let env = build_env("refuse-qual", "27.2", false);
         let mut args = base_upgrade_args(&env);
         args.qualified_data = None; // use built-in table
-        args.soc = Some("t6000".into());
-        args.board = Some("j316s".into());
+        args.soc = Some("t6021".into());
+        args.board = Some("j414c".into());
         args.commit = false;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("NOT qualified") && err.contains("gpu=missing"), "{err}");
+        assert!(err.contains("NOT qualified") && err.contains("paused for j414c"), "{err}");
 
         // 2. System firmware below target is HARD REFUSED even with --dev-allow-unqualified.
         let env_low = build_env("refuse-sfr", "13.5", false);
@@ -7370,6 +7401,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn asahi_launcher_needs_no_helper_and_real_helpers_are_still_found() {
+        // The lines of Asahi's step2.sh that name files.
+        let asahi = r###"#!/bin/sh
+set -e
+VGID="##VGID##"
+PREBOOT="##PREBOOT##"
+self="$0"
+cd "${self%%step2.sh}"
+system_dir="$(cd ../../../; pwd)"
+os_name="${system_dir##*/}"
+bputil -nc -v "$VGID"
+kmutil configure-boot -c boot.bin --raw --entry-point 2048 --lowest-virtual-address 0 -v "$system_dir"
+mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist"
+"###;
+        assert!(extract_script_file_refs(asahi, &[".sh", ".py"]).is_empty());
+        assert!(extract_script_file_refs(asahi, &[".bin", ".macho"]).contains("boot.bin"));
+
+        for (line, helper) in [
+            ("\"${0%step2.sh}auth.sh\" x", "auth.sh"),
+            ("sh \"${dir%/}/auth.sh\"", "auth.sh"),
+            ("sh \"${dir}/auth.sh\"", "auth.sh"),
+            ("sh ${HELPER:-auth.sh}", "auth.sh"),
+            ("sh ${0/step2.sh/x} auth.sh", "auth.sh"),
+            ("sh ${broken%auth.sh", "broken%auth.sh"),
+        ] {
+            let refs = extract_script_file_refs(line, &[".sh"]);
+            assert!(refs.iter().any(|r| r.ends_with(helper)), "{line}: {refs:?}");
+            assert_eq!(refs.len(), 1, "{line}: {refs:?}");
+        }
+
+        // The whole preflight accepts it.
+        let env = build_env("asahi-launcher", "27.2.1", false);
+        let step2 = env.tmp.0.join("step2-asahi.sh");
+        fs::write(&step2, asahi).unwrap();
+        let mut args = base_upgrade_args(&env);
+        args.commit = false;
+        args.step2 = Some(step2);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
     }
 
     #[test]

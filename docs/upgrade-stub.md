@@ -260,15 +260,23 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 - Top-level `expected_blocks` (e.g. `gpu`, `ave`, `isp`, `ane`, `dcp`) and
   `expected_checks` (e.g. `boot`, `stub`, `gpu`, `display`, `ext-display`,
   `video-enc`, `video`, `camera`, `ane`, `s2idle`, `deep-sleep`).
+- `required_blocks` (`gpu`) and `required_checks` (`boot`, `stub`) name the
+  entries that decide. The others are printed as not recorded yet. A table
+  without these lists requires every expected entry.
 - Each row in `rows` identifies an exact `(soc, board, firmware, build,
   kernel_sha, aura_sha)` tuple with per-block `fwabi` states
   (`merged` / `missing` / `unknown` / `not_applicable`), per-check `hardware`
-  states (`pass` / `fail` / `missing` / `not_applicable`), `evidence` URLs, and
-  `qualified`.
+  states (`pass` / `released` / `fail` / `missing` / `not_applicable`),
+  `evidence` URLs, an optional `held` reason, and `qualified`. `released` means
+  nobody has recorded the check yet, but the released installer puts fresh
+  installs of this model on this firmware.
 - A tuple qualifies only when the exact `(soc, board, firmware, build)` matches,
-  every expected `fwabi` block is `merged` or `not_applicable`, every expected
-  `hardware` check is `pass` or `not_applicable`, `evidence` is non-empty, and
-  `qualified` is `true`. Partial data never qualifies.
+  every required `fwabi` block is `merged` or `not_applicable`, every required
+  `hardware` check is `pass`, `released` or `not_applicable`, `evidence` is
+  non-empty, there is no `held` reason, and `qualified` is `true`.
+- `data/qualify-from-release.py` writes the rows from the released installer's
+  firmware list, the held models and the shipped kernel. Run it again when a
+  hold is lifted.
 
 ## Rollback and crash-safety boundaries
 
