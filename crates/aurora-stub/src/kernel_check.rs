@@ -8,7 +8,7 @@
 //! no list of kernel versions is needed.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::{Error, Result, refuse};
@@ -20,23 +20,48 @@ const MODULES: [&str; 3] = [
     "/run/booted-system/kernel-modules/lib/modules",
 ];
 
-/// The names the device tree gives the GPU.
-fn gpu_names(soc: &Path) -> Result<Vec<String>> {
-    for entry in fs::read_dir(soc)? {
-        let entry = entry?;
-        if !entry.file_name().to_string_lossy().starts_with("gpu@") {
-            continue;
+/// The names the device tree gives the GPU. It sits under `/soc`, under
+/// `/soc@...` (Ultra, M5 Max) or directly under the root (M4 Pro, M4 Max).
+fn gpu_names(root: &Path) -> Result<Vec<String>> {
+    let children = |dir: &Path| -> Result<Vec<(String, PathBuf)>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            out.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
         }
-        let names: Vec<String> = fs::read(entry.path().join("compatible"))?
-            .split(|&b| b == 0)
-            .filter_map(|n| std::str::from_utf8(n).ok().filter(|n| !n.is_empty()))
-            .map(str::to_owned)
-            .collect();
-        if !names.is_empty() {
-            return Ok(names);
+        Ok(out)
+    };
+    let top = children(root)?;
+    let mut nodes: Vec<PathBuf> = Vec::new();
+    let mut take = |entries: &[(String, PathBuf)]| {
+        nodes.extend(entries.iter().filter(|(n, _)| n.starts_with("gpu@")).map(|(_, p)| p.clone()));
+    };
+    take(&top);
+    for (name, path) in &top {
+        if name == "soc" || name.starts_with("soc@") {
+            take(&children(path)?);
         }
     }
-    refuse!("cannot find this Mac's GPU in the device tree")
+    let mut names = Vec::new();
+    for node in nodes {
+        let raw = fs::read(node.join("compatible"))?;
+        let list = raw.split(|&b| b == 0).filter_map(|n| std::str::from_utf8(n).ok());
+        names.extend(list.filter(|n| !n.is_empty()).map(str::to_owned));
+    }
+    if names.is_empty() {
+        refuse!("cannot find this Mac's GPU in the device tree");
+    }
+    Ok(names)
+}
+
+/// A built-in driver has no line in `modules.alias`. Give its record in
+/// `modules.builtin.modinfo` (`module.alias=pattern`) the same form.
+fn builtin_aliases(modinfo: &[u8]) -> String {
+    modinfo
+        .split(|&b| b == 0)
+        .filter_map(|r| std::str::from_utf8(r).ok()?.split_once(".alias="))
+        .map(|(module, pattern)| format!("alias {pattern} {module}\n"))
+        .collect()
 }
 
 /// Whether one of Aurora's drivers claims the GPU in this `modules.alias`.
@@ -56,9 +81,15 @@ fn drives(aliases: &str, gpu: &[String]) -> bool {
 }
 
 fn check(release: &str, what: &str, gpu: &[String], roots: &[&Path]) -> Result<()> {
-    let aliases = roots
-        .iter()
-        .find_map(|root| fs::read_to_string(root.join(release).join("modules.alias")).ok());
+    let aliases = roots.iter().find_map(|root| {
+        let dir = root.join(release);
+        let mut text = fs::read_to_string(dir.join("modules.alias")).ok()?;
+        if let Ok(modinfo) = fs::read(dir.join("modules.builtin.modinfo")) {
+            text.push('\n');
+            text += &builtin_aliases(&modinfo);
+        }
+        Some(text)
+    });
     let Some(aliases) = aliases else {
         refuse!("cannot check {what} {release}: its modules are not installed. Nothing was changed");
     };
@@ -80,7 +111,7 @@ fn release_of(path: &str) -> Option<&str> {
 /// Refuse unless the running kernel, and the one started by default where
 /// that can be asked, can run this Mac's graphics on 27.2.
 pub fn require() -> Result<()> {
-    let gpu = gpu_names(Path::new("/proc/device-tree/soc"))?;
+    let gpu = gpu_names(Path::new("/proc/device-tree"))?;
     let roots = MODULES.map(Path::new);
     let running = fs::read_to_string("/proc/sys/kernel/osrelease")
         .map_err(|e| Error::Refused(format!("cannot read the running kernel's version: {e}")))?;
@@ -116,6 +147,66 @@ mod tests {
         assert!(!drives("# alias of:N*T*Capple,agx-t6000 aurora\nalias\n", &m1));
     }
 
+    /// Every GPU node of the 54 open models, from the device trees of kernel
+    /// 7.4.0-aurora27.
+    #[test]
+    fn finds_the_gpu_in_every_models_device_tree() {
+        let layouts = [
+            ("soc/gpu@406400000", "apple,agx-t6000,apple,agx-g13x"),
+            ("soc/gpu@406400000", "apple,agx-t6001,apple,agx-g13c,apple,agx-g13s"),
+            ("soc@200000000/gpu@406400000", "apple,agx-t6002,apple,agx-g13d,apple,agx-g13s"),
+            ("soc/gpu@406400000", "apple,agx-t6020,apple,agx-g14x,apple,agx-g14s"),
+            ("soc/gpu@406400000", "apple,agx-t6021,apple,agx-g14x,apple,agx-g14c,apple,agx-g14s"),
+            ("soc@200000000/gpu@406400000", "apple,agx-t6022,apple,agx-g14x,apple,agx-g14d,apple,agx-g14s"),
+            ("soc/gpu@292400000", "apple,agx-t6030,apple,agx-g15x,apple,agx-g15s"),
+            ("soc/gpu@40a400000", "apple,agx-t6031"),
+            ("gpu@288000000", "apple,agx-t6040"),
+            ("gpu@288000000", "apple,agx-t6041"),
+            ("soc@2300000000/gpu@2302600000", "apple,agx-g17c,apple,agx-g17s"),
+            ("soc/gpu@2300000000", "apple,agx-g17s"),
+            ("soc@2300000000/gpu@2302600000", "apple,agx-g17c,apple,agx-g17s,apple,agx-t6050"),
+            ("soc/gpu@206400000", "apple,agx-t8103,apple,agx-g13g"),
+            ("soc/gpu@206400000", "apple,agx-t8112,apple,agx-g14g"),
+            ("soc/gpu@292400000", "apple,agx-t8122"),
+            ("soc/gpu@302600000", "apple,agx-t8132"),
+            ("soc/gpu@482600000", "apple,agx-t8140"),
+            ("soc/gpu@582600000", "apple,agx-t8142"),
+            ("soc/gpu@580000000", "apple,agx-t8152"),
+        ];
+        // The names our driver's own table lists.
+        let ours: String = [
+            "t8103", "t6000", "t6001", "t6002", "t8112", "t6020", "t6021", "t6022", "t8122", "t6030",
+            "t6031", "t6032", "t6034", "t8132", "t6040", "t6041", "t8140", "t8142", "t6050", "g17s", "t8152",
+        ]
+        .iter()
+        .map(|c| format!("alias of:N*T*Capple,agx-{c} aurora\n"))
+        .collect();
+        let dir = std::env::temp_dir().join(format!("aurora-gpu-node-{}", std::process::id()));
+        for (path, names) in layouts {
+            let names: Vec<String> = names.split("apple,").skip(1).map(|n| format!("apple,{}", n.trim_end_matches(','))).collect();
+            let _ = fs::remove_dir_all(&dir);
+            // A tree always has other nodes, and `/soc` need not hold the GPU.
+            fs::create_dir_all(dir.join("soc/serial@1")).unwrap();
+            fs::create_dir_all(dir.join(path)).unwrap();
+            assert!(gpu_names(&dir).is_err(), "no compatible yet");
+            fs::write(dir.join(path).join("compatible"), names.join("\0") + "\0").unwrap();
+            assert_eq!(gpu_names(&dir).unwrap(), names, "{path}");
+            assert!(drives(&ours, &names), "{names:?}");
+        }
+        fs::remove_dir_all(dir.join("soc")).unwrap();
+        assert!(gpu_names(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_built_in_driver_counts_too() {
+        let gpu = ["apple,agx-t8103".to_string()];
+        let info = b"aurora.license=GPL\0aurora.alias=of:N*T*Capple,agx-t8103\0asahi.alias=of:N*T*Capple,agx-t6000\0";
+        assert!(drives(&builtin_aliases(info), &gpu));
+        assert!(!drives(&builtin_aliases(info), &["apple,agx-t6000".to_string()]));
+        assert!(!drives(&builtin_aliases(b"asahi.alias=of:N*T*Capple,agx-t8103\0"), &gpu));
+    }
+
     #[test]
     fn checks_the_named_kernel_and_says_what_to_do() {
         let dir = std::env::temp_dir().join(format!("aurora-kernel-{}", std::process::id()));
@@ -135,11 +226,6 @@ mod tests {
         assert!(why.contains("restart into the Aurora kernel") && why.contains("Nothing was changed"));
         assert!(check("6.0", "the running kernel", &gpu, &roots).is_err());
 
-        let node = dir.join("soc/gpu@406400000");
-        assert!(gpu_names(&dir).is_err());
-        fs::create_dir_all(&node).unwrap();
-        fs::write(node.join("compatible"), b"apple,agx-t6000\0apple,agx-g13x\0").unwrap();
-        assert_eq!(gpu_names(&dir.join("soc")).unwrap(), ["apple,agx-t6000", "apple,agx-g13x"]);
         fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(release_of("/boot/vmlinuz-7.4.0-aurora27\n"), Some("7.4.0-aurora27"));
