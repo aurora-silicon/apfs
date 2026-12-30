@@ -24,8 +24,8 @@ hardware against macOS 27.2.1 `fsck_apfs`.**
   `0x40`/`0x100` coupling and key-upgrade tree header at open, preserves the
   physical tree and extended superblock fields across checkpoints, refuses
   mutating inodes actively marked `KEY_UPGRADE_IN_PROGRESS` (`0x00800000`), and
-  refuses snapshot creation/deletion on `0x40` volumes until physical tree
-  deep-copy is implemented. By default new regular files
+  deep-copies/reclaims the physical key-upgrade tree on snapshot creation and
+  deletion. By default new regular files
   are created as protection class C and written under the volume key
   (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`, `PROT_CLASS_EXPLICIT` clear), and the
   module logs that it does so

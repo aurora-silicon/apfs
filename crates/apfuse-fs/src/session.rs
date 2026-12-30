@@ -712,7 +712,10 @@ impl Session {
                 .writer
                 .fallocate_space_budget(&open.txn, inode, offset, len, keep_size, zero)?,
             Edit::Data | Edit::Namespace | Edit::Expand { .. } | Edit::Compress { .. } => (1, 0),
-            Edit::SnapshotCreate => (8, 0),
+            Edit::SnapshotCreate => {
+                let ku = open.writer.key_upgrade_tree_node_budget(&open.txn)?;
+                (8u64.saturating_add(ku), ku)
+            }
             Edit::Create { attributes } | Edit::CreateKeyed { attributes } => {
                 // Allow a leaf split for each of CRYPTO_STATE and DSTREAM_ID.
                 let n = 1 + 2 * u64::from(keyed_create)
