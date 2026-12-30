@@ -2138,6 +2138,77 @@ impl VolumeWriter {
         Ok((inode, fields))
     }
 
+    /// Give a new, empty file its contents in the form macOS stores its own
+    /// system files: `fork` holds the compressed data and becomes the
+    /// resource fork, `header` is the decmpfs header that describes it.
+    ///
+    /// `read(at, buf)` supplies `fork_len` bytes in order. The caller answers
+    /// for the fork's layout, so it must read the file back.
+    #[cfg(feature = "rw")]
+    pub fn store_compressed(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        header: &[u8; apfuse_compress::format::HEADER_LEN],
+        fork_len: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::decmpfs::{RESOURCE_FORK, XATTR, parse};
+
+        let c = parse(header).ok_or(Error::Malformed("invalid decmpfs header"))?;
+        if !c.in_fork() || !c.readable() || c.size == 0 || c.size > MAX_FILE_SIZE || fork_len == 0 {
+            return Err(Error::Invalid("compressed contents"));
+        }
+        let (val, blob) = self.read_regular_inode(txn, id)?;
+        if Fields::parse(&blob)?.stream().is_some_and(|st| st.size != 0)
+            || val.bsd_flags & UF_COMPRESSED != 0
+            || self.xattr_layout(txn, id, RESOURCE_FORK)?.is_some()
+            || self.xattr_layout(txn, id, XATTR)?.is_some()
+        {
+            return Err(Error::Invalid("compressed contents need a new file"));
+        }
+        let bs = txn.block_size();
+        let mut buf = vec![0u8; (1usize << 20).next_multiple_of(bs)];
+        self.set_xattr_stream(txn, id, RESOURCE_FORK, fork_len, |cipher, txn, first, paddr, blocks| {
+            let mut done = 0;
+            while done < blocks {
+                let n = (blocks - done).min((buf.len() / bs) as u64);
+                let at = (first + done) * bs as u64;
+                let piece = &mut buf[..n as usize * bs];
+                let have = (fork_len - at).min(piece.len() as u64) as usize;
+                read(at, &mut piece[..have])?;
+                piece[have..].fill(0);
+                cipher.write(txn, paddr + done, first + done, piece)?;
+                done += n;
+            }
+            Ok(())
+        })?;
+        self.set_xattr(txn, id, XATTR, header, 0)?;
+        let (mut val, blob) = self.read_inode(txn, id)?;
+        val.bsd_flags |= UF_COMPRESSED;
+        val.internal_flags |= inode_flag::HAS_UNCOMPRESSED_SIZE;
+        val.uncompressed_size = c.size;
+        self.put_inode(txn, id, &val, &blob)
+    }
+
+    /// Write a new streamed attribute from a producer of allocated runs.
+    #[cfg(feature = "rw")]
+    fn set_xattr_stream(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        name: &[u8],
+        len: u64,
+        mut fill: impl FnMut(&DataCipher, &mut Transaction, u64, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let stream_id = self.take_catalog_ids(1, false)?;
+        let cipher = self.stream_cipher(txn, &mut Stream::default(), NEW_FILE_PROTECTION_CLASS)?;
+        let stream = self.allocate_stream(txn, stream_id, len, &cipher, |_, txn, first, paddr, blocks| {
+            fill(&cipher, txn, first, paddr, blocks)
+        })?;
+        self.link_xattr_stream(txn, id, name, stream_id, &stream)
+    }
+
     #[cfg(feature = "rw")]
     /// Truncation to zero only discards the storage used by the compression kind.
     fn discard_compression(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
