@@ -71,6 +71,7 @@ mod stage1;
 mod window;
 mod stage1_release;
 mod stage1_catalog;
+mod stats;
 mod stub;
 mod stub_relocate;
 mod system;
@@ -267,6 +268,7 @@ commands:
       --grow-target-mb <mb>    in-place grow target in MiB (default 5722 = 6 GB)
       --skip-power-check       skip AC adapter check (offline/image rehearsals)
       --poweroff               power off automatically after ReadyForRecovery
+      --share-stats            share one anonymous stub upgrade report without prompting (off by default)
   shrink-root       verify and shrink an encrypted (LUKS2+btrfs) or plain root partition
       --disk <path>            whole disk containing the GPT partition table
       --device <path>          partition to shrink from its tail
@@ -396,6 +398,7 @@ struct Args {
     grow_target_mb: Option<String>,
     skip_power_check: bool,
     poweroff: bool,
+    share_stats: bool,
     // shrink-root & relocate-grow options
     target_mb: Option<String>,
     mount: Option<PathBuf>,
@@ -570,6 +573,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
             "--grow-target-mb",
             "--skip-power-check",
             "--poweroff",
+            "--share-stats",
         ],
         "shrink-root" => &[
             "--disk",
@@ -645,6 +649,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 | "--grow-stub"
                 | "--skip-power-check"
                 | "--poweroff"
+                | "--share-stats"
                 | "--token-only"
                 | "--non-interactive"
                 | "--no-grow-apfs"
@@ -757,6 +762,12 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, Error> {
                 "--poweroff" => {
                     if std::mem::replace(&mut a.poweroff, true) {
                         return Err(usage("--poweroff given twice".into()));
+                    }
+                    continue;
+                }
+                "--share-stats" => {
+                    if std::mem::replace(&mut a.share_stats, true) {
+                        return Err(usage("--share-stats given twice".into()));
                     }
                     continue;
                 }
@@ -1508,6 +1519,7 @@ fn upgrade_stub_command(
         grow_target_mb,
         skip_power_check: a.skip_power_check,
         poweroff: a.poweroff,
+        share_stats: a.share_stats,
         #[cfg(test)]
         skip_container_backup_for_test: false,
     };
@@ -2139,6 +2151,10 @@ mod tests {
         let downgrade = parse_args(&["upgrade-stub", "--allow-downgrade"]).unwrap();
         assert!(downgrade.allow_downgrade && !downgrade.dev_allow_unqualified);
         assert!(parse_args(&["upgrade-stub", "--allow-downgrade", "--allow-downgrade"]).is_err());
+        let stats_on = parse_args(&["upgrade-stub", "--share-stats"]).unwrap();
+        assert!(stats_on.share_stats);
+        assert!(parse_args(&["upgrade-stub", "--share-stats", "--share-stats"]).is_err());
+        assert!(parse_args(&["inspect", "--device=/tmp/stub.img", "--share-stats"]).is_err());
         assert_eq!(a.command, "upgrade-stub");
         assert_eq!(a.firmware.as_deref(), Some("27.2"));
         assert!(a.dev_allow_unqualified);
