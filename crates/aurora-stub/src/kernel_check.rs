@@ -13,7 +13,10 @@ use std::process::Command;
 
 use crate::error::{Error, Result, refuse};
 
-const DRIVERS: [&str; 2] = ["aurora", "drm_aurora"];
+/// This driver runs a GPU only on 27.2, and names a chip once it has that
+/// chip's 27.2 data. The other one, `aurora`, also drives M1 and M2 on 13.5,
+/// in kernels that don't know 27.2.
+const DRIVER: &str = "drm_aurora";
 const MODULES: [&str; 3] = [
     "/lib/modules",
     "/usr/lib/modules",
@@ -64,7 +67,7 @@ fn builtin_aliases(modinfo: &[u8]) -> String {
         .collect()
 }
 
-/// Whether one of Aurora's drivers claims the GPU in this `modules.alias`.
+/// Whether the 27.2 driver claims the GPU in this `modules.alias`.
 fn drives(aliases: &str, gpu: &[String]) -> bool {
     aliases.lines().any(|line| {
         let mut words = line.split_whitespace();
@@ -72,7 +75,7 @@ fn drives(aliases: &str, gpu: &[String]) -> bool {
         else {
             return false;
         };
-        DRIVERS.contains(&module)
+        module == DRIVER
             && pattern.starts_with("of:")
             && pattern
                 .split_once('C')
@@ -136,15 +139,17 @@ mod tests {
     #[test]
     fn only_auroras_driver_for_this_gpu_counts() {
         let m1 = ["apple,agx-t6000".to_string(), "apple,agx-g13x".into()];
-        let aurora = "alias of:N*T*Capple,agx-t8103 aurora\nalias of:N*T*Capple,agx-t6000C* aurora\n\
-                      alias of:N*T*Capple,agx-t6000 aurora\n";
-        assert!(drives(aurora, &m1));
-        assert!(drives("alias of:N*T*Capple,agx-t6000 drm_aurora\n", &m1));
+        let current = "alias of:N*T*Capple,agx-t6000 aurora\nalias of:N*T*Capple,agx-t8103 drm_aurora\n\
+                       alias of:N*T*Capple,agx-t6000C* drm_aurora\nalias of:N*T*Capple,agx-t6000 drm_aurora\n";
+        assert!(drives(current, &m1));
+        // Aurora's kernels before 23 December: this driver knows 13.5 only,
+        // and the other one doesn't name this chip yet.
+        assert!(!drives("alias of:N*T*Capple,agx-t6000 aurora\nalias of:N*T*Capple,agx-t8122 drm_aurora\n", &m1));
         // Asahi's driver, another chip, another kind of device, nothing.
         assert!(!drives("alias of:N*T*Capple,agx-t6000 asahi\n", &m1));
-        assert!(!drives("alias of:N*T*Capple,agx-t8103 aurora\n", &m1));
-        assert!(!drives("alias platform:apple,agx-t6000 aurora\n", &m1));
-        assert!(!drives("# alias of:N*T*Capple,agx-t6000 aurora\nalias\n", &m1));
+        assert!(!drives("alias of:N*T*Capple,agx-t8103 drm_aurora\n", &m1));
+        assert!(!drives("alias platform:apple,agx-t6000 drm_aurora\n", &m1));
+        assert!(!drives("# alias of:N*T*Capple,agx-t6000 drm_aurora\nalias\n", &m1));
     }
 
     /// Every GPU node of the 54 open models, from the device trees of kernel
@@ -179,7 +184,7 @@ mod tests {
             "t6031", "t6032", "t6034", "t8132", "t6040", "t6041", "t8140", "t8142", "t6050", "g17s", "t8152",
         ]
         .iter()
-        .map(|c| format!("alias of:N*T*Capple,agx-{c} aurora\n"))
+        .map(|c| format!("alias of:N*T*Capple,agx-{c} drm_aurora\n"))
         .collect();
         let dir = std::env::temp_dir().join(format!("aurora-gpu-node-{}", std::process::id()));
         for (path, names) in layouts {
@@ -201,7 +206,7 @@ mod tests {
     #[test]
     fn a_built_in_driver_counts_too() {
         let gpu = ["apple,agx-t8103".to_string()];
-        let info = b"aurora.license=GPL\0aurora.alias=of:N*T*Capple,agx-t8103\0asahi.alias=of:N*T*Capple,agx-t6000\0";
+        let info = b"drm_aurora.license=GPL\0drm_aurora.alias=of:N*T*Capple,agx-t8103\0asahi.alias=of:N*T*Capple,agx-t6000\0";
         assert!(drives(&builtin_aliases(info), &gpu));
         assert!(!drives(&builtin_aliases(info), &["apple,agx-t6000".to_string()]));
         assert!(!drives(&builtin_aliases(b"asahi.alias=of:N*T*Capple,agx-t8103\0"), &gpu));
@@ -210,7 +215,7 @@ mod tests {
     #[test]
     fn checks_the_named_kernel_and_says_what_to_do() {
         let dir = std::env::temp_dir().join(format!("aurora-kernel-{}", std::process::id()));
-        for (release, driver) in [("7.4.0-aurora27", "aurora"), ("7.3.4-401.asahi", "asahi")] {
+        for (release, driver) in [("7.4.0-aurora27", "drm_aurora"), ("7.3.4-401.asahi", "asahi")] {
             fs::create_dir_all(dir.join(release)).unwrap();
             fs::write(
                 dir.join(release).join("modules.alias"),
