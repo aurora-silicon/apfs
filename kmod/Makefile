@@ -15,7 +15,9 @@ DESTDIR ?=
 SBINDIR ?= /sbin
 INITCPIODIR ?= /usr/lib/initcpio
 
-ifeq ($(APFS_OWN_KEYS),1)
+ifeq ($(APFS_OWN_KEYS),0)
+ENGINE_FEATURES := --no-default-features
+else ifeq ($(APFS_OWN_KEYS),1)
 ENGINE_FEATURES := --features own-keys
 endif
 
