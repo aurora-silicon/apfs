@@ -2,8 +2,10 @@
 
 ## In the Rust-engine module
 
-Status (2026-11-25): **reads; writes to volumes with one key; writes to
-volumes with a key for each file, not yet tried on hardware.**
+Status (2026-12-30): **reads (including FileVault passphrase and
+`apple_sep.keystore_only=1`); writes to volumes with one key; volume-key and
+experimental per-file-key (`APFS_OWN_KEYS=1`) writes validated on Apple silicon
+hardware against macOS 27.2.1 `fsck_apfs`.**
 
 - Volumes protected by a passphrase alone are read and written in KVM and
   agree with the userspace engine file for file (`encrypted-suite.sh`,
@@ -35,9 +37,19 @@ volumes with a key for each file, not yet tried on hardware.**
   on where they sit in the file; volume-key extents clone normally.
   `crates/apfuse-fs/tests/file_keys.rs` holds all of this against a
   software stand-in for the enclave that ciphers by key and DUN, so a block
-  under the wrong key or tweak reads back as noise. None of it has run on
-  hardware: the only volumes with a key for each file on our Macs are ones
-  they boot from.
+  under the wrong key or tweak reads back as noise. On a MacBook Air M2 (J413,
+  System Firmware `20457.41.3`), both volume-key writes (`-o rw,experiment`)
+  and experimental per-file-key writes (`APFS_OWN_KEYS=1`,
+  `-o rw,experiment,own_keys` with the `apple_sep` `"volume_uuid"` fix in
+  `aurora-silicon/linux#8962`) have been validated on a disposable macOS 27.2.1
+  (`26B131`) SEP-encrypted hybrid volume (`incompat 0x41`, `fs_flags 0x100`),
+  passing cold Linux remount, `apfuse space --check-allocation`, offline macOS
+  27.2.1 `fsck_apfs -n -x` (exit code 0), and bit-for-bit macOS read-back of
+  all files and extended attributes with xART unchanged. On the same hardware,
+  `apple_sep.keystore_only=1` read-only mounts decrypted both a passwordless
+  SEP volume (macOS Class C/D per-file keys) and a FileVault passphrase volume
+  (`--passphrase-fd`) bit-for-bit with xART writes disabled and raw xART
+  digests unchanged (`aurora-silicon/apfs#116`).
 
 ### Experimental file key creation
 
@@ -57,14 +69,16 @@ the same ID without reusing a cached key. Key creation or attribute failure
 aborts the entire operation. Existing files and streamed xattrs keep their
 usual policy. Own-key extents use logical block numbers as tweaks.
 
-**This layout still needs macOS validation.** Before any hardware write,
-compare a macOS-created empty keyed file and its first extent on an isolated
-disposable container. Check the inode ID, stream records, class C with
-`PROT_CLASS_EXPLICIT`, version 6.0, zero cpflags, metadata OS version,
-revision and the descriptor and extent reference counts. Validate
-synchronous I/O and page-cache writeback, a cold reopen from each OS,
-content hashes and offline filesystem checks before considering wider use.
-A revert cannot remove records already written to disk.
+**macOS 27.2.1 hardware validation:** validated on a MacBook Air M2 (J413,
+System Firmware `20457.41.3`) with `aurora-silicon/linux#8962` against a
+disposable macOS `27.2.1` (`26B131`) hybrid volume (`incompat 0x41`,
+`fs_flags 0x100`): empty, buffered, `O_DIRECT`, sparse, overwrite + truncate,
+same-offset `FICLONERANGE`, hardlink, symlink, rename, and inline + 16 KiB
+out-of-line xattrs all passed cold Linux remount,
+`apfuse space --check-allocation`, offline macOS `fsck_apfs -n -x` (exit code
+0, 0 errors/warnings), and bit-for-bit macOS read-back with xART unchanged.
+Wider validation across additional macOS versions and Apple silicon generations
+is still welcome; a revert cannot remove records already written to disk.
 
 ### Who decides what
 

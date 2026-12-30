@@ -54,8 +54,15 @@ Encrypted volumes
   Fedora stub's) unlocked through the Secure Enclave and read in full on a
   MacBook Neo (J700, 2026-11-25,
   [docs/encrypted-volume-read-path.md](docs/encrypted-volume-read-path.md)).
-  **Unlocking a macOS FileVault Data volume with the user's login password
-  is untested on hardware.**
+  On a MacBook Air M2 (J413, System Firmware `20457.41.3`, macOS `27.2.1`),
+  read-only unlock of both a passwordless SEP-encrypted volume (macOS Class C
+  and Class D per-file-key files) and a FileVault passphrase-protected volume
+  (`diskutil apfs addVolume ... -passphrase`, `--passphrase-fd`) succeeded with
+  bit-for-bit content and xattr verification under both default SEP attach and
+  `apple_sep.keystore_only=1`, with xART unchanged (`aurora-silicon/apfs#116`).
+  OpenDirectory user-login macOS Data mounts have also been reported on M3 Max
+  and M5 hardware under full SEP attach (`aurora-silicon/apfs#116`); combining
+  a live macOS user-login Data volume with `keystore_only=1` remains untested.
 - **Writing to volumes with a key for each file** (how FileVault keeps a
   Data volume on Apple silicon): new regular files default to protection
   class C under the volume key, and extended attributes too large to keep
@@ -70,12 +77,16 @@ Encrypted volumes
   out-of-line xattrs, hardlink, symlink, rename, and unlink — passed cold
   Linux remount, `apfuse space --check-allocation`, offline macOS 27.2.1
   `fsck_apfs -n -x` (exit code 0, 0 errors/warnings), and bit-for-bit content
-  and xattr read-back in macOS, with xART unchanged. An
+  and xattr read-back in macOS, with xART unchanged. The
   [experimental build option](docs/encrypted-volume-read-path.md#experimental-file-key-creation)
-  permits requesting a fresh key from the Secure Enclave at creation; that
-  `own_keys` path is still **untested against macOS on hardware** (blocked on
-  the kernel `apple_sep` driver returning `NEW_PFK class 3 status -2` on this
-  volume, with clean rollback and unchanged xART).
+  (`APFS_OWN_KEYS=1`, `-o rw,experiment,own_keys`) requests a fresh per-file
+  Class C key from the Secure Enclave at creation; with the `apple_sep`
+  `"volume_uuid"` DER parameter fix (`aurora-silicon/linux#8962`), the same
+  disposable macOS 27.2.1 volume passed buffered write, `O_DIRECT`, sparse,
+  truncate, same-offset `FICLONERANGE`, hardlink/symlink, inline + 16 KiB
+  xattrs, cold Linux remount, `apfuse space --check-allocation`, offline macOS
+  27.2.1 `fsck_apfs -n -x` (exit code 0, 0 errors/warnings), and bit-for-bit
+  macOS read-back of all files and xattrs, with xART unchanged.
 - A writable kernel mount of an encrypted volume whose keys the platform
   cannot write with is refused with `EROFS` (`crates/apfs-kmod/src/mount.rs`).
 - **Snapshots of encrypted volumes** mount read-only with the live volume's
@@ -283,6 +294,12 @@ Linux can be installed onto an APFS volume and run from it — a distribution
 unpacked with its device nodes, capabilities and access control lists, a
 package manager installing over the network, and a compiler building and
 running a program, all on a volume `fsck_apfs` still calls clean afterwards.
+A disposable Arch Linux root on a Case-sensitive SEP-encrypted macOS 27.2.1
+volume (`incompat 0x48`, `fs_flags 0x100`) has also booted directly on bare
+metal (MacBook Air M2, J413) to PID 1 `systemd` under
+`apple_sep.keystore_only=1`, completing live `pacman -U` installation,
+case-sensitivity and `fsync` checks, cold read-back, and
+`apfuse space --check-allocation` with xART unchanged.
 `docs/asahi.md` covers what that would take to become a real install beside
 macOS, in the container macOS is already using, without shrinking anything.
 
