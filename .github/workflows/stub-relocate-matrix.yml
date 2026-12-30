@@ -7,6 +7,7 @@ on:
       - 'crates/apfuse-fs/**'
       - 'crates/apfuse-cli/**'
       - 'harness/linux/stub-relocate-matrix.py'
+      - 'harness/linux/live-upgrade-move-matrix.py'
       - 'harness/linux/aurora-relocate-initramfs.sh'
       - 'harness/linux/test-relocate-initramfs.sh'
       - 'harness/linux/aurora-relocate.install'
@@ -54,8 +55,9 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
         run: cargo build --release -p aurora-stub -p apfuse-cli
 
-      - name: Run stub_relocate unit tests
-        run: cargo test -p aurora-stub stub_relocate
+      - name: Run relocation and live-move unit tests
+        run: |
+          cargo test -p aurora-stub -- stub_relocate live_relocate upgrade_host
 
       - name: Run in-place stub grow and power-cut loop matrix
         run: |
@@ -66,9 +68,42 @@ jobs:
             --report-md "$RUNNER_TEMP/relocate-matrix.md" \
             --report-tsv "$RUNNER_TEMP/relocate-matrix.tsv"
 
+      - name: Run live dm-mirror LUKS2 relocation VM matrix
+        run: |
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --report-md "$RUNNER_TEMP/live-move-matrix.md"
+          else
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only live-luks-happy \
+              --report-md "$RUNNER_TEMP/live-move-matrix.md"
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only live-safety-refusals \
+              --report-md "$RUNNER_TEMP/live-move-refusals.md"
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only live-mlock-fail-cleanup \
+              --report-md "$RUNNER_TEMP/live-move-mlock.md"
+            sudo python3 harness/linux/live-upgrade-move-matrix.py \
+              --bin target/release/aurora-stub \
+              --apfuse-bin target/release/apfuse \
+              --only post-gen1-degraded-mirror \
+              --report-md "$RUNNER_TEMP/live-move-degraded.md"
+          fi
+
       - name: Publish matrix summary
         if: always()
         run: |
           if [ -f "$RUNNER_TEMP/relocate-matrix.md" ]; then
             cat "$RUNNER_TEMP/relocate-matrix.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f "$RUNNER_TEMP/live-move-matrix.md" ]; then
+            cat "$RUNNER_TEMP/live-move-matrix.md" >> "$GITHUB_STEP_SUMMARY"
           fi

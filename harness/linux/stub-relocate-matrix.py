@@ -1579,6 +1579,7 @@ def run_kvm_guest(
     guest_script: str,
     *,
     journal_img: Path | None = None,
+    extra_disks: list[Path] | None = None,
     kill_on_line: str | None = None,
     timeout: int = 180,
 ) -> tuple[int, str, bool]:
@@ -1612,6 +1613,11 @@ def run_kvm_guest(
         qemu += [
             "-drive", f"file={journal_img},if=none,id=d1,format=raw,cache=none",
             "-device", "virtio-blk-pci,drive=d1",
+        ]
+    for idx, extra_img in enumerate(extra_disks or []):
+        qemu += [
+            "-drive", f"file={extra_img},if=none,id=extra{idx},format=raw,cache=none",
+            "-device", f"virtio-blk-pci,drive=extra{idx}",
         ]
     proc = subprocess.Popen(qemu, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     lines: list[str] = []
