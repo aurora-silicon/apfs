@@ -4440,6 +4440,35 @@ mod tests {
         assert_eq!(read(&s).unwrap(), crate::hash::sha256(&old));
         assert_eq!(links(&s), links_before);
         assert!(s.journal.is_empty());
+
+        // The other way: once the new system has started, only the links to
+        // the image that is gone are removed.
+        let aside = tmp.0.join("second");
+        std::fs::create_dir(&aside).unwrap();
+        firmware::set_image_aside(&mut s, &aside).unwrap();
+        let packed = crate::pack::pack(&aside.join("new.lzfse"), new.len() as u64, |sink| sink(&new)).unwrap();
+        let next = Op::Write {
+            path: format!("{image}{}", crate::system::NEXT),
+            content: Content::Packed(packed),
+            mode: 0o644,
+        };
+        s.step(Role::Recovery, "firmware-basesystem", vec![next]).unwrap();
+        let swap = firmware::basesystem_swap(&s.stub, "22G74", true).unwrap();
+        s.step(Role::Recovery, "basesystem-swap", swap).unwrap();
+        // The saved copy isn't needed any more, and may be gone.
+        std::fs::remove_dir_all(&aside).unwrap();
+        for (role, ops) in firmware::finalize_ops(&s, &"AB".repeat(48)).unwrap() {
+            assert_eq!(role, Role::Recovery);
+            assert!(ops.iter().all(|op| matches!(op, Op::Remove { .. })));
+            s.step(role, "finalize", ops).unwrap();
+        }
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
+        assert!(links(&s).is_empty());
+        s.journal.close().unwrap();
+        drop(s);
+        let s = upgrade_session(&tmp, &img, &isc, true);
+        assert!(s.journal.is_empty());
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
     }
 
     #[test]

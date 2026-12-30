@@ -1898,6 +1898,11 @@ fn stage(
     let recovery = match recovery {
         Some((r1, r2)) => {
             s.step(Role::Recovery, "firmware-basesystem", r1)?;
+            // Written and read back. Undo deletes it from the stub, so nothing
+            // needs this copy any more. The old image's copy stays.
+            if let Some(dir) = &keep_in {
+                std::fs::remove_file(dir.join("recovery-new.lzfse"))?;
+            }
             Some(r2)
         }
         None => None,
