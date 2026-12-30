@@ -55,6 +55,9 @@ impl FwabiState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckState {
     Pass,
+    /// No recorded row yet, but the released installer puts fresh installs of
+    /// this model on this firmware.
+    Released,
     Fail,
     Missing,
     NotApplicable,
@@ -64,6 +67,7 @@ impl CheckState {
     fn parse(s: &str) -> Result<Self> {
         match s {
             "pass" => Ok(Self::Pass),
+            "released" => Ok(Self::Released),
             "fail" => Ok(Self::Fail),
             "missing" => Ok(Self::Missing),
             "not_applicable" => Ok(Self::NotApplicable),
@@ -72,12 +76,13 @@ impl CheckState {
     }
 
     pub fn is_admitted(self) -> bool {
-        matches!(self, Self::Pass | Self::NotApplicable)
+        matches!(self, Self::Pass | Self::Released | Self::NotApplicable)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pass => "pass",
+            Self::Released => "released",
             Self::Fail => "fail",
             Self::Missing => "missing",
             Self::NotApplicable => "not_applicable",
@@ -96,6 +101,8 @@ pub struct QualificationRow {
     pub fwabi: BTreeMap<String, FwabiState>,
     pub hardware: BTreeMap<String, CheckState>,
     pub evidence: Vec<String>,
+    /// Why fresh installs of this model are paused, if they are.
+    pub held: Option<String>,
     pub qualified: bool,
 }
 
@@ -104,6 +111,9 @@ pub struct QualificationTable {
     pub schema_version: u64,
     pub expected_blocks: Vec<String>,
     pub expected_checks: Vec<String>,
+    /// The blocks and checks that decide. The others are only reported.
+    pub required_blocks: Vec<String>,
+    pub required_checks: Vec<String>,
     pub rows: Vec<QualificationRow>,
 }
 
@@ -120,6 +130,8 @@ pub struct Evaluation {
     pub matched_build: Option<String>,
     pub missing_blocks: Vec<String>,
     pub failed_checks: Vec<String>,
+    /// Blocks and checks without a good result that don't decide.
+    pub open_points: Vec<String>,
     pub reasons: Vec<String>,
 }
 
@@ -154,6 +166,8 @@ impl QualificationTable {
         if expected_checks.is_empty() {
             refuse!("qualification table expected_checks must not be empty");
         }
+        let required_blocks = parse_required(&doc, "required_blocks", &expected_blocks)?;
+        let required_checks = parse_required(&doc, "required_checks", &expected_checks)?;
         let Some(rows_val) = doc.get("rows").and_then(Value::as_array) else {
             refuse!("qualification table missing rows array");
         };
@@ -182,13 +196,16 @@ impl QualificationTable {
             schema_version,
             expected_blocks,
             expected_checks,
+            required_blocks,
+            required_checks,
             rows,
         })
     }
 
     /// Evaluate whether `(soc, board, firmware, build)` is qualified for
-    /// production upgrade. Partial fwabi or partial hardware data never
-    /// qualifies, even if a row sets `"qualified": true`.
+    /// production upgrade. A row without every required block and check never
+    /// qualifies, even if it sets `"qualified": true`. Other gaps are listed
+    /// in `open_points`.
     pub fn evaluate(
         &self,
         soc: &str,
@@ -245,26 +262,38 @@ impl QualificationTable {
                 hardware_ok: false,
                 qualified: false,
                 matched_build: None,
-                missing_blocks: self.expected_blocks.clone(),
-                failed_checks: self.expected_checks.clone(),
+                missing_blocks: self.required_blocks.clone(),
+                failed_checks: self.required_checks.clone(),
+                open_points: Vec::new(),
                 reasons,
             };
         };
 
         let mut missing_blocks = Vec::new();
+        let mut open_points = Vec::new();
         for block in &self.expected_blocks {
-            match row.fwabi.get(block).copied() {
-                Some(state) if state.is_admitted() => {}
-                Some(state) => missing_blocks.push(format!("{block}={}", state.as_str())),
-                None => missing_blocks.push(format!("{block}=absent")),
+            let state = row.fwabi.get(block).copied();
+            if state.is_some_and(FwabiState::is_admitted) {
+                continue;
+            }
+            let point = format!("{block}={}", state.map_or("absent", FwabiState::as_str));
+            if self.required_blocks.contains(block) {
+                missing_blocks.push(point);
+            } else {
+                open_points.push(format!("fwabi {point}"));
             }
         }
         let mut failed_checks = Vec::new();
         for check in &self.expected_checks {
-            match row.hardware.get(check).copied() {
-                Some(state) if state.is_admitted() => {}
-                Some(state) => failed_checks.push(format!("{check}={}", state.as_str())),
-                None => failed_checks.push(format!("{check}=absent")),
+            let state = row.hardware.get(check).copied();
+            if state.is_some_and(CheckState::is_admitted) {
+                continue;
+            }
+            let point = format!("{check}={}", state.map_or("absent", CheckState::as_str));
+            if self.required_checks.contains(check) {
+                failed_checks.push(point);
+            } else {
+                open_points.push(point);
             }
         }
 
@@ -291,14 +320,20 @@ impl QualificationTable {
                 row.build
             ));
         }
-        if !row.qualified {
+        if let Some(why) = &row.held {
+            reasons.push(format!("paused for {board_norm}: {why}"));
+        } else if !row.qualified {
             reasons.push(format!(
                 "qualification row for {soc_norm}/{board_norm} {fw_norm} ({}) is marked qualified=false",
                 row.build
             ));
         }
 
-        let qualified = row.qualified && fwabi_ok && hardware_ok && !row.evidence.is_empty();
+        let qualified = row.qualified
+            && row.held.is_none()
+            && fwabi_ok
+            && hardware_ok
+            && !row.evidence.is_empty();
         Evaluation {
             soc: soc_norm,
             board: board_norm,
@@ -311,6 +346,7 @@ impl QualificationTable {
             matched_build: Some(row.build.clone()),
             missing_blocks,
             failed_checks,
+            open_points,
             reasons,
         }
     }
@@ -349,6 +385,22 @@ fn parse_unique_strings(doc: &Value, key: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Read the entries of `expected` that decide. A table without the list
+/// requires all of them.
+fn parse_required(doc: &Value, key: &str, expected: &[String]) -> Result<Vec<String>> {
+    if doc.get(key).is_none() {
+        return Ok(expected.to_vec());
+    }
+    let required = parse_unique_strings(doc, key)?;
+    if required.is_empty() {
+        refuse!("qualification table {key} must not be empty");
+    }
+    if let Some(unknown) = required.iter().find(|name| !expected.contains(name)) {
+        refuse!("qualification table {key} names {unknown:?}, which isn't an expected entry");
+    }
+    Ok(required)
+}
+
 fn req_str<'a>(obj: &'a Value, key: &str, idx: usize) -> Result<&'a str> {
     obj.str_field(key)
         .filter(|s| !s.trim().is_empty())
@@ -368,6 +420,10 @@ fn parse_row(obj: &Value, idx: usize) -> Result<QualificationRow> {
     let aura_sha = req_str(obj, "aura_sha", idx)?.to_string();
     let Some(qualified) = obj.get("qualified").and_then(Value::as_bool) else {
         refuse!("qualification table row {idx} missing boolean qualified");
+    };
+    let held = match obj.get("held") {
+        None => None,
+        Some(_) => Some(req_str(obj, "held", idx)?.to_string()),
     };
     let Some(fwabi_map) = obj.get("fwabi").and_then(Value::as_object) else {
         refuse!("qualification table row {idx} missing fwabi object");
@@ -409,6 +465,7 @@ fn parse_row(obj: &Value, idx: usize) -> Result<QualificationRow> {
         fwabi,
         hardware,
         evidence,
+        held,
         qualified,
     })
 }
@@ -528,35 +585,76 @@ mod tests {
     }
 
     #[test]
-    fn builtin_table_parses_and_refuses_unqualified_j316s_and_cross_build_k114s() {
+    fn builtin_table_admits_what_the_released_installer_installs() {
         let table = QualificationTable::builtin().unwrap();
         assert_eq!(table.schema_version, 1);
         assert_eq!(table.rows.len(), 65);
-        let j516s = table.evaluate("t6030", "j516s", "27.2", Some("26B123"));
-        assert!(j516s.row_found);
-        assert!(!j516s.qualified);
-        assert!(!table.evaluate("t6030", "j516s", "27.2", Some("26B999")).row_found);
-
-        // J316s T6000 27.2 lacks merged GPU fwabi and has unknown AVE/ANE.
-        let j316s = table.evaluate("t6000", "j316s", "27.2", Some("26B123"));
-        assert!(j316s.row_found);
-        assert!(!j316s.fwabi_ok);
-        assert!(!j316s.qualified);
-        assert!(j316s.missing_blocks.iter().any(|b| b == "gpu=missing"));
-
-        // K114s uses 26B8125 and must never inherit 26B123.
-        let k114s_wrong_build = table.evaluate("t6050", "k114s", "27.2", Some("26B123"));
-        assert!(!k114s_wrong_build.row_found);
-        assert!(!k114s_wrong_build.qualified);
-        assert!(k114s_wrong_build.reasons[0].contains("26B8125"));
-
-        // Built-in v1 has zero qualified rows until exact-pin hardware receipts land.
+        assert_eq!(table.required_blocks, ["gpu"]);
+        assert_eq!(table.required_checks, ["boot", "stub"]);
+        let evaluate = |row: &QualificationRow| {
+            table.evaluate(&row.soc, &row.board, &row.firmware, Some(&row.build))
+        };
+        // Every model is open, except the ones whose fresh installs are paused.
         for row in &table.rows {
-            assert!(
-                !table
-                    .evaluate(&row.soc, &row.board, &row.firmware, Some(&row.build))
-                    .qualified
-            );
+            let eval = evaluate(row);
+            assert_eq!(eval.qualified, row.held.is_none(), "{}: {:?}", row.board, eval.reasons);
+            if let Some(why) = &row.held {
+                assert!(eval.reasons.iter().any(|r| r.contains(why.as_str())), "{}", row.board);
+            }
+        }
+        assert_eq!(table.rows.iter().filter(|r| r.held.is_some()).count(), 11);
+
+        // The Asahi models come from 13.5 stubs.
+        for (soc, board) in [("t8103", "j313"), ("t6000", "j316s"), ("t8112", "j413"), ("t6020", "j414s")] {
+            assert!(table.evaluate(soc, board, "27.2", Some("26B123")).qualified, "{board}");
+        }
+        // A recorded gap that doesn't decide stays visible.
+        let j293 = table.evaluate("t8103", "j293", "27.2", Some("26B123"));
+        assert!(j293.qualified && j293.open_points.iter().any(|p| p == "camera=missing"));
+
+        // Another build, and a build of another board, stay refused.
+        assert!(!table.evaluate("t6030", "j516s", "27.2", Some("26B999")).qualified);
+        let k114s_wrong_build = table.evaluate("t6050", "k114s", "27.2", Some("26B123"));
+        assert!(!k114s_wrong_build.row_found && !k114s_wrong_build.qualified);
+        assert!(k114s_wrong_build.reasons[0].contains("26B8125"));
+        assert!(!table.evaluate("t9999", "j999", "27.2", None).qualified);
+    }
+
+    #[test]
+    fn required_lists_decide_and_a_hold_or_a_failed_check_refuses() {
+        let doc = |lists: &str, boot: &str, held: &str| {
+            format!(
+                r#"{{ "schema_version": 1, "expected_blocks": ["gpu", "ane"],
+                "expected_checks": ["boot", "camera"], {lists}
+                "rows": [{{ "soc": "t8103", "board": "j313", "firmware": "27.2",
+                "build": "26B123", "kernel_sha": "a", "aura_sha": "b",
+                "fwabi": {{ "gpu": "merged", "ane": "unknown" }},
+                "hardware": {{ "boot": "{boot}", "camera": "missing" }},
+                "evidence": ["https://example.invalid/row"], {held} "qualified": true }}] }}"#
+            )
+        };
+        let eval = |text: &str| {
+            QualificationTable::parse(text).unwrap().evaluate("t8103", "j313", "27.2", Some("26B123"))
+        };
+        let lists = r#""required_blocks": ["gpu"], "required_checks": ["boot"],"#;
+        for state in ["pass", "released"] {
+            let ok = eval(&doc(lists, state, ""));
+            assert!(ok.qualified, "{state}: {:?}", ok.reasons);
+            assert_eq!(ok.open_points, ["fwabi ane=unknown", "camera=missing"]);
+        }
+        for state in ["missing", "fail"] {
+            assert!(!eval(&doc(lists, state, "")).qualified, "{state}");
+        }
+        let paused = eval(&doc(lists, "pass", r#""held": "the screen stays dark","#));
+        assert!(!paused.qualified && paused.reasons[0].contains("the screen stays dark"));
+        // Without the lists everything decides, as before.
+        assert!(!eval(&doc("", "pass", "")).qualified);
+        for bad in [
+            r#""required_checks": [],"#,
+            r#""required_checks": ["bot"],"#,
+            r#""required_blocks": ["gpu", "gpu"],"#,
+        ] {
+            assert!(QualificationTable::parse(&doc(bad, "pass", "")).is_err(), "{bad}");
         }
     }
 
