@@ -166,7 +166,7 @@ impl Journal {
     /// Return the original step count before an interrupted undo. Only an
     /// inverse of the newest recorded step can be settled as part of a retry.
     pub fn undo_prefix_len(&self) -> Result<usize> {
-        use crate::edit::{Op, inverse};
+        use crate::edit::{Content, Op, inverse};
         let count = self.steps.len();
         let Some(last) = self.steps.last().filter(|s| s.xid.is_none()) else {
             return Ok(count);
@@ -188,6 +188,10 @@ impl Journal {
                 (Op::Rename { from, to }, Done::Rename { from: f, to: t }) => {
                     from == f && to == t
                 }
+                (
+                    Op::Write { path, content: Content::Packed(saved), mode },
+                    Done::Write { path: p, size, sha256, mode: m },
+                ) => path == p && mode == m && saved.size == *size && saved.sha256 == *sha256,
                 _ => false,
             })
         {
@@ -344,7 +348,7 @@ fn nothing_landed(stub: &Stub, step: &Step) -> Result<bool> {
             (Some(path), None)
         }
         Done::Rename { from, to } => (Some(to), Some(from)),
-        Done::Remove { path, .. } => (None, Some(path)),
+        Done::Remove { path, .. } | Done::SetAside { path, .. } => (None, Some(path)),
     };
     let exists = |p: &String| -> Result<bool> { Ok(stub.find(step.role, p)?.is_some()) };
     Ok(absent.map_or(Ok(true), |p| exists(p).map(|e| !e))? && present.map_or(Ok(true), exists)?)
@@ -364,6 +368,13 @@ fn format_op(op: &Done) -> String {
         Done::Symlink { path, target } => format!("symlink\t{path}\t{target}"),
         Done::Rename { from, to } => format!("rename\t{from}\t{to}"),
         Done::Remove { path, entries } => format!("remove\t{path}\t{entries}"),
+        Done::SetAside { path, saved, mode } => format!(
+            "setaside\t{path}\t{}\t{}\t{mode:o}\t{}\t{}",
+            saved.size,
+            crate::hash::hex(&saved.sha256),
+            saved.stored,
+            saved.path.display()
+        ),
     }
 }
 
@@ -385,6 +396,16 @@ fn parse_op(f: &[&str]) -> Option<Done> {
         ["rename", from, to] => Done::Rename {
             from: from.to_string(),
             to: to.to_string(),
+        },
+        ["setaside", path, size, sha256, mode, stored, saved] => Done::SetAside {
+            path: path.to_string(),
+            saved: crate::pack::Packed {
+                path: saved.into(),
+                size: size.parse().ok()?,
+                sha256: parse_hex(sha256)?,
+                stored: stored.parse().ok()?,
+            },
+            mode: u16::from_str_radix(mode, 8).ok()?,
         },
         ["remove", path, entries] => Done::Remove {
             path: path.to_string(),

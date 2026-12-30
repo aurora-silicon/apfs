@@ -25,6 +25,7 @@ use crate::edit::{Content, Done, Fill, Op};
 use crate::error::{Result, refuse};
 use crate::hash::{hex_upper, sha384};
 use crate::image4::{Im4p, Manifest};
+use crate::pack::{self, Packed};
 use crate::plist::{self, Value};
 use crate::session::Session;
 use crate::source;
@@ -606,6 +607,10 @@ pub(crate) struct Plan {
     /// A BaseSystem to install when the release changes or when creating a new
     /// stub: where it comes from and how long it is.
     pub basesystem: Option<(BaseSystem, u64)>,
+    /// Store the BaseSystem compressed, as Apple's tools do.
+    pub compress: bool,
+    /// Where to keep the compressed images while the update is open.
+    pub keep_in: Option<PathBuf>,
 }
 
 pub(crate) enum BaseSystem {
@@ -613,6 +618,20 @@ pub(crate) enum BaseSystem {
     /// A member that is an Apple Encrypted Archive, with its checked header.
     Encrypted(Entry, Arc<aea::Archive>),
     File(PathBuf),
+    /// Fetched already, in the form it is stored in.
+    Packed(Packed),
+}
+
+impl BaseSystem {
+    /// Bytes the image takes once stored compressed; close, until it is packed.
+    fn stored(&self, len: u64) -> u64 {
+        match self {
+            BaseSystem::Packed(p) => p.stored,
+            // Apple's archive holds the same data in larger pieces.
+            BaseSystem::Encrypted(e, _) => (e.size + e.size / 16).min(len),
+            BaseSystem::Member(_) | BaseSystem::File(_) => len / 5 * 4,
+        }
+    }
 }
 
 pub(crate) fn parse_version_parts(v: &str) -> Option<Vec<u32>> {
@@ -1140,6 +1159,8 @@ pub(crate) fn plan_ipsw(
         bundle,
         system,
         basesystem,
+        compress: false,
+        keep_in: None,
     })
 }
 
@@ -1360,7 +1381,10 @@ pub(crate) fn needed(plan: &Plan, block: u64) -> u64 {
         .iter()
         .map(|(_, b)| blocks(b.len() as u64))
         .sum();
-    bundle + system + plan.basesystem.as_ref().map_or(0, |(_, len)| blocks(*len))
+    let image = plan.basesystem.as_ref().map_or(0, |(source, len)| {
+        blocks(if plan.compress { source.stored(*len) } else { *len })
+    });
+    bundle + system + image
 }
 
 pub fn run(s: &mut Session, args: &Args) -> Result<()> {
@@ -1429,7 +1453,8 @@ impl UpgradeMedia {
         system_firmware: &str,
     ) -> Result<Self> {
         let installed = installed(&s.stub)?;
-        let plan = plan(s, &installed, &args, true)?;
+        let mut plan = plan(s, &installed, &args, true)?;
+        plan.compress = true;
         check_live_plan(s, &plan)?;
         if plan.release.version != version || plan.release.build != build {
             refuse!("restore image changed after qualification. Check the IPSW and plan again");
@@ -1440,6 +1465,34 @@ impl UpgradeMedia {
             installed,
             system_firmware: system_firmware.to_owned(),
         })
+    }
+
+    /// Refuse before anything is written if the stub can't hold the update,
+    /// even with the old Recovery image moved out. `grown` is what the
+    /// container will gain before staging.
+    pub(crate) fn check_room(&self, s: &Session, grown: u64) -> Result<()> {
+        let block = s.stub.cx.block_size() as u64;
+        let need = needed(&self.plan, block) + HEADROOM_PERSONALIZED;
+        let room =
+            s.stub.free_bytes()? + s.stub.queued_bytes()? + grown + image_stored(&s.stub)?;
+        if room < need {
+            refuse!(
+                "the stub has room for {} MB, but this update needs about {} MB. Nothing was changed",
+                room >> 20,
+                need >> 20
+            );
+        }
+        Ok(())
+    }
+
+    /// Bytes the compressed images may take beside the backups.
+    pub(crate) fn kept_bytes(&self, s: &Session) -> Result<u64> {
+        let new = self.plan.basesystem.as_ref().map_or(0, |(source, len)| source.stored(*len));
+        Ok(new + image_stored(&s.stub)?)
+    }
+
+    pub(crate) fn keep_in(&mut self, dir: &Path) {
+        self.plan.keep_in = Some(dir.to_path_buf());
     }
 
     pub(crate) fn stage(self, s: &mut Session, incoming: StagedBootObject) -> Result<()> {
@@ -1453,30 +1506,77 @@ impl UpgradeMedia {
     }
 }
 
+/// The installed Recovery image, if there is one.
+fn installed_image(stub: &Stub) -> Result<Option<(String, crate::stub::Node)>> {
+    let path = format!("{}/{BASESYSTEM}", stub.vgid_text());
+    let node = crate::stub::find(&stub.volume(Role::Recovery)?, &path)?;
+    Ok(node.filter(|n| n.kind == crate::stub::Kind::File).map(|n| (path, n)))
+}
+
+/// Bytes the installed Recovery image occupies.
+fn image_stored(stub: &Stub) -> Result<u64> {
+    let Some((_, node)) = installed_image(stub)? else {
+        return Ok(0);
+    };
+    let vol = stub.volume(Role::Recovery)?;
+    Ok(vol.xattr_len(node.id, apfuse_fs::decmpfs::RESOURCE_FORK)?.unwrap_or(node.size))
+}
+
+/// Move the installed Recovery image out of the stub. Linux doesn't need it to
+/// start, and undo puts it back.
+pub(crate) fn set_image_aside(s: &mut Session, dir: &Path) -> Result<()> {
+    let Some((path, node)) = installed_image(&s.stub)? else {
+        refuse!("expected a regular shared Recovery BaseSystem");
+    };
+    println!("Keeping the installed Recovery image in {} to make room ...", dir.display());
+    let saved = {
+        let vol = s.stub.volume(Role::Recovery)?;
+        let inode = vol.inode_required(node.id)?;
+        pack::pack(&dir.join("recovery-old.lzfse"), node.size, |sink| {
+            let mut buf = vec![0; 8 << 20];
+            let mut at = 0;
+            while at < node.size {
+                let n = vol.read(&inode, at, &mut buf)?.min((node.size - at) as usize);
+                if n == 0 {
+                    refuse!("the installed Recovery image ended at {at} of {} bytes", node.size);
+                }
+                sink(&buf[..n])?;
+                at += n as u64;
+            }
+            Ok(())
+        })?
+    };
+    let mode = node.mode & 0o7777;
+    s.step(Role::Recovery, "basesystem-set-aside", vec![Op::SetAside { path, saved, mode }])
+}
+
 /// The signed root hash belongs to a particular Recovery generation.
 /// Several generations (including one named only by LocalPolicy) may
 /// reference the same image. Move their links in the image transaction,
 /// so neither a crash nor rollback exposes them to the incoming image.
-pub(crate) fn basesystem_swap(stub: &Stub, build: &str) -> Result<Vec<Op>> {
+///
+/// With the old image set aside, the old links still move to a name of their
+/// own: they must never lead to the incoming image.
+pub(crate) fn basesystem_swap(stub: &Stub, build: &str, set_aside: bool) -> Result<Vec<Op>> {
     use crate::stub::{self, Kind};
     use crate::tss::RECOVERY_BASESYSTEM_LINK;
 
     let group = stub.vgid_text();
     let image = format!("{group}/{BASESYSTEM}");
     let vol = stub.volume(Role::Recovery)?;
-    if !stub::find(&vol, &image)?.is_some_and(|node| node.kind == Kind::File) {
-        refuse!("expected a regular shared Recovery BaseSystem");
-    }
-    let mut ops = vec![
-        Op::Rename {
+    let mut ops = Vec::new();
+    match stub::find(&vol, &image)? {
+        Some(node) if node.kind == Kind::File && !set_aside => ops.push(Op::Rename {
             from: image.clone(),
             to: format!("{image}.prev-{build}"),
-        },
-        Op::Rename {
-            from: format!("{image}{NEXT}"),
-            to: image,
-        },
-    ];
+        }),
+        None if set_aside => {}
+        _ => refuse!("expected a regular shared Recovery BaseSystem"),
+    }
+    ops.push(Op::Rename {
+        from: format!("{image}{NEXT}"),
+        to: image,
+    });
     for generation in boot::dirs(stub, Role::Recovery)? {
         let path = format!("{group}/boot/{generation}/{BASESYSTEM}");
         let Some(node) = stub::find(&vol, &path)? else {
@@ -1639,6 +1739,14 @@ fn stage(
         }
     }
 
+    let keep_in = plan.keep_in.clone().filter(|_| args.mode == Mode::Stage && s.commit);
+    if let (Some(dir), Some((source, len))) = (&keep_in, &plan.basesystem) {
+        println!("Fetching the Recovery image ({} MB) ...", source.stored(*len) >> 20);
+        let fill = basesystem_fill(source, args.ipsw.clone().unwrap_or_default());
+        let packed = pack::pack(&dir.join("recovery-new.lzfse"), *len, |sink| fill(sink))?;
+        plan.basesystem = Some((BaseSystem::Packed(packed), *len));
+    }
+
     let block = s.stub.cx.block_size() as u64;
     let personalized = match &args.personalize {
         Some(p) => Some(personalize(s, &mut plan, p)?),
@@ -1671,10 +1779,13 @@ fn stage(
             + comp
             + native
     });
-    let free = s.stub.free_bytes()?;
     let need = needed(&plan, block)
         + stage1_bytes
         + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
+    if plan.compress && args.mode == Mode::Stage && s.commit {
+        crate::edit::settle(&mut s.stub, Role::Recovery, need + headroom)?;
+    }
+    let mut free = s.stub.free_bytes()?;
     println!(
         "  space: {} MB needed, {} MB free, {} MB must remain",
         need >> 20,
@@ -1683,6 +1794,25 @@ fn stage(
     );
     if args.mode == Mode::DryRun {
         println!("dry run: nothing written. --stage plans and, with --commit, writes:");
+    }
+    let mut set_aside = false;
+    if plan.compress && free < need + headroom {
+        let old = image_stored(&s.stub)?;
+        if free + old >= need + headroom {
+            println!(
+                "  the installed Recovery image ({} MB) moves into the backup to make room",
+                old >> 20
+            );
+            if let Some(dir) = &keep_in {
+                set_image_aside(s, dir)?;
+                crate::edit::settle(&mut s.stub, Role::Recovery, need + headroom)?;
+                free = s.stub.free_bytes()?;
+                println!("  space: {} MB free now", free >> 20);
+            } else {
+                free += old;
+            }
+            set_aside = true;
+        }
     }
     if free < need + headroom {
         if args.mode == Mode::Stage {
@@ -1715,14 +1845,20 @@ fn stage(
     ];
     let dmg = format!("{vgid}/{BASESYSTEM}");
     let recovery = if let Some((source, len)) = &plan.basesystem {
-        let fill = basesystem_fill(source, args.ipsw.clone().unwrap_or_default());
+        let content = match source {
+            BaseSystem::Packed(p) => Content::Packed(p.clone()),
+            _ => Content::Stream {
+                len: *len,
+                fill: basesystem_fill(source, args.ipsw.clone().unwrap_or_default()),
+            },
+        };
         Some((
             vec![Op::Write {
                 path: format!("{dmg}{NEXT}"),
-                content: Content::Stream { len: *len, fill },
+                content,
                 mode: 0o644,
             }],
-            basesystem_swap(&s.stub, &old)?,
+            basesystem_swap(&s.stub, &old, set_aside && keep_in.is_some())?,
         ))
     } else {
         None
@@ -2282,6 +2418,10 @@ pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
                 let zip = Archive::open(source::open(&ipsw)?)?;
                 zip.copy(&entry, |chunk| sink(chunk))
             })
+        }
+        BaseSystem::Packed(packed) => {
+            let packed = packed.clone();
+            Box::new(move |_| refuse!("{} is written as it is", packed.path.display()))
         }
         BaseSystem::Encrypted(entry, archive) => {
             let (entry, archive) = (entry.clone(), archive.clone());

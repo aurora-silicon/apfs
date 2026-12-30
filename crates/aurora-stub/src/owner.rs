@@ -733,6 +733,7 @@ mod tests {
                 Op::Rename { from, to } => format!("rename {from} -> {to}"),
                 Op::Symlink { path, .. } => format!("link {path}"),
                 Op::Remove { path } => format!("rm {path}"),
+                Op::SetAside { path, .. } => format!("set aside {path}"),
             })
             .collect()
     }

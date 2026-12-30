@@ -179,6 +179,12 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      GPT region to `--backup-dir`, writes `.sha256` sidecars and `manifest.json`,
      and verifies every backup file by read-back SHA-256 before modifying any
      container.
+   - Stores the Recovery image compressed (decmpfs type 12), as Apple's tools
+     do. An Asahi stub (2.4 GB) has no room for the old and the new one, so the
+     old one first moves into the verified backup as `recovery-old.lzfse`.
+     Linux doesn't need it to start, and `--rollback` puts it back. Keep the
+     backup folder until the upgrade is finished. If the stub is still too
+     small, the command refuses before it writes anything.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
      `5722` MiB = 5,999,951,872 bytes, the same 6 GB stub aurora-installer

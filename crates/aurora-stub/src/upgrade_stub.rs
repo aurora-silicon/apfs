@@ -2584,7 +2584,7 @@ where
 
     // Read the required Restore bundle before any owner prompt, backup,
     // container growth or owner sync. A failed transfer needs no rollback.
-    let media = firmware::UpgradeMedia::prepare(
+    let mut media = firmware::UpgradeMedia::prepare(
         &ro,
         firmware::Args {
             ipsw: Some(ipsw_loc.to_string()),
@@ -2602,6 +2602,10 @@ where
     ).map_err(|e| Error::Refused(format!(
         "restore media preflight failed before backup. No upgrade started. {e}"
     )))?;
+
+    let gain = if needs_grow { grow_target_bytes - ro.stub.size_bytes() } else { 0 };
+    media.check_room(&ro, gain)?;
+    let kept_bytes = media.kept_bytes(&ro)?;
 
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
@@ -2711,7 +2715,9 @@ where
         args.disk.as_deref(),
         &state,
         skip_dev_backup,
+        kept_bytes,
     )?;
+    media.keep_in(&backup_dir);
     state.backup_dir = Some(backup_dir.display().to_string());
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
@@ -4171,6 +4177,7 @@ fn create_verified_backups(
     disk: Option<&Path>,
     state: &UpgradeState,
     skip_device_copy: bool,
+    extra: u64,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
     check_backup_destination(dir)?;
@@ -4184,6 +4191,7 @@ fn create_verified_backups(
     let need = isc_len
         .saturating_add(dev_len)
         .saturating_add(gpt_len)
+        .saturating_add(extra)
         .saturating_add(16 << 20);
     let avail = available_bytes(dir)?;
     if avail < need {
