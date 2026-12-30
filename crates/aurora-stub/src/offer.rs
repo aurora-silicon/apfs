@@ -331,8 +331,12 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         };
     }
 
+    // The boot loader reports system firmware it has no name for, such as one
+    // newer than itself, as "unknown". Only a version that is known to be too
+    // old blocks the offer: upgrade-stub reads the real one from the disk.
     if !os_ok
         && let Some(sys) = system_fw.as_deref()
+        && parse_fw_tuple(sys).is_some()
         && !fw_at_least(sys, OFFERED_FIRMWARE)
     {
         return Report {
@@ -749,11 +753,13 @@ mod tests {
             OfferState::BlockedSysfw
         );
 
-        write_chosen(&chosen, &[("aurora,system-fw-version", "27.2")]);
-        assert_eq!(
-            evaluate(&args, now_secs() + 10).state,
-            OfferState::AvailableFull
-        );
+        for sysfw in ["27.2", "27.3.1", "unknown"] {
+            write_chosen(&chosen, &[("aurora,system-fw-version", sysfw)]);
+            let r = evaluate(&args, now_secs() + 10);
+            assert_eq!(r.state, OfferState::AvailableFull, "{sysfw}");
+            let msg = format_offer(&r, false).unwrap();
+            assert!(!msg.contains("Update macOS first"), "{msg}");
+        }
     }
 
     #[test]
