@@ -1781,6 +1781,34 @@ fn key_upgrade_tree_snapshots_deep_copy_multilevel_reclaim_and_refuse_aliasing()
             let vol = held.volume();
             verify_ku_tree(vol.container(), live_ku, Some(bad_xid));
         }
+
+        // Overlapping index child value slots: two distinct non-zero child
+        // pointers whose 8-byte value slots overlap inside the root node must
+        // be rejected before deep-copy can clobber one pointer with the other.
+        let live_ku = {
+            let held = session.read();
+            held.volume().superblock().key_upgrade_tree_oid.get()
+        };
+        session.unmount().unwrap();
+        drop((session, enclave));
+        {
+            let mut image = dev.0.lock().unwrap();
+            let blk = &mut image[live_ku as usize * BS..(live_ku as usize + 1) * BS];
+            // Fixed TOC starts right after the 56-byte BtreeNodeHeader; each
+            // entry is a 4-byte KvOff { k: U16, v: U16 }. Shift entry 1's
+            // value offset to overlap entry 0's 8-byte child slot by 4 bytes
+            // (both remain non-zero valid 8-byte ranges inside the node).
+            let v0 = u16::from_le_bytes([blk[56 + 2], blk[56 + 3]]);
+            let overlap_v = v0 + 4;
+            blk[56 + 4 + 2..56 + 4 + 4].copy_from_slice(&overlap_v.to_le_bytes());
+            apfuse_core::checksum::seal(blk);
+        }
+        let (session, enclave) = mount_keys(dev.clone());
+        assert_eq!(
+            session.create_snapshot(b"overlap").unwrap_err(),
+            Error::Malformed("overlapping key-upgrade index child slots")
+        );
+        assert!(!session.is_broken());
         session.unmount().unwrap();
         drop((session, enclave));
     }
@@ -1952,6 +1980,31 @@ fn malformed_key_upgrade_tree_superblocks_are_refused() {
     assert!(matches!(
         VolumeWriter::open(&cx, oid),
         Err(Error::Malformed("invalid key-upgrade tree header"))
+    ));
+
+    // 5. Valid `0x40` superblock pointing at a key-upgrade root missing `BTNODE_ROOT`.
+    let dev = formatted_with_quota(0);
+    let (ku_oid, _) = make_hybrid_key_upgrade_volume(&dev);
+    {
+        let mut image = dev.0.lock().unwrap();
+        let blk = &mut image[ku_oid as usize * BS..(ku_oid as usize + 1) * BS];
+        let flags = u16::from_le_bytes([blk[32], blk[33]]) & !apfuse_core::btree::btnode::ROOT;
+        blk[32..34].copy_from_slice(&flags.to_le_bytes());
+        apfuse_core::checksum::seal(blk);
+    }
+    let mut cx = Container::open(dev.clone()).unwrap();
+    cx.unlock_external(Arc::new(Enclave {
+        dev: dev.clone(),
+        made: Mutex::default(),
+        fail_next: AtomicBool::new(false),
+        fail_second_block: AtomicBool::new(false),
+    }));
+    let cx = Arc::new(cx);
+    let oid = cx.volume_slots()[0].1;
+    assert!(Session::open(cx.clone(), oid, None, true).is_ok());
+    assert!(matches!(
+        VolumeWriter::open(&cx, oid),
+        Err(Error::Malformed("invalid key-upgrade tree layout"))
     ));
 }
 

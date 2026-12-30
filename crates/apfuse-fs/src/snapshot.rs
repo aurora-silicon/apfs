@@ -489,6 +489,15 @@ fn omap_snapshot_entry(xid: Xid) -> ([u8; 8], [u8; 16]) {
 }
 
 #[cfg(feature = "rw")]
+#[derive(Clone, Copy)]
+struct SnapshotSuperblockInfo {
+    root_tree_oid: Oid,
+    key_upgrade_tree_oid: u64,
+    has_key_upgrade_tree: bool,
+    valid_key_upgrade_layout: bool,
+}
+
+#[cfg(feature = "rw")]
 impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// Let a snapshot go.
@@ -511,14 +520,14 @@ impl VolumeWriter {
 
         // Validate the snapshot's frozen superblock and collect any physical
         // key-upgrade tree nodes it owns before mutating any volume state.
-        let target_sb = self.snapshot_superblock(txn, &target)?;
-        if !target_sb.valid_key_upgrade_layout()
-            || target_sb.has_key_upgrade_tree() != self.sb.has_key_upgrade_tree()
+        let target_sb = self.snapshot_superblock_info(txn, &target)?;
+        if !target_sb.valid_key_upgrade_layout
+            || target_sb.has_key_upgrade_tree != self.sb.has_key_upgrade_tree()
         {
             return Err(Error::Malformed("invalid snapshot key-upgrade tree layout"));
         }
         let target_ku_nodes = {
-            let root = target_sb.key_upgrade_tree_oid.get() as Paddr;
+            let root = target_sb.key_upgrade_tree_oid as Paddr;
             if root != 0 {
                 let (_, nodes) = crate::write::key_upgrade_tree_nodes(root, |at| txn.read(at))?;
                 let mut protected = alloc::collections::BTreeSet::new();
@@ -532,13 +541,13 @@ impl VolumeWriter {
                     if s.xid == target.xid {
                         continue;
                     }
-                    let other_sb = self.snapshot_superblock(txn, s)?;
-                    if !other_sb.valid_key_upgrade_layout()
-                        || other_sb.has_key_upgrade_tree() != self.sb.has_key_upgrade_tree()
+                    let other_sb = self.snapshot_superblock_info(txn, s)?;
+                    if !other_sb.valid_key_upgrade_layout
+                        || other_sb.has_key_upgrade_tree != self.sb.has_key_upgrade_tree()
                     {
                         return Err(Error::Malformed("invalid snapshot key-upgrade tree layout"));
                     }
-                    let other_ku = other_sb.key_upgrade_tree_oid.get() as Paddr;
+                    let other_ku = other_sb.key_upgrade_tree_oid as Paddr;
                     if other_ku != 0 {
                         let (_, other_nodes) =
                             crate::write::key_upgrade_tree_nodes(other_ku, |at| txn.read(at))?;
@@ -794,23 +803,28 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
-    fn snapshot_superblock(
+    fn snapshot_superblock_info(
         &self,
         txn: &Transaction,
         snap: &Snapshot,
-    ) -> Result<apfuse_core::volume::ApfsSuperblock> {
+    ) -> Result<SnapshotSuperblockInfo> {
         let block = txn.read(snap.sblock_oid as Paddr)?;
-        let sb = pod::get::<apfuse_core::volume::ApfsSuperblock>(&block)
+        let sb = pod::read::<apfuse_core::volume::ApfsSuperblock>(&block)
             .ok_or(Error::Malformed("short frozen volume superblock"))?;
         if !sb.is_snapshot_of(&self.sb, snap.sblock_oid, snap.xid) {
             return Err(Error::Malformed("invalid frozen volume superblock"));
         }
-        Ok(sb.clone())
+        Ok(SnapshotSuperblockInfo {
+            root_tree_oid: sb.root_tree_oid.get(),
+            key_upgrade_tree_oid: sb.key_upgrade_tree_oid.get(),
+            has_key_upgrade_tree: sb.has_key_upgrade_tree(),
+            valid_key_upgrade_layout: sb.valid_key_upgrade_layout(),
+        })
     }
 
     #[cfg(feature = "rw")]
     fn snapshot_catalog_root(&self, txn: &Transaction, snap: &Snapshot) -> Result<Oid> {
-        Ok(self.snapshot_superblock(txn, snap)?.root_tree_oid.get())
+        Ok(self.snapshot_superblock_info(txn, snap)?.root_tree_oid)
     }
 
     #[cfg(feature = "rw")]

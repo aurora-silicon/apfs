@@ -367,11 +367,7 @@ impl VolumeWriter {
         if sb.has_key_upgrade_tree() {
             let paddr = sb.key_upgrade_tree_oid.get() as Paddr;
             let block = cx.read_checked(paddr, ObjType::BTREE)?;
-            let info = validate_key_upgrade_root(paddr, &block)?;
-            let node = node_view(&block, &info)?;
-            if !node.is_fixed() {
-                return Err(Error::Malformed("invalid key-upgrade tree layout"));
-            }
+            validate_key_upgrade_root(paddr, &block)?;
         }
         let omap_header = sb.omap_oid.get() as Paddr;
         let omap = cx.load_omap(omap_header)?;
@@ -1284,6 +1280,10 @@ fn validate_key_upgrade_root(root: Paddr, block: &Block) -> Result<BtreeInfo> {
     {
         return Err(Error::Malformed("invalid key-upgrade tree layout"));
     }
+    let node = node_view(block, &info)?;
+    if !node.is_root() || !node.is_fixed() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
     Ok(info)
 }
 
@@ -1318,7 +1318,11 @@ pub(crate) fn key_upgrade_tree_nodes(
         if !node.is_fixed() {
             return Err(Error::Malformed("non-fixed key-upgrade tree node"));
         }
+        if node.len() > node.capacity() {
+            return Err(Error::Malformed("key-upgrade tree node key count exceeds table"));
+        }
         if !node.is_leaf() {
+            let mut slots = Vec::with_capacity(node.len());
             for i in 0..node.len() {
                 let child = node
                     .child(i)
@@ -1329,6 +1333,11 @@ pub(crate) fn key_upgrade_tree_nodes(
                 if child == 0 || range.len() != apfuse_core::btree::CHILD_PTR_LEN {
                     return Err(Error::Malformed("invalid key-upgrade index child pointer"));
                 }
+                slots.push((range.start, range.end));
+            }
+            slots.sort_unstable_by_key(|&(start, _)| start);
+            if slots.windows(2).any(|w| w[0].1 > w[1].0) {
+                return Err(Error::Malformed("overlapping key-upgrade index child slots"));
             }
         }
         Ok(block)
