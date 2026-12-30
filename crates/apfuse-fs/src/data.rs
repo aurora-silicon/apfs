@@ -2209,15 +2209,25 @@ impl VolumeWriter {
         self.link_xattr_stream(txn, id, name, stream_id, &stream)
     }
 
+    /// Maximum uncompressed file size accepted by synchronous [`Self::compress_file`].
+    ///
+    /// Keeping the bound at 256 MiB caps the `decmpfs` chunk offset table at
+    /// 4,096 chunks (~16 KiB) and prevents huge sparse files from exhausting
+    /// kernel memory or stalling under `inode_lock` / `GFP_NOFS`.
+    #[cfg(feature = "rw")]
+    pub const MAX_COMPRESS_FILE_SIZE: u64 = 256 << 20;
+
     /// Compress an ordinary regular file into APFS `decmpfs` LZVN form:
     /// inline type 7 when the entire file fits within one 64 KiB chunk and the
     /// 3802-byte `com.apple.decmpfs` inline limit, or resource-fork type 8
     /// otherwise.
     ///
     /// Refuses to overwrite or hide an existing `com.apple.ResourceFork`
-    /// attribute (`Error::Exists`), preserves any per-file encryption key on
-    /// the empty data stream descriptor, and leaves already-compressed or
-    /// zero-length files unchanged.
+    /// attribute (`Error::Exists`), refuses per-file-keyed files
+    /// (`Error::Unsupported`) because `decmpfs` and `com.apple.ResourceFork`
+    /// do not carry per-file encryption keys, refuses files larger than
+    /// [`Self::MAX_COMPRESS_FILE_SIZE`] (`Error::Invalid`), and leaves
+    /// already-compressed or zero-length files unchanged.
     #[cfg(feature = "rw")]
     pub fn compress_file(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
         use crate::decmpfs::{RESOURCE_FORK, XATTR};
@@ -2234,6 +2244,12 @@ impl VolumeWriter {
         if val.bsd_flags & UF_COMPRESSED != 0 && st.size == 0 {
             return Ok(());
         }
+        if self.file_keys() && Self::is_file_crypto_id(st.crypto) {
+            return Err(Error::Unsupported {
+                feature: "compressing a file with its own encryption key",
+                bits: 0,
+            });
+        }
         if st.size == 0 {
             return Ok(());
         }
@@ -2242,6 +2258,9 @@ impl VolumeWriter {
         }
 
         let size = st.size;
+        if size > Self::MAX_COMPRESS_FILE_SIZE {
+            return Err(Error::Invalid("file too large to compress"));
+        }
         let old_stream = val.private_id;
         let nchunks = size.div_ceil(CHUNK as u64);
         let table_bytes = nchunks
@@ -2251,9 +2270,18 @@ impl VolumeWriter {
             .ok_or(Error::Invalid("file too large to compress"))?;
 
         let bs = txn.block_size();
-        let mut ws = Box::<CompressWorkspace>::default();
-        let mut plain = vec![0u8; (size as usize).min(CHUNK)];
-        let mut comp = vec![0u8; plain.len() + 1];
+        let mut ws = CompressWorkspace::try_new()
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        let chunk_buf_len = size.min(CHUNK as u64) as usize;
+        let mut plain = Vec::new();
+        plain
+            .try_reserve_exact(chunk_buf_len)
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        plain.resize(chunk_buf_len, 0);
+        let mut comp = Vec::new();
+        comp.try_reserve_exact(chunk_buf_len + 1)
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        comp.resize(chunk_buf_len + 1, 0);
 
         if size <= CHUNK as u64 {
             if self.reader(txn).read_stream(old_stream, size, 0, &mut plain)? != plain.len() {
@@ -2274,7 +2302,12 @@ impl VolumeWriter {
                 let mut tbl = [0u8; 8];
                 tbl[0..4].copy_from_slice(&8u32.to_le_bytes());
                 tbl[4..8].copy_from_slice(&(8u32 + comp_len as u32).to_le_bytes());
-                let mut io_buf = vec![0u8; (1usize << 20).min(fork_len as usize).next_multiple_of(bs)];
+                let io_len = (fork_len.min(1 << 20) as usize).next_multiple_of(bs);
+                let mut io_buf = Vec::new();
+                io_buf
+                    .try_reserve_exact(io_len)
+                    .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+                io_buf.resize(io_len, 0);
                 let payload = &comp[..comp_len];
                 self.set_xattr_stream(
                     txn,
@@ -2323,7 +2356,10 @@ impl VolumeWriter {
             const CACHE_LIMIT: usize = 1 << 20;
             let nchunks_usize = usize::try_from(nchunks)
                 .map_err(|_| Error::Invalid("file too large to compress"))?;
-            let mut offsets = Vec::with_capacity(nchunks_usize + 1);
+            let mut offsets = Vec::new();
+            offsets
+                .try_reserve_exact(nchunks_usize + 1)
+                .map_err(|_| Error::Invalid("out of memory compressing file"))?;
             let mut running = table_bytes;
             offsets.push(running as u32);
             let mut cached: Option<Vec<u8>> = Some(Vec::new());
@@ -2359,7 +2395,12 @@ impl VolumeWriter {
                 return Err(Error::NoSpace);
             }
 
-            let mut io_buf = vec![0u8; (1usize << 20).min(fork_len as usize).next_multiple_of(bs)];
+            let io_len = (fork_len.min(1 << 20) as usize).next_multiple_of(bs);
+            let mut io_buf = Vec::new();
+            io_buf
+                .try_reserve_exact(io_len)
+                .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+            io_buf.resize(io_len, 0);
             let mut loaded_chunk: Option<(usize, usize)> = None;
             let mut cursor_chunk = 0usize;
 

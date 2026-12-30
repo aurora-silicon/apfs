@@ -5,6 +5,7 @@
  */
 #include <linux/blk_types.h>
 #include <linux/blkdev.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/mm.h>
@@ -298,49 +299,88 @@ int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 	if (fa->flags & FS_NODUMP_FL)
 		attr.flags |= APFS_INODE_NODUMP;
 
+	if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) {
+		if (!capable(CAP_LINUX_IMMUTABLE))
+			return -EPERM;
+		if (want_compr != compressed &&
+		    (attr.flags & (APFS_INODE_IMMUTABLE | APFS_INODE_APPEND)))
+			return -EPERM;
+	}
+
 	now = apfs_time(current_time(inode));
 
 	if (want_compr != compressed) {
+		bool denied = false;
+
 		if (!S_ISREG(inode->i_mode))
 			return -EOPNOTSUPP;
-		if (want_compr && IS_SWAPFILE(inode))
-			return -EBUSY;
-		inode_dio_wait(inode);
-		apfs_hold_readers(inode);
 		if (want_compr) {
-			if (mapping_writably_mapped(inode->i_mapping))
-				err = -EBUSY;
-			else
-				err = filemap_write_and_wait(inode->i_mapping);
-			/*
-			 * Drop all iomap-owned folios (which carry iomap_folio_state
-			 * in folio->private on 16K-page kernels) while apfs_aops is
-			 * still active, before switching mapping->a_ops to
-			 * apfs_copy_aops.
-			 */
-			if (!err)
-				err = invalidate_inode_pages2(inode->i_mapping);
+			if (IS_SWAPFILE(inode))
+				return -EBUSY;
+			if (mapping_deny_writable(inode->i_mapping))
+				return -EBUSY;
+			denied = true;
 		}
-		if (!err)
-			err = apfs_retry_nospc(inode->i_sb,
-				apfs_engine_set_compressed(APFS_ENGINE(inode),
-							   inode->i_ino,
-							   want_compr, now,
-							   &out));
-		if (!err) {
-			atomic64_inc_return(&ai->extent_seq);
-			if (want_compr) {
-				apfs_after_compress(inode, &out);
-			} else {
-				apfs_after_expand(inode, &out);
-				if (out.flags & APFS_INODE_WRITABLE)
-					WRITE_ONCE(ai->writable, true);
+		/*
+		 * If clearing S_IMMUTABLE/S_APPEND in the same call as a
+		 * compression transition, clear the protection flags before
+		 * rewriting the stream.
+		 */
+		if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) {
+			attr.ctime = now;
+			scoped_guard(apfs_nofs)
+				err = apfs_engine_setattr(APFS_ENGINE(inode),
+							  inode->i_ino, &attr,
+							  &out);
+			if (!err) {
+				apfs_refresh(inode, &out);
+				inode_set_ctime_to_ts(inode,
+						      apfs_timespec(out.ctime));
+				apfs_changed(inode->i_sb);
+				cur_other = attr.flags;
 			}
-			apfs_refresh(inode, &out);
-			inode_set_ctime_to_ts(inode, apfs_timespec(out.ctime));
-			apfs_changed(inode->i_sb);
 		}
-		apfs_release_readers(inode);
+		if (!err) {
+			inode_dio_wait(inode);
+			apfs_hold_readers(inode);
+			if (want_compr) {
+				err = filemap_write_and_wait(inode->i_mapping);
+				/*
+				 * Drop all iomap-owned folios (which carry
+				 * iomap_folio_state in folio->private on
+				 * 16K-page kernels) while apfs_aops is still
+				 * active, before switching mapping->a_ops to
+				 * apfs_copy_aops.
+				 */
+				if (!err)
+					err = invalidate_inode_pages2(inode->i_mapping);
+			}
+			if (!err)
+				err = apfs_retry_nospc(inode->i_sb,
+					apfs_engine_set_compressed(APFS_ENGINE(inode),
+								   inode->i_ino,
+								   want_compr, now,
+								   &out));
+			if (!err) {
+				atomic64_inc_return(&ai->extent_seq);
+				if (want_compr) {
+					apfs_after_compress(inode, &out);
+				} else {
+					apfs_after_expand(inode, &out);
+					if (out.flags & APFS_INODE_WRITABLE)
+						WRITE_ONCE(ai->writable, true);
+				}
+				apfs_refresh(inode, &out);
+				inode_set_ctime_to_ts(inode,
+						      apfs_timespec(out.ctime));
+				apfs_changed(inode->i_sb);
+			}
+			apfs_release_readers(inode);
+		}
+		if (denied) {
+			smp_mb__before_atomic();
+			mapping_allow_writable(inode->i_mapping);
+		}
 		if (err)
 			return err;
 		if (attr.flags == cur_other)

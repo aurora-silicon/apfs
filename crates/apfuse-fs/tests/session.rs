@@ -3924,21 +3924,8 @@ fn compress_and_decompress_inline_fork_streaming_clone_and_refusals() {
     }
     assert_eq!(read_all(&session, rand_id), rand_16k);
 
-    // 3. Multi-chunk file > 1 MiB incompressible (exercises two-pass streaming path).
-    let big_len = 1_200_000usize;
-    let mut big_data = Vec::with_capacity(big_len);
-    for i in 0..big_len {
-        if (i / 65536) % 3 == 0 {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            big_data.push(x as u8);
-        } else {
-            // Mix incompressible and compressible chunks to test mixed offsets.
-            big_data.push(((i / 4) % 26) as u8 + b'a');
-        }
-    }
-    // Keep incompressible portion > 1 MiB so CACHE_LIMIT is exceeded and Pass 2 runs.
+    // 3. Multi-chunk file > 1 MiB incompressible (exercises two-pass streaming path
+    // because the incompressible prefix exceeds CACHE_LIMIT).
     let mut stream_data = Vec::with_capacity(1_300_000);
     for i in 0..1_300_000usize {
         if i < 1_150_000 {
@@ -3994,6 +3981,26 @@ fn compress_and_decompress_inline_fork_streaming_clone_and_refusals() {
         .expect_err("must refuse compressing a file with an existing ResourceFork");
     assert_eq!(err, apfuse_core::Error::Exists);
     assert_eq!(read_all(&session, rsrc_id), b"payload payload payload");
+
+    // 4b. Huge sparse file above MAX_COMPRESS_FILE_SIZE is refused cleanly
+    // without allocating a giant chunk-offset table.
+    let sparse_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"huge_sparse", FILE)?;
+            w.truncate(
+                txn,
+                id,
+                apfuse_fs::write::VolumeWriter::MAX_COMPRESS_FILE_SIZE + 4096,
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    let err = session
+        .change(Edit::Compress { inode: sparse_id }, |w, txn| {
+            w.compress_file(txn, sparse_id)
+        })
+        .expect_err("must refuse compressing oversized sparse files");
+    assert_eq!(err, apfuse_core::Error::Invalid("file too large to compress"));
 
     // 5. Compressing one clone leaves the other clone untouched and independent.
     let orig_data = b"shared clone block contents! ".repeat(500);

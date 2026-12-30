@@ -158,11 +158,11 @@ fn copy_literals(
 
 /// Reusable hash table for [`compress_with`].
 ///
-/// Sized for `no_std` callers (16 KiB) and heap-boxed by the filesystem layer
-/// so it never sits on a kernel stack.
+/// The 16 KiB hash table is always heap-allocated inside a boxed slice so zero
+/// bytes of it ever sit on a kernel stack.
 #[derive(Clone, Debug)]
 pub struct CompressWorkspace {
-    head: [u32; Self::HASH_SIZE],
+    head: alloc::boxed::Box<[u32]>,
 }
 
 impl CompressWorkspace {
@@ -172,6 +172,17 @@ impl CompressWorkspace {
     const MAX_MED_DIST: usize = 16383;
     const MAX_SHORT_DIST: usize = 1535;
     const MIN_MATCH: usize = 3;
+
+    /// Allocate a zero-initialized workspace directly on the heap without
+    /// materializing the 16 KiB table on the stack.
+    pub fn try_new() -> core::result::Result<Self, alloc::collections::TryReserveError> {
+        let mut head = alloc::vec::Vec::new();
+        head.try_reserve_exact(Self::HASH_SIZE)?;
+        head.resize(Self::HASH_SIZE, 0);
+        Ok(Self {
+            head: head.into_boxed_slice(),
+        })
+    }
 
     #[inline]
     fn hash3(src: &[u8], pos: usize) -> usize {
@@ -189,7 +200,7 @@ impl CompressWorkspace {
 impl Default for CompressWorkspace {
     fn default() -> Self {
         Self {
-            head: [0; Self::HASH_SIZE],
+            head: alloc::vec![0u32; Self::HASH_SIZE].into_boxed_slice(),
         }
     }
 }
@@ -346,6 +357,9 @@ fn match_length(src: &[u8], pos: usize, dist: usize) -> usize {
 /// or `None` if the encoded stream does not fit in `out`.
 pub fn compress_with(src: &[u8], out: &mut [u8], ws: &mut CompressWorkspace) -> Option<usize> {
     ws.reset();
+    let Some(head) = ws.head.get_mut(..CompressWorkspace::HASH_SIZE) else {
+        return None;
+    };
     let mut dst = Out::new(out);
     let mut pos = 0usize;
     let mut lit_start = 0usize;
@@ -353,8 +367,8 @@ pub fn compress_with(src: &[u8], out: &mut [u8], ws: &mut CompressWorkspace) -> 
 
     while pos + CompressWorkspace::MIN_MATCH <= src.len() {
         let h = CompressWorkspace::hash3(src, pos);
-        let prev = ws.head[h];
-        ws.head[h] = (pos + 1) as u32;
+        let prev = head[h];
+        head[h] = (pos + 1) as u32;
 
         let mut best_len = 0usize;
         let mut best_dist = 0usize;
@@ -394,7 +408,7 @@ pub fn compress_with(src: &[u8], out: &mut [u8], ws: &mut CompressWorkspace) -> 
             // Index the position just after the match start when helpful.
             if pos + 1 + CompressWorkspace::MIN_MATCH <= src.len() && pos + 1 < next {
                 let h1 = CompressWorkspace::hash3(src, pos + 1);
-                ws.head[h1] = (pos + 2) as u32;
+                head[h1] = (pos + 2) as u32;
             }
             pos = next;
             lit_start = pos;
@@ -413,6 +427,13 @@ mod tests {
     use super::*;
     use crate::lzvn_testdata::LZVN_CASES;
     use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn workspace_stays_heap_backed() {
+        assert!(core::mem::size_of::<CompressWorkspace>() <= 32);
+        let ws = CompressWorkspace::try_new().unwrap();
+        assert_eq!(ws.head.len(), CompressWorkspace::HASH_SIZE);
+    }
 
     #[test]
     fn skips_nops_and_requires_the_complete_end_marker() {
