@@ -62,6 +62,7 @@ mod luks_shrink;
 mod m1n1;
 mod offer;
 mod owner;
+mod pack;
 mod plist;
 mod policy;
 mod qualify;

@@ -657,6 +657,13 @@ impl Stub {
         Ok(free * self.cx.block_size() as u64)
     }
 
+    /// Space of deleted files that comes back after a few more checkpoints.
+    pub fn queued_bytes(&self) -> Result<u64> {
+        let sm = self.cx.spaceman()?;
+        let queued = sm.fq[apfuse_core::spaceman::SFQ_MAIN].count.get();
+        Ok(queued * self.cx.block_size() as u64)
+    }
+
     pub fn size_bytes(&self) -> u64 {
         self.cx.block_count() * self.cx.block_size() as u64
     }
