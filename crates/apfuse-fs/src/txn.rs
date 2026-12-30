@@ -144,7 +144,7 @@ impl Container {
         if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
             return Err(Error::ReadOnly);
         }
-        if self.superblock().is_fusion() {
+        if self.is_fusion() {
             return Err(Error::Unsupported {
                 feature: "writing a Fusion container",
                 bits: self.superblock().incompatible_features.get(),

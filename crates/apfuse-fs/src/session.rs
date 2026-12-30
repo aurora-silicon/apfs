@@ -451,7 +451,7 @@ impl Session {
                     bits: nx_rocompat,
                 });
             }
-            if cx.superblock().is_fusion() {
+            if cx.is_fusion() {
                 return Err(Error::Unsupported {
                     feature: "writing a Fusion container",
                     bits: cx.superblock().incompatible_features.get(),

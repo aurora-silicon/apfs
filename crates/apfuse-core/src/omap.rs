@@ -105,8 +105,26 @@ impl OmapVal {
         block_size: u32,
         block_count: u64,
     ) -> Result<Option<Self>, &'static str> {
+        Self::lookup_record_with_bounds(
+            key,
+            value,
+            oid,
+            xid,
+            crate::fusion::AddressBounds::single(u64::from(block_size), block_count),
+        )
+    }
+
+    /// Like [`Self::lookup_record`], accepting physical addresses on either
+    /// tier of a Fusion container when `bounds.tier2_blocks > 0`.
+    pub fn lookup_record_with_bounds(
+        key: &[u8],
+        value: &[u8],
+        oid: Oid,
+        xid: Xid,
+        bounds: crate::fusion::AddressBounds,
+    ) -> Result<Option<Self>, &'static str> {
         Ok(
-            OmapRecord::parse(key, value, oid, xid, block_size, block_count)?
+            OmapRecord::parse_with_bounds(key, value, oid, xid, bounds)?
                 .and_then(OmapRecord::live),
         )
     }
@@ -144,6 +162,24 @@ impl OmapRecord {
         block_size: u32,
         block_count: u64,
     ) -> Result<Option<Self>, &'static str> {
+        Self::parse_with_bounds(
+            key,
+            value,
+            oid,
+            xid,
+            crate::fusion::AddressBounds::single(u64::from(block_size), block_count),
+        )
+    }
+
+    /// Like [`Self::parse`], validating the mapped run against single-device
+    /// or Fusion two-tier [`AddressBounds`](crate::fusion::AddressBounds).
+    pub fn parse_with_bounds(
+        key: &[u8],
+        value: &[u8],
+        oid: Oid,
+        xid: Xid,
+        bounds: crate::fusion::AddressBounds,
+    ) -> Result<Option<Self>, &'static str> {
         if key.len() != core::mem::size_of::<OmapKey>()
             || value.len() != core::mem::size_of::<OmapVal>()
         {
@@ -164,16 +200,14 @@ impl OmapRecord {
         if val.is_deleted() {
             return Ok(Some(record));
         }
-        let size = val.size.get();
+        let size = u64::from(val.size.get());
         let at = val.paddr.get();
-        if !block_size.is_power_of_two() || size == 0 || size & (block_size - 1) != 0 || at <= 0 {
+        let bs = bounds.block_size;
+        if !bs.is_power_of_two() || size == 0 || size & (bs - 1) != 0 || at <= 0 {
             return Err("invalid object map extent");
         }
-        let blocks = u64::from(size >> block_size.trailing_zeros());
-        if (at as u64)
-            .checked_add(blocks)
-            .is_none_or(|end| end > block_count)
-        {
+        let blocks = size >> bs.trailing_zeros();
+        if !bounds.contains_blocks(at as u64, blocks) {
             return Err("object map extent exceeds container");
         }
         Ok(Some(record))
@@ -252,6 +286,26 @@ pub fn version_step(
     xid: Xid,
     blocks: u64,
 ) -> Result<LookupStep<OmapRecord>, &'static str> {
+    version_step_with_bounds(
+        block,
+        address,
+        expected_level,
+        oid,
+        xid,
+        crate::fusion::AddressBounds::single(block.len() as u64, blocks),
+    )
+}
+
+/// Like [`version_step`], allowing child pointers and leaf mappings on either
+/// tier of a Fusion container when `bounds.tier2_blocks > 0`.
+pub fn version_step_with_bounds(
+    block: &[u8],
+    address: u64,
+    expected_level: Option<u16>,
+    oid: Oid,
+    xid: Xid,
+    bounds: crate::fusion::AddressBounds,
+) -> Result<LookupStep<OmapRecord>, &'static str> {
     let node = node_at(block, address, expected_level)?;
     let index = node.checked_search_by(|bytes| {
         // Fixed-layout keys have the exact 16-byte object-map key width.
@@ -263,13 +317,12 @@ pub fn version_step(
             return Ok(LookupStep::Leaf(None));
         };
         let (key, value) = node.entry(i).ok_or("invalid object map entry")?;
-        return OmapRecord::parse(key, value, oid, xid, block.len() as u32, blocks)
-            .map(LookupStep::Leaf);
+        return OmapRecord::parse_with_bounds(key, value, oid, xid, bounds).map(LookupStep::Leaf);
     }
     let i = index.map_or(0, |(i, _)| i);
     let child = node
         .child(i)
-        .filter(|&addr| addr != 0 && addr < blocks)
+        .filter(|&addr| addr != 0 && bounds.contains_block(addr))
         .ok_or("invalid physical object map child")?;
     Ok(LookupStep::Child {
         address: child,
