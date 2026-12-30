@@ -17,7 +17,9 @@
 //! IPSW paths, the Bootability bundle, and the release's tickets.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::aea;
 use crate::boot::{self, short};
 use crate::edit::{Content, Done, Fill, Op};
 use crate::error::{Result, refuse};
@@ -608,6 +610,8 @@ pub(crate) struct Plan {
 
 pub(crate) enum BaseSystem {
     Member(Entry),
+    /// A member that is an Apple Encrypted Archive, with its checked header.
+    Encrypted(Entry, Arc<aea::Archive>),
     File(PathBuf),
 }
 
@@ -1108,16 +1112,20 @@ pub(crate) fn plan_ipsw(
                 else {
                     refuse!("the identity names no BaseSystem");
                 };
-                if path.ends_with(".aea") {
-                    refuse!(
-                        "the BaseSystem {path} is encrypted (AEA); pass a decrypted one with --basesystem"
-                    );
-                }
                 let Some(e) = zip.entry(path) else {
                     refuse!("the restore image has no {path}");
                 };
-                check_udif(&zip.tail(e, 512)?)?;
-                (BaseSystem::Member(e.clone()), e.size)
+                if path.ends_with(".aea") {
+                    let member = zip.stored(e)?;
+                    let archive = aea::Archive::open(&member, |url| Ok(source::small(url, 16 << 10)?))?;
+                    check_udif(&archive.tail(&member, 512)?)?;
+                    let size = archive.size;
+                    println!("  Recovery image: encrypted, opened with Apple's public key service");
+                    (BaseSystem::Encrypted(e.clone(), Arc::new(archive)), size)
+                } else {
+                    check_udif(&zip.tail(e, 512)?)?;
+                    (BaseSystem::Member(e.clone()), e.size)
+                }
             }
         })
     };
@@ -2273,6 +2281,13 @@ pub(crate) fn basesystem_fill(source: &BaseSystem, ipsw: String) -> Fill {
             Box::new(move |sink| {
                 let zip = Archive::open(source::open(&ipsw)?)?;
                 zip.copy(&entry, |chunk| sink(chunk))
+            })
+        }
+        BaseSystem::Encrypted(entry, archive) => {
+            let (entry, archive) = (entry.clone(), archive.clone());
+            Box::new(move |sink| {
+                let zip = Archive::open(source::open(&ipsw)?)?;
+                archive.copy(&zip.stored(&entry)?, |chunk| sink(chunk))
             })
         }
     }

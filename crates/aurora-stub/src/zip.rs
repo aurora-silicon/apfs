@@ -224,6 +224,14 @@ impl Archive {
         Ok(out)
     }
 
+    /// A stored member as a source of its own.
+    pub fn stored(&self, e: &Entry) -> Result<Member<'_>, Error> {
+        if e.method != 0 || e.compressed != e.size {
+            return Err(bad("only a stored member can be read in part"));
+        }
+        Ok(Member { src: &*self.src, start: self.data_at(e)?, len: e.size })
+    }
+
     /// The last `n` bytes of a stored member.
     pub fn tail(&self, e: &Entry, n: u64) -> Result<Vec<u8>, Error> {
         if e.method != 0 || e.compressed != e.size {
@@ -262,6 +270,25 @@ impl Archive {
             return Err(bad("CRC mismatch"));
         }
         Ok(())
+    }
+}
+
+pub struct Member<'a> {
+    src: &'a dyn Source,
+    start: u64,
+    len: u64,
+}
+
+impl Source for Member<'_> {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if offset.checked_add(buf.len() as u64).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        self.src.read_at(self.start + offset, buf)
     }
 }
 
