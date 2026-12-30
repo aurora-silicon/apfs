@@ -14,7 +14,7 @@
 //!
 //! Sources, most trusted first: iSCPreboot `SFR/current/SystemVersion.plist`
 //! (what the last firmware update recorded), then the running system's
-//! `/proc/device-tree/chosen/asahi,system-fw-version` (what m1n1 read from
+//! `system-fw-version` properties in `/proc/device-tree/chosen` (from
 //! the ADT at this boot). A disagreement is reported, never resolved
 //! silently.
 
@@ -167,6 +167,7 @@ pub struct Mtd {
 /// Everything `status` reports.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
+    pub chosen_error: Option<String>,
     pub chosen_system_fw: Option<String>,
     pub chosen_iboot1: Option<String>,
     pub chosen_os_fw: Option<String>,
@@ -311,6 +312,9 @@ impl Facts {
     }
 
     pub fn verdict(&self, target: &str) -> Verdict {
+        if self.chosen_error.is_some() {
+            return Verdict::Inconsistent;
+        }
         match self.system_firmware() {
             None => Verdict::Unknown,
             Some(_) if self.sources_disagree() => Verdict::Inconsistent,
@@ -414,10 +418,38 @@ fn read_string(dir: &Path, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Read the `asahi,*` firmware versions from a `chosen` directory.
+/// The running firmware and iBoot1 are independent requirements. A readable
+/// alias must never hide another spelling that disagrees or cannot be read.
+pub(crate) fn running_versions(chosen: &Path) -> Result<(Option<String>, Option<String>)> {
+    let read = |name: &str| -> Result<Option<String>> {
+        let mut seen = None;
+        for prefix in ["aurora,", "asahi,", ""] {
+            let prop = format!("{prefix}{name}");
+            let raw = match std::fs::read_to_string(chosen.join(&prop)) {
+                Ok(raw) => raw,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => refuse!("cannot read boot property {prop}: {e}"),
+            };
+            let value = raw.strip_suffix('\0').unwrap_or(&raw);
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                refuse!("invalid boot property {prop}");
+            }
+            if seen.as_deref().is_some_and(|previous| previous != value) {
+                refuse!("conflicting {name} values in the device tree");
+            }
+            seen = Some(value.to_owned());
+        }
+        Ok(seen)
+    };
+    Ok((read("system-fw-version")?, read("iboot1-version")?))
+}
+
 pub fn read_chosen(facts: &mut Facts, chosen: &Path) {
-    facts.chosen_system_fw = read_string(chosen, "asahi,system-fw-version");
-    facts.chosen_iboot1 = read_string(chosen, "asahi,iboot1-version");
+    (facts.chosen_system_fw, facts.chosen_iboot1, facts.chosen_error) =
+        match running_versions(chosen) {
+            Ok((system, boot)) => (system, boot, None),
+            Err(e) => (None, None, Some(e.to_string())),
+        };
     facts.chosen_os_fw = read_string(chosen, "asahi,os-fw-version");
     facts.chosen_iboot2 = read_string(chosen, "asahi,iboot2-version");
 }
@@ -1057,6 +1089,10 @@ pub fn print_status(f: &Facts, target: &str) -> Verdict {
     if let Some(c) = f.chosen_system_fw.as_deref().filter(|c| !is_version(c)) {
         println!("  WARNING: /chosen system-fw {c:?} is not a version; ignored");
     }
+    if let Some(error) = &f.chosen_error {
+        println!("verdict: INCONSISTENT: {error}");
+        return Verdict::Inconsistent;
+    }
     let v = f.verdict(target);
     match v {
         Verdict::Meets => println!(
@@ -1466,6 +1502,52 @@ mod tests {
         let mut f = reported.clone();
         f.chosen_iboot1 = Some("mBoot-20457.41.3".into());
         assert!(f.running_firmware_meets("27.2"));
+    }
+
+    #[test]
+    fn running_firmware_aliases_must_agree_even_with_current_sfr() {
+        let d = tmp("running-aliases");
+        let mut f = Facts {
+            sfr: Some(Release {
+                version: "27.2".into(),
+                build: "26B123".into(),
+            }),
+            ..Default::default()
+        };
+        for prefix in ["aurora,", "asahi,", ""] {
+            std::fs::write(d.join(format!("{prefix}system-fw-version")), b"27.2\0").unwrap();
+            std::fs::write(d.join(format!("{prefix}iboot1-version")), b"mBoot-20457.80.1").unwrap();
+            read_chosen(&mut f, &d);
+            assert_eq!(f.chosen_system_fw.as_deref(), Some("27.2"));
+            assert_eq!(f.chosen_iboot1.as_deref(), Some("mBoot-20457.80.1"));
+            assert_eq!(f.verdict("27.2"), Verdict::Meets);
+        }
+
+        for (name, value) in [
+            ("aurora,system-fw-version", b"26.6.2".as_slice()),
+            ("asahi,iboot1-version", b"mBoot-20457.41.3"),
+            ("system-fw-version", b"27.2\0\0"),
+            ("iboot1-version", b""),
+            ("aurora,iboot1-version", b"\xff"),
+        ] {
+            let path = d.join(name);
+            let saved = std::fs::read(&path).unwrap();
+            std::fs::write(&path, value).unwrap();
+            read_chosen(&mut f, &d);
+            assert_eq!(f.verdict("27.2"), Verdict::Inconsistent, "{name}");
+            assert!(f.chosen_error.as_deref().unwrap().contains(name.split(',').next_back().unwrap()));
+            std::fs::write(&path, saved).unwrap();
+        }
+
+        let path = d.join("asahi,system-fw-version");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        read_chosen(&mut f, &d);
+        assert_eq!(f.verdict("27.2"), Verdict::Inconsistent);
+        std::fs::remove_dir(&path).unwrap();
+        read_chosen(&mut f, &d);
+        assert_eq!(f.verdict("27.2"), Verdict::Meets);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
