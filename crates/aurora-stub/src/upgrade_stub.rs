@@ -2518,7 +2518,7 @@ where
         println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
     }
     if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies. Older kernels in the start menu, such as Asahi's, may not work afterwards.",
+        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? Your files stay, but the boot policies of every system on this Mac, macOS included, are signed again. After that you must finish in Recovery and cannot go back. If nothing starts any more, the Mac needs a revive from a second Mac. Older kernels in the start menu, such as Asahi's, may not work afterwards.",
         args.firmware
     ))? {
         refuse!("stub upgrade cancelled");
