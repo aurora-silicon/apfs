@@ -13,6 +13,17 @@ pub const INTEGRITY_META_VERSION_2: u32 = 2;
 /// The volume's seal no longer matches its contents.
 pub const APFS_SEAL_BROKEN: u32 = 1 << 0;
 
+/// Verified state of a sealed volume's integrity metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SealStatus {
+    /// The seal is intact and carries the expected SHA-256 root digest.
+    Intact([u8; 32]),
+    /// APFS marked the seal broken (`APFS_SEAL_BROKEN`). The volume keeps
+    /// its sealed B-tree and `fext_tree` layout, but neither catalog node
+    /// hashes nor file data hashes are verified.
+    Broken { broken_xid: u64 },
+}
+
 /// Hash algorithm a sealed volume uses for node and file hashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HashType(pub u32);
@@ -50,6 +61,18 @@ pub struct IntegrityMetaPhys {
     pub reserved: [U64; 9],
 }
 on_disk!(IntegrityMetaPhys, 128, 8);
+crate::assert_no_padding!(
+    IntegrityMetaPhys,
+    [
+        o,
+        version,
+        flags,
+        hash_type,
+        root_hash_offset,
+        broken_xid,
+        reserved
+    ]
+);
 
 impl IntegrityMetaPhys {
     #[inline]
@@ -74,6 +97,40 @@ impl IntegrityMetaPhys {
             return None;
         }
         block.get(off..off.checked_add(self.hash().digest_len()?)?)
+    }
+
+    /// Classify a SHA-256 integrity metadata block as intact or broken.
+    ///
+    /// Returns `None` when the header is malformed (unsupported version,
+    /// unknown flag bits, non-zero `broken_xid` without `APFS_SEAL_BROKEN`,
+    /// or an out-of-range `root_hash_offset`).
+    pub fn sha256_seal_status(&self, block: &[u8]) -> Option<SealStatus> {
+        if self.hash() != HashType::SHA256 {
+            return None;
+        }
+        let off = self.root_hash_offset.get() as usize;
+        let minimum = match self.version.get() {
+            INTEGRITY_META_VERSION_1 => 56,
+            INTEGRITY_META_VERSION_2 => size_of::<Self>(),
+            _ => return None,
+        };
+        if off < minimum {
+            return None;
+        }
+        let digest = block.get(off..off.checked_add(32)?)?;
+        let flags = self.flags.get();
+        if flags & !APFS_SEAL_BROKEN != 0 {
+            return None;
+        }
+        if flags & APFS_SEAL_BROKEN != 0 {
+            return Some(SealStatus::Broken {
+                broken_xid: self.broken_xid.get(),
+            });
+        }
+        if self.broken_xid.get() != 0 {
+            return None;
+        }
+        Some(SealStatus::Intact(digest.try_into().ok()?))
     }
 }
 
@@ -314,6 +371,57 @@ mod tests {
         assert_eq!(parse_sha256_hex(&[b'F'; 64]), Some([255; 32]));
         assert!(parse_sha256_hex(&[b'0'; 63]).is_none());
         assert!(parse_sha256_hex(&[b'g'; 64]).is_none());
+    }
+    #[test]
+    fn integrity_meta_distinguishes_intact_broken_and_malformed_seals() {
+        let mut block = [0u8; 256];
+        let digest = [0x5au8; 32];
+        block[128..160].copy_from_slice(&digest);
+        let mut meta = IntegrityMetaPhys {
+            o: ObjPhys::default(),
+            version: U32::new(INTEGRITY_META_VERSION_2),
+            flags: U32::new(0),
+            hash_type: U32::new(HashType::SHA256.0),
+            root_hash_offset: U32::new(128),
+            broken_xid: U64::new(0),
+            reserved: [U64::new(0); 9],
+        };
+        assert_eq!(
+            meta.sha256_seal_status(&block),
+            Some(SealStatus::Intact(digest))
+        );
+        assert_eq!(meta.root_hash(&block), Some(digest.as_slice()));
+
+        // Broken seal carries APFS_SEAL_BROKEN and records broken_xid; root_hash stays None.
+        meta.flags = U32::new(APFS_SEAL_BROKEN);
+        meta.broken_xid = U64::new(5755);
+        assert_eq!(
+            meta.sha256_seal_status(&block),
+            Some(SealStatus::Broken { broken_xid: 5755 })
+        );
+        assert!(meta.root_hash(&block).is_none());
+
+        // Broken seal with broken_xid == 0 is still classified as broken.
+        meta.broken_xid = U64::new(0);
+        assert_eq!(
+            meta.sha256_seal_status(&block),
+            Some(SealStatus::Broken { broken_xid: 0 })
+        );
+
+        // broken_xid without APFS_SEAL_BROKEN is inconsistent and rejected.
+        meta.flags = U32::new(0);
+        meta.broken_xid = U64::new(5755);
+        assert_eq!(meta.sha256_seal_status(&block), None);
+
+        // Unknown flags, bad version, and short offset are rejected.
+        meta.flags = U32::new(APFS_SEAL_BROKEN | (1 << 1));
+        assert_eq!(meta.sha256_seal_status(&block), None);
+        meta.flags = U32::new(APFS_SEAL_BROKEN);
+        meta.version = U32::new(3);
+        assert_eq!(meta.sha256_seal_status(&block), None);
+        meta.version = U32::new(INTEGRITY_META_VERSION_2);
+        meta.root_hash_offset = U32::new(64);
+        assert_eq!(meta.sha256_seal_status(&block), None);
     }
     #[test]
     fn extent_bounds_include_the_entire_physical_run() {

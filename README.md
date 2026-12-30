@@ -302,11 +302,17 @@ return an unsupported-format error. Nothing is written compressed.
 ## Sealed volumes and snapshots
 
 The kernel and userspace readers support SHA-256 sealed System volumes
-read-only. They verify the catalog root, child nodes, and logical file data.
-The `seal_sha256=<64 hex digits>` mount option binds a mount to a supplied
-root. Both frontends can select a named snapshot, of an encrypted volume too,
-with `snapshot=<name>`. Apple boot policy and signing are separate from this
-file reader.
+read-only. When the seal is intact they verify the catalog root, child nodes,
+and logical file data. When macOS has marked the seal broken
+(`APFS_SEAL_BROKEN`, for example while a staged software update modifies the
+live System volume alongside its intact booted snapshot), the volume still
+mounts read-only: container/volume metadata, object-map and physical
+file-extent-tree checksums remain verified while catalog tree and file data
+hashes are not verified, and both the kernel module and FUSE log this clearly.
+A broken seal never satisfies `seal_sha256=<64 hex digits>`. Both frontends
+can select a named snapshot, of an encrypted volume too, with
+`snapshot=<name>`. Apple boot policy and signing are separate from this file
+reader.
 [Sealed-volume validation](docs/kmod.md#sealed-system-volumes).
 
 ## FUSE transport

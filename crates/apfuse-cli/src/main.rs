@@ -701,15 +701,27 @@ fn info(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
         println!("  sealed       {}", sb.is_sealed());
         if sb.is_sealed() {
             match apfuse_fs::Volume::open(&cx, oid) {
-                Ok(vol) => {
-                    if let Some(hash) = vol.seal_sha256() {
+                Ok(vol) => match vol.seal_status() {
+                    Some(apfuse_core::integrity::SealStatus::Intact(hash)) => {
                         print!("  seal sha256  ");
                         for b in hash {
                             print!("{b:02x}");
                         }
                         println!();
                     }
-                }
+                    Some(apfuse_core::integrity::SealStatus::Broken { broken_xid }) => {
+                        if broken_xid != 0 {
+                            println!(
+                                "  seal status  broken at xid {broken_xid} (unverified: metadata/omap/fext checksums verified, catalog tree and file data hashes not checked)"
+                            );
+                        } else {
+                            println!(
+                                "  seal status  broken (unverified: metadata/omap/fext checksums verified, catalog tree and file data hashes not checked)"
+                            );
+                        }
+                    }
+                    None => {}
+                },
                 Err(e) => println!("  seal status  {e}"),
             }
         }
@@ -1405,12 +1417,32 @@ fn cat(
         }
         None => apfuse_fs::Volume::open(&cx, volume_oid)?,
     };
-    if let Some(expected) = pin
-        && vol.seal_sha256() != Some(&expected)
+    if let Some(expected) = pin {
+        if matches!(
+            vol.seal_status(),
+            Some(apfuse_core::integrity::SealStatus::Broken { .. })
+        ) {
+            return Err(apfuse_core::Error::Invalid(
+                "volume seal is broken and cannot satisfy required seal_sha256",
+            ));
+        }
+        if vol.seal_sha256() != Some(&expected) {
+            return Err(apfuse_core::Error::Invalid(
+                "required seal_sha256 does not match",
+            ));
+        }
+    } else if let Some(apfuse_core::integrity::SealStatus::Broken { broken_xid }) =
+        vol.seal_status()
     {
-        return Err(apfuse_core::Error::Invalid(
-            "required seal_sha256 does not match",
-        ));
+        if broken_xid != 0 {
+            eprintln!(
+                "apfuse: warning: volume seal broken at xid {broken_xid}; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+            );
+        } else {
+            eprintln!(
+                "apfuse: warning: volume seal broken; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+            );
+        }
     }
     let mut dir = apfuse_core::jrec::ino::ROOT_DIR;
     let mut id = dir;

@@ -77,6 +77,18 @@ pub struct StagedBlock {
     pub raw: bool,
 }
 
+/// How a mapped virtual object's integrity is verified when read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeCheck<'a> {
+    /// Normal object carrying an `ObjPhys` header and Fletcher-64 checksum.
+    Checksum,
+    /// Intact sealed volume: `OMAP_VAL_NOHEADER` block verified against SHA-256.
+    Sha256(&'a [u8]),
+    /// Broken-seal volume: `OMAP_VAL_NOHEADER` block read without hash
+    /// verification; the caller still checks B-tree node structure.
+    UnverifiedNoHeader,
+}
+
 impl Staged {
     #[cfg(feature = "rw")]
     pub(crate) fn fork(&self) -> Self {
@@ -962,22 +974,32 @@ impl Container {
     ///
     /// Objects flagged `OMAP_VAL_NOHEADER` reserve their thirty-two header
     /// bytes but leave them zeroed, so there is no checksum or type to check.
-    /// A sealed volume covers those nodes with the digests its parent index
-    /// entries carry, which `digest` supplies when there is one. An object
-    /// flagged `OMAP_VAL_ENCRYPTED` is read through the volume's cipher once
-    /// a key has been given, and every other object as it lies.
+    /// An intact sealed volume covers those nodes with `NodeCheck::Sha256`; a
+    /// volume whose seal APFS marked broken reads them with
+    /// `NodeCheck::UnverifiedNoHeader` and validates only their node layout.
+    /// An object flagged `OMAP_VAL_ENCRYPTED` is read through the volume's
+    /// cipher once a key has been given, and every other object as it lies.
     pub fn read_mapped(
         &self,
         val: &OmapVal,
         expect: ObjType,
-        digest: Option<&[u8]>,
+        check: NodeCheck<'_>,
     ) -> Result<Arc<Block>> {
         let paddr = val.paddr.get();
-        if let Some(expected) = digest {
-            if !val.has_no_header() || val.size.get() as usize != self.block_size {
-                return Err(Error::Malformed("invalid sealed object map entry"));
+        match check {
+            NodeCheck::Sha256(expected) => {
+                if !val.has_no_header() || val.size.get() as usize != self.block_size {
+                    return Err(Error::Malformed("invalid sealed object map entry"));
+                }
+                return self.read_hashed(paddr, expected);
             }
-            return self.read_hashed(paddr, expected);
+            NodeCheck::UnverifiedNoHeader => {
+                if !val.has_no_header() || val.size.get() as usize != self.block_size {
+                    return Err(Error::Malformed("invalid sealed object map entry"));
+                }
+                return self.read(paddr);
+            }
+            NodeCheck::Checksum => {}
         }
         if val.has_no_header() {
             return Err(Error::Malformed("missing headerless node hash"));
@@ -1470,7 +1492,7 @@ impl<'a> TreeCtx<'a> {
 }
 
 impl NodeSource for TreeCtx<'_> {
-    fn node_block(&self, oid: u64, kind: ChildKind, expect: Option<&[u8]>) -> Result<Arc<Block>> {
+    fn node_block(&self, oid: u64, kind: ChildKind, check: NodeCheck<'_>) -> Result<Arc<Block>> {
         match kind {
             ChildKind::Physical => self.cx.read_checked(oid as Paddr, ObjType::BTREE_NODE),
             ChildKind::Virtual => {
@@ -1482,8 +1504,9 @@ impl NodeSource for TreeCtx<'_> {
                     .cx
                     .omap_lookup(omap, oid, self.xid)?
                     .ok_or(Error::NoMapping { oid, xid: self.xid })?;
-                let block = self.cx.read_mapped(&val, ObjType::BTREE_NODE, expect)?;
-                if expect.is_some() && !apfuse_core::integrity::valid_tree_node(&block, true, false)
+                let block = self.cx.read_mapped(&val, ObjType::BTREE_NODE, check)?;
+                if !matches!(check, NodeCheck::Checksum)
+                    && !apfuse_core::integrity::valid_tree_node(&block, true, false)
                 {
                     return Err(Error::Malformed("invalid sealed filesystem child"));
                 }

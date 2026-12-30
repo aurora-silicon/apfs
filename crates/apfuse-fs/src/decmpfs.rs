@@ -100,7 +100,7 @@ impl<V: View> Reader<V> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
-        if self.superblock().is_sealed() {
+        if self.is_seal_verified() {
             if c.in_fork() {
                 let id = self
                     .xattr(inode.id, RESOURCE_FORK)?

@@ -224,10 +224,14 @@ keys in software.
 
 **Snapshots and sealed volumes.** The kernel module reads the live filesystem of
 a volume with snapshots read-only. Unencrypted SHA-256 sealed System volumes
-support verified read-only mounts. Pass `-o ro,seal_sha256=<digest>` to
-require a specific catalog root. Add `snapshot=<name>` to read a named
-snapshot of an unencrypted volume. Use `apfuse snapshot list --volume=N <device>`
-to list the snapshot names.
+support verified read-only mounts when the seal is intact, and unverified
+read-only mounts (with a warning in the kernel log naming what is and is not
+verified) when macOS has marked the seal broken (`APFS_SEAL_BROKEN`, such as
+when a staged update has modified the live System volume). Pass
+`-o ro,seal_sha256=<digest>` (in FUSE and `apfuse cat`) to require an intact
+sealed catalog root; a broken seal is refused. Add `snapshot=<name>` to read a
+named snapshot (including the intact booted System snapshot). Use
+`apfuse snapshot list --volume=N <device>` to list the snapshot names.
 
 **Formatting.** The repository does not ship a formatter.
 

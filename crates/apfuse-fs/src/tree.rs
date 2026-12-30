@@ -21,6 +21,7 @@ use apfuse_core::btree::{BTREE_INFO_LEN, BtreeInfo, Node};
 use apfuse_core::{Error, Result};
 
 use crate::block::Block;
+use crate::container::NodeCheck;
 
 /// Deepest tree this driver will walk. APFS trees stay well under ten levels;
 /// anything deeper is a corrupt or cyclic image.
@@ -45,10 +46,10 @@ pub enum ChildKind {
 pub trait NodeSource {
     /// Fetch a child node.
     ///
-    /// `expect` is the digest the parent's index entry recorded for the child.
-    /// It is present only on a sealed volume, where those nodes carry no
-    /// checksum of their own and the digest is their whole integrity story.
-    fn node_block(&self, oid: u64, kind: ChildKind, expect: Option<&[u8]>) -> Result<Arc<Block>>;
+    /// `check` selects Fletcher-64 verification for ordinary nodes, SHA-256
+    /// verification against the parent's recorded digest on an intact sealed
+    /// volume, or structural-only headerless loading on a broken-seal volume.
+    fn node_block(&self, oid: u64, kind: ChildKind, check: NodeCheck<'_>) -> Result<Arc<Block>>;
 }
 
 /// A child pointer together with the digest its parent recorded.
@@ -60,12 +61,19 @@ struct Child {
     oid: u64,
     hash: [u8; apfuse_core::btree::BTREE_NODE_HASH_SIZE_MAX],
     hash_len: usize,
+    unverified_noheader: bool,
 }
 
 impl Child {
     #[inline]
-    fn expect(&self) -> Option<&[u8]> {
-        (self.hash_len > 0).then(|| &self.hash[..self.hash_len])
+    fn check(&self) -> NodeCheck<'_> {
+        if self.hash_len > 0 {
+            NodeCheck::Sha256(&self.hash[..self.hash_len])
+        } else if self.unverified_noheader {
+            NodeCheck::UnverifiedNoHeader
+        } else {
+            NodeCheck::Checksum
+        }
     }
 }
 
@@ -75,6 +83,7 @@ struct Shape {
     key_size: usize,
     val_size: usize,
     hash_size: usize,
+    verify_hashes: bool,
     physical_type: Option<apfuse_core::object::ObjType>,
     /// Added to every stored child identifier. A hashed tree numbers its nodes
     /// from the root outwards and stores the offset, not the object id.
@@ -118,14 +127,19 @@ impl Shape {
             oid,
             hash: [0; apfuse_core::btree::BTREE_NODE_HASH_SIZE_MAX],
             hash_len: 0,
+            unverified_noheader: false,
         };
         if self.hash_size > 0 {
             let stored = node
                 .child_hash(idx)
                 .and_then(|h| h.get(..self.hash_size))
                 .ok_or(Error::Malformed("index entry has no child hash"))?;
-            child.hash[..self.hash_size].copy_from_slice(stored);
-            child.hash_len = self.hash_size;
+            if self.verify_hashes {
+                child.hash[..self.hash_size].copy_from_slice(stored);
+                child.hash_len = self.hash_size;
+            } else {
+                child.unverified_noheader = true;
+            }
         }
         Ok(child)
     }
@@ -157,6 +171,7 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
             key_size: info.fixed.key_size.get() as usize,
             val_size: info.fixed.val_size.get() as usize,
             hash_size: 0,
+            verify_hashes: true,
             physical_type: None,
             oid_base: 0,
         };
@@ -177,6 +192,13 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
     /// Declare the child hash width for a sealed volume's tree.
     pub fn with_hash_size(mut self, hash_size: usize) -> Self {
         self.shape.hash_size = hash_size;
+        self
+    }
+
+    /// Walk a hashed tree whose seal APFS marked broken without verifying child
+    /// digests. Index-entry geometry and node structure are still checked.
+    pub fn with_unverified_hashes(mut self) -> Self {
+        self.shape.verify_hashes = false;
         self
     }
 
@@ -251,7 +273,7 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 (child, level - 1)
             };
             expected_level = Some(next_level);
-            block = self.src.node_block(child.oid, self.kind, child.expect())?;
+            block = self.src.node_block(child.oid, self.kind, child.check())?;
         }
     }
 
@@ -293,7 +315,7 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 (child, level - 1)
             };
             expected_level = Some(next_level);
-            block = self.src.node_block(child.oid, self.kind, child.expect())?;
+            block = self.src.node_block(child.oid, self.kind, child.check())?;
         }
     }
 
@@ -318,7 +340,7 @@ impl<'s, S: NodeSource + ?Sized> Tree<'s, S> {
                 (child, level - 1)
             };
             expected_level = Some(next_level);
-            block = self.src.node_block(child.oid, self.kind, child.expect())?;
+            block = self.src.node_block(child.oid, self.kind, child.check())?;
         }
     }
 
@@ -526,7 +548,7 @@ impl<S: NodeSource + ?Sized> Cursor<'_, S> {
                 }
                 (self.shape.child_of(&node, *idx)?, level - 1)
             };
-            let block = self.src.node_block(child.oid, self.kind, child.expect())?;
+            let block = self.src.node_block(child.oid, self.kind, child.check())?;
             self.path.push(block, 0)?;
             expected_level = Some(next_level);
         }
@@ -594,7 +616,7 @@ mod tests {
     struct MapSource(crate::collections::BTreeMap<u64, Arc<Block>>);
 
     impl NodeSource for MapSource {
-        fn node_block(&self, id: u64, _kind: ChildKind, _hash: Option<&[u8]>) -> Result<Arc<Block>> {
+        fn node_block(&self, id: u64, _kind: ChildKind, _check: NodeCheck<'_>) -> Result<Arc<Block>> {
             self.0
                 .get(&id)
                 .cloned()

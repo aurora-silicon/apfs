@@ -899,7 +899,12 @@ mod tests {
     struct Nodes(HashMap<u64, Arc<Block>>);
 
     impl NodeSource for Nodes {
-        fn node_block(&self, oid: u64, _: ChildKind, _: Option<&[u8]>) -> Result<Arc<Block>> {
+        fn node_block(
+            &self,
+            oid: u64,
+            _: ChildKind,
+            _: crate::container::NodeCheck<'_>,
+        ) -> Result<Arc<Block>> {
             self.0.get(&oid).cloned().ok_or(Error::Io)
         }
     }

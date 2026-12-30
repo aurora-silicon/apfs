@@ -274,7 +274,7 @@ impl<V: View> Reader<V> {
         out: &mut [u8],
         mut read: impl FnMut(u64, &mut [u8]) -> Result<usize>,
     ) -> Result<usize> {
-        if !self.superblock().is_sealed() || off >= size || out.is_empty() {
+        if !self.is_seal_verified() || off >= size || out.is_empty() {
             return read(off, out);
         }
         use apfuse_core::integrity::{HashRun, SealedSource, read_verified};
@@ -507,7 +507,7 @@ impl<V: View> Reader<V> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
-        if self.superblock().is_sealed() {
+        if self.is_seal_verified() {
             return Err(Error::Invalid(
                 "sealed mapped read requires a stream identifier",
             ));

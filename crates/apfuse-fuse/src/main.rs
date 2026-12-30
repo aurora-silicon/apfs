@@ -206,11 +206,13 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(expected) = pin
-        && mounted.session.read().published().seal_sha256() != Some(&expected)
-    {
-        eprintln!("apfuse-mount: volume does not match the required seal_sha256");
+    let seal_status = mounted.session.read().published().seal_status();
+    if let Err(msg) = check_seal_pin(pin, seal_status) {
+        eprintln!("apfuse-mount: {msg}");
         return ExitCode::FAILURE;
+    }
+    if let Some(notice) = seal_mount_notice(&device, seal_status) {
+        eprintln!("{notice}");
     }
 
     // A mount that ended without its open files being closed left them in the
@@ -364,4 +366,69 @@ fn read_password(path: &str) -> std::io::Result<Vec<u8>> {
         buf.pop();
     }
     Ok(buf)
+}
+
+#[cfg(target_os = "linux")]
+fn check_seal_pin(
+    pin: Option<[u8; 32]>,
+    status: Option<apfuse_core::integrity::SealStatus>,
+) -> Result<(), &'static str> {
+    use apfuse_core::integrity::SealStatus;
+    let Some(expected) = pin else {
+        return Ok(());
+    };
+    match status {
+        Some(SealStatus::Intact(actual)) if actual == expected => Ok(()),
+        Some(SealStatus::Broken { .. }) => {
+            Err("volume seal is broken and cannot satisfy required seal_sha256")
+        }
+        _ => Err("volume does not match the required seal_sha256"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn seal_mount_notice(
+    device: &str,
+    status: Option<apfuse_core::integrity::SealStatus>,
+) -> Option<String> {
+    use apfuse_core::integrity::SealStatus;
+    match status {
+        Some(SealStatus::Intact(_)) => Some(format!(
+            "apfuse-mount: {device}: volume seal verified (SHA-256 catalog tree and file data hashes checked)"
+        )),
+        Some(SealStatus::Broken { broken_xid }) if broken_xid != 0 => Some(format!(
+            "apfuse-mount: {device}: warning: volume seal broken at xid {broken_xid}; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+        )),
+        Some(SealStatus::Broken { .. }) => Some(format!(
+            "apfuse-mount: {device}: warning: volume seal broken; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+        )),
+        None => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod seal_tests {
+    use super::{check_seal_pin, seal_mount_notice};
+    use apfuse_core::integrity::SealStatus;
+
+    #[test]
+    fn broken_seal_is_rejected_by_pin_and_logged_as_unverified() {
+        let digest = [0x42; 32];
+        assert_eq!(check_seal_pin(Some(digest), Some(SealStatus::Intact(digest))), Ok(()));
+        assert!(check_seal_pin(Some(digest), Some(SealStatus::Intact([0x11; 32]))).is_err());
+
+        let broken = Some(SealStatus::Broken { broken_xid: 5755 });
+        assert_eq!(check_seal_pin(None, broken), Ok(()));
+        let err = check_seal_pin(Some(digest), broken).unwrap_err();
+        assert!(err.contains("broken"), "{err}");
+
+        let notice = seal_mount_notice("/dev/loop0", broken).unwrap();
+        assert!(notice.contains("broken at xid 5755"), "{notice}");
+        assert!(notice.contains("metadata/omap/fext checksums verified"), "{notice}");
+        assert!(notice.contains("NOT verified"), "{notice}");
+
+        let intact_notice = seal_mount_notice("/dev/loop0", Some(SealStatus::Intact(digest))).unwrap();
+        assert!(intact_notice.contains("seal verified"), "{intact_notice}");
+        assert!(seal_mount_notice("/dev/loop0", None).is_none());
+    }
 }
