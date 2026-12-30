@@ -2641,6 +2641,12 @@ where
             .map_or(0, |d| d.as_secs());
         PathBuf::from(format!("/var/lib/aurora-stub/backups/{vgid_str}-{ts}"))
     });
+    // The journal keeps paths in here, one per tab-separated field, and
+    // --rollback may run from another folder.
+    let backup_dir = std::path::absolute(backup_dir)?;
+    if backup_dir.to_string_lossy().contains(['\t', '\n']) || backup_dir.to_str().is_none() {
+        refuse!("the backup folder's name can't be used: {}", backup_dir.display());
+    }
 
     check_backup_destination(&backup_dir)?;
 
