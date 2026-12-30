@@ -2244,11 +2244,26 @@ impl VolumeWriter {
         if val.bsd_flags & UF_COMPRESSED != 0 && st.size == 0 {
             return Ok(());
         }
-        if self.file_keys() && Self::is_file_crypto_id(st.crypto) {
-            return Err(Error::Unsupported {
-                feature: "compressing a file with its own encryption key",
-                bits: 0,
-            });
+        if self.file_keys() {
+            let mut has_file_key = Self::is_file_crypto_id(st.crypto);
+            if !has_file_key {
+                self.walk_extents(txn, val.private_id, 0, |e| {
+                    if !e.is_hole()
+                        && e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0
+                        && Self::is_file_crypto_id(e.crypto)
+                    {
+                        has_file_key = true;
+                        return false;
+                    }
+                    true
+                })?;
+            }
+            if has_file_key {
+                return Err(Error::Unsupported {
+                    feature: "compressing a file with its own encryption key",
+                    bits: 0,
+                });
+            }
         }
         if st.size == 0 {
             return Ok(());

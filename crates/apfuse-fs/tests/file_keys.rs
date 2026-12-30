@@ -2673,4 +2673,42 @@ fn compress_refuses_per_file_keyed_files_without_downgrading_encryption() {
         assert_eq!(out, data);
         assert_eq!(enclave.made.lock().unwrap()[&id].0, 1);
     }
+
+    // Also refuse compressing an ordinary (volume-keyed) inode that received
+    // a per-file-keyed extent via same-offset `clone_range`.
+    let keyed_src = session
+        .change(Edit::CreateKeyed { attributes: 0 }, |w, txn| {
+            Ok(w.create_absent_with_file_key(txn, ROOT_DIR, b"keyed_src", FILE)?.id)
+        })
+        .unwrap();
+    let src_data = vec![b'K'; 8192];
+    session
+        .change(
+            Edit::Write {
+                offset: 0,
+                len: src_data.len(),
+            },
+            |w, txn| w.write_at(txn, keyed_src, 0, &src_data),
+        )
+        .unwrap();
+    let cloned_dst = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let dst = w.create(txn, ROOT_DIR, b"cloned_from_keyed", FILE)?;
+            w.clone_range(txn, keyed_src, 0, dst, 0, src_data.len() as u64)?;
+            Ok(dst)
+        })
+        .unwrap();
+    session.sync().unwrap();
+    let err = session
+        .change(Edit::Compress { inode: cloned_dst }, |w, txn| {
+            w.compress_file(txn, cloned_dst)
+        })
+        .expect_err("must refuse compressing file with cloned per-file-keyed extents");
+    assert!(matches!(
+        err,
+        Error::Unsupported {
+            feature: "compressing a file with its own encryption key",
+            bits: 0,
+        }
+    ));
 }

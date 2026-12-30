@@ -1233,10 +1233,13 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (apfs_can_direct_io(inode)) {
 		file_accessed(iocb->ki_filp);
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
-				   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		if (apfs_can_direct_io(inode)) {
+			ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
+					   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+			inode_unlock_shared(inode);
+			return ret;
+		}
 		inode_unlock_shared(inode);
-		return ret;
 	}
 	/* Encrypted, compressed or sealed: flush dirty data and read cached. */
 	ret = filemap_write_and_wait_range(inode->i_mapping, iocb->ki_pos,
