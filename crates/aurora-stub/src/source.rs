@@ -101,6 +101,15 @@ impl Remote {
     }
 }
 
+/// A small file at an HTTPS address, in memory.
+pub fn small(url: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let data = curl(&["--max-filesize", &limit.to_string()], url)?;
+    if data.len() as u64 > limit {
+        return Err(io::Error::other(format!("{url}: larger than {limit} bytes")));
+    }
+    Ok(data)
+}
+
 /// Ask for the first byte. The answer says whether the server serves ranges
 /// and how long the file is. Some of Apple's servers serve ranges without
 /// announcing it in `Accept-Ranges`, so that header doesn't count.

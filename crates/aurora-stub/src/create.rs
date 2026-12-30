@@ -4365,6 +4365,117 @@ mod tests {
     }
 
     #[test]
+    fn an_image_set_aside_makes_room_and_comes_back_on_undo() {
+        use crate::edit::{Content, Done};
+        let tmp = TempDir::new("image-aside");
+        let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        let image = format!("{}/{}", s.stub.vgid_text(), firmware::BASESYSTEM);
+        // Noise doesn't compress, so two of these never fit side by side.
+        let noise = |mut x: u64| -> Vec<u8> {
+            (0..(26 << 20) / 8)
+                .flat_map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x.to_le_bytes()
+                })
+                .collect()
+        };
+        let (old, new) = (noise(3), noise(5));
+        let install = [
+            Op::Remove { path: image.clone() },
+            Op::Write { path: image.clone(), content: Content::Bytes(old.clone()), mode: 0o644 },
+        ];
+        crate::edit::apply(&mut s.stub, Role::Recovery, &install, |_| Ok(())).unwrap();
+        let read = |s: &Session| {
+            let node = s.stub.find(Role::Recovery, &image).unwrap()?;
+            Some(crate::stub::sha256_of(&s.stub.volume(Role::Recovery).unwrap(), &node).unwrap())
+        };
+        let links = |s: &Session| -> Vec<String> {
+            let vol = s.stub.volume(Role::Recovery).unwrap();
+            crate::boot::dirs(&s.stub, Role::Recovery)
+                .unwrap()
+                .iter()
+                .filter_map(|g| {
+                    let path = format!("{}/boot/{g}/{}", s.stub.vgid_text(), firmware::BASESYSTEM);
+                    crate::stub::find(&vol, &path).unwrap()
+                })
+                .map(|n| crate::stub::readlink(&vol, &n).unwrap())
+                .collect()
+        };
+        let links_before = links(&s);
+        assert!(!links_before.is_empty());
+
+        firmware::set_image_aside(&mut s, &tmp.0).unwrap();
+        assert!(read(&s).is_none());
+        let packed = crate::pack::pack(&tmp.0.join("new.lzfse"), new.len() as u64, |sink| sink(&new)).unwrap();
+        let next = Op::Write { path: format!("{image}{}", crate::system::NEXT), content: Content::Packed(packed), mode: 0o644 };
+        s.step(Role::Recovery, "firmware-basesystem", vec![next]).unwrap();
+        let swap = firmware::basesystem_swap(&s.stub, "22G74", true).unwrap();
+        s.step(Role::Recovery, "basesystem-swap", swap).unwrap();
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
+        // The old generations never lead to the incoming image.
+        assert!(links(&s).iter().all(|l| l.ends_with(".prev-22G74")));
+        // Stored as Apple's tools do.
+        let node = s.stub.find(Role::Recovery, &image).unwrap().unwrap();
+        let vol = s.stub.volume(Role::Recovery).unwrap();
+        let inode = vol.inode_required(node.id).unwrap();
+        assert_eq!(vol.compression(&inode).unwrap().unwrap().kind(), 12);
+        assert_eq!(inode.uncompressed_size(), Some(new.len() as u64));
+        drop(vol);
+
+        // Without the saved copy nothing is undone.
+        let steps = s.journal.steps.len();
+        let Some(Done::SetAside { saved, .. }) = s.journal.steps[0].ops.first().cloned() else {
+            panic!("the first step sets the image aside");
+        };
+        let away = tmp.0.join("away");
+        std::fs::rename(&saved.path, &away).unwrap();
+        assert!(crate::stage1::rollback(&mut s).is_err());
+        assert_eq!(s.journal.steps.len(), steps);
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
+        std::fs::rename(&away, &saved.path).unwrap();
+        // The journal carries the step across a restart.
+        drop(s);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        assert_eq!(s.journal.steps.len(), steps);
+        crate::stage1::rollback(&mut s).unwrap();
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&old));
+        assert_eq!(links(&s), links_before);
+        assert!(s.journal.is_empty());
+
+        // The other way: once the new system has started, only the links to
+        // the image that is gone are removed.
+        let aside = tmp.0.join("second");
+        std::fs::create_dir(&aside).unwrap();
+        firmware::set_image_aside(&mut s, &aside).unwrap();
+        let packed = crate::pack::pack(&aside.join("new.lzfse"), new.len() as u64, |sink| sink(&new)).unwrap();
+        let next = Op::Write {
+            path: format!("{image}{}", crate::system::NEXT),
+            content: Content::Packed(packed),
+            mode: 0o644,
+        };
+        s.step(Role::Recovery, "firmware-basesystem", vec![next]).unwrap();
+        let swap = firmware::basesystem_swap(&s.stub, "22G74", true).unwrap();
+        s.step(Role::Recovery, "basesystem-swap", swap).unwrap();
+        // The saved copy isn't needed any more, and may be gone.
+        std::fs::remove_dir_all(&aside).unwrap();
+        for (role, ops) in firmware::finalize_ops(&s, &"AB".repeat(48)).unwrap() {
+            assert_eq!(role, Role::Recovery);
+            assert!(ops.iter().all(|op| matches!(op, Op::Remove { .. })));
+            s.step(role, "finalize", ops).unwrap();
+        }
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
+        assert!(links(&s).is_empty());
+        s.journal.close().unwrap();
+        drop(s);
+        let s = upgrade_session(&tmp, &img, &isc, true);
+        assert!(s.journal.is_empty());
+        assert_eq!(read(&s).unwrap(), crate::hash::sha256(&new));
+    }
+
+    #[test]
     fn recovery_swap_checks_inactive_links_and_refuses_collisions_before_writing() {
         let tmp = TempDir::new("recovery-links");
         let (img, _, isc) = upgrade_fixture(&tmp, 64 << 20);
@@ -4378,13 +4489,13 @@ mod tests {
         }
         create.push(Op::Symlink { path: path.clone(), target: target.clone() });
         crate::edit::apply(&mut s.stub, Role::Recovery, &create, |_| Ok(())).unwrap();
-        let ops = firmware::basesystem_swap(&s.stub, "22G74").unwrap();
+        let ops = firmware::basesystem_swap(&s.stub, "22G74", false).unwrap();
         assert_eq!(ops.iter().filter(|op| matches!(op, Op::Symlink { .. })).count(), 2);
         let saved = format!("{path}.prev-22G74");
         let collision = Op::Symlink { path: saved.clone(), target };
         crate::edit::apply(&mut s.stub, Role::Recovery, &[collision], |_| Ok(())).unwrap();
         let before = snapshot_image(&img);
-        assert!(firmware::basesystem_swap(&s.stub, "22G74").is_err());
+        assert!(firmware::basesystem_swap(&s.stub, "22G74", false).is_err());
         assert_image_unchanged(&img, &before);
         let change = [
             Op::Remove { path: saved },
@@ -4393,7 +4504,7 @@ mod tests {
         ];
         crate::edit::apply(&mut s.stub, Role::Recovery, &change, |_| Ok(())).unwrap();
         let before = snapshot_image(&img);
-        assert!(firmware::basesystem_swap(&s.stub, "22G74").is_err());
+        assert!(firmware::basesystem_swap(&s.stub, "22G74", false).is_err());
         assert_image_unchanged(&img, &before);
     }
 

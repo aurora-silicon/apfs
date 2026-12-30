@@ -1433,6 +1433,9 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
         for reason in &eval.reasons {
             println!("    note: {reason}");
         }
+        if !eval.open_points.is_empty() {
+            println!("    not recorded as working yet: {}", eval.open_points.join(", "));
+        }
     }
 
     match state {
@@ -2577,7 +2580,7 @@ where
         println!("DEVELOPMENT ONLY. Firmware qualification override enabled. You must verify and finalize this upgrade manually after enrollment.");
     }
     if args.interactive && !crate::upgrade_host::confirm(&format!(
-        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies.",
+        "BREAKING CHANGE. Upgrade {stub_name:?} to firmware {} and replace Stage 1? This commits new boot policies. After commitment you must finish enrollment in Recovery and cannot roll back the old policies. Older kernels in the start menu, such as Asahi's, may not work afterwards.",
         args.firmware
     ))? {
         refuse!("stub upgrade cancelled");
@@ -2638,12 +2641,18 @@ where
             .map_or(0, |d| d.as_secs());
         PathBuf::from(format!("/var/lib/aurora-stub/backups/{vgid_str}-{ts}"))
     });
+    // The journal keeps paths in here, one per tab-separated field, and
+    // --rollback may run from another folder.
+    let backup_dir = std::path::absolute(backup_dir)?;
+    if backup_dir.to_string_lossy().contains(['\t', '\n']) || backup_dir.to_str().is_none() {
+        refuse!("the backup folder's name can't be used: {}", backup_dir.display());
+    }
 
     check_backup_destination(&backup_dir)?;
 
     // Read the required Restore bundle before any owner prompt, backup,
     // container growth or owner sync. A failed transfer needs no rollback.
-    let media = firmware::UpgradeMedia::prepare(
+    let mut media = firmware::UpgradeMedia::prepare(
         &ro,
         firmware::Args {
             ipsw: Some(ipsw_loc.to_string()),
@@ -2662,8 +2671,16 @@ where
         "restore media preflight failed before backup. No upgrade started. {e}"
     )))?;
 
+    let gain = if needs_grow { grow_target_bytes - ro.stub.size_bytes() } else { 0 };
+    media.check_room(&ro, gain)?;
+    let kept_bytes = media.kept_bytes(&ro)?;
+
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
+        if args.policy_mode.uses_sep() && let Some(plan) = &automatic {
+            // The commit needs this before it writes, so a preview must too.
+            plan.owner.read(args.owner)?;
+        }
         println!("  backup plan:     {}", backup_dir.display());
         println!(
             "  policy plan:     {} (retire target policy{}; {})",
@@ -2776,7 +2793,9 @@ where
         args.disk.as_deref(),
         &state,
         skip_dev_backup,
+        kept_bytes,
     )?;
+    media.keep_in(&backup_dir);
     state.backup_dir = Some(backup_dir.display().to_string());
     state.phase = Phase::BackedUp;
     state.save(&state_path)?;
@@ -3907,6 +3926,33 @@ fn script_enrolls_format(text: &str, format: Format) -> bool {
             })
 }
 
+/// Drop the shell expansions that only cut or replace text, such as Asahi's
+/// `${self%%step2.sh}`. Their pattern isn't a file the script uses.
+fn without_pattern_expansions(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("${") {
+        let body = &rest[start + 2..];
+        let name = body
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(body.len());
+        let end = body.find('}');
+        out.push_str(&rest[..start]);
+        match end {
+            Some(end) if name > 0 && name < end && body[name..].starts_with(['%', '#', '/']) => {
+                out.push(' ');
+                rest = &body[end + 1..];
+            }
+            _ => {
+                out.push_str("${");
+                rest = body;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Extract referenced resource filenames ending with any of `suffixes` from
 /// non-comment lines of a launcher shell script.
 fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::BTreeSet<String> {
@@ -3916,6 +3962,7 @@ fn extract_script_file_refs(text: &str, suffixes: &[&str]) -> std::collections::
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let line = without_pattern_expansions(line);
         // Strip inline `# ...` comments outside quotes simply by splitting tokens.
         for tok in line.split(|c: char| {
             c.is_ascii_whitespace()
@@ -4208,6 +4255,7 @@ fn create_verified_backups(
     disk: Option<&Path>,
     state: &UpgradeState,
     skip_device_copy: bool,
+    extra: u64,
 ) -> Result<()> {
     fs::create_dir_all(dir)?;
     check_backup_destination(dir)?;
@@ -4221,6 +4269,7 @@ fn create_verified_backups(
     let need = isc_len
         .saturating_add(dev_len)
         .saturating_add(gpt_len)
+        .saturating_add(extra)
         .saturating_add(16 << 20);
     let avail = available_bytes(dir)?;
     if avail < need {
@@ -6492,18 +6541,18 @@ mod tests {
 
     #[test]
     fn preflight_refusals_cover_qualification_sysfw_and_repeat_upgrade() {
-        // 1. Built-in qualification refuses J316s T6000 27.2 (missing GPU fwabi).
+        // 1. Built-in qualification refuses a model whose fresh installs are paused.
         let env = build_env("refuse-qual", "27.2", false);
         let mut args = base_upgrade_args(&env);
         args.qualified_data = None; // use built-in table
-        args.soc = Some("t6000".into());
-        args.board = Some("j316s".into());
+        args.soc = Some("t6021".into());
+        args.board = Some("j414c".into());
         args.commit = false;
         let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
         let err = run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("NOT qualified") && err.contains("gpu=missing"), "{err}");
+        assert!(err.contains("NOT qualified") && err.contains("paused for j414c"), "{err}");
 
         // 2. System firmware below target is HARD REFUSED even with --dev-allow-unqualified.
         let env_low = build_env("refuse-sfr", "13.5", false);
@@ -7370,6 +7419,48 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn asahi_launcher_needs_no_helper_and_real_helpers_are_still_found() {
+        // The lines of Asahi's step2.sh that name files.
+        let asahi = r###"#!/bin/sh
+set -e
+VGID="##VGID##"
+PREBOOT="##PREBOOT##"
+self="$0"
+cd "${self%%step2.sh}"
+system_dir="$(cd ../../../; pwd)"
+os_name="${system_dir##*/}"
+bputil -nc -v "$VGID"
+kmutil configure-boot -c boot.bin --raw --entry-point 2048 --lowest-virtual-address 0 -v "$system_dir"
+mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist"
+"###;
+        assert!(extract_script_file_refs(asahi, &[".sh", ".py"]).is_empty());
+        assert!(extract_script_file_refs(asahi, &[".bin", ".macho"]).contains("boot.bin"));
+
+        for (line, helper) in [
+            ("\"${0%step2.sh}auth.sh\" x", "auth.sh"),
+            ("sh \"${dir%/}/auth.sh\"", "auth.sh"),
+            ("sh \"${dir}/auth.sh\"", "auth.sh"),
+            ("sh ${HELPER:-auth.sh}", "auth.sh"),
+            ("sh ${0/step2.sh/x} auth.sh", "auth.sh"),
+            ("sh ${broken%auth.sh", "broken%auth.sh"),
+        ] {
+            let refs = extract_script_file_refs(line, &[".sh"]);
+            assert!(refs.iter().any(|r| r.ends_with(helper)), "{line}: {refs:?}");
+            assert_eq!(refs.len(), 1, "{line}: {refs:?}");
+        }
+
+        // The whole preflight accepts it.
+        let env = build_env("asahi-launcher", "27.2.1", false);
+        let step2 = env.tmp.0.join("step2-asahi.sh");
+        fs::write(&step2, asahi).unwrap();
+        let mut args = base_upgrade_args(&env);
+        args.commit = false;
+        args.step2 = Some(step2);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        run_upgrade_with_backends::<_, SimEnclave>(&args, &mut startup, None, None).unwrap();
     }
 
     #[test]

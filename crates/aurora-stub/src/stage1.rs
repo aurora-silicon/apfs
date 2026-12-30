@@ -458,6 +458,12 @@ pub fn rollback(s: &mut Session) -> Result<()> {
             refuse!("journal step {} names another volume", step.name);
         }
         edit::inverse(&step.ops)?;
+        // Everything set aside must be readable before the first undo.
+        for op in &step.ops {
+            if let edit::Done::SetAside { saved, .. } = op {
+                saved.verify()?;
+            }
+        }
     }
     println!(
         "Rolling back {} step(s), newest first:",

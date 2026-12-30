@@ -151,6 +151,9 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - Verifies the Mac's system firmware (`SFR/current/SystemVersion.plist` on
      `iSCPreboot`) is at least as new as the target OS firmware. This check is
      never overridable.
+   - Refuses unless the running kernel, and the default one where `grubby`
+     names it, has Aurora's graphics driver for this Mac's GPU. Other kernels
+     can't use graphics on 27.2.
    - Evaluates `(soc, board, firmware, build)` against the schema v1
      qualification table (`crates/aurora-stub/data/qualified-firmware.json`,
      overridable via `--qualified-data`). Refuses unqualified firmware unless
@@ -179,6 +182,12 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      GPT region to `--backup-dir`, writes `.sha256` sidecars and `manifest.json`,
      and verifies every backup file by read-back SHA-256 before modifying any
      container.
+   - Stores the Recovery image compressed (decmpfs type 12), as Apple's tools
+     do. An Asahi stub (2.4 GB) has no room for the old and the new one, so the
+     old one first moves into the verified backup as `recovery-old.lzfse`.
+     Linux doesn't need it to start, and `--rollback` puts it back. Keep the
+     backup folder until the upgrade is finished. If the stub is still too
+     small, the command refuses before it writes anything.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
      `5722` MiB = 5,999,951,872 bytes, the same 6 GB stub aurora-installer
@@ -260,15 +269,23 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 - Top-level `expected_blocks` (e.g. `gpu`, `ave`, `isp`, `ane`, `dcp`) and
   `expected_checks` (e.g. `boot`, `stub`, `gpu`, `display`, `ext-display`,
   `video-enc`, `video`, `camera`, `ane`, `s2idle`, `deep-sleep`).
+- `required_blocks` (`gpu`) and `required_checks` (`boot`, `stub`) name the
+  entries that decide. The others are printed as not recorded yet. A table
+  without these lists requires every expected entry.
 - Each row in `rows` identifies an exact `(soc, board, firmware, build,
   kernel_sha, aura_sha)` tuple with per-block `fwabi` states
   (`merged` / `missing` / `unknown` / `not_applicable`), per-check `hardware`
-  states (`pass` / `fail` / `missing` / `not_applicable`), `evidence` URLs, and
-  `qualified`.
+  states (`pass` / `released` / `fail` / `missing` / `not_applicable`),
+  `evidence` URLs, an optional `held` reason, and `qualified`. `released` means
+  nobody has recorded the check yet, but the released installer puts fresh
+  installs of this model on this firmware.
 - A tuple qualifies only when the exact `(soc, board, firmware, build)` matches,
-  every expected `fwabi` block is `merged` or `not_applicable`, every expected
-  `hardware` check is `pass` or `not_applicable`, `evidence` is non-empty, and
-  `qualified` is `true`. Partial data never qualifies.
+  every required `fwabi` block is `merged` or `not_applicable`, every required
+  `hardware` check is `pass`, `released` or `not_applicable`, `evidence` is
+  non-empty, there is no `held` reason, and `qualified` is `true`.
+- `data/qualify-from-release.py` writes the rows from the released installer's
+  firmware list, the held models and the shipped kernel. Run it again when a
+  hold is lifted.
 
 ## Rollback and crash-safety boundaries
 

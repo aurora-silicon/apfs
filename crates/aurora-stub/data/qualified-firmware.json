@@ -20,38 +20,47 @@
     "s2idle",
     "deep-sleep"
   ],
+  "required_blocks": [
+    "gpu"
+  ],
+  "required_checks": [
+    "boot",
+    "stub"
+  ],
   "rows": [
     {
       "soc": "t6000",
       "board": "j316s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "missing",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "merged",
         "ane": "unknown",
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j316s.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t6000-j316s.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j316s.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/5266",
@@ -65,15 +74,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t8112",
       "board": "j413",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -82,22 +91,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j413.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t8112-j413.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j413.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/3448",
@@ -112,15 +123,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t8112",
       "board": "j473",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -129,22 +140,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
         "display": "not_applicable",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "not_applicable",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j473.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t8112-j473.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j473.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/3448",
@@ -159,15 +172,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t8122",
       "board": "j615",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -176,22 +189,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j615.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t8122-j615.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j615.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/3163",
@@ -205,15 +220,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t6040",
       "board": "j616s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -222,22 +237,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j616s.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t6040-j616s.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j616s.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/5008",
@@ -252,15 +269,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t8140",
       "board": "j700",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -269,22 +286,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
         "video-enc": "missing",
         "video": "missing",
         "camera": "missing",
-        "ane": "missing",
+        "ane": "pass",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j700.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t8140-j700.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j700.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/5026",
@@ -301,15 +320,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j713",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -318,22 +337,24 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
       "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j713.yml",
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t8132-j713.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/j713.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
         "https://github.com/aurora-silicon/linux/pull/5296",
         "https://github.com/aurora-silicon/linux/pull/5140",
         "https://github.com/aurora-silicon/linux/pull/2676",
@@ -349,15 +370,15 @@
         "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
         "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
       ],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "k114s",
       "firmware": "27.2",
       "build": "26B8125",
-      "kernel_sha": "735485e60c8cc28bd195ea846793cd54a53c916c",
-      "aura_sha": "048369eb64c8a6209ad758910a6df45973ddfafe",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
         "gpu": "merged",
         "ave": "merged",
@@ -366,8 +387,52 @@
         "dcp": "merged"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "missing",
+        "ane": "pass",
+        "s2idle": "missing",
+        "deep-sleep": "missing"
+      },
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/k114s.yml",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t6050-k114s.dts",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/asahi/hw/t6050.rs#L66",
+        "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/src/kboot_gpu.c#L4740",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/accel/ane/ane_fw_platform.c#L634",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/media/platform/apple/ave/ave-drv.c",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/media/platform/apple/isp/isp-drv.c",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/accel/ane/ane_fw_platform.c",
+        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
+        "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
+      ],
+      "qualified": true
+    },
+    {
+      "soc": "t6000",
+      "board": "j314s",
+      "firmware": "27.2",
+      "build": "26B123",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
+      "fwabi": {
+        "gpu": "merged",
+        "ave": "unknown",
+        "isp": "unknown",
+        "ane": "unknown",
+        "dcp": "unknown"
+      },
+      "hardware": {
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -379,67 +444,29 @@
         "deep-sleep": "missing"
       },
       "evidence": [
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/arch/arm64/boot/dts/apple/t6050-k114s.dts",
-        "https://github.com/aurora-silicon/hardware-validation/blob/6caa0c100f6fd488bee8659f10b8f327e0eb564d/status/k114s.yml",
-        "https://github.com/aurora-silicon/aurora-installer/blob/821f76e434b964dca1f47c2d280c21b23c527055/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/asahi/hw/t6050.rs#L66",
-        "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/src/kboot_gpu.c#L4740",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/accel/ane/ane_fw_platform.c#L634",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/media/platform/apple/ave/ave-drv.c",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/media/platform/apple/isp/isp-drv.c",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/accel/ane/ane_fw_platform.c",
-        "https://github.com/aurora-silicon/linux/blob/735485e60c8cc28bd195ea846793cd54a53c916c/drivers/gpu/drm/apple/dcp-fw-facts.json",
-        "https://github.com/aurora-silicon/aura/blob/048369eb64c8a6209ad758910a6df45973ddfafe/tools/fwabi/firmware-facts.json"
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
       ],
-      "qualified": false
-    },
-    {
-      "soc": "t6000",
-      "board": "j314s",
-      "firmware": "27.2",
-      "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
-      "fwabi": {
-        "gpu": "unknown",
-        "ave": "unknown",
-        "isp": "unknown",
-        "ane": "unknown",
-        "dcp": "unknown"
-      },
-      "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
-      },
-      "evidence": [],
-      "qualified": false
+      "qualified": true
     },
     {
       "soc": "t6001",
       "board": "j314c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -450,29 +477,33 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6001",
       "board": "j316c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
-        "ext-display": "missing",
+        "ext-display": "pass",
         "video-enc": "missing",
         "video": "missing",
         "camera": "missing",
@@ -480,26 +511,31 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j316c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6001",
       "board": "j375c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -510,26 +546,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6002",
       "board": "j375d",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -540,56 +580,65 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6020",
       "board": "j414s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "fail",
+        "video": "pass",
+        "camera": "pass",
         "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j414s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6020",
       "board": "j416s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -600,26 +649,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6020",
       "board": "j474s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -630,26 +683,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6021",
       "board": "j414c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -660,7 +717,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "MacBook Pro 14-inch M2 Max: built-in keyboard and trackpad don't work in Linux, paused until the next U-Boot update.",
       "qualified": false
     },
     {
@@ -668,18 +730,18 @@
       "board": "j416c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -690,7 +752,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "MacBook Pro 16-inch M2 Max: built-in keyboard and trackpad don't work in Linux, paused until the next U-Boot update.",
       "qualified": false
     },
     {
@@ -698,18 +765,18 @@
       "board": "j475c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -720,26 +787,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6022",
       "board": "j180d",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -750,26 +821,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6022",
       "board": "j475d",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -780,86 +855,100 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6030",
       "board": "j514s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
         "gpu": "missing",
-        "display": "missing",
+        "display": "pass",
         "ext-display": "missing",
         "video-enc": "missing",
         "video": "missing",
-        "camera": "missing",
+        "camera": "pass",
         "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "s2idle": "pass",
+        "deep-sleep": "fail"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j514s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6030",
       "board": "j516s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "pass",
         "gpu": "missing",
-        "display": "missing",
+        "display": "pass",
         "ext-display": "missing",
         "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j516s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6031",
       "board": "j514c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -870,7 +959,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "MacBook Pro 14-inch M3 Max (16 CPU cores): paused until the next boot loader update.",
       "qualified": false
     },
     {
@@ -878,48 +972,53 @@
       "board": "j516c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "fail",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "video-enc": "fail",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j516c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6032",
       "board": "j575d",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -930,7 +1029,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "Mac Studio M3 Ultra: Aurora doesn't start, U-Boot doesn't know its chip yet.",
       "qualified": false
     },
     {
@@ -938,18 +1042,18 @@
       "board": "j514m",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -960,7 +1064,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "MacBook Pro 14-inch M3 Max (14 CPU cores): paused until the next boot loader update.",
       "qualified": false
     },
     {
@@ -968,18 +1077,18 @@
       "board": "j516m",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -990,7 +1099,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "MacBook Pro 16-inch M3 Max (14 CPU cores): paused until the next boot loader update.",
       "qualified": false
     },
     {
@@ -998,48 +1112,53 @@
       "board": "j614s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
         "ane": "missing",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j614s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6040",
       "board": "j773s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1050,7 +1169,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "Mac mini M4 Pro: a fix for the picture is on its way, paused until the next boot loader update.",
       "qualified": false
     },
     {
@@ -1058,18 +1182,18 @@
       "board": "j575c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1080,146 +1204,170 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6041",
       "board": "j614c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "released",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
         "s2idle": "missing",
-        "deep-sleep": "missing"
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j614c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6041",
       "board": "j616c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
         "display": "missing",
         "ext-display": "missing",
         "video-enc": "missing",
         "video": "missing",
         "camera": "missing",
-        "ane": "missing",
+        "ane": "pass",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j616c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j714c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "released",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
         "ane": "missing",
-        "s2idle": "missing",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j714c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j714s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j714s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j716c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1230,97 +1378,117 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j716s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
         "video-enc": "missing",
         "video": "missing",
-        "camera": "missing",
+        "camera": "pass",
         "ane": "missing",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j716s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j775c",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "released",
+        "gpu": "pass",
         "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j775c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "j775d",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "released",
+        "stub": "pass",
+        "gpu": "pass",
         "display": "missing",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j775d.yml"
+      ],
+      "held": "Mac Studio M5 Ultra: Aurora doesn't start with the U-Boot in these images yet.",
       "qualified": false
     },
     {
@@ -1328,29 +1496,35 @@
       "board": "j873s",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
         "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j873s.yml"
+      ],
+      "held": "Mac mini M5 Pro: the screen stays dark in Linux, paused until the next boot loader update.",
       "qualified": false
     },
     {
@@ -1358,18 +1532,18 @@
       "board": "k114c",
       "firmware": "27.2",
       "build": "26B8125",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1380,86 +1554,100 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "k116c",
       "firmware": "27.2",
       "build": "26B8125",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
         "gpu": "missing",
-        "display": "missing",
+        "display": "pass",
         "ext-display": "missing",
         "video-enc": "missing",
-        "video": "missing",
+        "video": "pass",
         "camera": "missing",
         "ane": "missing",
-        "s2idle": "missing",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/k116c.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t6050",
       "board": "k116s",
       "firmware": "27.2",
       "build": "26B8125",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
         "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/k116s.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8103",
       "board": "j274",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1470,26 +1658,31 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j274.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8103",
       "board": "j293",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1500,26 +1693,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8103",
       "board": "j313",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1527,29 +1724,34 @@
         "video": "missing",
         "camera": "missing",
         "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j313.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8103",
       "board": "j456",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1560,26 +1762,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8103",
       "board": "j457",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1590,26 +1796,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8112",
       "board": "j415",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1620,26 +1830,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8112",
       "board": "j493",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1650,26 +1864,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8122",
       "board": "j433",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1680,26 +1898,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8122",
       "board": "j434",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1710,26 +1932,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8122",
       "board": "j504",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1740,86 +1966,100 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8122",
       "board": "j613",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
-        "video-enc": "missing",
+        "video-enc": "pass",
         "video": "missing",
         "camera": "missing",
         "ane": "missing",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j613.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j604",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
-        "video-enc": "missing",
+        "video-enc": "pass",
         "video": "missing",
         "camera": "missing",
-        "ane": "missing",
+        "ane": "pass",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j604.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j623",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1830,26 +2070,30 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j624",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -1860,187 +2104,222 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j715",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
         "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
+        "video": "pass",
+        "camera": "pass",
         "ane": "missing",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j715.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8132",
       "board": "j773g",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
         "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "ane": "pass",
+        "s2idle": "fail",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j773g.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8142",
       "board": "j704",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "released",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
-        "deep-sleep": "missing"
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
+        "ane": "pass",
+        "s2idle": "pass",
+        "deep-sleep": "pass"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j704.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8142",
       "board": "j813",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
+        "boot": "released",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "pass",
         "ane": "missing",
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j813.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8142",
       "board": "j815",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
-        "display": "missing",
-        "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
+        "boot": "pass",
+        "stub": "pass",
+        "gpu": "pass",
+        "display": "pass",
+        "ext-display": "pass",
+        "video-enc": "pass",
+        "video": "pass",
         "camera": "missing",
-        "ane": "missing",
-        "s2idle": "missing",
+        "ane": "pass",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j815.yml"
+      ],
+      "qualified": true
     },
     {
       "soc": "t8152",
       "board": "j804",
       "firmware": "27.2",
       "build": "26B7124",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
-        "gpu": "missing",
+        "boot": "pass",
+        "stub": "released",
+        "gpu": "pass",
         "display": "missing",
         "ext-display": "missing",
-        "video-enc": "missing",
-        "video": "missing",
-        "camera": "missing",
+        "video-enc": "pass",
+        "video": "pass",
+        "camera": "fail",
         "ane": "missing",
-        "s2idle": "missing",
+        "s2idle": "pass",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j804.yml"
+      ],
+      "held": "MacBook Pro 14-inch M6: desktop versions paused, they can start into a black screen.",
       "qualified": false
     },
     {
@@ -2048,18 +2327,18 @@
       "board": "j833ct",
       "firmware": "27.2",
       "build": "26B7124",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "released",
+        "stub": "released",
         "gpu": "missing",
         "display": "missing",
         "ext-display": "missing",
@@ -2070,7 +2349,12 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27"
+      ],
+      "held": "iMac M6: Linux doesn't know its internal disk yet.",
       "qualified": false
     },
     {
@@ -2078,21 +2362,21 @@
       "board": "j873g",
       "firmware": "27.2",
       "build": "26B123",
-      "kernel_sha": "unknown",
-      "aura_sha": "unknown",
+      "kernel_sha": "ec75a78e48849ad98960676830301ac0a168686d",
+      "aura_sha": "c4de841f0bb7688824ddddbe892be85ed1edf91e",
       "fwabi": {
-        "gpu": "unknown",
+        "gpu": "merged",
         "ave": "unknown",
         "isp": "unknown",
         "ane": "unknown",
         "dcp": "unknown"
       },
       "hardware": {
-        "boot": "missing",
-        "stub": "missing",
+        "boot": "pass",
+        "stub": "pass",
         "gpu": "missing",
         "display": "missing",
-        "ext-display": "missing",
+        "ext-display": "pass",
         "video-enc": "missing",
         "video": "missing",
         "camera": "missing",
@@ -2100,8 +2384,13 @@
         "s2idle": "missing",
         "deep-sleep": "missing"
       },
-      "evidence": [],
-      "qualified": false
+      "evidence": [
+        "https://github.com/aurora-silicon/aurora-installer/blob/6245000a3cc6dc220cd5e305d641b9f41218667a/macOS/Sources/AuroraAppleInstaller/NativeInspectionPolicySource.swift",
+        "https://github.com/aurora-silicon/aurora-distributions/blob/85294849462e9522a7dc111ab17acd54426422e5/keys/held-models.json",
+        "https://github.com/aurora-silicon/linux/releases/tag/dist-release-7.4.0-aurora27",
+        "https://github.com/aurora-silicon/hardware-validation/blob/1d3993d2fdce01522339a22903d49c0b4ee24ab0/status/j873g.yml"
+      ],
+      "qualified": true
     }
   ]
 }

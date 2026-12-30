@@ -1542,6 +1542,30 @@ impl VolumeWriter {
         self.update_xattr_inode(txn, id, inode, fork)
     }
 
+    /// Record a finished stream as the value of an attribute `id` lacks.
+    pub(crate) fn link_xattr_stream(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        name: &[u8],
+        stream_id: u64,
+        stream: &crate::data::Stream,
+    ) -> Result<()> {
+        let inode = self.inode_record(txn, id)?;
+        let flags = apfuse_core::xattr_stream::storage_flags(0, true);
+        let descriptor = apfuse_core::xattr_stream::descriptor(
+            stream_id,
+            stream.size,
+            stream.alloced,
+            stream.crypto,
+        );
+        let record = XattrVal::encode(flags, &descriptor);
+        let key = XattrKey::encode(id, name);
+        self.edit_fs_tree(txn, &key, Edit::Put(&record), keys::xattr(id, name))?;
+        let fork = (name == crate::decmpfs::RESOURCE_FORK).then_some(true);
+        self.update_xattr_inode(txn, id, inode, fork)
+    }
+
     /// Remove an extended attribute, freeing its stream if it had one.
     pub fn remove_xattr(&mut self, txn: &mut Transaction, id: u64, name: &[u8]) -> Result<()> {
         let (_, stream) = self

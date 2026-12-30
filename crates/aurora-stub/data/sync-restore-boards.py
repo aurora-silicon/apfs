@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
 """Add missing 27.2 board identities without manufacturing qualification receipts.
 
+Run qualify-from-release.py afterwards to qualify them.
 Pass aurora-installer/macOS/scripts/restore-image-firmware.json from 75eeb669
 or a newer inventory. Existing qualification evidence is preserved.
 """
