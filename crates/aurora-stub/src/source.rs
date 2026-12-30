@@ -71,25 +71,7 @@ struct Remote {
 
 impl Remote {
     fn open(url: &str) -> io::Result<Self> {
-        let out = curl(&["--head"], url)?;
-        let headers = String::from_utf8_lossy(&out);
-        let last = last_response_block(&headers);
-        let field = |name: &str| {
-            last.lines().find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case(name)
-                    .then(|| v.trim().to_string())
-            })
-        };
-        if !field("accept-ranges").is_some_and(|v| v.eq_ignore_ascii_case("bytes")) {
-            return Err(io::Error::other(format!(
-                "{url}: server does not serve byte ranges"
-            )));
-        }
-        let len = field("content-length")
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| io::Error::other(format!("{url}: no content length")))?;
+        let len = probe(url, |args| curl(args, url))?;
         Ok(Self {
             url: url.to_string(),
             len,
@@ -106,7 +88,8 @@ impl Remote {
             sleep_backoff,
             |off, n| {
                 let range = format!("{off}-{}", off + n - 1);
-                curl_once(&["--range", &range], &self.url)
+                // Never take the whole file for a piece of it.
+                curl_once(&["--range", &range, "--max-filesize", &n.to_string()], &self.url)
             },
         )
     }
@@ -125,6 +108,38 @@ pub fn small(url: &str, limit: u64) -> io::Result<Vec<u8>> {
         return Err(io::Error::other(format!("{url}: larger than {limit} bytes")));
     }
     Ok(data)
+}
+
+/// Ask for the first byte. The answer says whether the server serves ranges
+/// and how long the file is. Some of Apple's servers serve ranges without
+/// announcing it in `Accept-Ranges`, so that header doesn't count.
+fn probe(url: &str, run: impl FnOnce(&[&str]) -> io::Result<Vec<u8>>) -> io::Result<u64> {
+    let refused = || {
+        io::Error::other(format!(
+            "{url}: the server sends only the whole file. A proxy or filter on this network may \
+             be the reason; try another network"
+        ))
+    };
+    // A server that ignores the range would send the whole file.
+    let args = ["--range", "0-0", "--max-filesize", "1024", "--dump-header", "-", "--output", "/dev/null"];
+    let out = run(&args).map_err(|e| {
+        if e.to_string().contains("Maximum file size exceeded") { refused() } else { e }
+    })?;
+    let headers = String::from_utf8_lossy(&out);
+    let last = last_response_block(&headers);
+    let status = last.lines().next().and_then(|l| l.split_whitespace().nth(1));
+    let range = last.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-range").then(|| v.trim())
+    });
+    if status != Some("206") {
+        return Err(refused());
+    }
+    range
+        .and_then(|v| v.strip_prefix("bytes 0-0/"))
+        .and_then(|v| v.parse().ok())
+        .filter(|len| *len > 0)
+        .ok_or_else(|| io::Error::other(format!("{url}: the server doesn't say how long the file is")))
 }
 
 /// Return the final HTTP response header block from `curl --head --location`
@@ -329,6 +344,32 @@ Via: 1.1 cdn-proxy (HTTP/1.1)\r\n\
         assert!(block.contains("Accept-Ranges: bytes"));
         assert!(block.contains("Content-Length: 123456"));
         assert!(!block.contains("302 Found"));
+    }
+
+    #[test]
+    fn a_partial_answer_decides_whether_ranges_work() {
+        let ask = |answer: io::Result<&str>| {
+            probe("https://example.invalid/x.ipsw", |args| {
+                assert!(args.windows(2).any(|w| w == ["--range", "0-0"]));
+                answer.map(|a| a.as_bytes().to_vec())
+            })
+        };
+        let whole = "sends only the whole file";
+        // Without Accept-Ranges, as one of Apple's servers answers.
+        assert_eq!(ask(Ok("HTTP/2 206\r\ncontent-range: bytes 0-0/13958643712\r\n\r\n")).unwrap(), 13_958_643_712);
+        // After a redirect.
+        assert_eq!(ask(Ok("HTTP/1.1 302 Found\r\nLocation: https://b/\r\n\r\nHTTP/1.1 206 Partial Content\r\n\
+                           Content-Range: bytes 0-0/42\r\n\r\n")).unwrap(), 42);
+        // A server that announces ranges and then ignores them.
+        let e = ask(Ok("HTTP/2 200\r\naccept-ranges: bytes\r\ncontent-length: 5\r\n\r\n")).unwrap_err();
+        assert!(e.to_string().contains(whole), "{e}");
+        let e = ask(Err(io::Error::other("curl: (63) Maximum file size exceeded"))).unwrap_err();
+        assert!(e.to_string().contains(whole), "{e}");
+        for bad in ["bytes 0-0/*", "bytes 0-0/0", "bytes 5-5/42", ""] {
+            assert!(ask(Ok(&format!("HTTP/2 206\r\ncontent-range: {bad}\r\n\r\n"))).is_err(), "{bad}");
+        }
+        let e = ask(Err(io::Error::other("curl: (6) Could not resolve host"))).unwrap_err();
+        assert!(e.to_string().contains("resolve host"), "{e}");
     }
 
     #[test]
