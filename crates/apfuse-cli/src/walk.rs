@@ -19,8 +19,9 @@ const READ_CHUNK: usize = 1 << 20;
 
 /// What a listing should include. Content digests dominate the runtime on a
 /// large volume, so they can be left out when only metadata is under test.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
+    pub tier2: Option<Arc<dyn Device>>,
     pub selector: apfuse_core::volume_select::VolumeSelector,
     pub xattrs: bool,
     pub content: bool,
@@ -31,7 +32,10 @@ pub struct Options {
 }
 
 pub fn walk(dev: Arc<dyn Device>, opts: Options) -> Result<()> {
-    let (cx, slot) = apfuse_fs::keybag::open_selected(dev, opts.selector)?;
+    let (cx, slot) = match opts.tier2 {
+        Some(tier2) => apfuse_fs::keybag::open_selected_fusion(dev, tier2, opts.selector)?,
+        None => apfuse_fs::keybag::open_selected(dev, opts.selector)?,
+    };
     let oid = cx.volume_oid(slot)?;
     let vol = Volume::open(&cx, oid)?;
 

@@ -362,51 +362,62 @@ pub struct Container {
     keyed: Option<Arc<dyn KeyedIo>>,
     /// Loaded once the checkpoint has been recovered.
     omap: Option<Omap>,
+    /// Secondary (tier-2) device and redirect overlays for a Fusion container.
+    fusion: Option<Arc<crate::fusion::FusionState>>,
+}
+
+/// Probe block 0 of a candidate APFS container device and verify its checksum.
+fn probe_block0(dev: &dyn Device) -> Result<(Box<NxSuperblock>, usize)> {
+    let mut probe = Block::zeroed(4096);
+    dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
+    let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
+    if !head.is_valid_magic() {
+        return Err(Error::BadMagic {
+            expected: apfuse_core::nx::NX_MAGIC,
+            found: head.magic.get(),
+        });
+    }
+    let block_size = head.block_size.get() as usize;
+    if !(4096..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+        return Err(Error::Malformed("container block size out of range"));
+    }
+    if block_size != probe.len() {
+        probe = Block::zeroed(block_size);
+        dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
+    }
+    let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
+    if !checksum::verify(&probe) {
+        return Err(Error::Checksum { paddr: 0 });
+    }
+    Ok((pod::boxed(head), block_size))
 }
 
 impl Container {
     /// Mount the newest complete checkpoint in the container.
     pub fn open(dev: Arc<dyn Device>) -> Result<Self> {
-        let mut probe = Block::zeroed(4096);
-        dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
-        let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
-        if !head.is_valid_magic() {
-            return Err(Error::BadMagic {
-                expected: apfuse_core::nx::NX_MAGIC,
-                found: head.magic.get(),
-            });
-        }
-        let block_size = head.block_size.get() as usize;
-        if !(4096..=65536).contains(&block_size) || !block_size.is_power_of_two() {
-            return Err(Error::Malformed("container block size out of range"));
-        }
+        let (head, block_size) = probe_block0(&*dev)?;
         // Trust the device over the superblock: every block address is bounded
         // by this, and a claim larger than the device is a corrupt image.
-        if block_size != probe.len() {
-            probe = Block::zeroed(block_size);
-            dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
-        }
-        let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
-        if !checksum::verify(&probe) {
-            return Err(Error::Checksum { paddr: 0 });
-        }
         if !head.valid_geometry(block_size, dev.size()) {
             return Err(Error::Malformed("invalid container geometry"));
         }
 
+        let block_count = head.block_count.get();
+        let xid = head.o.xid.get();
         let mut cx = Self {
             dev,
             cache: Arc::new(BlockCache::new(DEFAULT_CACHE_BLOCKS)),
             block_size,
-            block_count: head.block_count.get(),
-            nxsb: pod::boxed(head),
-            xid: head.o.xid.get(),
+            block_count,
+            nxsb: head,
+            xid,
             ephemeral: Arc::new(HashMap::new()),
             #[cfg(feature = "encryption")]
             key: None,
             #[cfg(feature = "encryption")]
             keyed: None,
             omap: None,
+            fusion: None,
         };
 
         let (nxsb, desc_index, desc_len) = cx.latest_checkpoint()?;
@@ -427,6 +438,95 @@ impl Container {
         Ok(cx)
     }
 
+    /// Mount a two-tier Fusion container from its main (tier-1 / SSD) and
+    /// secondary (tier-2 / HDD) physical stores, in either order.
+    ///
+    /// The two stores are paired via `nx_uuid` and `nx_fusion_uuid` (the MSB
+    /// of byte 0 distinguishes tier 1 from tier 2). Once the checkpoint and
+    /// ephemeral state are recovered from tier 1, the Fusion middle tree and
+    /// write-back cache list are loaded so every subsequent metadata or data
+    /// read resolves tier-2 addresses through WBC -> middle tree -> tier 2.
+    pub fn open_fusion(dev_a: Arc<dyn Device>, dev_b: Arc<dyn Device>) -> Result<Self> {
+        let (sb_a, bs_a) = probe_block0(&*dev_a)?;
+        let (sb_b, bs_b) = probe_block0(&*dev_b)?;
+        if !sb_a.is_fusion() || !sb_b.is_fusion() {
+            return Err(Error::Malformed("container is not a Fusion container"));
+        }
+        if bs_a != bs_b || sb_a.uuid != sb_b.uuid {
+            return Err(Error::Malformed(
+                "Fusion devices do not belong to the same container",
+            ));
+        }
+        let (main_dev, main_sb, tier2_dev, tier2_sb) =
+            if apfuse_core::fusion::uuids_pair(&sb_a.fusion_uuid, &sb_b.fusion_uuid) {
+                (dev_a, sb_a, dev_b, sb_b)
+            } else if apfuse_core::fusion::uuids_pair(&sb_b.fusion_uuid, &sb_a.fusion_uuid) {
+                (dev_b, sb_b, dev_a, sb_a)
+            } else {
+                return Err(Error::Malformed("devices do not form a Fusion UUID pair"));
+            };
+        let block_size = bs_a;
+        if !main_sb.valid_geometry(block_size, main_dev.size()) {
+            return Err(Error::Malformed("invalid Fusion main container geometry"));
+        }
+        if !apfuse_core::fusion::valid_tier2_superblock(&tier2_sb, &main_sb, tier2_dev.size()) {
+            return Err(Error::Malformed("invalid Fusion tier-2 container geometry"));
+        }
+        let tier2_blocks = tier2_sb.block_count.get();
+        let tier2_size = tier2_dev.size();
+
+        let block_count = main_sb.block_count.get();
+        let xid = main_sb.o.xid.get();
+        let mut cx = Self {
+            dev: main_dev,
+            cache: Arc::new(BlockCache::new(DEFAULT_CACHE_BLOCKS)),
+            block_size,
+            block_count,
+            nxsb: main_sb,
+            xid,
+            ephemeral: Arc::new(HashMap::new()),
+            #[cfg(feature = "encryption")]
+            key: None,
+            #[cfg(feature = "encryption")]
+            keyed: None,
+            omap: None,
+            fusion: Some(Arc::new(crate::fusion::FusionState::new(
+                Arc::clone(&tier2_dev),
+                tier2_blocks,
+                block_size as u64,
+            ))),
+        };
+
+        let (nxsb, desc_index, desc_len) = cx.latest_checkpoint()?;
+        cx.block_count = nxsb.block_count.get();
+        cx.xid = nxsb.o.xid.get();
+        cx.nxsb = nxsb;
+
+        let unsupported = cx.nxsb.unsupported_incompat();
+        if unsupported != 0 {
+            return Err(Error::Unsupported {
+                feature: "container incompatible",
+                bits: unsupported,
+            });
+        }
+        if !apfuse_core::fusion::valid_tier2_superblock(&tier2_sb, &cx.nxsb, tier2_size) {
+            return Err(Error::Malformed(
+                "Fusion checkpoint disagrees with tier-2 store",
+            ));
+        }
+
+        cx.load_ephemeral(desc_index, desc_len)?;
+        let redirects = crate::fusion::load_redirects(&cx)?;
+        cx.fusion = Some(Arc::new(crate::fusion::FusionState::with_redirects(
+            tier2_dev,
+            tier2_blocks,
+            block_size as u64,
+            redirects,
+        )));
+        cx.omap = Some(cx.load_omap(cx.nxsb.omap_oid.get() as Paddr)?);
+        Ok(cx)
+    }
+
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
@@ -440,11 +540,31 @@ impl Container {
     pub fn superblock(&self) -> &NxSuperblock {
         &self.nxsb
     }
-    /// Total blocks in the container; every disk-derived address is bounded by
-    /// this before it is used.
+    /// Total blocks in the container's main store; every main-tier address is
+    /// bounded by this before it is used.
     #[inline]
     pub fn block_count(&self) -> u64 {
         self.block_count
+    }
+    /// Total blocks on the secondary (tier-2) Fusion store, or zero if none.
+    #[inline]
+    pub fn tier2_block_count(&self) -> u64 {
+        self.fusion.as_ref().map_or(0, |f| f.tier2_blocks())
+    }
+    /// Number of active tier-2 -> tier-1 Fusion redirect intervals loaded.
+    #[inline]
+    pub fn fusion_redirect_count(&self) -> usize {
+        self.fusion.as_ref().map_or(0, |f| f.redirect_count())
+    }
+    /// Address bounds covering tier 1 and, when mounted as a two-tier Fusion
+    /// container, tier 2.
+    #[inline]
+    pub fn address_bounds(&self) -> apfuse_core::fusion::AddressBounds {
+        apfuse_core::fusion::AddressBounds::fusion(
+            self.block_size as u64,
+            self.block_count,
+            self.tier2_block_count(),
+        )
     }
     #[inline]
     pub fn xid(&self) -> Xid {
@@ -544,10 +664,27 @@ impl Container {
 
     /// Read a block straight from the device, bypassing the cache.
     pub(crate) fn fetch(&self, paddr: Paddr) -> Result<Block> {
-        if paddr < 0 || paddr as u64 >= self.block_count {
+        if paddr < 0 {
             return Err(Error::OutOfBounds { paddr });
         }
-        let off = (paddr as u64)
+        let uaddr = paddr as u64;
+        if let Some(fusion) = &self.fusion
+            && let Some(local) = apfuse_core::fusion::tier2_local_block(uaddr, self.block_size as u64)
+        {
+            if local >= fusion.tier2_blocks() {
+                return Err(Error::OutOfBounds { paddr });
+            }
+            let off = local
+                .checked_mul(self.block_size as u64)
+                .ok_or(Error::OutOfBounds { paddr })?;
+            let mut block = Block::zeroed(self.block_size);
+            fusion.read_tier2_bytes(&*self.dev, off, &mut block)?;
+            return Ok(block);
+        }
+        if uaddr >= self.block_count {
+            return Err(Error::OutOfBounds { paddr });
+        }
+        let off = uaddr
             .checked_mul(self.block_size as u64)
             .ok_or(Error::OutOfBounds { paddr })?;
         let mut block = Block::zeroed(self.block_size);
@@ -556,8 +693,7 @@ impl Container {
     }
 
     fn check_data_range(&self, at: u64, len: usize) -> Result<()> {
-        let bytes = self.block_count * self.block_size as u64;
-        if bytes.checked_sub(at).is_some_and(|room| len as u64 <= room) {
+        if self.address_bounds().contains_bytes(at, len as u64) {
             return Ok(());
         }
         Err(Error::OutOfBounds {
@@ -755,6 +891,11 @@ impl Container {
     /// place an open transaction's blocks have to be spliced in by hand.
     /// Without any staged, it is the device read it was always going to be.
     fn read_data_plain(&self, staged: Option<&Staged>, at: u64, buf: &mut [u8]) -> Result<()> {
+        if let Some(fusion) = &self.fusion
+            && let Some(local) = apfuse_core::fusion::tier2_local_byte_addr(at)
+        {
+            return fusion.read_tier2_bytes(&*self.dev, local, buf);
+        }
         let Some(staged) = staged else {
             return self.dev.read_at(at, buf).map_err(|_| Error::Io);
         };
@@ -1255,6 +1396,7 @@ impl Container {
             #[cfg(feature = "encryption")]
             keyed: self.keyed.clone(),
             omap: None,
+            fusion: self.fusion.clone(),
         };
         next.omap = Some(next.load_omap(omap_paddr)?);
         Ok(next)
@@ -1305,12 +1447,12 @@ impl Container {
         oid: Oid,
         xid: Xid,
     ) -> Result<Option<apfuse_core::omap::OmapRecord>> {
-        Ok(walk_omap_versions(
+        Ok(walk_omap_versions_with_bounds(
             omap.root_addr(),
             Arc::clone(omap.root_block()),
             oid,
             xid,
-            self.block_count,
+            self.address_bounds(),
             |addr| self.read_checked(addr, ObjType::BTREE_NODE),
         )?
         .map(|(_, record)| record))
@@ -1351,19 +1493,34 @@ impl Container {
     }
 }
 
+#[cfg(feature = "rw")]
 pub(crate) fn walk_omap_versions(
+    root: Paddr,
+    block: Arc<Block>,
+    oid: Oid,
+    xid: Xid,
+    blocks: u64,
+    read: impl FnMut(Paddr) -> Result<Arc<Block>>,
+) -> Result<Option<(Paddr, apfuse_core::omap::OmapRecord)>> {
+    let bounds = apfuse_core::fusion::AddressBounds::single(block.len() as u64, blocks);
+    walk_omap_versions_with_bounds(root, block, oid, xid, bounds, read)
+}
+
+pub(crate) fn walk_omap_versions_with_bounds(
     root: Paddr,
     mut block: Arc<Block>,
     oid: Oid,
     xid: Xid,
-    blocks: u64,
+    bounds: apfuse_core::fusion::AddressBounds,
     mut read: impl FnMut(Paddr) -> Result<Arc<Block>>,
 ) -> Result<Option<(Paddr, apfuse_core::omap::OmapRecord)>> {
-    use apfuse_core::omap::{LookupStep, version_step};
+    use apfuse_core::omap::{LookupStep, version_step_with_bounds};
     let mut address = root as u64;
     let mut level = None;
     for _ in 0..32 {
-        match version_step(&block, address, level, oid, xid, blocks).map_err(Error::Malformed)? {
+        match version_step_with_bounds(&block, address, level, oid, xid, bounds)
+            .map_err(Error::Malformed)?
+        {
             LookupStep::Leaf(record) => return Ok(record.map(|r| (address as Paddr, r))),
             LookupStep::Child {
                 address: child,

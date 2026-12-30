@@ -579,6 +579,7 @@ pub mod decmpfs;
 pub mod device;
 pub mod dir;
 pub mod file;
+pub mod fusion;
 pub mod inode;
 pub mod keys;
 #[cfg(feature = "std")]
