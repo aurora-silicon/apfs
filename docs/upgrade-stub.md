@@ -151,6 +151,9 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - Verifies the Mac's system firmware (`SFR/current/SystemVersion.plist` on
      `iSCPreboot`) is at least as new as the target OS firmware. This check is
      never overridable.
+   - Refuses unless the running kernel, and the default one where `grubby`
+     names it, has Aurora's graphics driver for this Mac's GPU. Other kernels
+     can't use graphics on 27.2.
    - Evaluates `(soc, board, firmware, build)` against the schema v1
      qualification table (`crates/aurora-stub/data/qualified-firmware.json`,
      overridable via `--qualified-data`). Refuses unqualified firmware unless

@@ -55,6 +55,7 @@ mod inspect;
 mod iscp;
 mod journal;
 mod json;
+mod kernel_check;
 mod keys;
 mod luks_shrink;
 mod m1n1;
