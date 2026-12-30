@@ -3647,3 +3647,160 @@ fn sync_flushes_data_rewritten_in_place() {
     dev.failing.store(true, Ordering::Relaxed);
     assert_eq!(session.sync().err(), Some(apfuse_core::Error::Io));
 }
+
+#[test]
+fn lzbitmap_kind_13_and_14_read_and_expand_on_write() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("LzbitmapTest")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    fn zbm_raw_stream(data: &[u8]) -> Vec<u8> {
+        let mut out = b"ZBM\x09".to_vec();
+        for piece in data.chunks(0x8000) {
+            let len = piece.len() + 6;
+            out.extend_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8]);
+            out.extend_from_slice(&[
+                piece.len() as u8,
+                (piece.len() >> 8) as u8,
+                (piece.len() >> 16) as u8,
+            ]);
+            out.extend_from_slice(piece);
+        }
+        out.extend_from_slice(&[6, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    // 1. Kind 13 inline LZBITMAP file.
+    let inline_plain = b"hello inline lzbitmap on apfs!".to_vec();
+    let inline_zbm = zbm_raw_stream(&inline_plain);
+    let mut inline_attr = Vec::with_capacity(16 + inline_zbm.len());
+    inline_attr.extend_from_slice(&0x636d7066u32.to_le_bytes());
+    inline_attr.extend_from_slice(&13u32.to_le_bytes());
+    inline_attr.extend_from_slice(&(inline_plain.len() as u64).to_le_bytes());
+    inline_attr.extend_from_slice(&inline_zbm);
+
+    let id13 = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"k13.txt", FILE)
+        })
+        .expect("create k13");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id13,
+                len: inline_attr.len() as u64,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| {
+                w.set_xattr(txn, id13, b"com.apple.decmpfs", &inline_attr, 0)?;
+                w.setattr(
+                    txn,
+                    id13,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(0x20), // UF_COMPRESSED
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("mark k13 compressed");
+
+    // 2. Kind 14 resource-fork LZBITMAP file spanning two chunks (64 KiB + 123 B):
+    //    chunk 0 stored as ZBM\x09 stream, chunk 1 stored raw with 0xff prefix.
+    let total14 = 65536 + 123;
+    let mut fork_plain = vec![0u8; total14];
+    for (i, b) in fork_plain.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+    }
+    let chunk0 = zbm_raw_stream(&fork_plain[..65536]);
+    let mut chunk1 = Vec::with_capacity(1 + 123);
+    chunk1.push(0xff);
+    chunk1.extend_from_slice(&fork_plain[65536..]);
+
+    let off0 = 12u32; // (2 + 1) * 4
+    let off1 = off0 + chunk0.len() as u32;
+    let off2 = off1 + chunk1.len() as u32;
+    let mut rsrc = Vec::with_capacity(off2 as usize);
+    rsrc.extend_from_slice(&off0.to_le_bytes());
+    rsrc.extend_from_slice(&off1.to_le_bytes());
+    rsrc.extend_from_slice(&off2.to_le_bytes());
+    rsrc.extend_from_slice(&chunk0);
+    rsrc.extend_from_slice(&chunk1);
+
+    let mut hdr14 = Vec::with_capacity(16);
+    hdr14.extend_from_slice(&0x636d7066u32.to_le_bytes());
+    hdr14.extend_from_slice(&14u32.to_le_bytes());
+    hdr14.extend_from_slice(&(total14 as u64).to_le_bytes());
+
+    let id14 = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"k14.bin", FILE)
+        })
+        .expect("create k14");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id14,
+                len: rsrc.len() as u64 + 16,
+                expands: false,
+                streamed: true,
+            },
+            |w, txn| {
+                w.set_xattr(txn, id14, b"com.apple.decmpfs", &hdr14, 0)?;
+                w.set_xattr(txn, id14, b"com.apple.ResourceFork", &rsrc, 0)?;
+                w.setattr(
+                    txn,
+                    id14,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(0x20), // UF_COMPRESSED
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("mark k14 compressed");
+
+    // Read both compressed files back and verify exact contents.
+    {
+        let held = session.read();
+        let ino13 = held.volume().inode(id13).unwrap().unwrap();
+        assert_eq!(held.volume().stat_size(&ino13).unwrap(), inline_plain.len() as u64);
+        let mut got13 = vec![0u8; inline_plain.len()];
+        assert_eq!(held.volume().read(&ino13, 0, &mut got13).unwrap(), inline_plain.len());
+        assert_eq!(got13, inline_plain);
+
+        let ino14 = held.volume().inode(id14).unwrap().unwrap();
+        assert_eq!(held.volume().stat_size(&ino14).unwrap(), total14 as u64);
+        let mut got14 = vec![0u8; total14];
+        assert_eq!(held.volume().read(&ino14, 0, &mut got14).unwrap(), total14);
+        assert_eq!(got14, fork_plain);
+    }
+
+    // Writing to the kind-14 file transparently expands it and removes the dedicated fork.
+    session
+        .change(Edit::Write { offset: 0, len: 4 }, |w, txn| {
+            w.write_at(txn, id14, 0, b"OVER")?;
+            Ok(())
+        })
+        .expect("expand k14 on write");
+    session.sync().expect("sync expanded k14");
+
+    let held = session.read();
+    let ino14 = held.volume().inode(id14).unwrap().unwrap();
+    assert_eq!(ino14.val().bsd_flags & 0x20, 0, "UF_COMPRESSED cleared on expand");
+    assert!(
+        held.volume().xattr(id14, b"com.apple.ResourceFork").unwrap().is_none(),
+        "dedicated kind-14 resource fork removed on expand"
+    );
+    let mut after = vec![0u8; total14];
+    assert_eq!(held.volume().read(&ino14, 0, &mut after).unwrap(), total14);
+    assert_eq!(&after[..4], b"OVER");
+    assert_eq!(&after[4..], &fork_plain[4..]);
+}

@@ -456,8 +456,9 @@ lookup to get the size right.
 The native Apple fixtures cover decmpfs kinds 3 and 4 (zlib) and 7 and 8
 (LZVN). Kinds 3 and 7 carry the payload after the 16-byte attribute header.
 The APFS xattr record itself can be embedded or stream-backed in either case.
-The readers also handle stored inline kinds 1 and 9. LZFSE and LZBITMAP
-remain unsupported.
+The readers also handle stored inline kinds 1 and 9, LZFSE kinds 11 and 12,
+and LZBITMAP kinds 13 and 14 (`ZBM\x09` streams and flat 64 KiB resource-fork
+chunk tables).
 
 Both fork layouts expand chunks of up to 64 KiB. Kind 8 begins with a flat
 array of little-endian offsets, including one past the last chunk. Kind 4
