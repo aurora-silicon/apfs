@@ -1301,11 +1301,37 @@ fn key_upgrade_tree_incompat_0x40_mounts_rw_and_enforces_invariants() {
         assert_eq!(got, vec![0xa5u8; BS]);
     }
 
-    // 3. Snapshots are refused on `incompat 0x40` volumes until physical tree copy exists.
-    assert!(matches!(
-        session.create_snapshot(b"snap"),
-        Err(Error::Unsupported { bits, .. }) if bits == incompat::KEY_UPGRADE_TREE
-    ));
+    // 3. Snapshots on `incompat 0x40` volumes deep-copy the physical key-upgrade
+    // tree onto the live volume while the snapshot retains the original root, and
+    // deleting the snapshot reclaims the snapshot's copy cleanly.
+    let alloc_before_snap = {
+        let held = session.read();
+        held.volume().superblock().fs_alloc_count.get()
+    };
+    let snap_xid = session.create_snapshot(b"snap").unwrap();
+    let live_ku_after_snap = {
+        let snaps = session.snapshots().unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].xid, snap_xid);
+        let held = session.read();
+        let vol = held.volume();
+        let live_ku = vol.superblock().key_upgrade_tree_oid.get();
+        assert_ne!(live_ku, ku_oid, "live volume must receive the deep-copied key-upgrade tree");
+        let frozen_blk = vol.container().read_checked(snaps[0].sblock_oid as i64, apfuse_core::object::ObjType::FS).unwrap();
+        let frozen_sb = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(&frozen_blk).unwrap();
+        assert_eq!(frozen_sb.key_upgrade_tree_oid.get(), ku_oid, "snapshot must retain original key-upgrade tree");
+        live_ku
+    };
+    session.delete_snapshot(b"snap").unwrap();
+    assert!(session.snapshots().unwrap().is_empty());
+    {
+        let held = session.read();
+        let vol = held.volume();
+        assert_eq!(vol.superblock().key_upgrade_tree_oid.get(), live_ku_after_snap);
+        // Deleting the only snapshot reclaims its key-upgrade tree and extentref tree;
+        // the newly created empty snap_meta_tree / omap_snap_tree roots remain.
+        assert!(vol.superblock().fs_alloc_count.get() <= alloc_before_snap + 2);
+    }
 
     // 4. Mark an inode as actively undergoing key-upgrade rolling (`0x0080_0000`) and
     // verify mutating data/extent/delete/ResourceFork ops are refused while safe
@@ -1425,8 +1451,392 @@ fn key_upgrade_tree_incompat_0x40_mounts_rw_and_enforces_invariants() {
     let sb = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(sb_block).unwrap();
     assert!(sb.has_key_upgrade_tree());
     assert!(sb.is_hybrid_pfk());
-    assert_eq!(sb.key_upgrade_tree_oid.get(), ku_oid);
+    assert_eq!(sb.key_upgrade_tree_oid.get(), live_ku_after_snap);
     assert_eq!(&sb_block[0x420..0x420 + tail_sentinel.len()], &tail_sentinel);
+}
+
+#[test]
+fn key_upgrade_tree_snapshots_deep_copy_multilevel_reclaim_and_refuse_aliasing() {
+    use apfuse_core::btree::{BtreeInfo, BtreeInfoFixed, Node, tree_flag};
+    use apfuse_core::btree_build::{Layout, NodeSpec, build};
+    use apfuse_core::le::{U32, U64};
+    use apfuse_core::object::{ObjPhys, ObjType, Storage};
+    use std::collections::BTreeSet;
+
+    // Build a 3-node (depth 1: root index + 2 leaves) physical KEY_UPGRADE_TREE
+    // holding real 8-byte key / 24-byte value rolling entries.
+    let dev = formatted_with_quota(0);
+    let (old_empty_ku, _tail) = make_hybrid_key_upgrade_volume(&dev);
+
+    let rec0_key = 0x100u64.to_le_bytes();
+    let mut rec0_val = [0u8; 24];
+    rec0_val[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    let rec1_key = 0x200u64.to_le_bytes();
+    let mut rec1_val = [0u8; 24];
+    rec1_val[4..8].copy_from_slice(&4u32.to_le_bytes());
+    rec1_val[16..24].copy_from_slice(&8192u64.to_le_bytes());
+
+    let (vol_oid, ku0_root, ku0_leaves) = {
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        let oid = cx.volume_slots()[0].1;
+        let mut txn = cx.begin().unwrap();
+        let xid = txn.xid();
+        let leaf0 = txn.alloc(1).unwrap();
+        let leaf1 = txn.alloc(1).unwrap();
+        let root = txn.alloc(1).unwrap();
+
+        let make_leaf = |paddr: i64, k: &[u8; 8], v: &[u8; 24], blk: &mut [u8]| {
+            let spec = NodeSpec {
+                oid: paddr as u64,
+                xid,
+                storage: Storage::PHYSICAL,
+                subtype: ObjType::KEY_UPGRADE_TREE,
+                level: 0,
+                is_root: false,
+                is_leaf: true,
+                hashed: false,
+                noheader: false,
+                layout: Layout::Fixed {
+                    key_size: 8,
+                    val_size: 24,
+                },
+            };
+            build(blk, &spec, [(k.as_slice(), v.as_slice())].into_iter(), None).unwrap();
+            apfuse_core::checksum::seal(blk);
+        };
+
+        let mut b0 = txn.take_block();
+        make_leaf(leaf0, &rec0_key, &rec0_val, &mut b0);
+        txn.stage(leaf0, b0).unwrap();
+
+        let mut b1 = txn.take_block();
+        make_leaf(leaf1, &rec1_key, &rec1_val, &mut b1);
+        txn.stage(leaf1, b1).unwrap();
+
+        let mut br = txn.take_block();
+        let info = BtreeInfo {
+            fixed: BtreeInfoFixed {
+                flags: U32::new(tree_flag::PHYSICAL),
+                node_size: U32::new(BS as u32),
+                key_size: U32::new(8),
+                val_size: U32::new(24),
+            },
+            longest_key: U32::new(8),
+            longest_val: U32::new(24),
+            key_count: U64::new(2),
+            node_count: U64::new(3),
+        };
+        let c0 = (leaf0 as u64).to_le_bytes();
+        let c1 = (leaf1 as u64).to_le_bytes();
+        let rspec = NodeSpec {
+            oid: root as u64,
+            xid,
+            storage: Storage::PHYSICAL,
+            subtype: ObjType::KEY_UPGRADE_TREE,
+            level: 1,
+            is_root: true,
+            is_leaf: false,
+            hashed: false,
+            noheader: false,
+            layout: Layout::Fixed {
+                key_size: 8,
+                val_size: 24,
+            },
+        };
+        build(
+            &mut br,
+            &rspec,
+            [
+                (rec0_key.as_slice(), c0.as_slice()),
+                (rec1_key.as_slice(), c1.as_slice()),
+            ]
+            .into_iter(),
+            Some(&info),
+        )
+        .unwrap();
+        apfuse_core::checksum::seal(&mut br);
+        txn.stage(root, br).unwrap();
+        txn.free_owned(old_empty_ku as i64, 1, oid).unwrap();
+        let (_, cx) = txn.commit().unwrap();
+        cx.record_clean_unmount().unwrap();
+
+        let sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+        let mut image = dev.0.lock().unwrap();
+        let sb_blk = &mut image[sb_paddr * BS..(sb_paddr + 1) * BS];
+        let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(sb_blk).unwrap();
+        sb.key_upgrade_tree_oid = U64::new(root as u64);
+        // Replaced 1 empty block with 3 nodes (+2 net).
+        sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 2);
+        apfuse_core::checksum::seal(sb_blk);
+        (oid, root as u64, [leaf0 as u64, leaf1 as u64])
+    };
+
+    // Helper: walk a 3-node physical KEY_UPGRADE_TREE and verify identities,
+    // checksums, and exact leaf records.
+    let verify_ku_tree = |cx: &Container, root: u64, expected_xid: Option<u64>| -> Vec<u64> {
+        let rblk = cx.read_checked(root as i64, ObjType::BTREE).unwrap();
+        let rhdr = apfuse_core::pod::read::<ObjPhys>(&rblk).unwrap();
+        assert_eq!(rhdr.oid.get(), root);
+        assert_eq!(rhdr.subkind(), ObjType::KEY_UPGRADE_TREE);
+        if let Some(x) = expected_xid {
+            assert_eq!(rhdr.xid.get(), x);
+        }
+        let rnode = Node::new(&rblk, 8, 24).unwrap();
+        assert!(!rnode.is_leaf());
+        assert_eq!(rnode.len(), 2);
+        let c0 = rnode.child(0).unwrap();
+        let c1 = rnode.child(1).unwrap();
+        let mut leaves = Vec::new();
+        for (child, (ek, ev)) in [(c0, (&rec0_key, &rec0_val)), (c1, (&rec1_key, &rec1_val))] {
+            let lblk = cx.read_checked(child as i64, ObjType::BTREE_NODE).unwrap();
+            let lhdr = apfuse_core::pod::read::<ObjPhys>(&lblk).unwrap();
+            assert_eq!(lhdr.oid.get(), child);
+            assert_eq!(lhdr.subkind(), ObjType::KEY_UPGRADE_TREE);
+            if let Some(x) = expected_xid {
+                assert_eq!(lhdr.xid.get(), x);
+            }
+            let lnode = Node::new(&lblk, 8, 24).unwrap();
+            assert!(lnode.is_leaf());
+            assert_eq!(lnode.len(), 1);
+            let (k, v) = lnode.entry(0).unwrap();
+            assert_eq!(k, ek.as_slice());
+            assert_eq!(v, ev.as_slice());
+            leaves.push(child);
+        }
+        vec![root, leaves[0], leaves[1]]
+    };
+
+    let (session, enclave) = mount_keys(dev.clone());
+
+    // Create encrypted file, take s1, overwrite it, take s2.
+    let fid = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"data.bin", FILE)
+        })
+        .unwrap();
+    session
+        .change(Edit::Write { offset: 0, len: 6 }, |w, txn| {
+            w.write_at(txn, fid, 0, b"first!")
+        })
+        .unwrap();
+    session.sync().unwrap();
+
+    let s1_xid = session.create_snapshot(b"s1").unwrap();
+    session
+        .change(Edit::Write { offset: 0, len: 6 }, |w, txn| {
+            w.write_at(txn, fid, 0, b"second")
+        })
+        .unwrap();
+    session.sync().unwrap();
+
+    let s2_xid = session.create_snapshot(b"s2").unwrap();
+
+    // Verify s1 kept ku0, s2 kept ku1, live has ku2 — 9 completely disjoint
+    // physical blocks with identical records, and mounting s1 sees "first!".
+    let (ku0_nodes, ku1_nodes, ku2_nodes, s1_sblock, s2_sblock) = {
+        let snaps = session.snapshots().unwrap();
+        assert_eq!(snaps.len(), 2);
+        assert_eq!(snaps[0].xid, s1_xid);
+        assert_eq!(snaps[1].xid, s2_xid);
+
+        let held = session.read();
+        let vol = held.volume();
+        let cx = vol.container();
+
+        let sb1_blk = cx.read_checked(snaps[0].sblock_oid as i64, ObjType::FS).unwrap();
+        let sb1 = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(&sb1_blk).unwrap();
+        let sb2_blk = cx.read_checked(snaps[1].sblock_oid as i64, ObjType::FS).unwrap();
+        let sb2 = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(&sb2_blk).unwrap();
+        let live_ku = vol.superblock().key_upgrade_tree_oid.get();
+
+        assert_eq!(sb1.key_upgrade_tree_oid.get(), ku0_root);
+        let n0 = verify_ku_tree(cx, sb1.key_upgrade_tree_oid.get(), None);
+        assert_eq!(n0, vec![ku0_root, ku0_leaves[0], ku0_leaves[1]]);
+        let n1 = verify_ku_tree(cx, sb2.key_upgrade_tree_oid.get(), Some(s1_xid));
+        let n2 = verify_ku_tree(cx, live_ku, Some(s2_xid));
+
+        let all_nodes: BTreeSet<u64> = n0.iter().chain(&n1).chain(&n2).copied().collect();
+        assert_eq!(all_nodes.len(), 9, "every snapshot and live tree must own disjoint physical blocks");
+
+        // Snapshot mount still decrypts pre-overwrite content.
+        let s1_vol = apfuse_fs::Volume::mount_snapshot(
+            apfuse_fs::container::CxRef::borrowed(cx),
+            vol_oid,
+            snaps[0].sblock_oid,
+            s1_xid,
+        )
+        .unwrap();
+        let s1_ino = s1_vol.inode(fid).unwrap().unwrap();
+        let mut buf = [0u8; 6];
+        assert_eq!(s1_vol.read(&s1_ino, 0, &mut buf).unwrap(), 6);
+        assert_eq!(&buf, b"first!");
+
+        (n0, n1, n2, snaps[0].sblock_oid, snaps[1].sblock_oid)
+    };
+
+    // Delete oldest snapshot (s1), then remaining snapshot (s2); verify live tree
+    // survives and every snapshot KU block is reclaimed cleanly.
+    let alloc_with_two = session.read().volume().superblock().fs_alloc_count.get();
+    session.delete_snapshot(b"s1").unwrap();
+    let alloc_with_one = session.read().volume().superblock().fs_alloc_count.get();
+    assert!(
+        alloc_with_one <= alloc_with_two.saturating_sub(3),
+        "deleting s1 must reclaim its 3-node key-upgrade tree"
+    );
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let cx = vol.container();
+        verify_ku_tree(cx, ku1_nodes[0], Some(s1_xid));
+        verify_ku_tree(cx, ku2_nodes[0], Some(s2_xid));
+    }
+
+    session.delete_snapshot(b"s2").unwrap();
+    let alloc_with_none = session.read().volume().superblock().fs_alloc_count.get();
+    assert!(
+        alloc_with_none <= alloc_with_one.saturating_sub(3),
+        "deleting s2 must reclaim its 3-node key-upgrade tree"
+    );
+    session.unmount().unwrap();
+    drop((session, enclave));
+
+    let cx = Arc::new(Container::open(dev.clone()).unwrap());
+    apfuse_fs::allocator::Allocator::check_allocation(&cx).unwrap();
+    let live_sb = apfuse_fs::Volume::superblock_in_slot(&cx, 0).unwrap();
+    verify_ku_tree(&cx, live_sb.key_upgrade_tree_oid.get(), Some(s2_xid));
+    let _ = (ku0_nodes, s1_sblock, s2_sblock);
+
+    // Adversarial aliasing check (root alias AND internal child alias): create a
+    // snapshot, corrupt its frozen superblock or its tree root so it shares a node
+    // with the live tree, and verify `delete_snapshot` refuses without freeing
+    // any live block.
+    let (session, enclave) = mount_keys(dev.clone());
+    let bad_xid = session.create_snapshot(b"aliased").unwrap();
+    let (bad_sblock, orig_snap_ku, live_ku) = {
+        let snaps = session.snapshots().unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].xid, bad_xid);
+        let held = session.read();
+        let vol = held.volume();
+        let sblk = vol
+            .container()
+            .read_checked(snaps[0].sblock_oid as i64, ObjType::FS)
+            .unwrap();
+        let ssb = apfuse_core::pod::read::<apfuse_core::volume::ApfsSuperblock>(&sblk).unwrap();
+        (
+            snaps[0].sblock_oid,
+            ssb.key_upgrade_tree_oid.get(),
+            vol.superblock().key_upgrade_tree_oid.get(),
+        )
+    };
+    session.unmount().unwrap();
+    drop((session, enclave));
+
+    // (a) Direct root aliasing on the snapshot superblock.
+    {
+        let mut image = dev.0.lock().unwrap();
+        let blk = &mut image[bad_sblock as usize * BS..(bad_sblock as usize + 1) * BS];
+        let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(blk).unwrap();
+        sb.key_upgrade_tree_oid = U64::new(live_ku);
+        apfuse_core::checksum::seal(blk);
+    }
+    {
+        let (session, enclave) = mount_keys(dev.clone());
+        let err = session.delete_snapshot(b"aliased").unwrap_err();
+        assert_eq!(err, Error::Malformed("snapshot shares key-upgrade tree node"));
+        {
+            let held = session.read();
+            let vol = held.volume();
+            verify_ku_tree(vol.container(), live_ku, Some(bad_xid));
+        }
+        session.unmount().unwrap();
+        drop((session, enclave));
+    }
+
+    // (b) Internal child-node aliasing: restore snapshot superblock root, then
+    // point child 0 of the snapshot's index root at child 0 of the live tree.
+    let live_child0 = {
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        let rblk = cx.read_checked(live_ku as i64, ObjType::BTREE).unwrap();
+        Node::new(&rblk, 8, 24).unwrap().child(0).unwrap()
+    };
+    {
+        let mut image = dev.0.lock().unwrap();
+        let blk = &mut image[bad_sblock as usize * BS..(bad_sblock as usize + 1) * BS];
+        let sb = apfuse_core::pod::read_mut::<apfuse_core::volume::ApfsSuperblock>(blk).unwrap();
+        sb.key_upgrade_tree_oid = U64::new(orig_snap_ku);
+        apfuse_core::checksum::seal(blk);
+
+        let rblk = &mut image[orig_snap_ku as usize * BS..(orig_snap_ku as usize + 1) * BS];
+        let range = Node::new(rblk, 8, 24).unwrap().value_range(0).unwrap();
+        rblk[range].copy_from_slice(&live_child0.to_le_bytes());
+        apfuse_core::checksum::seal(rblk);
+    }
+    {
+        let (session, enclave) = mount_keys(dev.clone());
+        let err = session.delete_snapshot(b"aliased").unwrap_err();
+        assert_eq!(err, Error::Malformed("snapshot shares key-upgrade tree node"));
+        {
+            let held = session.read();
+            let vol = held.volume();
+            verify_ku_tree(vol.container(), live_ku, Some(bad_xid));
+        }
+        session.unmount().unwrap();
+        drop((session, enclave));
+    }
+
+    // ENOSPC rollback check: fill a small hybrid `incompat 0x40` volume until
+    // `create_snapshot` cannot fit the key-upgrade deep-copy, and verify the
+    // session stays unbroken with `key_upgrade_tree_oid` unchanged.
+    let tiny = formatted_with_quota(0);
+    let (tiny_ku, _) = make_hybrid_key_upgrade_volume(&tiny);
+    let (session, enclave) = mount_keys(tiny.clone());
+    let filler = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"fill.bin", FILE)
+        })
+        .unwrap();
+    let chunk = vec![0x77u8; 64 * 1024];
+    let mut off = 0u64;
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: chunk.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &chunk),
+        )
+        .is_ok()
+    {
+        off += chunk.len() as u64;
+    }
+    let small = vec![0x88u8; BS];
+    while session
+        .change(
+            Edit::Write {
+                offset: off,
+                len: small.len(),
+            },
+            |w, txn| w.write_at(txn, filler, off, &small),
+        )
+        .is_ok()
+    {
+        off += small.len() as u64;
+    }
+    session.sync().unwrap();
+
+    let err = session.create_snapshot(b"no-room").unwrap_err();
+    assert_eq!(err, Error::NoSpace);
+    assert!(!session.is_broken());
+    assert!(session.snapshots().unwrap().is_empty());
+    assert_eq!(
+        session.read().volume().superblock().key_upgrade_tree_oid.get(),
+        tiny_ku
+    );
+    session.unmount().unwrap();
+    drop((session, enclave));
+    let cx = Arc::new(Container::open(tiny).unwrap());
+    apfuse_fs::allocator::Allocator::check_allocation(&cx).unwrap();
 }
 
 #[test]

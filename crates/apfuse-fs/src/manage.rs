@@ -1490,23 +1490,15 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
     // Per-file-key upgrade rolling tree (physical, present on `incompat 0x40` volumes).
     let key_upgrade_root = sb.key_upgrade_tree_oid.get() as Paddr;
     if key_upgrade_root != 0 {
-        for node_paddr in crate::write::physical_tree_nodes(key_upgrade_root, |at| {
+        let (_, nodes) = crate::write::key_upgrade_tree_nodes(key_upgrade_root, |at| {
             let expected = if at == key_upgrade_root {
                 ObjType::BTREE
             } else {
                 ObjType::BTREE_NODE
             };
-            let blk = cx.read_checked(at, expected)?;
-            let hdr = pod::read::<ObjPhys>(&blk)
-                .ok_or(Error::Malformed("short key-upgrade tree header"))?;
-            if !hdr.storage().is_physical()
-                || hdr.oid.get() != at as u64
-                || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
-            {
-                return Err(Error::Malformed("invalid key-upgrade tree node"));
-            }
-            Ok(blk)
-        })? {
+            cx.read_checked(at, expected)
+        })?;
+        for node_paddr in nodes {
             add_run(node_paddr as u64, 1)?;
         }
     }
