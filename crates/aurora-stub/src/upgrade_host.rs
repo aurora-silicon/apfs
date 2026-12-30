@@ -379,6 +379,9 @@ pub fn configure(args: &mut Args) -> Result<()> {
     // Without root no stub can be read, which discovery would report as an
     // unidentified stub.
     require_root(&args.command, unsafe { libc::geteuid() })?;
+    if staging && args.command == "upgrade-stub" {
+        crate::kernel_check::require()?;
+    }
     let mut target = discover()?;
     println!(
         "Booted stub {:?} on {}",
