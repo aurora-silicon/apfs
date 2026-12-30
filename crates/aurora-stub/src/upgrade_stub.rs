@@ -2667,6 +2667,10 @@ where
 
     // Dry-run stops after preflight + firmware dry-run plan.
     if !args.commit {
+        if args.policy_mode.uses_sep() && let Some(plan) = &automatic {
+            // The commit needs this before it writes, so a preview must too.
+            plan.owner.read(args.owner)?;
+        }
         println!("  backup plan:     {}", backup_dir.display());
         println!(
             "  policy plan:     {} (retire target policy{}; {})",
