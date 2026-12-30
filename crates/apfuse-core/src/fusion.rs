@@ -145,12 +145,24 @@ impl AddressBounds {
             return false;
         }
         if self.tier2_blocks > 0 {
+            let Some(base) = tier2_block_base(self.block_size) else {
+                return false;
+            };
             if let Some(local) = tier2_local_block(start, self.block_size) {
                 return match local.checked_add(count) {
-                    Some(end) => end <= self.tier2_blocks,
+                    Some(end) => end <= self.tier2_blocks && end <= base,
                     None => false,
                 };
             }
+            let main_limit = if self.main_blocks < base {
+                self.main_blocks
+            } else {
+                base
+            };
+            return match start.checked_add(count) {
+                Some(end) => end <= main_limit,
+                None => false,
+            };
         }
         match start.checked_add(count) {
             Some(end) => end <= self.main_blocks,
@@ -166,11 +178,28 @@ impl AddressBounds {
                 let Some(limit) = self.tier2_blocks.checked_mul(self.block_size) else {
                     return false;
                 };
+                let limit = if limit < FUSION_TIER2_DEVICE_BYTE_ADDR {
+                    limit
+                } else {
+                    FUSION_TIER2_DEVICE_BYTE_ADDR
+                };
                 return match limit.checked_sub(local) {
                     Some(room) => len <= room,
                     None => false,
                 };
             }
+            let Some(raw_limit) = self.main_blocks.checked_mul(self.block_size) else {
+                return false;
+            };
+            let limit = if raw_limit < FUSION_TIER2_DEVICE_BYTE_ADDR {
+                raw_limit
+            } else {
+                FUSION_TIER2_DEVICE_BYTE_ADDR
+            };
+            return match limit.checked_sub(at) {
+                Some(room) => len <= room,
+                None => false,
+            };
         }
         let Some(limit) = self.main_blocks.checked_mul(self.block_size) else {
             return false;
@@ -192,6 +221,7 @@ pub fn valid_tier2_superblock(
 ) -> bool {
     let bs = u64::from(tier2.block_size.get());
     let count = tier2.block_count.get();
+    let main_count = main.block_count.get();
     let Some(base) = tier2_block_base(bs) else {
         return false;
     };
@@ -200,11 +230,14 @@ pub fn valid_tier2_superblock(
     };
     tier2.is_valid_magic()
         && tier2.o.kind() == ObjType::NX_SUPERBLOCK
+        && main.is_fusion()
         && tier2.is_fusion()
         && tier2.unsupported_incompat() == 0
         && tier2.uuid == main.uuid
         && tier2.block_size == main.block_size
         && uuids_pair(&main.fusion_uuid, &tier2.fusion_uuid)
+        && main_count > 0
+        && main_count < base
         && count > 0
         && count < base
         && tier2_device_bytes.is_none_or(|limit| bytes <= limit)
@@ -459,6 +492,12 @@ mod tests {
             let single = AddressBounds::single(bs, 100);
             assert!(!single.contains_block(paddr));
             assert!(!single.contains_bytes(paddr * bs, bs));
+
+            // Even if constructed with an oversized main_blocks, tier-1 runs
+            // must never cross FUSION_TIER2_DEVICE_BYTE_ADDR / base.
+            let oversized = AddressBounds::fusion(bs, base + 10, 200);
+            assert!(!oversized.contains_blocks(base - 1, 2));
+            assert!(!oversized.contains_bytes(FUSION_TIER2_DEVICE_BYTE_ADDR - bs, 2 * bs));
         }
     }
 

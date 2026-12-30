@@ -729,3 +729,61 @@ fn fusion_rejects_out_of_bounds_middle_tree_and_wbc_entries() {
     bad_mt.write_block(1900, &rebuilt);
     assert!(Container::open_fusion(Arc::new(bad_mt), Arc::new(tier2)).is_err());
 }
+
+/// Memory device that reports `size() == None` so superblock geometry checks
+/// must enforce `main.block_count < tier2_block_base(bs)` without device size.
+struct UnsizedDevice(MemDevice);
+
+impl Device for UnsizedDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn size(&self) -> Option<u64> {
+        None
+    }
+}
+
+#[test]
+fn fusion_rejects_oversized_main_block_count_and_checkpoint_clearing_fusion_flag() {
+    let (tier0, tier2, ..) = build_fusion_fixture();
+    let base = apfuse_core::fusion::tier2_block_base(BS as u64).unwrap();
+
+    // 1. Main block_count >= tier2_block_base must be rejected even when
+    //    `Device::size()` is `None` (preventing tier-1/tier-2 address aliasing).
+    let oversized_t0 = MemDevice(Arc::new(Mutex::new(tier0.0.lock().unwrap().clone())));
+    let mut blk0 = oversized_t0.read_block(0);
+    let mut sb = pod::get::<NxSuperblock>(&blk0).unwrap();
+    sb.block_count = U64::new(base);
+    blk0[..1408].copy_from_slice(pod::as_bytes(&sb));
+    checksum::seal(&mut blk0);
+    oversized_t0.write_block(0, &blk0);
+    let desc_base = sb.xp_desc_base.get() as u64;
+    let desc_ring = sb.xp_desc_blocks.get();
+    let sb_slot = (sb.xp_desc_index.get() + sb.xp_desc_len.get() - 1) % desc_ring;
+    oversized_t0.write_block(desc_base + u64::from(sb_slot), &blk0);
+    assert!(
+        Container::open_fusion(
+            Arc::new(UnsizedDevice(oversized_t0)),
+            Arc::new(tier2.clone()),
+        )
+        .is_err()
+    );
+
+    // 2. Latest checkpoint superblock clearing `NX_INCOMPAT_FUSION` while
+    //    block 0 still declares Fusion must be rejected by `open_fusion`.
+    let cleared_cp_t0 = MemDevice(Arc::new(Mutex::new(tier0.0.lock().unwrap().clone())));
+    let mut cp_blk = cleared_cp_t0.read_block(desc_base + u64::from(sb_slot));
+    let mut cp_sb = pod::get::<NxSuperblock>(&cp_blk).unwrap();
+    cp_sb.incompatible_features =
+        U64::new(cp_sb.incompatible_features.get() & !nx_incompat::FUSION);
+    cp_blk[..1408].copy_from_slice(pod::as_bytes(&cp_sb));
+    checksum::seal(&mut cp_blk);
+    cleared_cp_t0.write_block(desc_base + u64::from(sb_slot), &cp_blk);
+    assert!(Container::open_fusion(Arc::new(cleared_cp_t0), Arc::new(tier2)).is_err());
+}

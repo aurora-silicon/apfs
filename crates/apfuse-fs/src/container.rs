@@ -551,6 +551,12 @@ impl Container {
     pub fn tier2_block_count(&self) -> u64 {
         self.fusion.as_ref().map_or(0, |f| f.tier2_blocks())
     }
+    /// Whether this container is a Fusion container (either declared in its
+    /// superblock or mounted with a secondary tier-2 store).
+    #[inline]
+    pub fn is_fusion(&self) -> bool {
+        self.fusion.is_some() || self.nxsb.is_fusion()
+    }
     /// Number of active tier-2 -> tier-1 Fusion redirect intervals loaded.
     #[inline]
     pub fn fusion_redirect_count(&self) -> usize {
@@ -652,6 +658,12 @@ impl Container {
             key.decrypt(&mut plain, self.tweak_of(paddr));
             return Ok(plain);
         };
+        if self.fusion.is_some() {
+            return Err(Error::Unsupported {
+                feature: "external key on a Fusion container",
+                bits: 0,
+            });
+        }
         if paddr < 0 || paddr as u64 >= self.block_count {
             return Err(Error::OutOfBounds { paddr });
         }
@@ -731,6 +743,12 @@ impl Container {
     ) -> Result<()> {
         self.check_data_range(at, buf.len())?;
         if encrypted && let Some(reader) = &self.keyed {
+            if self.fusion.is_some() {
+                return Err(Error::Unsupported {
+                    feature: "external key on a Fusion container",
+                    bits: 0,
+                });
+            }
             let bs = self.block_size as u64;
             let from = at / bs * bs;
             let to = at
@@ -784,6 +802,12 @@ impl Container {
         buf: &mut [u8],
     ) -> Result<()> {
         self.check_data_range(at, buf.len())?;
+        if self.fusion.is_some() {
+            return Err(Error::Unsupported {
+                feature: "external key on a Fusion container",
+                bits: 0,
+            });
+        }
         let reader = self.keyed.as_ref().ok_or(Error::NeedsKey)?;
         let bs = self.block_size as u64;
         let from = at / bs * bs;
@@ -830,6 +854,12 @@ impl Container {
     ) -> Result<()> {
         self.check_data_range(at, buf.len())?;
         if let Some(reader) = &self.keyed {
+            if self.fusion.is_some() {
+                return Err(Error::Unsupported {
+                    feature: "external key on a Fusion container",
+                    bits: 0,
+                });
+            }
             let bs = self.block_size as u64;
             let from = at / bs * bs;
             let crypto_from = crypto_at
@@ -1335,7 +1365,7 @@ impl Container {
         if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
             return Err(Error::ReadOnly);
         }
-        if self.superblock().is_fusion() {
+        if self.is_fusion() {
             return Err(Error::Unsupported {
                 feature: "writing a Fusion container",
                 bits: self.superblock().incompatible_features.get(),
