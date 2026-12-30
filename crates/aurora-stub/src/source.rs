@@ -118,6 +118,15 @@ impl Remote {
     }
 }
 
+/// A small file at an HTTPS address, in memory.
+pub fn small(url: &str, limit: u64) -> io::Result<Vec<u8>> {
+    let data = curl(&["--max-filesize", &limit.to_string()], url)?;
+    if data.len() as u64 > limit {
+        return Err(io::Error::other(format!("{url}: larger than {limit} bytes")));
+    }
+    Ok(data)
+}
+
 /// Return the final HTTP response header block from `curl --head --location`
 /// output, splitting on blank lines rather than substring `"HTTP/"` so header
 /// values like `Via: 1.1 proxy (HTTP/1.1)` cannot truncate earlier headers.
