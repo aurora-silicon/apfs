@@ -4936,6 +4936,16 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn upgrade_fixture_round_trips_large_payloads() {
+        for len in [65_535, 65_536] {
+            let payload = vec![0xa5; len];
+            let encoded = im4p(b"fuos", &payload);
+            let parsed = crate::image4::Im4p::parse(&encoded).unwrap();
+            assert_eq!(parsed.payload, payload.as_slice());
+        }
+    }
+
     fn im4m(props: &[(&[u8; 4], Vec<u8>)], objs: &[(&[u8; 4], [u8; 48])]) -> Vec<u8> {
         let mut manp_items = Vec::new();
         for (k, v) in props {
