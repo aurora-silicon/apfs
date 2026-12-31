@@ -90,8 +90,9 @@ pub trait KeyedIo: Send + Sync {
 
     /// A key for a new file of protection class `protection_class`, to be
     /// named `crypto_id`: the holder asks for it where the keys live (the
-    /// Secure Enclave), keeps it under that id for the writes and reads that
-    /// follow, and hands back what the file's crypto state record stores.
+    /// Secure Enclave) and hands back what the crypto state record stores.
+    /// Creation can still abort and reuse this ID, so a provider must not
+    /// publish the generated key in an ID-indexed cache here.
     fn new_file_key(&self, _protection_class: u32, _crypto_id: u64) -> io::Result<NewFileKey> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

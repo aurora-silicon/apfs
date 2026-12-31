@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR GPL-2.0-only
 //! decmpfs headers, chunk indexes, and exact-size expansion.
-use super::{Error, Result, inflate, lzfse, lzvn};
+use super::{Error, Result, inflate, lzbitmap, lzfse, lzvn};
 
 pub const CHUNK: usize = 65536;
 pub const HEADER_LEN: usize = 16;
@@ -33,6 +33,45 @@ const MAX_RATIO: u64 = 1032;
 /// up to 64 MiB per open file.
 pub const MAX_INLINE_STORED: usize = 3804;
 
+/// Maximum total byte length of an inline `com.apple.decmpfs` attribute
+/// (16-byte header plus payload) written by macOS before switching to a
+/// resource fork.
+pub const MAX_INLINE_WRITE: usize = 3802;
+
+/// Encode a 16-byte `com.apple.decmpfs` header (`"fpmc"`, kind, size).
+pub fn encode_header(kind: u32, size: u64) -> [u8; HEADER_LEN] {
+    let mut hdr = [0u8; HEADER_LEN];
+    hdr[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    hdr[4..8].copy_from_slice(&kind.to_le_bytes());
+    hdr[8..16].copy_from_slice(&size.to_le_bytes());
+    hdr
+}
+
+/// Compress a single `decmpfs` LZVN chunk (types 7 and 8) into `out`, which
+/// must be at least `src.len() + 1` bytes long.
+///
+/// Falls back to a `0x06`-prefixed uncompressed chunk whenever LZVN does not
+/// shrink `src` (or would begin with `0x06`, which decmpfs reserves for raw
+/// stored chunks). Returns the number of bytes written to `out`.
+pub fn compress_lzvn_chunk(
+    src: &[u8],
+    out: &mut [u8],
+    ws: &mut lzvn::CompressWorkspace,
+) -> usize {
+    assert!(out.len() >= src.len() + 1);
+    if !src.is_empty()
+        && let Some(n) = lzvn::compress_with(src, &mut out[..src.len()], ws)
+        && n > 0
+        && n < src.len()
+        && out[0] != 0x06
+    {
+        return n;
+    }
+    out[0] = 0x06;
+    out[1..1 + src.len()].copy_from_slice(src);
+    src.len() + 1
+}
+
 /// The most an inline payload can expand to. It is the attribute APFS embeds
 /// in its record, at most 3804 bytes, and it is expanded whole into one
 /// buffer sized from the header.
@@ -60,7 +99,7 @@ impl Compressed {
         self.kind
     }
     pub fn readable(&self) -> bool {
-        matches!(self.kind, 1 | 3 | 4 | 7 | 8 | 9 | 11 | 12)
+        matches!(self.kind, 1 | 3 | 4 | 7 | 8 | 9 | 11 | 12 | 13 | 14)
     }
     pub fn in_fork(&self) -> bool {
         matches!(self.kind, 4 | 8 | 10 | 12 | 14)
@@ -82,6 +121,7 @@ impl Compressed {
             (7, Some(0xcc)) => src.len() == out.len() + 1,
             (1 | 9, Some(0xcc)) => src.len() != out.len(),
             (11 | 12, Some(0xff)) => true,
+            (13 | 14, Some(b)) => b != b'Z' && b & 0x0f == 0x0f,
             _ => false,
         };
         if stored {
@@ -100,6 +140,7 @@ impl Compressed {
             3 | 4 => inflate::zlib_with(src, out, &mut ws.inflate)?,
             7 | 8 => lzvn::decompress(src, out)?,
             11 | 12 => lzfse::decompress_with(src, out, &mut ws.lzfse)?,
+            13 | 14 => lzbitmap::decompress(src, out)?,
             _ => {
                 return Err(Error::Malformed(
                     "unsupported or invalid compressed payload",
@@ -146,7 +187,7 @@ impl Layout {
     ) -> core::result::Result<Self, ForkError<E>> {
         let entries = c.size.div_ceil(CHUNK as u64);
         match c.kind {
-            8 | 12 => {
+            8 | 12 | 14 => {
                 let first = (entries + 1) * 4;
                 if first > u32::MAX.into() || first + entries > held {
                     return Err(Invalid("flat chunk table exceeds resource fork"));
@@ -262,7 +303,7 @@ pub fn dedicated_fork<E>(
 ) -> core::result::Result<bool, ForkError<E>> {
     match c.kind {
         4 => Ok(Layout::open(c, held, &mut read)?.dedicated),
-        8 | 12 => Ok(true),
+        8 | 12 | 14 => Ok(true),
         _ => Ok(false),
     }
 }
@@ -320,7 +361,7 @@ impl ForkTable {
         } else {
             b
         };
-        let max_stored = if c.kind == 12 {
+        let max_stored = if matches!(c.kind, 12 | 14) {
             MAX_LZFSE_STORED
         } else {
             MAX_STORED
@@ -519,5 +560,81 @@ mod tests {
             ForkTable::default().piece(&c12, too_big_held, 0, read_too_big),
             Err(Invalid("chunk outside compressed data"))
         ));
+    }
+
+    #[test]
+    fn lzbitmap_kind_13_and_14_stored_and_fork_table() {
+        let mut ws = Workspace::default();
+        // Kind 13 stored (0xff prefix).
+        let c13 = Compressed { kind: 13, size: 5 };
+        assert!(c13.readable() && !c13.in_fork());
+        let mut out = [0u8; 5];
+        c13.expand(b"\xffhello", &mut out, &mut ws).unwrap();
+        assert_eq!(&out, b"hello");
+
+        // Kind 13 uncompressed ZBM\x09 stream.
+        let mut zbm = [0u8; 21];
+        zbm[0..4].copy_from_slice(b"ZBM\x09");
+        // Chunk header: len=11 (6+5), decmp_len=5.
+        zbm[4..7].copy_from_slice(&[11, 0, 0]);
+        zbm[7..10].copy_from_slice(&[5, 0, 0]);
+        zbm[10..15].copy_from_slice(b"world");
+        // Terminator: len=6, decmp_len=0.
+        zbm[15..18].copy_from_slice(&[6, 0, 0]);
+        zbm[18..21].copy_from_slice(&[0, 0, 0]);
+        c13.expand(&zbm, &mut out, &mut ws).unwrap();
+        assert_eq!(&out, b"world");
+
+        // Kind 14 flat chunk table + dedicated fork + 64 KiB ZBM stream (65558 B).
+        let c14 = Compressed {
+            kind: 14,
+            size: CHUNK as u64,
+        };
+        assert!(c14.readable() && c14.in_fork());
+        let chunk_len = (CHUNK + 22) as u32;
+        let held = 8 + u64::from(chunk_len);
+        let mut tbl = [0u8; 8];
+        tbl[0..4].copy_from_slice(&8u32.to_le_bytes());
+        tbl[4..8].copy_from_slice(&(8 + chunk_len).to_le_bytes());
+        let read = |at: u64, dst: &mut [u8]| {
+            dst.copy_from_slice(&tbl[at as usize..at as usize + dst.len()]);
+            Ok::<_, ()>(())
+        };
+        assert!(dedicated_fork(&c14, held, read).unwrap());
+        assert_eq!(
+            ForkTable::default().piece(&c14, held, 0, read).unwrap(),
+            (8, CHUNK + 22)
+        );
+    }
+
+    #[test]
+    fn compress_lzvn_chunk_handles_compressible_and_incompressible() {
+        let mut cws = lzvn::CompressWorkspace::default();
+        let mut dws = Workspace::default();
+        let mut comp = [0u8; 4097];
+        let mut plain = [0u8; 4096];
+
+        // Compressible data shrinks and does not use 0x06 stored fallback.
+        let rep = [b'Z'; 4096];
+        let n = compress_lzvn_chunk(&rep, &mut comp, &mut cws);
+        assert!(n < 64 && comp[0] != 0x06);
+        let c = parse(&encode_header(7, rep.len() as u64)).unwrap();
+        c.expand(&comp[..n], &mut plain, &mut dws).unwrap();
+        assert_eq!(&plain, &rep);
+
+        // Incompressible data falls back cleanly to 0x06 + raw bytes.
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut rand = [0u8; 4096];
+        for b in &mut rand {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = x as u8;
+        }
+        let n = compress_lzvn_chunk(&rand, &mut comp, &mut cws);
+        assert_eq!(n, rand.len() + 1);
+        assert_eq!(comp[0], 0x06);
+        c.expand(&comp[..n], &mut plain, &mut dws).unwrap();
+        assert_eq!(&plain, &rand);
     }
 }

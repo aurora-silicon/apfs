@@ -21,6 +21,7 @@ pub mod directory;
 pub mod error;
 pub mod extent;
 pub mod free_queue;
+pub mod fusion;
 pub mod gpt;
 pub mod inode_record;
 pub mod integrity;

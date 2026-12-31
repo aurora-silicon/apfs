@@ -3,6 +3,8 @@
 pub mod format;
 #[path = "inflate.rs"]
 pub mod inflate;
+#[path = "lzbitmap.rs"]
+pub mod lzbitmap;
 #[path = "lzfse.rs"]
 pub mod lzfse;
 #[path = "lzvn.rs"]

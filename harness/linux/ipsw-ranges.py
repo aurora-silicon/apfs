@@ -31,6 +31,13 @@ class Server(BaseHTTPRequestHandler):
 
     def do_GET(self):
         case = self.path[1:]
+        if self.headers.get("Range") == "bytes=0-0":
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes 0-0/{SIZE}")
+            self.send_header("Content-Length", "1")
+            self.end_headers()
+            self.wfile.write(b"x")
+            return
         REQUESTS[case] += 1
         if self.headers.get("Range") != f"bytes={START}-{END}":
             self.send_error(400)

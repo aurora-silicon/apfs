@@ -3,8 +3,13 @@
 `aurora-stub upgrade-stub` upgrades an existing Aurora macOS boot stub in place
 from Linux in a single command: it updates the stub's OS firmware (default
 `27.2`, gated by data-driven qualification) and stages a verified replacement
-Stage 1 Aura bootloader, leaving macOS volumes and the Linux root filesystem
-untouched.
+Stage 1 Aura bootloader. Your files in macOS and Linux stay as they are.
+
+**The boot policies of every system on the Mac, macOS included, are signed
+again.** They share one nonce in the Secure Enclave, and a new policy for the
+stub moves it. After that there is no way back to the old firmware: finish the
+upgrade in Recovery, and never copy an old iSCPreboot backup back. If nothing
+starts any more, revive the Mac from a second one ("Revive", not "Restore").
 
 ## Interactive preview and staging
 
@@ -13,6 +18,12 @@ Use `sudo aurora-stub upgrade-stub --dry-run` for a firmware preview or
 `--device`, both commands match the booted volume group to a unique APFS
 container on the disk containing iSCPreboot. They also check the chosen
 container UUID when available. A missing or ambiguous match stops the command.
+
+For macOS 27.2, automatic target selection uses the running Mac’s board and
+SoC to look up the restore build in the built-in inventory. A missing or
+ambiguous match stops automatic image selection. Use `--ipsw` to supply
+media explicitly. The usual firmware and upgrade qualification checks still
+apply to both paths.
 
 To preview a different stub on the same disk, run
 `sudo aurora-stub upgrade-stub --target "Other Linux" --dry-run`.
@@ -105,10 +116,22 @@ fallback when the file is absent. The other channels are `beta`, `nightly`
 and `edge`. An exact tag such as `v1.0.0b21` or `1.0.0b21.1` resolves within
 the configured channel. Older Aura builds require `--allow-downgrade`.
 
-**Production channel selection is on hold.** This draft has no production
-key fingerprints. Until the distribution ships reviewed pins and matching
-public keys, the list reports unavailability and automatic selection stops.
-The reader verifies a channel-bound Ed25519 signature, validity window,
+For beta packages, run `make -C crates/aurora-stub install-beta DESTDIR="$pkgdir"`
+with an existing package root and the built helper. Ship `/etc/aurora/channel`
+containing `beta` and the complete public bundle under
+`/usr/share/aurora-stub/keys/stage1-metadata/`. Install each file as a regular
+file owned by root:root with mode 0644. Ordinary `make install` leaves channel
+selection alone. Provide OpenSSL 3.5 or newer at `/usr/bin/openssl`.
+
+The helper pins both production root keys. The Ed25519 and ML-DSA-87
+signatures must each verify on the beta certificate and revocation list.
+The certificate binds both signing keys to the channel, purpose and time
+window. Revoking either fingerprint disables the pair. Ship updated
+root-signed revocations through package updates. Both Ed25519 and ML-DSA-65
+signatures on the catalog are mandatory even for an explicit tag such as
+`v1.0.0b23`. Other channels remain disabled.
+
+The reader checks the catalog validity window,
 sequence, tag, SoC, minimum firmware, archive digest and six required member
 digests. A verified download in commit mode records its sequence and manifest
 digest under `/var/lib/aurora-stub/stage1`. A dry run checks the saved sequence
@@ -133,6 +156,9 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - Verifies the Mac's system firmware (`SFR/current/SystemVersion.plist` on
      `iSCPreboot`) is at least as new as the target OS firmware. This check is
      never overridable.
+   - Refuses unless the running kernel, and the default one where `grubby`
+     names it, has Aurora's graphics driver for this Mac's GPU. Other kernels
+     can't use graphics on 27.2.
    - Evaluates `(soc, board, firmware, build)` against the schema v1
      qualification table (`crates/aurora-stub/data/qualified-firmware.json`,
      overridable via `--qualified-data`). Refuses unqualified firmware unless
@@ -161,9 +187,17 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
      GPT region to `--backup-dir`, writes `.sha256` sidecars and `manifest.json`,
      and verifies every backup file by read-back SHA-256 before modifying any
      container.
+   - Stores the Recovery image compressed (decmpfs type 12), as Apple's tools
+     do. An Asahi stub (2.4 GB) has no room for the old and the new one, so the
+     old one first moves into the verified backup as `recovery-old.lzfse`.
+     Linux doesn't need it to start, and `--rollback` puts it back. Keep the
+     backup folder until the upgrade is finished. If the stub is still too
+     small, the command refuses before it writes anything.
 3. **Optional in-place container growth (`--grow-stub`)**:
    - If the stub container is smaller than `--grow-target-mb` (default
-     `8192` MiB), extends the partition into contiguous unallocated GPT space
+     `5722` MiB = 5,999,951,872 bytes, the same 6 GB stub aurora-installer
+     creates; a stub already at or above the target is left as is and never
+     shrunk), extends the partition into contiguous unallocated GPT space
      (preserving partition number and PARTUUID, never shrinking Linux or
      creating a sibling stub) and grows the APFS container in place via
      `apfuse_fs::manage::resize_container`.
@@ -240,15 +274,23 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 - Top-level `expected_blocks` (e.g. `gpu`, `ave`, `isp`, `ane`, `dcp`) and
   `expected_checks` (e.g. `boot`, `stub`, `gpu`, `display`, `ext-display`,
   `video-enc`, `video`, `camera`, `ane`, `s2idle`, `deep-sleep`).
+- `required_blocks` (`gpu`) and `required_checks` (`boot`, `stub`) name the
+  entries that decide. The others are printed as not recorded yet. A table
+  without these lists requires every expected entry.
 - Each row in `rows` identifies an exact `(soc, board, firmware, build,
   kernel_sha, aura_sha)` tuple with per-block `fwabi` states
   (`merged` / `missing` / `unknown` / `not_applicable`), per-check `hardware`
-  states (`pass` / `fail` / `missing` / `not_applicable`), `evidence` URLs, and
-  `qualified`.
+  states (`pass` / `released` / `fail` / `missing` / `not_applicable`),
+  `evidence` URLs, an optional `held` reason, and `qualified`. `released` means
+  nobody has recorded the check yet, but the released installer puts fresh
+  installs of this model on this firmware.
 - A tuple qualifies only when the exact `(soc, board, firmware, build)` matches,
-  every expected `fwabi` block is `merged` or `not_applicable`, every expected
-  `hardware` check is `pass` or `not_applicable`, `evidence` is non-empty, and
-  `qualified` is `true`. Partial data never qualifies.
+  every required `fwabi` block is `merged` or `not_applicable`, every required
+  `hardware` check is `pass`, `released` or `not_applicable`, `evidence` is
+  non-empty, there is no `held` reason, and `qualified` is `true`.
+- `data/qualify-from-release.py` writes the rows from the released installer's
+  firmware list, the held models and the shipped kernel. Run it again when a
+  hold is lifted.
 
 ## Rollback and crash-safety boundaries
 
@@ -260,8 +302,22 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 | --- | --- | --- |
 | Preflight refusal | Not needed | Nothing written to disk or NVRAM. |
 | Failure or cancel before SEP commit (including `--two-trip` before Recovery, or definite SEP refusal) | Allowed (verified) | Verifies the recorded pre-upgrade digest (`source_sha256`), exact staged journal digest (`staged_journal_sha256`), and current NVRAM startup selection (refusing to overwrite a third-party default change or roll back with a missing/altered journal). Restores `LocalPolicy.before-upgrade` -> `LocalPolicy`, rolls back all journaled stub transactions, re-verifies the restored baseline digest before restoring the original NVRAM default, and removes the state file. Pre-commit unwind uses the exact same checks as `--rollback`. |
-| SEP commit sent or committed (`policy-commit-sent`, `policy-committed`, `ready-for-recovery` in one-trip mode) | **Refused** | The Secure Enclave local-policy nonce moved. Never blindly restore pre-commit `iSCPreboot` backups; complete the single paired Recovery visit instead. |
-| Unknown commit outcome or post-commit verification failure (`policy-commit-ambiguous`) | **Refused** | **Do not reboot** and do not restore old `iSCPreboot` files. Inspect SEP nonces and `iSCPreboot` first; `--status` reports the exact state. |
+| Commit outcome unknown or post-commit check failed (`policy-commit-sent` or `policy-commit-ambiguous`) | **Refused** | **Do not reboot or restore old policies.** Keep the upgrade record and journal. Check policy status before proceeding. |
+| Commit confirmed but startup handoff incomplete (`policy-committed`) | **Refused** | Check the actual startup selection against the intended default before rebooting. Keep the records and do not repeat the commit. |
+| One-trip handoff recorded (`ready-for-recovery`) | **Refused** | Check the installation markers with `--status`. The saved phase can stay the same after Finish Installation runs. |
+
+For a one-trip upgrade, follow any `ACTION REQUIRED` warning first. Do not
+restore old policies after sending a commit. If the handoff succeeded and
+the saved phase is `ready-for-recovery`, read the `markers` line for the
+same stub.
+
+- **Armed** — Finish Installation is pending. Follow the paired Recovery
+  instructions above.
+- **Installed** — There is no need to repeat Recovery based on the saved
+  phase alone. Check that Linux booted from the upgraded stub and run
+  `--verify`. Keep the records and backups until verification succeeds.
+- **Inconsistent** — Keep the upgrade records and check the stub before
+  rebooting.
 
 ## Companion submodes
 

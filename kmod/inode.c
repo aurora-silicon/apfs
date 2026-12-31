@@ -5,6 +5,7 @@
  */
 #include <linux/blk_types.h>
 #include <linux/blkdev.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/mm.h>
@@ -197,7 +198,7 @@ int apfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 }
 
 /* `statx` can report when a file was made, and APFS records it in every inode. */
-int apfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+int apfs_getattr(apfs_idmap_t *idmap, const struct path *path,
 		 struct kstat *stat, u32 request_mask, unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
@@ -268,22 +269,28 @@ int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 }
 
 /*
- * `chattr`: the immutable, append-only and no-dump flags, which APFS keeps as
- * BSD flags. Compression can be reported but not asked for.
+ * `chattr`: the immutable, append-only and no-dump flags (stored as APFS BSD
+ * flags), plus `FS_COMPR_FL` to compress or decompress a regular file using
+ * APFS `decmpfs` LZVN.
  */
-int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct file_kattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
-	u32 compressed = APFS_I(inode)->flags & APFS_INODE_COMPRESSED;
+	struct apfs_inode_info *ai = APFS_I(inode);
+	u32 cur_flags = READ_ONCE(ai->flags);
+	bool compressed = cur_flags & APFS_INODE_COMPRESSED;
+	bool want_compr = fa->flags & FS_COMPR_FL;
 	struct apfs_setattr attr = { .valid = APFS_SET_FLAGS | APFS_SET_CTIME };
 	struct apfs_inode_attr out;
-	int err;
+	struct apfs_time now;
+	u32 cur_other = cur_flags & (APFS_INODE_IMMUTABLE |
+				     APFS_INODE_APPEND |
+				     APFS_INODE_NODUMP);
+	int err = 0;
 
 	if (fileattr_has_fsx(fa) ||
 	    fa->flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_COMPR_FL))
-		return -EOPNOTSUPP;
-	if (!!(fa->flags & FS_COMPR_FL) != !!compressed)
 		return -EOPNOTSUPP;
 	if (fa->flags & FS_IMMUTABLE_FL)
 		attr.flags |= APFS_INODE_IMMUTABLE;
@@ -291,7 +298,74 @@ int apfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 		attr.flags |= APFS_INODE_APPEND;
 	if (fa->flags & FS_NODUMP_FL)
 		attr.flags |= APFS_INODE_NODUMP;
-	attr.ctime = apfs_time(current_time(inode));
+
+	if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) {
+		if (!capable(CAP_LINUX_IMMUTABLE))
+			return -EPERM;
+		if (want_compr != compressed &&
+		    (attr.flags & (APFS_INODE_IMMUTABLE | APFS_INODE_APPEND)))
+			return -EPERM;
+	}
+
+	now = apfs_time(current_time(inode));
+
+	if (want_compr != compressed) {
+		bool denied = false;
+
+		if (!S_ISREG(inode->i_mode))
+			return -EOPNOTSUPP;
+		if (want_compr) {
+			if (IS_SWAPFILE(inode))
+				return -EBUSY;
+			if (mapping_deny_writable(inode->i_mapping))
+				return -EBUSY;
+			denied = true;
+		}
+		inode_dio_wait(inode);
+		apfs_hold_readers(inode);
+		if (want_compr) {
+			err = filemap_write_and_wait(inode->i_mapping);
+			/*
+			 * Drop all iomap-owned folios (which carry
+			 * iomap_folio_state in folio->private on
+			 * 16K-page kernels) while apfs_aops is still
+			 * active, before switching mapping->a_ops to
+			 * apfs_copy_aops.
+			 */
+			if (!err)
+				err = invalidate_inode_pages2(inode->i_mapping);
+		}
+		if (!err)
+			err = apfs_retry_nospc(inode->i_sb,
+				apfs_engine_set_compressed(APFS_ENGINE(inode),
+							   inode->i_ino,
+							   want_compr, now,
+							   &out));
+		if (!err) {
+			atomic64_inc_return(&ai->extent_seq);
+			if (want_compr) {
+				apfs_after_compress(inode, &out);
+			} else {
+				apfs_after_expand(inode, &out);
+				if (out.flags & APFS_INODE_WRITABLE)
+					WRITE_ONCE(ai->writable, true);
+			}
+			apfs_refresh(inode, &out);
+			inode_set_ctime_to_ts(inode, apfs_timespec(out.ctime));
+			apfs_changed(inode->i_sb);
+		}
+		apfs_release_readers(inode);
+		if (denied) {
+			smp_mb__before_atomic();
+			mapping_allow_writable(inode->i_mapping);
+		}
+		if (err)
+			return err;
+		if (attr.flags == cur_other)
+			return 0;
+	}
+
+	attr.ctime = now;
 	scoped_guard(apfs_nofs)
 		err = apfs_engine_setattr(APFS_ENGINE(inode), inode->i_ino,
 					  &attr, &out);
@@ -367,7 +441,7 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
  * operation, so that a volume with no room for the list's new stream keeps
  * the mode it had, and the list.
  */
-static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
+static int apfs_chmod(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct iattr *iattr, struct apfs_setattr *attr)
 {
 	const char *name = XATTR_NAME_POSIX_ACL_ACCESS;
@@ -417,7 +491,7 @@ static int apfs_chmod(struct mnt_idmap *idmap, struct dentry *dentry,
 	return err;
 }
 
-int apfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 		 struct iattr *iattr)
 {
 	struct inode *inode = d_inode(dentry);

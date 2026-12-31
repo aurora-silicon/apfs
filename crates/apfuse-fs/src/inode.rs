@@ -244,8 +244,11 @@ impl<V: View> Reader<V> {
     /// two lookups doubles the cost of reading a small file, which is most of
     /// what a source tree or a dependency directory contains.
     pub fn open_file(&self, id: u64) -> Result<Option<OpenFile>> {
+        let Some(key) = keys::inode_head(id) else {
+            return Ok(None);
+        };
         let tree = self.fs_tree()?;
-        let Some(mut cur) = tree.seek_ge(keys::fs_head(id, RecType::INODE))? else {
+        let Some(mut cur) = tree.seek_ge(key)? else {
             return Ok(None);
         };
 
@@ -338,8 +341,11 @@ impl<V: View> Reader<V> {
 
     /// Load one inode by number.
     pub fn inode(&self, id: u64) -> Result<Option<Inode>> {
+        let Some(key) = keys::inode_head(id) else {
+            return Ok(None);
+        };
         let tree = self.fs_tree()?;
-        let Some((block, kv)) = tree.lookup(keys::fs_head(id, RecType::INODE))? else {
+        let Some((block, kv)) = tree.lookup(key)? else {
             return Ok(None);
         };
         InodeVal::parse(slice_of(&block, kv.val))
@@ -358,8 +364,11 @@ impl<V: View> Reader<V> {
     /// none. `None` when the inode's record ends its node, which leaves it
     /// to [`xattr_list`](Self::xattr_list) to find out.
     pub fn inode_with_xattr_hint(&self, id: u64) -> Result<Option<(Inode, Option<bool>)>> {
+        let Some(key) = keys::inode_head(id) else {
+            return Ok(None);
+        };
         let tree = self.fs_tree()?;
-        let Some(cur) = tree.seek(keys::fs_head(id, RecType::INODE))? else {
+        let Some(cur) = tree.seek(key)? else {
             return Ok(None);
         };
         if !cur.matched_exactly() {
