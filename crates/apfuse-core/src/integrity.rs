@@ -265,19 +265,31 @@ pub struct SealedExtent {
 
 impl SealedExtent {
     pub fn parse(k: &[u8], v: &[u8], bs: u32, blocks: u64) -> Option<Self> {
+        Self::parse_with_bounds(
+            k,
+            v,
+            crate::fusion::AddressBounds::single(u64::from(bs), blocks),
+        )
+    }
+
+    pub fn parse_with_bounds(
+        k: &[u8],
+        v: &[u8],
+        bounds: crate::fusion::AddressBounds,
+    ) -> Option<Self> {
         let key: &[u8; 16] = k.try_into().ok()?;
         let val: &[u8; 16] = v.try_into().ok()?;
         let stream = u64::from_le_bytes(key[..8].try_into().ok()?);
         let logical = u64::from_le_bytes(key[8..].try_into().ok()?);
         let len = u64::from_le_bytes(val[..8].try_into().ok()?);
         let phys = u64::from_le_bytes(val[8..].try_into().ok()?);
-        let bs = u64::from(bs);
+        let bs = bounds.block_size;
         if !bs.is_power_of_two()
             || len == 0
             || len >> 56 != 0
             || (logical | len) & (bs - 1) != 0
             || logical.checked_add(len).is_none()
-            || (phys != 0 && phys.checked_add(len / bs)? > blocks)
+            || (phys != 0 && !bounds.contains_blocks(phys, len / bs))
         {
             return None;
         }

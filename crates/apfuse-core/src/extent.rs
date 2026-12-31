@@ -59,6 +59,20 @@ impl FileExtent {
         block_size: u64,
         device_blocks: u64,
     ) -> Option<Self> {
+        Self::from_catalog_with_bounds(
+            key,
+            value,
+            crate::fusion::AddressBounds::single(block_size, device_blocks),
+        )
+    }
+
+    /// Decode a fixed-size catalog record against single-device or Fusion
+    /// two-tier [`AddressBounds`](crate::fusion::AddressBounds).
+    pub fn from_catalog_with_bounds(
+        key: &[u8],
+        value: &[u8],
+        bounds: crate::fusion::AddressBounds,
+    ) -> Option<Self> {
         if key.len() != 16 || value.len() != 24 {
             return None;
         }
@@ -70,8 +84,8 @@ impl FileExtent {
             crypto: u64::from_le_bytes(value[16..].try_into().ok()?),
             flags: (packed >> J_FILE_EXTENT_FLAG_SHIFT) as u8,
         };
-        let last = extent.last_block_offset(block_size)?;
-        if !extent.is_hole() && extent.phys + last >= device_blocks {
+        let last = extent.last_block_offset(bounds.block_size)?;
+        if !extent.is_hole() && !bounds.contains_blocks(extent.phys, last.checked_add(1)?) {
             return None;
         }
         Some(extent)
