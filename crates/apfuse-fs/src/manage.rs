@@ -841,6 +841,7 @@ fn create_volume_with(
             peer_sb.volume_group_id
         } else {
             crate::write::check_volume_write_features(&peer_sb)?;
+            crate::write::check_no_revert(cx, &peer_sb)?;
             let gid = peer_sb.vol_uuid;
             if gid == [0u8; 16] {
                 return Err(Error::Malformed("peer volume has zero UUID"));

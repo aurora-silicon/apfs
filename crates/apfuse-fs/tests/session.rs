@@ -3568,19 +3568,22 @@ fn a_volume_macos_has_yet_to_revert_is_not_written() {
     use apfuse_core::volume::ApfsSuperblock;
     use apfuse_core::volume_select::VolumeSelector;
     use apfuse_core::{Error, checksum, pod};
-    use apfuse_fs::manage::{FormatOptions, VolumeOptions, delete_volume, format_container};
+    use apfuse_fs::manage::{
+        FormatOptions, VolumeOptions, create_volume, delete_volume, format_container,
+    };
     use apfuse_fs::write::VolumeWriter;
 
     // revert_to_xid, revert_to_sblock_oid, and the object map's
     // pending_revert_min and pending_revert_max.
-    for (xid, sblock, min, max) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 2)] {
+    for (xid, sblock, min, max) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 2)] {
         let case = format!("xid={xid} sblock={sblock} omap={min}..{max}");
         let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 << 20])));
-        let opts = FormatOptions {
+        let opts = || FormatOptions {
             initial_volume: Some(VolumeOptions::new("Revert")),
+            max_file_systems: Some(2),
             ..Default::default()
         };
-        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, opts()).expect("format");
         let (_, oid) = *cx.volume_slots().first().expect("volume");
         let bs = cx.block_size();
         let omap_at = Volume::superblock_of(&cx, oid, cx.xid())
@@ -3589,6 +3592,12 @@ fn a_volume_macos_has_yet_to_revert_is_not_written() {
             .get() as usize
             * bs;
         assert!(VolumeWriter::open(&cx, oid).is_ok(), "{case}: writable before");
+        // Grouping a new volume with it would rewrite its superblock.
+        let grouped = || {
+            let mut opts = VolumeOptions::new("Peer");
+            opts.group_with = Some(VolumeSelector::default());
+            opts
+        };
         drop(cx);
 
         {
@@ -3633,6 +3642,10 @@ fn a_volume_macos_has_yet_to_revert_is_not_written() {
             "{case}: deletion"
         );
         assert!(
+            matches!(create_volume(&cx, grouped()), Err(Error::Unsupported { .. })),
+            "{case}: a new volume in its group"
+        );
+        assert!(
             Session::open(cx, oid, None, true).is_ok(),
             "{case}: reading stays possible"
         );
@@ -3640,6 +3653,11 @@ fn a_volume_macos_has_yet_to_revert_is_not_written() {
             *dev.0.lock().expect("not poisoned") == before,
             "{case}: a refusal writes nothing"
         );
+
+        // The same volume without a revert can be grouped, so there was room.
+        let cx = format_container(Arc::new(MemDevice(Mutex::new(vec![0u8; 8 << 20]))), opts())
+            .expect("format");
+        assert!(create_volume(&cx, grouped()).is_ok(), "{case}: grouped without a revert");
     }
 }
 
