@@ -214,14 +214,17 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - If the target stub is the current NVRAM startup default, temporarily swaps
      the NVRAM default to the verified `--fallback` volume (recording the exact
      original `system:boot-volume` string in the state file).
-   - Retires the entire target `<vgid>/LocalPolicy` directory to
-     `<vgid>/LocalPolicy.before-upgrade`, bringing the group into the no-live-policy
-     state proven on J616s (`traces/installer/20261207-j616s-p10-group/`).
    - Uses the Mac owner password collected before backup (no-echo `/dev/tty`
      in automatic mode, zeroized on drop) and runs `aurora-stub policy` (`Phase::Commit`) through `/dev/sep-pnon` to
      prepare Full main and Recovery policies for the target. The pre-commit
      hook checks the restitched boot files before committing the pair. Earlier
      recovery-only upgrade records retain their original verification rules.
+   - Keeps the old policies in `<vgid>/LocalPolicy` until the commit, beside the
+     new pair, so the stub still has the policy in force if power is lost before
+     it. After the commit the old ones move to `<vgid>/LocalPolicy.before-upgrade`.
+     `--two-trip` moves the whole directory there first, which brings the group
+     into the no-live-policy state proven on J616s
+     (`traces/installer/20261207-j616s-p10-group/`).
    - Selects the target for Recovery unless `--fallback-default` was requested.
      Before displaying the picker instructions it checks the volume group in
      NVRAM, the name from `aurora-bless --get-boot` and the starred volume in

@@ -3002,11 +3002,19 @@ where
     // ---- 7. Retire entire target LocalPolicy directory ----
     // Record retirement intent BEFORE renaming so an interrupted or lost reply
     // still informs unwind/rollback to check live iSCPreboot state safely.
-    say!("Retiring old LocalPolicy directory for {vgid_str} -> LocalPolicy.before-upgrade ...");
+    // A Full commit writes the new pair beside the old one and sets the old one
+    // aside only after the nonce moved: a power cut before that must leave the
+    // stub with the policy in force.
+    let retire_first = args.policy_mode != PolicyMode::FullMainAndRecovery;
+    if retire_first {
+        say!("Retiring old LocalPolicy directory for {vgid_str} -> LocalPolicy.before-upgrade ...");
+    }
     state.retired_policy = true;
     state.phase = Phase::PolicyRetired;
     state.save(&state_path)?;
-    if let Err(e) = Isc::open(&args.isc, true).and_then(|mut isc| isc.rename_policies(&vgid, true)) {
+    if retire_first
+        && let Err(e) = Isc::open(&args.isc, true).and_then(|mut isc| isc.rename_policies(&vgid, true))
+    {
         unwind_precommit(args, startup, &mut state, &state_path, &e);
         return Err(e);
     }
@@ -3073,6 +3081,7 @@ where
                 uid: args.uid,
             },
             policy::Phase::Commit,
+            true,
             |proposed| {
                 if let Some(ref mut f) = custom_personalize {
                     return f(proposed);
@@ -3163,6 +3172,13 @@ where
                 state.policy_committed = true;
                 state.phase = Phase::PolicyCommitted;
                 state.save(&state_path)?;
+                // The old generation is no longer in force. Leaving it there is
+                // untidy, not unsafe, so the handoff goes on.
+                if let Err(e) = Isc::open(&args.isc, true)
+                    .and_then(|mut isc| isc.retire_older(&vgid, &crate::hash::hex_upper(&outcome.proposed_lpnh)))
+                {
+                    warn_line!("Could not set the old policies aside ({e}). The new ones are in force.");
+                }
             }
             Ok(_) => {
                 state.policy_commit_ambiguous = true;
@@ -5442,6 +5458,8 @@ mod tests {
         decline_commit: bool,
         /// The nonce moves although the reply to 0x03 is an error.
         decline_but_move: bool,
+        /// (iSCPreboot, copy): what a power cut just before 0x03 would leave.
+        copy_at_commit: Option<(PathBuf, PathBuf)>,
         fail_after_commit: bool,
         fail_reset: bool,
         committed: bool,
@@ -5456,6 +5474,7 @@ mod tests {
                 owner_ok: false,
                 decline_commit: false,
                 decline_but_move: false,
+                copy_at_commit: None,
                 fail_after_commit: false,
                 fail_reset: false,
                 committed: false,
@@ -5490,6 +5509,11 @@ mod tests {
             assert_eq!(&req[..4], REQUEST_MAGIC);
             let op = u32::from_le_bytes(req[4..8].try_into().unwrap());
             self.ops.push(op);
+            if op == 0x03
+                && let Some((from, to)) = &self.copy_at_commit
+            {
+                fs::copy(from, to).unwrap();
+            }
             let slot = |at: usize| -> Vec<u8> {
                 let n = u64::from_le_bytes(req[at..at + 8].try_into().unwrap()) as usize;
                 req[at + 8..at + 8 + n].to_vec()
@@ -8791,6 +8815,62 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
     }
 
     #[test]
+    fn a_power_cut_before_the_commit_leaves_the_stub_its_policy() {
+        let env = build_env("cut-before-commit", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        sep.copy_at_commit = Some((env.isc_img.clone(), env.tmp.0.join("cut-commit.img")));
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        run_upgrade_with_hooks(
+            &args, &mut startup, Some(&mut sep), Some(auth),
+            Some(|proposed: [u8; 48]| {
+                fs::copy(&env.isc_img, env.tmp.0.join("cut-ticket.img"))?;
+                Ok(make_snuf_ticket_for_272(proposed))
+            }),
+            Some(|| {
+                fs::copy(&env.isc_img, env.tmp.0.join("cut-restitch.img"))?;
+                Ok(())
+            }),
+        ).unwrap();
+        let in_force = hex_upper(&[1u8; 48]);
+        let lost: Vec<_> = ["cut-ticket.img", "cut-restitch.img", "cut-commit.img"]
+            .into_iter()
+            .filter(|cut| {
+                let listing = Isc::open(&env.tmp.0.join(cut), false).unwrap().listing().unwrap();
+                !listing.get(&env.vgid).and_then(|g| g.get(&in_force)).is_some_and(|parts| {
+                    parts.contains(&Part::Main) && parts.contains(&Part::Recovery)
+                })
+            })
+            .collect();
+        assert!(lost.is_empty(), "no policy in force for the stub after a power cut at {lost:?}");
+        // The finished upgrade still ends with the old generation set aside.
+        assert!(boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
+        let live = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
+        assert_eq!(live[&env.vgid].keys().collect::<Vec<_>>(), [&hex_upper(&[2u8; 48])]);
+    }
+
+    #[test]
+    fn full_policy_refused_ticket_unwinds_with_the_policy_live() {
+        let env = build_env("refused-ticket", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        let err = run_upgrade_with_hooks(
+            &args, &mut startup, Some(&mut sep), Some(auth),
+            Some(|_: [u8; 48]| -> Result<Vec<u8>> { Err(Error::Refused("no ticket".into())) }),
+            None::<fn() -> Result<()>>,
+        ).unwrap_err();
+        assert!(matches!(err, Error::Refused(_)), "{err}");
+        assert_eq!(startup.current_default().unwrap(), env.vgid);
+        assert!(!args.state_path.as_ref().unwrap().exists());
+        assert!(!boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
+    }
+
+    #[test]
     fn full_policy_declined_by_the_enclave_can_be_rolled_back() {
         let env = build_env("full-declined", "27.2", false);
         let mut args = base_upgrade_args(&env);
@@ -8878,8 +8958,8 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
         assert!(!sep_a.ops.contains(&0x03), "{:?}", sep_a.ops);
         assert_eq!(sep_a.ops.last(), Some(&0x04));
         assert_eq!(startup_a.current_default().unwrap(), SIBLING_VGID);
-        let vgid_a = uuid_text(&env_a.vgid);
-        assert!(boot::policies_opt(&env_a.isc_img, &vgid_a).unwrap().is_none());
+        let live_a = Isc::open(&env_a.isc_img, false).unwrap().listing().unwrap();
+        assert_eq!(live_a[&env_a.vgid].keys().collect::<Vec<_>>(), [&hex_upper(&[1u8; 48])]);
         let st_a = UpgradeState::load(
             args_a.state_path.as_ref().unwrap(),
             &env_a.container_uuid,

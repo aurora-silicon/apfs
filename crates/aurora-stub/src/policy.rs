@@ -656,7 +656,7 @@ where
     F: FnOnce([u8; 48]) -> Result<Vec<u8>>,
 {
     Ok(
-        run_main_full_with_hook(sep, isc, inp, phase, personalize, |_, _| Ok(()), log)?
+        run_main_full_with_hook(sep, isc, inp, phase, false, personalize, |_, _| Ok(()), log)?
             .map(|o| o.manifest),
     )
 }
@@ -671,11 +671,15 @@ where
 /// staging journal and record the final digest while the SEP transaction is
 /// still 100% reversible via `0x04 reset`. If `before_commit` returns `Err`,
 /// nothing is written to `iSCPreboot` and the SEP transaction is reset cleanly.
+///
+/// `replace` allows a group that already has a policy for the nonce in force:
+/// it stays beside the new generation, so the group starts until the commit.
 pub fn run_main_full_with_hook<E, F, B>(
     sep: &mut E,
     isc: &mut Isc,
     inp: &Inputs<'_>,
     phase: Phase,
+    replace: bool,
     personalize: F,
     before_commit: B,
     log: &mut dyn FnMut(&str),
@@ -693,7 +697,7 @@ where
     let mut old: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, generations) in &listing {
         if *vg == inp.vgid {
-            if generations.contains_key(&bh) {
+            if !replace && generations.contains_key(&bh) {
                 refuse!(
                     "this stub's volume group already has a LocalPolicy on iSCPreboot for the nonce in force"
                 );
@@ -1585,6 +1589,7 @@ mod tests {
             &mut isc,
             &inputs(),
             Phase::Commit,
+            false,
             |p| {
                 assert_eq!(p, [2u8; 48]);
                 Ok(b"snuf-im4m".to_vec())
@@ -1619,6 +1624,7 @@ mod tests {
             &mut open(&path),
             &inputs(),
             Phase::Commit,
+            false,
             |_| Ok(b"snuf-im4m".to_vec()),
             |_, _| Err(Error::Refused("staged boot verification failed".into())),
             &mut |_| {},
