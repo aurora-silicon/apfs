@@ -681,6 +681,9 @@ impl Session {
             st.publish_or_revert(self.oid)?;
             st.begin(self.oid)?;
         }
+        if matches!(edit, Edit::SnapshotDelete) {
+            st.wait_for_queued(self.oid, DIRTY_LIMIT as u64)?;
+        }
         let open = st.open.as_ref().expect("open for editing");
         let (needed, quota_needed) = match edit {
             Edit::Unlink
@@ -1503,6 +1506,28 @@ impl State {
             self.publish_or_revert(oid)?;
             self.begin(oid)?;
         }
+    }
+
+    /// Publish checkpoints until `room` blocks are free or everything released
+    /// before now has come back. Deleting a snapshot copies every record node
+    /// it touches before it gives anything back, so a full container needs
+    /// what is already queued. It is not an error if that is less than `room`:
+    /// a small snapshot needs far less.
+    fn wait_for_queued(&mut self, oid: Oid, room: u64) -> Result<()> {
+        let until = self
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(self.reclaim_until.unwrap_or(0));
+        while self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.txn.available_data() < room && o.txn.may_reclaim(until))
+        {
+            self.publish_or_revert(oid)?;
+            self.begin(oid)?;
+        }
+        Ok(())
     }
 
     /// Advance checkpoints until the main free queue is below pressure or

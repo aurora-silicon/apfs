@@ -541,6 +541,73 @@ fn promised_blocks_excludes_already_allocated_extents() {
 }
 
 #[test]
+fn snapshot_delete_waits_for_queued_blocks_on_a_full_disk() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    const EXTENTS: u64 = 3000;
+    const PARKED: u64 = 600;
+    const LEFT: u64 = 32;
+
+    // Large enough that the queue of freed blocks takes the whole snapshot.
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 512 * 1024 * 1024]))) as Arc<dyn Device>;
+    let cx = format_container(Arc::clone(&dev), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("SnapFull")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size();
+
+    // Two files written a block at a time in turn: 6000 extent references that
+    // cannot merge, so at least 50 leaves.
+    let ids = [b"a", b"b"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    });
+    let block = vec![0x5au8; bs];
+    for i in 0..EXTENTS {
+        for id in ids {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, id, offset, &block)
+                })
+                .expect("write");
+        }
+    }
+    session.create_snapshot(b"s").expect("snapshot");
+    session.unlink(ROOT_DIR, b"a").expect("unlink a");
+    session.sync().expect("sync");
+    drop(session);
+
+    // Let everything queued come back, then leave LEFT blocks free and PARKED
+    // more waiting in the free queue.
+    let mut cx = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+    for _ in 0..6 {
+        cx = cx.begin().expect("begin").commit().expect("commit").1;
+    }
+    let mut txn = cx.begin().expect("begin fill");
+    let parked = txn.alloc_data(PARKED).expect("park");
+    let mut step = 1 << 14;
+    while txn.free_blocks() > LEFT {
+        let n = step.min(txn.free_blocks() - LEFT);
+        if txn.alloc_data(n).is_err() {
+            assert!(step > 1, "fill");
+            step /= 2;
+        }
+    }
+    cx = txn.commit().expect("commit fill").1;
+    let mut txn = cx.begin().expect("begin release");
+    txn.free(parked, PARKED).expect("release");
+    cx = txn.commit().expect("commit release").1;
+
+    let session = Session::open(cx, oid, None, false).expect("open full");
+    session
+        .delete_snapshot(b"s")
+        .expect("the queued blocks are enough to delete the snapshot");
+    assert!(!session.is_broken());
+    assert!(session.snapshots().expect("list").is_empty());
+}
+
+#[test]
 fn snapshot_edits_publish_atomically_before_releasing_lock() {
     let Some(image) = corpus("written.img") else {
         eprintln!("skipping: harness/corpus/written.img not built");
