@@ -553,6 +553,11 @@ int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 				  !IS_ALIGNED(min(iattr->ia_size, oldsize),
 					      i_blocksize(inode));
 
+		/*
+		 * Clearing the tail dirties data. Before the invalidate lock,
+		 * which a write's source buffer may fault on.
+		 */
+		guard(percpu_read)(&APFS_SB(inode->i_sb)->dirty_write_sem);
 		if (tail_write ||
 		    (iattr->ia_size &&
 		     (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED))) {
