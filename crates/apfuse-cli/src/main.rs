@@ -93,7 +93,7 @@ fn usage() -> ExitCode {
          snapshot delete <name> <image>   let a snapshot go\n  \
          format [--name=N] [--role=R] [--case-sensitive] [--block-size=B] [--blocks=N] [--max-volumes=M] [--uuid=U] [--force] <image>\n  \
          volume create <name> [--role=R] [--group=U|--group-with=S|U] [--case-sensitive] [--reserve=N] [--quota=N] [--uuid=U] <image>\n  \
-         volume delete (--volume=SLOT|--volume_uuid=UUID) <image>\n  \
+         volume delete (--volume=SLOT|--volume_uuid=UUID) [--force] <image>\n  \
          resize <blocks> <image>          grow or shrink a container to <blocks> blocks\n"
     );
     ExitCode::from(2)
@@ -205,7 +205,11 @@ fn main() -> ExitCode {
                 (cmd == "format" || (cmd == "volume" && volume_subcmd == Some("create")))
                     && value.is_none()
             }
-            "force" => cmd == "format" && value.is_none(),
+            "force" => {
+                (cmd == "format"
+                    || (cmd == "volume" && matches!(volume_subcmd, Some("delete" | "rm"))))
+                    && value.is_none()
+            }
             "group" | "group-with" | "reserve" | "quota" => {
                 cmd == "volume"
                     && volume_subcmd == Some("create")
@@ -527,7 +531,7 @@ fn main() -> ExitCode {
                 if slot.is_none() && uuid.is_none() {
                     return usage();
                 }
-                volume_delete_cmd(dev, selector)
+                volume_delete_cmd(dev, selector, has("force"))
             }
             _ => return usage(),
         },
@@ -1984,11 +1988,41 @@ fn volume_create_cmd(
     Ok(())
 }
 
-fn volume_delete_cmd(dev: Arc<dyn Device>, selector: VolumeSelector) -> apfuse_core::Result<()> {
+fn volume_delete_cmd(
+    dev: Arc<dyn Device>,
+    selector: VolumeSelector,
+    force: bool,
+) -> apfuse_core::Result<()> {
+    use apfuse_core::volume_select::LookupError;
     let cx = Arc::new(apfuse_fs::keybag::open(dev)?);
+    let (slot, _) = selector
+        .resolve(cx.superblock(), |slot, _| {
+            Ok(apfuse_fs::Volume::superblock_in_slot(&cx, slot)?.vol_uuid)
+        })
+        .map_err(|e| match e {
+            LookupError::NotFound => apfuse_core::Error::NotFound,
+            LookupError::DuplicateUuid => apfuse_core::Error::Malformed("duplicate volume UUID"),
+            LookupError::Read(err) => err,
+        })?;
+    let sb = apfuse_fs::Volume::superblock_in_slot(&cx, slot)?;
+    let what = format!(
+        "volume {} (slot={slot}, uuid={}, role={})",
+        String::from_utf8_lossy(sb.name()),
+        fmt_uuid(&sb.vol_uuid),
+        sb.role().label(),
+    );
+    // macOS gives its system volumes a role or puts them in a volume group. It
+    // doesn't start without some of them, and a slot number is easy to mistype.
+    if !force && (sb.role() != apfuse_core::volume::VolumeRole::NONE || sb.group_id().is_some()) {
+        eprintln!(
+            "apfuse: {what} may belong to macOS, and deleting it would destroy it; \
+             pass --force if that is what you want"
+        );
+        return Err(apfuse_core::Error::NotPermitted);
+    }
     let next = apfuse_fs::manage::delete_volume(&cx, selector)?;
     println!(
-        "deleted volume at xid {} ({} volumes remaining)",
+        "deleted {what} at xid {} ({} volumes remaining)",
         next.xid(),
         next.volume_slots().len(),
     );
@@ -2283,5 +2317,37 @@ mod tests {
             xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").is_err(),
             "xart_map must reject physical extents shared in extentref_tree"
         );
+    }
+
+    #[test]
+    fn deleting_a_macos_volume_needs_force() {
+        let dev = || {
+            let mem: Arc<dyn Device> = Arc::new(MemDev(Mutex::new(vec![0; 64 << 20])));
+            let plain = VolumeOptions::new("Plain");
+            let opts = FormatOptions {
+                initial_volume: Some(plain),
+                max_file_systems: Some(4),
+                ..FormatOptions::default()
+            };
+            let cx = format_container(Arc::clone(&mem), opts).unwrap();
+            let mut boot = VolumeOptions::new("Preboot");
+            boot.role = apfuse_core::volume::VolumeRole::PREBOOT;
+            let (_, cx) = apfuse_fs::manage::create_volume(&cx, boot).unwrap();
+            let mut grouped = VolumeOptions::new("Grouped");
+            grouped.volume_group_id = Some([7; 16]);
+            apfuse_fs::manage::create_volume(&cx, grouped).unwrap();
+            mem
+        };
+        let slots = |mem: &Arc<dyn Device>| Container::open(Arc::clone(mem)).unwrap().volume_slots().len();
+        let at = |slot| VolumeSelector { slot: Some(slot), uuid: None };
+        let mem = dev();
+        for slot in [1, 2] {
+            let err = volume_delete_cmd(Arc::clone(&mem), at(slot), false).unwrap_err();
+            assert!(matches!(err, apfuse_core::Error::NotPermitted), "{err}");
+        }
+        assert_eq!(slots(&mem), 3);
+        volume_delete_cmd(Arc::clone(&mem), at(0), false).unwrap();
+        volume_delete_cmd(Arc::clone(&mem), at(1), true).unwrap();
+        assert_eq!(slots(&mem), 1);
     }
 }
