@@ -144,7 +144,7 @@ impl Container {
         if self.device().is_read_only() || self.superblock().unsupported_rocompat() != 0 {
             return Err(Error::ReadOnly);
         }
-        if self.superblock().is_fusion() {
+        if self.is_fusion() {
             return Err(Error::Unsupported {
                 feature: "writing a Fusion container",
                 bits: self.superblock().incompatible_features.get(),
@@ -649,6 +649,12 @@ impl Transaction {
 
     pub fn reclaim_until(&self) -> Xid {
         self.alloc.reclaim_until()
+    }
+
+    /// Whether another checkpoint can still bring back blocks released before
+    /// `until` was taken from [`reclaim_until`](Self::reclaim_until).
+    pub fn may_reclaim(&self, until: Xid) -> bool {
+        self.xid < until || self.alloc.reclaim_behind()
     }
 
     pub fn queue_pressure(&self) -> bool {

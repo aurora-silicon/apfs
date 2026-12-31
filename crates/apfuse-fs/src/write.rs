@@ -309,6 +309,17 @@ pub struct VolumeWriter {
     pub(crate) prealloc: crate::collections::BTreeMap<u64, crate::runs::RunSet>,
 }
 
+/// Management operations can modify a volume without opening a catalog writer.
+pub(crate) fn check_volume_write_features(sb: &ApfsSuperblock) -> Result<()> {
+    if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
+        return Err(Error::ReadOnly);
+    }
+    if !sb.valid_key_upgrade_layout() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
+    Ok(())
+}
+
 impl VolumeWriter {
     /// Open one writer and give its allocator access to the selected volume's
     /// reserve. Unbound container transactions protect every volume's reserve.
@@ -323,9 +334,7 @@ impl VolumeWriter {
     #[inline(never)]
     pub fn open(cx: &Container, volume_oid: Oid) -> Result<Self> {
         let sb = crate::Volume::superblock_of(cx, volume_oid, cx.xid())?;
-        if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
-            return Err(Error::ReadOnly);
-        }
+        check_volume_write_features(&sb)?;
         let address = cx.resolve_at(cx.omap(), volume_oid, cx.xid())?;
         let superblock_template = cx.read_checked(address, ObjType::FS)?;
         // An encrypted volume can be written once its key is in hand. A
@@ -354,6 +363,11 @@ impl VolumeWriter {
                 feature: "encryption rolling in progress",
                 bits: sb.er_state_oid.get(),
             });
+        }
+        if sb.has_key_upgrade_tree() {
+            let paddr = sb.key_upgrade_tree_oid.get() as Paddr;
+            let block = cx.read_checked(paddr, ObjType::BTREE)?;
+            validate_key_upgrade_root(paddr, &block)?;
         }
         let omap_header = sb.omap_oid.get() as Paddr;
         let omap = cx.load_omap(omap_header)?;
@@ -748,6 +762,88 @@ impl VolumeWriter {
             txn.free_owned(at, 1, self.volume_oid)?;
         }
         self.note_owned_blocks(-(nodes.len() as i64))
+    }
+
+    /// Number of blocks needed to deep-copy this volume's physical key-upgrade
+    /// tree on snapshot creation, or zero when the volume has none.
+    pub(crate) fn key_upgrade_tree_node_budget(&self, txn: &Transaction) -> Result<u64> {
+        if !self.sb.valid_key_upgrade_layout() {
+            return Err(Error::Malformed("invalid key-upgrade tree layout"));
+        }
+        let root = self.sb.key_upgrade_tree_oid.get() as Paddr;
+        if root == 0 {
+            return Ok(0);
+        }
+        let block = txn.read(root)?;
+        let info = validate_key_upgrade_root(root, &block)?;
+        let count = info.node_count.get();
+        if count == 0 || count > txn.container().block_count() {
+            return Err(Error::Malformed("key-upgrade tree node count out of range"));
+        }
+        Ok(count)
+    }
+
+    /// Deep-copy the volume's physical key-upgrade rolling B-tree (`incompat
+    /// 0x40`, `o_subtype = 0x20`) into newly allocated physical blocks.
+    ///
+    /// Validates the entire source tree before allocating any blocks, then
+    /// copies nodes post-order so every internal child pointer is rewritten to
+    /// its newly allocated child block and each node's `o_oid`, `o_xid`, and
+    /// Fletcher-64 checksum are updated.
+    pub(crate) fn deep_copy_key_upgrade_tree(
+        &mut self,
+        txn: &mut Transaction,
+        old_root: Paddr,
+    ) -> Result<Paddr> {
+        use alloc::collections::BTreeMap;
+
+        if old_root == 0 {
+            return Err(Error::Malformed("missing key-upgrade tree root"));
+        }
+        let (info, nodes) = key_upgrade_tree_nodes(old_root, |at| txn.read(at))?;
+        let xid = txn.xid();
+        let mut remapped: BTreeMap<Paddr, Paddr> = BTreeMap::new();
+
+        // `nodes` is pre-order (every parent before its children), so
+        // iterating in reverse allocates and maps every child before its parent.
+        for &old_paddr in nodes.iter().rev() {
+            let src = txn.read(old_paddr)?;
+            let node = node_view(&src, &info)?;
+            let new_paddr = txn.alloc(1)?;
+            let mut dst = txn.take_block();
+            dst.copy_from_slice(&src);
+            {
+                let hdr = pod::read_mut::<ObjPhys>(&mut dst)
+                    .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+                hdr.oid = U64::new(new_paddr as u64);
+                hdr.xid = U64::new(xid);
+            }
+            if !node.is_leaf() {
+                for i in 0..node.len() {
+                    let old_child = node
+                        .child(i)
+                        .ok_or(Error::Malformed("key-upgrade index child missing"))?
+                        as Paddr;
+                    let &new_child = remapped
+                        .get(&old_child)
+                        .ok_or(Error::Malformed("key-upgrade child missing from copy map"))?;
+                    let range = node
+                        .value_range(i)
+                        .filter(|r| r.len() == apfuse_core::btree::CHILD_PTR_LEN)
+                        .ok_or(Error::Malformed("invalid key-upgrade index child slot"))?;
+                    dst[range].copy_from_slice(pod::as_bytes(&U64::new(new_child as u64)));
+                }
+            }
+            apfuse_core::checksum::seal(&mut dst);
+            txn.stage(new_paddr, dst)?;
+            remapped.insert(old_paddr, new_paddr);
+        }
+
+        self.note_owned_blocks(nodes.len() as i64)?;
+        remapped
+            .get(&old_root)
+            .copied()
+            .ok_or(Error::Malformed("key-upgrade tree root missing after copy"))
     }
 
     /// Every mapping in the volume's object map, oldest transaction first.
@@ -1164,6 +1260,92 @@ fn exact_value<'b>(
             _ => None,
         },
     )
+}
+
+fn validate_key_upgrade_root(root: Paddr, block: &Block) -> Result<BtreeInfo> {
+    let hdr = pod::read::<ObjPhys>(block)
+        .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+    if !hdr.storage().is_physical()
+        || hdr.oid.get() != root as u64
+        || hdr.kind() != ObjType::BTREE
+        || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+    {
+        return Err(Error::Malformed("invalid key-upgrade tree header"));
+    }
+    let info = tree_info(block)?;
+    if info.fixed.key_size.get() != 8
+        || info.fixed.val_size.get() != 24
+        || info.is_hashed()
+        || info.child_noheader()
+    {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
+    let node = node_view(block, &info)?;
+    if !node.is_root() || !node.is_fixed() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
+    Ok(info)
+}
+
+/// Every node of a physical key-upgrade rolling B-tree (`incompat 0x40`,
+/// `o_subtype = 0x20`, fixed 8-byte keys / 24-byte values), validated in full.
+pub(crate) fn key_upgrade_tree_nodes(
+    root: Paddr,
+    mut read: impl FnMut(Paddr) -> Result<crate::sync::Arc<Block>>,
+) -> Result<(BtreeInfo, Vec<Paddr>)> {
+    if root == 0 {
+        return Err(Error::Malformed("missing key-upgrade tree root"));
+    }
+    let root_block = read(root)?;
+    let info = validate_key_upgrade_root(root, &root_block)?;
+    let nodes = physical_tree_nodes(root, |at| {
+        let block = read(at)?;
+        let expected = if at == root {
+            ObjType::BTREE
+        } else {
+            ObjType::BTREE_NODE
+        };
+        let hdr = pod::read::<ObjPhys>(&block)
+            .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+        if !hdr.storage().is_physical()
+            || hdr.oid.get() != at as u64
+            || hdr.kind() != expected
+            || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+        {
+            return Err(Error::Malformed("invalid key-upgrade tree node"));
+        }
+        let node = node_view(&block, &info)?;
+        if !node.is_fixed() {
+            return Err(Error::Malformed("non-fixed key-upgrade tree node"));
+        }
+        if node.len() > node.capacity() {
+            return Err(Error::Malformed("key-upgrade tree node key count exceeds table"));
+        }
+        if !node.is_leaf() {
+            let mut slots = Vec::with_capacity(node.len());
+            for i in 0..node.len() {
+                let child = node
+                    .child(i)
+                    .ok_or(Error::Malformed("key-upgrade index child missing"))?;
+                let range = node
+                    .value_range(i)
+                    .ok_or(Error::Malformed("invalid key-upgrade index child slot"))?;
+                if child == 0 || range.len() != apfuse_core::btree::CHILD_PTR_LEN {
+                    return Err(Error::Malformed("invalid key-upgrade index child pointer"));
+                }
+                slots.push((range.start, range.end));
+            }
+            slots.sort_unstable_by_key(|&(start, _)| start);
+            if slots.windows(2).any(|w| w[0].1 > w[1].0) {
+                return Err(Error::Malformed("overlapping key-upgrade index child slots"));
+            }
+        }
+        Ok(block)
+    })?;
+    if info.node_count.get() != nodes.len() as u64 {
+        return Err(Error::Malformed("key-upgrade tree node count mismatch"));
+    }
+    Ok((info, nodes))
 }
 
 /// Every node of a physical tree, each parent before its children.

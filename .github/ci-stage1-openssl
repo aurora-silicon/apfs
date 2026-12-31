@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Ubuntu 24.04 ships OpenSSL 3.0. Use the Debian 13 amd64 CLI and libraries
+# together, without replacing system libraries.
+set -euo pipefail
+dir=$(mktemp -d "$RUNNER_TEMP/stage1-openssl.XXXXXXXX")
+cd "$dir"
+for name in openssl libssl3t64; do
+  package="${name}_3.5.10-1~deb13u1_amd64.deb"
+  curl -fsSL --retry 3 "https://deb.debian.org/debian/pool/main/o/openssl/$package" -o "$name.deb"
+done
+sha256sum -c <<'SUMS'
+e525d011b6f9911b831260b9204e421c0fc1c3bf007b0070d4928ee7f7f4b890  openssl.deb
+0637cf06d62cb22ef7b285b2e9b43a2ad6c27efcd6cc477e4b17115ded573031  libssl3t64.deb
+SUMS
+for package in openssl.deb libssl3t64.deb; do
+  ar p "$package" data.tar.xz | tar -xJf -
+done
+mkdir bin
+cat > bin/openssl <<'CLI'
+#!/usr/bin/env bash
+root=$(dirname "$0")/..
+export LD_LIBRARY_PATH="$root/usr/lib/x86_64-linux-gnu"
+exec "$root/usr/bin/openssl" "$@"
+CLI
+chmod +x bin/openssl
+bin/openssl version
+echo "AURORA_TEST_OPENSSL=$dir/bin/openssl" >> "$GITHUB_ENV"

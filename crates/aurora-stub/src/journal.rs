@@ -166,7 +166,7 @@ impl Journal {
     /// Return the original step count before an interrupted undo. Only an
     /// inverse of the newest recorded step can be settled as part of a retry.
     pub fn undo_prefix_len(&self) -> Result<usize> {
-        use crate::edit::{Op, inverse};
+        use crate::edit::{Content, Op, inverse};
         let count = self.steps.len();
         let Some(last) = self.steps.last().filter(|s| s.xid.is_none()) else {
             return Ok(count);
@@ -188,6 +188,10 @@ impl Journal {
                 (Op::Rename { from, to }, Done::Rename { from: f, to: t }) => {
                     from == f && to == t
                 }
+                (
+                    Op::Write { path, content: Content::Packed(saved), mode },
+                    Done::Write { path: p, size, sha256, mode: m },
+                ) => path == p && mode == m && saved.size == *size && saved.sha256 == *sha256,
                 _ => false,
             })
         {
@@ -344,7 +348,7 @@ fn nothing_landed(stub: &Stub, step: &Step) -> Result<bool> {
             (Some(path), None)
         }
         Done::Rename { from, to } => (Some(to), Some(from)),
-        Done::Remove { path, .. } => (None, Some(path)),
+        Done::Remove { path, .. } | Done::SetAside { path, .. } => (None, Some(path)),
     };
     let exists = |p: &String| -> Result<bool> { Ok(stub.find(step.role, p)?.is_some()) };
     Ok(absent.map_or(Ok(true), |p| exists(p).map(|e| !e))? && present.map_or(Ok(true), exists)?)
@@ -364,6 +368,13 @@ fn format_op(op: &Done) -> String {
         Done::Symlink { path, target } => format!("symlink\t{path}\t{target}"),
         Done::Rename { from, to } => format!("rename\t{from}\t{to}"),
         Done::Remove { path, entries } => format!("remove\t{path}\t{entries}"),
+        Done::SetAside { path, saved, mode } => format!(
+            "setaside\t{path}\t{}\t{}\t{mode:o}\t{}\t{}",
+            saved.size,
+            crate::hash::hex(&saved.sha256),
+            saved.stored,
+            saved.path.display()
+        ),
     }
 }
 
@@ -386,12 +397,53 @@ fn parse_op(f: &[&str]) -> Option<Done> {
             from: from.to_string(),
             to: to.to_string(),
         },
+        ["setaside", path, size, sha256, mode, stored, saved] => Done::SetAside {
+            path: path.to_string(),
+            saved: crate::pack::Packed {
+                path: saved.into(),
+                size: size.parse().ok()?,
+                sha256: parse_hex(sha256)?,
+                stored: stored.parse().ok()?,
+            },
+            mode: u16::from_str_radix(mode, 8).ok()?,
+        },
         ["remove", path, entries] => Done::Remove {
             path: path.to_string(),
             entries: entries.parse().ok()?,
         },
         _ => return None,
     })
+}
+
+/// Keep every stale journal, even when the clock repeats a second.
+/// Only called at commit after the caller has established staleness.
+pub(crate) fn archive_stale(path: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    archive_stale_at(path, stamp)
+}
+
+fn archive_stale_at(path: &Path, stamp: u64) -> Result<PathBuf> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".stale-{stamp}"));
+    let mut kept = PathBuf::from(&name);
+    let mut suffix = 0u64;
+    loop {
+        match archive_exclusive(path, &kept) {
+            Ok(()) => {
+                sync_dir(path)?;
+                return Ok(kept);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.checked_add(1).ok_or(e)?;
+                let mut next = name.clone();
+                next.push(format!(".{suffix}"));
+                kept = next.into();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -450,6 +502,32 @@ mod tests {
             Err(Error::Refused(reason)) if reason.contains(":2: malformed journal")
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), bad_step);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_archive_retries_collisions_but_not_a_missing_source() {
+        let dir = std::env::temp_dir().join(format!("stale-archive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let live = dir.join("update.journal");
+        let first = dir.join("update.journal.stale-42");
+        let second = dir.join("update.journal.stale-42.1");
+        let third = dir.join("update.journal.stale-42.2");
+        fs::write(&live, b"first").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), first);
+        fs::write(&live, b"second").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), second);
+        fs::write(&live, b"third").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), third);
+
+        // Restart after the move, before any new journal was created.
+        assert!(!live.exists());
+        assert!(matches!(archive_stale_at(&live, 42),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(second).unwrap(), b"second");
+        assert_eq!(fs::read(third).unwrap(), b"third");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 

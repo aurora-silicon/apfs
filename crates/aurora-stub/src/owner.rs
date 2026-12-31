@@ -165,6 +165,12 @@ fn refuse_stub_system(cx: &Container, group: &[u8; 16], path: &Path) -> Result<(
         if sb.role() != VolumeRole::SYSTEM || sb.group_id() != Some(group) {
             continue;
         }
+        // A stub's System is never sealed. macOS's is, and its live copy often
+        // has a broken seal after an update, which makes it unreadable here:
+        // macOS starts from a snapshot of it.
+        if sb.is_sealed() {
+            continue;
+        }
         let vol = Volume::open(cx, oid)?;
         for marker in [IAPM, IAPM_OFF, SV_OFF].into_iter().chain(APPS) {
             if crate::stub::find(&vol, marker)?.is_some() {
@@ -195,8 +201,50 @@ pub fn owner_candidates(preboot: &Path, group: &[u8; 16]) -> Result<Vec<[u8; 16]
     Ok(uuids_in(&bytes))
 }
 
+/// The account names of `users`, as CryptoUserInfo gives them.
+fn owner_names(preboot: &Path, group: &[u8; 16], users: &[[u8; 16]]) -> Vec<String> {
+    let file = preboot.join(uuid_text(group)).join("var/db/CryptoUserInfo.plist");
+    let doc = std::fs::read(file).ok().and_then(|b| crate::plist::parse_any(&b).ok());
+    let name = |user: &[u8; 16]| match doc.as_ref()?.string_at(&[&uuid_text(user), "ShortName"]) {
+        Some(n) if !n.is_empty() && !n.chars().any(char::is_control) => Some(n.to_owned()),
+        _ => None,
+    };
+    users.iter().map(|u| name(u).unwrap_or_else(|| uuid_text(u))).collect()
+}
+
+/// The users that can approve a new boot policy: a FileVault recovery key and
+/// accounts without administrator rights are listed too, and can't.
+fn administrators(preboot: &Path, group: &[u8; 16], users: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+    let file = preboot.join(uuid_text(group)).join("var/db/AdminUserRecoveryInfo.plist");
+    let admins = std::fs::read(file).map(|b| uuids_in(&b)).unwrap_or_default();
+    let some: Vec<_> = users.iter().copied().filter(|u| admins.contains(u)).collect();
+    if some.is_empty() { users } else { some }
+}
+
+/// Let the person at the terminal pick one of `names`.
+fn ask_owner(names: &[String]) -> Result<Option<usize>> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(None);
+    }
+    eprintln!("This Mac has several administrators. Whose macOS password do you want to use?");
+    for (i, name) in names.iter().enumerate() {
+        eprintln!("  {}) {name}", i + 1);
+    }
+    eprint!("Number: ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let picked = line.trim().parse::<usize>().ok().filter(|n| (1..=names.len()).contains(n));
+    let Some(picked) = picked else {
+        refuse!("no macOS account chosen. Nothing was changed");
+    };
+    Ok(Some(picked - 1))
+}
+
 /// The owner `policy` and `owner-sync` act for: `explicit` when given, else
-/// the only user macOS lists in CryptoUserInfo.
+/// the only administrator macOS lists in CryptoUserInfo, else the one the
+/// person at the terminal picks.
 pub fn choose_owner(
     preboot: &Path,
     group: &[u8; 16],
@@ -205,13 +253,26 @@ pub fn choose_owner(
     if let Some(u) = explicit {
         return Ok(u);
     }
-    match owner_candidates(preboot, group)?.as_slice() {
-        [one] => Ok(*one),
-        many => refuse!(
-            "macOS lists {} users; name the owner with --owner",
-            many.len()
-        ),
-    }
+    let users = administrators(preboot, group, owner_candidates(preboot, group)?);
+    let names = owner_names(preboot, group, &users);
+    let at = match users.as_slice() {
+        [] => refuse!("macOS lists no user who can approve this; name the owner with --owner"),
+        [_] => 0,
+        many => match ask_owner(&names)? {
+            Some(at) => at,
+            None => refuse!(
+                "macOS lists {} users; name the owner with --owner:\n{}",
+                many.len(),
+                many.iter()
+                    .zip(&names)
+                    .map(|(u, n)| format!("  {}  {n}", uuid_text(u)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        },
+    };
+    println!("  Mac owner:       {} (macOS account)", names[at]);
+    Ok(users[at])
 }
 
 /// The user lists bputil reads from a group's Preboot `var/db` in a 1TR to
@@ -733,6 +794,7 @@ mod tests {
                 Op::Rename { from, to } => format!("rename {from} -> {to}"),
                 Op::Symlink { path, .. } => format!("link {path}"),
                 Op::Remove { path } => format!("rm {path}"),
+                Op::SetAside { path, .. } => format!("set aside {path}"),
             })
             .collect()
     }
@@ -860,6 +922,65 @@ mod tests {
         src.pop();
         let e = OwnerFiles::new(owner, src).err().unwrap();
         assert!(e.to_string().contains("has no var/db/CryptoUserInfo.plist"), "{e}");
+    }
+
+    #[test]
+    fn only_administrators_can_be_the_owner_and_names_are_shown() {
+        let dir = TestDir::new("owner-choice");
+        let group = parse_uuid(HD_GROUP).unwrap();
+        let id = |s: &str| parse_uuid(s).unwrap();
+        let db = dir.0.join(HD_GROUP).join("var/db");
+        // A recovery key or a second account that isn't an administrator.
+        test_preboot_owner_files(&dir.0, &group, &[OLD, OWNER]);
+        std::fs::write(
+            db.join("AdminUserRecoveryInfo.plist"),
+            test_owner_plist("AdminUserRecoveryInfo.plist", &[OWNER]),
+        )
+        .unwrap();
+        assert_eq!(choose_owner(&dir.0, &group, None).unwrap(), id(OWNER));
+        assert_eq!(choose_owner(&dir.0, &group, Some(id(OLD))).unwrap(), id(OLD));
+        assert_eq!(owner_names(&dir.0, &group, &[id(OWNER), id(OLD)]), ["u1", "u0"]);
+        // Two administrators: without a terminal, name both.
+        test_preboot_owner_files(&dir.0, &group, &[OLD, OWNER]);
+        let users = administrators(&dir.0, &group, owner_candidates(&dir.0, &group).unwrap());
+        assert_eq!(users, [id(OLD), id(OWNER)]);
+        // Without that file, everyone listed stays a candidate.
+        std::fs::remove_file(db.join("AdminUserRecoveryInfo.plist")).unwrap();
+        assert_eq!(administrators(&dir.0, &group, users.clone()), users);
+    }
+
+    /// macOS's live System often has a broken seal: it starts from a snapshot.
+    #[test]
+    fn a_sealed_system_volume_is_never_opened() {
+        use apfuse_fs::Device;
+        use std::os::unix::fs::FileExt;
+        let dir = TestDir::new("broken-seal");
+        let img = dir.0.join("macos.img");
+        let (data, group) = (parse_uuid(HD_DATA).unwrap(), parse_uuid(HD_GROUP).unwrap());
+        test_macos_container(&img, &[("Macintosh HD", data, group)]);
+        let (paddr, block) = {
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+            let cx = Container::open(dev).unwrap();
+            let system = cx.volume_slots().into_iter().map(|(_, oid)| oid).find(|&oid| {
+                Volume::superblock_of(&cx, oid, cx.xid()).unwrap().role() == VolumeRole::SYSTEM
+            });
+            let paddr = cx.resolve_at(cx.omap(), system.unwrap(), cx.xid()).unwrap();
+            (paddr as u64, cx.block_size() as u64)
+        };
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&img).unwrap();
+        let mut sb = vec![0; block as usize];
+        file.read_exact_at(&mut sb, paddr * block).unwrap();
+        // The sealed flag, with integrity metadata that can't be read.
+        let flags = u64::from_le_bytes(sb[56..64].try_into().unwrap()) | 0x20;
+        sb[56..64].copy_from_slice(&flags.to_le_bytes());
+        apfuse_core::checksum::seal(&mut sb);
+        file.write_all_at(&sb, paddr * block).unwrap();
+        drop(file);
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(&img, true).unwrap());
+        let cx = Container::open(dev).unwrap();
+        let unreadable = cx.volume_slots().into_iter().filter(|&(_, o)| Volume::open(&cx, o).is_err());
+        assert_eq!(unreadable.count(), 1);
+        assert_eq!(macos_data_volume(&img, Some(group)).unwrap(), (data, group));
     }
 
     const HD_DATA: &str = "D0000000-0000-4000-8000-0000000000A1";

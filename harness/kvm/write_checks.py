@@ -24,6 +24,8 @@ with the status they add up to.
                 a model of the file
     concurrent  several processes changing the volume at once
     torture     trees unpacked, copied and synchronised, and a git repository
+    snapshot    a snapshot named `frozen`, then changes to all it holds;
+                `verify` checks the live volume, `frozen` the snapshot's mount
     errors      (write only) device errors under data and checkpoint writes
     crash       (write only) a workload that runs until the guest is killed
     survived    (verify) what the crash left durable is there
@@ -57,6 +59,7 @@ KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE = 0x01, 0x02, 0x10
 RENAME_NOREPLACE, RENAME_EXCHANGE = 1, 2
 FICLONE, FICLONERANGE = 0x40049409, 0x4020940D
 FS_IOC_FIEMAP = 0xC020660B
+APFS_IOC_SNAP_CREATE = 0x41084101
 FIEMAP_FLAG_SYNC = 1
 FIEMAP_EXTENT_LAST, FIEMAP_EXTENT_UNKNOWN, FIEMAP_EXTENT_DELALLOC = 1, 2, 4
 SEEK_DATA, SEEK_HOLE = 3, 4
@@ -266,6 +269,64 @@ def basic(mode, mnt):
     fsync_path(root)
     save("basic", manifest(root))
     return check(True, "basic: written")
+
+
+# --------------------------------------------------------------- snapshot
+
+def snapshot(mode, mnt):
+    root = os.path.join(mnt, "snapshot")
+    if mode == "frozen":
+        expect_errno(errno.EROFS, os.mkdir, os.path.join(root, "new"))
+        return same_manifest("snapshot: the snapshot holds what it froze",
+                             load("snapshot-frozen"), manifest(root))
+    if mode == "verify":
+        return same_manifest("snapshot: the live volume holds what came after",
+                             load("snapshot-live"), manifest(root))
+    os.makedirs(os.path.join(root, "dir/deep"))
+    names = ["kept", "patched", "grown", "cut", "punched", "removed", "replaced", "moved",
+             "dir/deep/removed"]
+    for i, name in enumerate(names):
+        with open(os.path.join(root, name), "wb") as f:
+            f.write(pattern(f"frozen {name}", 300_000 * i + 5000))
+    with open(os.path.join(root, "sparse"), "wb") as f:
+        f.seek(3 * MIB)
+        f.write(pattern("frozen sparse", 70_000))
+    for name, value in (("user.small", b"frozen"), ("user.large", pattern("frozen x", 20_000))):
+        os.setxattr(os.path.join(root, "kept"), name, value)
+    os.sync()
+    # Written, and not yet written back when the snapshot is taken.
+    with open(os.path.join(root, "dirty"), "wb") as f:
+        f.write(pattern("frozen dirty", 200_000))
+    frozen = manifest(root)
+    fd = os.open(mnt, os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.ioctl(fd, APFS_IOC_SNAP_CREATE, struct.pack("=II256s", 0, 0, b"frozen"))
+    os.close(fd)
+    if manifest(root) != frozen:
+        fail("taking a snapshot changed the live volume")
+
+    for name, at in (("patched", 100_001), ("grown", 600_000), ("dirty", 4096), ("sparse", MIB)):
+        with open(os.path.join(root, name), "r+b") as f:
+            f.seek(at)
+            f.write(pattern(f"live {name}", 150_000))
+    os.truncate(os.path.join(root, "cut"), 4000)
+    fd = os.open(os.path.join(root, "punched"), os.O_RDWR)
+    fallocate(fd, PUNCH_HOLE | KEEP_SIZE, 65_536, 262_144)
+    os.close(fd)
+    os.unlink(os.path.join(root, "removed"))
+    shutil.rmtree(os.path.join(root, "dir"))
+    with open(os.path.join(root, "replacement"), "wb") as f:
+        f.write(pattern("live replaced", 90_000))
+    os.rename(os.path.join(root, "replacement"), os.path.join(root, "replaced"))
+    os.rename(os.path.join(root, "moved"), os.path.join(root, "moved away"))
+    os.setxattr(os.path.join(root, "kept"), "user.large", pattern("live x", 30_000))
+    os.removexattr(os.path.join(root, "kept"), "user.small")
+    # New data where the volume has just let blocks go, had it been free to.
+    with open(os.path.join(root, "after"), "wb") as f:
+        f.write(pattern("live after", 6 * MIB))
+    os.sync()
+    save("snapshot-frozen", frozen)
+    save("snapshot-live", manifest(root))
+    return check(True, "snapshot: taken, and the live volume changed")
 
 
 # ------------------------------------------------------------------ names
@@ -894,7 +955,7 @@ CHECKS = {
     "basic": basic, "names": names, "openfiles": openfiles, "fallocate": fallocate_check,
     "clone": clone, "dirty": dirty, "mmap": mmap_check, "fsx": fsx,
     "concurrent": concurrent, "torture": torture, "errors": errors, "crash": crash,
-    "survived": survived,
+    "survived": survived, "snapshot": snapshot,
 }
 
 

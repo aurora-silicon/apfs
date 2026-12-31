@@ -32,6 +32,9 @@ const ARCHIVE_LIMIT: u64 = 64 << 20;
 #[derive(Clone, Debug)]
 pub struct ResolvedStage1 {
     pub bytes: Vec<u8>,
+    /// Paired Mach-O boot object (`aura-boot.macho`) when the resolved release
+    /// archive or directory provides one alongside raw `aura.bin`.
+    pub macho_bytes: Option<Vec<u8>>,
     pub format: Format,
     #[allow(dead_code)]
     pub sha256: [u8; 32],
@@ -83,7 +86,10 @@ pub fn resolve(spec: &Stage1Spec) -> Result<ResolvedStage1> {
     // Reserve the channel selector even if the working directory has a file
     // named latest. An explicit ./latest remains a local path.
     let latest = target.eq_ignore_ascii_case("latest");
-    if !latest && !target.contains("://") && local_path.exists() {
+    // Likewise a release tag (v1.0.0b20) names a release, never a file in
+    // the working directory; ./v1.0.0b20 does.
+    let tag = !custom_path(target) && parse_aura_version(target).is_some();
+    if !latest && !tag && !target.contains("://") && local_path.exists() {
         return resolve_local_path(local_path, spec.format, expected_override);
     }
 
@@ -168,11 +174,27 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
         refuse!("use an explicit path such as ./build/ for a custom Stage 1");
     }
     let mut path = Path::new(value).to_owned();
-    if path.is_dir() {
+    let is_dir = path.is_dir();
+    if is_dir {
         path.push("aura.bin");
     }
     let bytes = crate::window::read_local(&path)?;
     let (format, version) = check_custom_image(&bytes, soc)?;
+    let macho_bytes = if is_dir && format == Format::Raw {
+        let sibling = Path::new(value).join("aura-boot.macho");
+        if sibling.is_file() {
+            let m = crate::window::read_local(&sibling)?;
+            let (m_fmt, m_ver) = check_custom_image(&m, soc)?;
+            if m_fmt != Format::MachO || m_ver != version {
+                refuse!("custom aura-boot.macho does not match aura.bin");
+            }
+            Some(m)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let digest = sha256(&bytes);
     eprintln!("UNSIGNED custom Stage 1 {version} for {soc} from {}", path.display());
     eprintln!("SHA-256 {}", hex(&digest));
@@ -190,7 +212,7 @@ pub fn resolve_custom(value: &str, soc: &str, acknowledged: bool) -> Result<Reso
     }
     Ok(ResolvedStage1 {
         source_label: format!("UNSIGNED custom {}", path.display()),
-        bytes, format, sha256: digest, version: Some(version), verified_digest: false,
+        bytes, macho_bytes, format, sha256: digest, version: Some(version), verified_digest: false,
     })
 }
 
@@ -322,6 +344,7 @@ fn resolve_zip_or_raw_with_member(
         let version = m1n1::version(&raw);
         Ok(ResolvedStage1 {
             bytes: raw,
+            macho_bytes: None,
             format,
             sha256: got,
             version,
@@ -386,6 +409,7 @@ fn resolve_remote_url(
         let version = m1n1::version(&raw);
         Ok(ResolvedStage1 {
             bytes: raw,
+            macho_bytes: None,
             format,
             sha256: got,
             version,
@@ -444,8 +468,20 @@ fn extract_from_archive(
     }
     let format = resolve_format(&bytes, format_override)?;
     let version = m1n1::version(&bytes);
+    let macho_bytes = if format == Format::Raw
+        && (outer_verified || expected_member.is_none())
+        && let Some(m_entry) = zip.entry("aura-boot.macho")
+        && !m_entry.is_dir()
+        && !m_entry.is_symlink()
+        && m_entry.size <= OBJECT_LIMIT as u64
+    {
+        Some(zip.read(m_entry)?)
+    } else {
+        None
+    };
     Ok(ResolvedStage1 {
         bytes,
+        macho_bytes,
         format,
         sha256: got,
         version,
@@ -790,6 +826,7 @@ impl source::Source for MemSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_and_orders_aura_versions_for_anti_downgrade() {
@@ -926,6 +963,62 @@ mod tests {
         assert!(from_manifest.verified_digest);
         assert_eq!(from_manifest.bytes, raw);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removes a file in the working directory when the test ends.
+    struct CwdFile(PathBuf);
+
+    impl Drop for CwdFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_release_tag_is_resolved_from_the_manifest_not_the_working_directory() {
+        let dir = std::env::temp_dir().join(format!("aurora-stage1-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut raw = vec![0u8; m1n1::PAGE];
+        raw[..12].copy_from_slice(b"##m1n1_ver##");
+        raw[12..34].copy_from_slice(b"1.0.0b20-179-gb8c198bd");
+        std::fs::write(dir.join("aura.bin"), &raw).unwrap();
+        let digest = hex(&sha256(&raw));
+
+        // A tag no other test uses, and a different file under that name in
+        // the working directory.
+        let tag = format!("v9.9.9b{}", std::process::id());
+        let other = CwdFile(PathBuf::from(&tag));
+        let mut different = raw.clone();
+        different[m1n1::PAGE - 1] = 1;
+        std::fs::write(&other.0, &different).unwrap();
+
+        let manifest_path = dir.join("stage1-manifest.json");
+        let manifest = format!(
+            r#"{{"releases":[{{"tag":"{tag}","url":"aura.bin","sha256":"{digest}","size":{}}}]}}"#,
+            raw.len()
+        );
+        std::fs::write(&manifest_path, manifest).unwrap();
+        let spec = |spec: String, manifest: Option<PathBuf>| Stage1Spec {
+            spec,
+            format: None,
+            expected_sha256: None,
+            manifest,
+            allow_unqualified: false,
+        };
+
+        let got = resolve(&spec(tag.clone(), Some(manifest_path))).unwrap();
+        assert!(got.verified_digest);
+        assert_eq!(got.bytes, raw);
+        // Without a manifest the tag names no release, and no local file.
+        assert!(resolve(&spec(tag.clone(), None)).is_err());
+        // An explicit path still names the local file.
+        let local = resolve(&spec(format!("./{tag}"), None)).unwrap();
+        assert_eq!(local.bytes, different);
+
+        drop(other);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

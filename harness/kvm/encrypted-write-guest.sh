@@ -7,7 +7,8 @@
 # The vault is mounted for writing through mount.apfs and every workload
 # below writes it; then it is mounted read-only and each one checks what it
 # wrote was kept, and the volume is listed into out/vault.walk for the host
-# to hold against the apfuse CLI, which decrypts on its own.
+# to hold against the apfuse CLI, which decrypts on its own. Last, the
+# snapshot one workload took is mounted and has to hold what it froze.
 set -u
 failed=0
 mnt=/mnt/vault
@@ -33,6 +34,7 @@ for w in $WORKLOADS; do
     esac
 done
 python3 write_checks.py fsx write "$mnt" 3000 || failed=1
+python3 write_checks.py snapshot write "$mnt" || failed=1
 umount "$mnt" || { echo "FAIL unmount the vault"; failed=1; }
 
 # Read back cold: the module goes and comes back, so nothing is cached.
@@ -41,7 +43,7 @@ if ! vault ro; then
     echo "FAIL mount the vault read-only"
     exit 1
 fi
-for w in $WORKLOADS fsx; do
+for w in $WORKLOADS fsx snapshot; do
     case $w in
     dirty) ;;
     names) python3 write_checks.py names verify "$mnt" folding || failed=1 ;;
@@ -50,5 +52,21 @@ for w in $WORKLOADS fsx; do
 done
 python3 read_checks.py walk "$mnt" out/vault.walk > /dev/null || failed=1
 umount "$mnt"
+
+if vault ro,snapshot=frozen; then
+    python3 write_checks.py snapshot frozen "$mnt" || failed=1
+    umount "$mnt"
+else
+    echo "FAIL mount the snapshot of the vault"
+    failed=1
+fi
+if ./mount.apfs "$dev" "$mnt" -o ro,volume=1,snapshot=frozen \
+        --passphrase-fd 3 3< <(printf wrong) 2> /dev/null; then
+    echo "FAIL the snapshot of the vault mounted with the wrong passphrase"
+    umount "$mnt"
+    failed=1
+else
+    echo "PASS the snapshot of the vault refuses the wrong passphrase"
+fi
 tar cf /dev/disk/results out
 exit $failed

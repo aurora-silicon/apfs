@@ -8,6 +8,7 @@
 //! until the session publishes.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apfuse_core::jrec::ino::ROOT_DIR;
@@ -3154,6 +3155,66 @@ fn unreserve_zero_len_inside_reserved_range_does_not_split_run() {
 }
 
 #[test]
+fn unlink_after_unshare_preserves_both_clones() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0; 16 * 1024 * 1024])));
+    let cx = format_container(
+        dev.clone(),
+        FormatOptions {
+            initial_volume: Some(VolumeOptions::new("Clones")),
+            ..FormatOptions::default()
+        },
+    )
+    .unwrap();
+    let oid = cx.volume_slots()[0].1;
+    let session = Session::open(cx, oid, None, false).unwrap();
+    let original = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"a", FILE))
+        .unwrap();
+    let bs = session.block_size();
+    let data = vec![0x37; bs];
+    let write = |s: &Session, id, bytes: &[u8]| {
+        s.change(Edit::Write { offset: 0, len: bs }, |w, txn| {
+            w.write_at(txn, id, 0, bytes)
+        })
+        .unwrap()
+    };
+    assert_eq!(write(&session, original, &data), bs);
+    let [b, c] = [b"b", b"c"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| {
+                w.clone_file(txn, original, ROOT_DIR, name)
+            })
+            .unwrap()
+    });
+    session.sync().unwrap();
+    assert_eq!(write(&session, original, &vec![0x48; bs]), bs);
+    session.unlink(ROOT_DIR, b"a").unwrap();
+    session.sync().unwrap();
+    drop(session);
+
+    let cx = Arc::new(Container::open(dev).unwrap());
+    let session = Session::open(cx, oid, None, false).unwrap();
+    let check = |id, expected: &[u8]| {
+        let held = session.read();
+        let vol = held.volume();
+        let inode = vol.inode(id).unwrap().unwrap();
+        let mut got = vec![0; bs];
+        assert_eq!(vol.read(&inode, 0, &mut got).unwrap(), bs);
+        assert_eq!(got, expected);
+    };
+    check(b, &data);
+    check(c, &data);
+    // Keeping the extents without their stream count would let b overwrite c.
+    let update = vec![0x59; bs];
+    assert_eq!(write(&session, b, &update), bs);
+    session.sync().unwrap();
+    check(b, &update);
+    check(c, &data);
+}
+
+#[test]
 fn record_written_unshares_cloned_stream_and_rejects_oversized_size() {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
 
@@ -3498,4 +3559,568 @@ fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
     let ro = Session::open(Arc::clone(&cx), oid, None, true).expect("read-only open");
     ro.unmount().expect("read-only unmount");
     assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
+}
+
+/// A device that counts cache flushes, and fails them when told to.
+struct FlushDevice {
+    image: MemDevice,
+    flushes: AtomicU64,
+    failing: AtomicBool,
+}
+
+impl Device for FlushDevice {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.image.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.image.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("flush failed"));
+        }
+        self.flushes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn size(&self) -> Option<u64> {
+        self.image.size()
+    }
+}
+
+#[test]
+fn sync_flushes_data_rewritten_in_place() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(FlushDevice {
+        image: MemDevice(Mutex::new(vec![0u8; 16 << 20])),
+        flushes: AtomicU64::new(0),
+        failing: AtomicBool::new(false),
+    });
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("Flush")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+    let bs = session.block_size() as u64;
+    let size = 4 * bs;
+
+    // Write a file's blocks through the page cache's path, and publish them.
+    let id = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"wal", FILE))
+        .expect("create");
+    let write_back = |byte: u8, held: bool| {
+        session.reserve(id, 0, size).expect("reserve");
+        let mut at = 0;
+        while at < size {
+            let t = session
+                .writeback_target(id, at, size - at, size)
+                .expect("target");
+            assert_eq!(t.held, held, "new blocks are held, old ones rewritten");
+            dev.write_at(t.paddr * bs, &vec![byte; (t.count * bs) as usize])
+                .expect("write");
+            session
+                .written(id, t.first, t.count, t.paddr, size)
+                .expect("written");
+            at = (t.first + t.count) * bs;
+        }
+    };
+    write_back(0x11, true);
+    session.sync().expect("publish the file");
+
+    // Rewriting them changes no record, so there is no checkpoint to publish,
+    // but what was written is still only in the device's cache.
+    let xid = session.read().volume().xid();
+    write_back(0x22, false);
+    let before = dev.flushes.load(Ordering::Relaxed);
+    session.sync().expect("sync");
+    assert_eq!(session.read().volume().xid(), xid);
+    assert!(
+        dev.flushes.load(Ordering::Relaxed) > before,
+        "sync reported data durable without flushing the device"
+    );
+
+    // A flush that fails has to be reported.
+    write_back(0x33, false);
+    dev.failing.store(true, Ordering::Relaxed);
+    assert_eq!(session.sync().err(), Some(apfuse_core::Error::Io));
+}
+
+#[test]
+fn lzbitmap_kind_13_and_14_read_and_expand_on_write() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("LzbitmapTest")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+
+    fn zbm_raw_stream(data: &[u8]) -> Vec<u8> {
+        let mut out = b"ZBM\x09".to_vec();
+        for piece in data.chunks(0x8000) {
+            let len = piece.len() + 6;
+            out.extend_from_slice(&[len as u8, (len >> 8) as u8, (len >> 16) as u8]);
+            out.extend_from_slice(&[
+                piece.len() as u8,
+                (piece.len() >> 8) as u8,
+                (piece.len() >> 16) as u8,
+            ]);
+            out.extend_from_slice(piece);
+        }
+        out.extend_from_slice(&[6, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    // 1. Kind 13 inline LZBITMAP file.
+    let inline_plain = b"hello inline lzbitmap on apfs!".to_vec();
+    let inline_zbm = zbm_raw_stream(&inline_plain);
+    let mut inline_attr = Vec::with_capacity(16 + inline_zbm.len());
+    inline_attr.extend_from_slice(&0x636d7066u32.to_le_bytes());
+    inline_attr.extend_from_slice(&13u32.to_le_bytes());
+    inline_attr.extend_from_slice(&(inline_plain.len() as u64).to_le_bytes());
+    inline_attr.extend_from_slice(&inline_zbm);
+
+    let id13 = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"k13.txt", FILE)
+        })
+        .expect("create k13");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id13,
+                len: inline_attr.len() as u64,
+                expands: false,
+                streamed: false,
+            },
+            |w, txn| {
+                w.set_xattr(txn, id13, b"com.apple.decmpfs", &inline_attr, 0)?;
+                w.setattr(
+                    txn,
+                    id13,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(0x20), // UF_COMPRESSED
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("mark k13 compressed");
+
+    // 2. Kind 14 resource-fork LZBITMAP file spanning two chunks (64 KiB + 123 B):
+    //    chunk 0 stored as ZBM\x09 stream, chunk 1 stored raw with 0xff prefix.
+    let total14 = 65536 + 123;
+    let mut fork_plain = vec![0u8; total14];
+    for (i, b) in fork_plain.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(17).wrapping_add(3);
+    }
+    let chunk0 = zbm_raw_stream(&fork_plain[..65536]);
+    let mut chunk1 = Vec::with_capacity(1 + 123);
+    chunk1.push(0xff);
+    chunk1.extend_from_slice(&fork_plain[65536..]);
+
+    let off0 = 12u32; // (2 + 1) * 4
+    let off1 = off0 + chunk0.len() as u32;
+    let off2 = off1 + chunk1.len() as u32;
+    let mut rsrc = Vec::with_capacity(off2 as usize);
+    rsrc.extend_from_slice(&off0.to_le_bytes());
+    rsrc.extend_from_slice(&off1.to_le_bytes());
+    rsrc.extend_from_slice(&off2.to_le_bytes());
+    rsrc.extend_from_slice(&chunk0);
+    rsrc.extend_from_slice(&chunk1);
+
+    let mut hdr14 = Vec::with_capacity(16);
+    hdr14.extend_from_slice(&0x636d7066u32.to_le_bytes());
+    hdr14.extend_from_slice(&14u32.to_le_bytes());
+    hdr14.extend_from_slice(&(total14 as u64).to_le_bytes());
+
+    let id14 = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"k14.bin", FILE)
+        })
+        .expect("create k14");
+    session
+        .change(
+            Edit::SetXattr {
+                inode: id14,
+                len: rsrc.len() as u64 + 16,
+                expands: false,
+                streamed: true,
+            },
+            |w, txn| {
+                w.set_xattr(txn, id14, b"com.apple.decmpfs", &hdr14, 0)?;
+                w.set_xattr(txn, id14, b"com.apple.ResourceFork", &rsrc, 0)?;
+                w.setattr(
+                    txn,
+                    id14,
+                    &apfuse_fs::ops::SetAttr {
+                        bsd_flags: Some(0x20), // UF_COMPRESSED
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            },
+        )
+        .expect("mark k14 compressed");
+
+    // Read both compressed files back and verify exact contents.
+    {
+        let held = session.read();
+        let ino13 = held.volume().inode(id13).unwrap().unwrap();
+        assert_eq!(held.volume().stat_size(&ino13).unwrap(), inline_plain.len() as u64);
+        let mut got13 = vec![0u8; inline_plain.len()];
+        assert_eq!(held.volume().read(&ino13, 0, &mut got13).unwrap(), inline_plain.len());
+        assert_eq!(got13, inline_plain);
+
+        let ino14 = held.volume().inode(id14).unwrap().unwrap();
+        assert_eq!(held.volume().stat_size(&ino14).unwrap(), total14 as u64);
+        let mut got14 = vec![0u8; total14];
+        assert_eq!(held.volume().read(&ino14, 0, &mut got14).unwrap(), total14);
+        assert_eq!(got14, fork_plain);
+    }
+
+    // Writing to the kind-14 file transparently expands it and removes the dedicated fork.
+    session
+        .change(Edit::Write { offset: 0, len: 4 }, |w, txn| {
+            w.write_at(txn, id14, 0, b"OVER")?;
+            Ok(())
+        })
+        .expect("expand k14 on write");
+    session.sync().expect("sync expanded k14");
+
+    let held = session.read();
+    let ino14 = held.volume().inode(id14).unwrap().unwrap();
+    assert_eq!(ino14.val().bsd_flags & 0x20, 0, "UF_COMPRESSED cleared on expand");
+    assert!(
+        held.volume().xattr(id14, b"com.apple.ResourceFork").unwrap().is_none(),
+        "dedicated kind-14 resource fork removed on expand"
+    );
+    let mut after = vec![0u8; total14];
+    assert_eq!(held.volume().read(&ino14, 0, &mut after).unwrap(), total14);
+    assert_eq!(&after[..4], b"OVER");
+    assert_eq!(&after[4..], &fork_plain[4..]);
+}
+
+#[test]
+fn compress_and_decompress_inline_fork_streaming_clone_and_refusals() {
+    use apfuse_fs::decmpfs::{RESOURCE_FORK, UF_COMPRESSED, XATTR};
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 32 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("Compress")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+
+    let read_all = |s: &Session, id: u64| -> Vec<u8> {
+        let held = s.read();
+        let vol = held.volume();
+        let ino = vol.inode(id).unwrap().unwrap();
+        let sz = vol.stat_size(&ino).unwrap() as usize;
+        let mut buf = vec![0u8; sz];
+        let mut got = 0;
+        while got < sz {
+            let n = if let Some(c) = vol.compression(&ino).unwrap() {
+                vol.read_compressed(&ino, &c, got as u64, &mut buf[got..])
+                    .unwrap()
+            } else {
+                vol.read_stream(ino.val().private_id, sz as u64, got as u64, &mut buf[got..])
+                    .unwrap()
+            };
+            assert!(n > 0);
+            got += n;
+        }
+        buf
+    };
+
+    // 1. Small compressible file -> inline kind 7 (no ResourceFork).
+    let small_data = b"The quick brown fox jumps over the lazy dog. ".repeat(200);
+    let small_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"small.txt", FILE)?;
+            w.write_at(txn, id, 0, &small_data)?;
+            Ok(id)
+        })
+        .unwrap();
+    session
+        .change(Edit::Compress { inode: small_id }, |w, txn| {
+            w.compress_file(txn, small_id)
+        })
+        .unwrap();
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(small_id).unwrap().unwrap();
+        assert_ne!(ino.val().bsd_flags & UF_COMPRESSED, 0);
+        assert_eq!(ino.uncompressed_size(), Some(small_data.len() as u64));
+        let c = vol.compression(&ino).unwrap().expect("compressed");
+        assert_eq!(c.kind(), 7);
+        assert_eq!(c.size, small_data.len() as u64);
+        assert!(vol.xattr(small_id, RESOURCE_FORK).unwrap().is_none());
+    }
+    assert_eq!(read_all(&session, small_id), small_data);
+
+    // Compressing an already compressed file is an idempotent no-op.
+    session
+        .change(Edit::Compress { inode: small_id }, |w, txn| {
+            w.compress_file(txn, small_id)
+        })
+        .unwrap();
+    assert_eq!(read_all(&session, small_id), small_data);
+
+    // Decompressing restores ordinary uncompressed data stream.
+    session
+        .change(Edit::Expand { inode: small_id }, |w, txn| {
+            w.decompress_file(txn, small_id)
+        })
+        .unwrap();
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(small_id).unwrap().unwrap();
+        assert_eq!(ino.val().bsd_flags & UF_COMPRESSED, 0);
+        assert!(vol.compression(&ino).unwrap().is_none());
+        assert!(vol.xattr(small_id, XATTR).unwrap().is_none());
+    }
+    assert_eq!(read_all(&session, small_id), small_data);
+
+    // 2. Single-chunk incompressible file (16 KiB) -> kind 8 (exceeds 3802 B inline limit).
+    let mut x = 0x55aa_1234_9876_fedcu64;
+    let rand_16k: Vec<u8> = (0..16384)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let rand_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"rand16k.bin", FILE)?;
+            w.write_at(txn, id, 0, &rand_16k)?;
+            Ok(id)
+        })
+        .unwrap();
+    session
+        .change(Edit::Compress { inode: rand_id }, |w, txn| {
+            w.compress_file(txn, rand_id)
+        })
+        .unwrap();
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let ino = vol.inode(rand_id).unwrap().unwrap();
+        let c = vol.compression(&ino).unwrap().expect("compressed");
+        assert_eq!(c.kind(), 8);
+        assert!(vol.xattr(rand_id, RESOURCE_FORK).unwrap().is_some());
+    }
+    assert_eq!(read_all(&session, rand_id), rand_16k);
+
+    // 3. Multi-chunk file > 1 MiB incompressible (exercises two-pass streaming path
+    // because the incompressible prefix exceeds CACHE_LIMIT).
+    let mut stream_data = Vec::with_capacity(1_300_000);
+    for i in 0..1_300_000usize {
+        if i < 1_150_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            stream_data.push(x as u8);
+        } else {
+            stream_data.push(b'Q');
+        }
+    }
+    let big_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"stream.bin", FILE)?;
+            w.write_at(txn, id, 0, &stream_data)?;
+            Ok(id)
+        })
+        .unwrap();
+    session
+        .change(Edit::Compress { inode: big_id }, |w, txn| {
+            w.compress_file(txn, big_id)
+        })
+        .unwrap();
+    assert_eq!(read_all(&session, big_id), stream_data);
+    // Subsequent write auto-expands kind 8 and applies the edit cleanly.
+    session
+        .change(
+            Edit::WriteInode {
+                inode: big_id,
+                offset: 70_000,
+                len: 4,
+            },
+            |w, txn| w.write_at(txn, big_id, 70_000, b"TEST"),
+        )
+        .unwrap();
+    let mut expected_big = stream_data;
+    expected_big[70_000..70_004].copy_from_slice(b"TEST");
+    assert_eq!(read_all(&session, big_id), expected_big);
+
+    // 4. Existing user com.apple.ResourceFork is never overwritten or hidden.
+    let rsrc_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"has_rsrc", FILE)?;
+            w.write_at(txn, id, 0, b"payload payload payload")?;
+            w.set_xattr(txn, id, RESOURCE_FORK, b"user-fork-data", 0)?;
+            Ok(id)
+        })
+        .unwrap();
+    let err = session
+        .change(Edit::Compress { inode: rsrc_id }, |w, txn| {
+            w.compress_file(txn, rsrc_id)
+        })
+        .expect_err("must refuse compressing a file with an existing ResourceFork");
+    assert_eq!(err, apfuse_core::Error::Exists);
+    assert_eq!(read_all(&session, rsrc_id), b"payload payload payload");
+
+    // 4b. Huge sparse file above MAX_COMPRESS_FILE_SIZE is refused cleanly
+    // without allocating a giant chunk-offset table.
+    let sparse_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"huge_sparse", FILE)?;
+            w.truncate(
+                txn,
+                id,
+                apfuse_fs::write::VolumeWriter::MAX_COMPRESS_FILE_SIZE + 4096,
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    let err = session
+        .change(Edit::Compress { inode: sparse_id }, |w, txn| {
+            w.compress_file(txn, sparse_id)
+        })
+        .expect_err("must refuse compressing oversized sparse files");
+    assert_eq!(err, apfuse_core::Error::Invalid("file too large to compress"));
+
+    // 5. Compressing one clone leaves the other clone untouched and independent.
+    let orig_data = b"shared clone block contents! ".repeat(500);
+    let orig_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            let id = w.create(txn, ROOT_DIR, b"orig", FILE)?;
+            w.write_at(txn, id, 0, &orig_data)?;
+            Ok(id)
+        })
+        .unwrap();
+    let clone_id = session
+        .change(Edit::Namespace, |w, txn| {
+            w.clone_file(txn, orig_id, ROOT_DIR, b"clone")
+        })
+        .unwrap();
+    session
+        .change(Edit::Compress { inode: clone_id }, |w, txn| {
+            w.compress_file(txn, clone_id)
+        })
+        .unwrap();
+    assert_eq!(read_all(&session, clone_id), orig_data);
+    assert_eq!(read_all(&session, orig_id), orig_data);
+    {
+        let held = session.read();
+        let vol = held.volume();
+        let c_ino = vol.inode(clone_id).unwrap().unwrap();
+        let o_ino = vol.inode(orig_id).unwrap().unwrap();
+        assert!(vol.compression(&c_ino).unwrap().is_some());
+        assert!(vol.compression(&o_ino).unwrap().is_none());
+        assert_ne!(c_ino.val().private_id, o_ino.val().private_id);
+    }
+
+    // 6. Empty file is a clean no-op.
+    let empty_id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"empty", FILE)
+        })
+        .unwrap();
+    session
+        .change(Edit::Compress { inode: empty_id }, |w, txn| {
+            w.compress_file(txn, empty_id)
+        })
+        .unwrap();
+    assert!(
+        session
+            .read()
+            .volume()
+            .compression(&session.read().volume().inode(empty_id).unwrap().unwrap())
+            .unwrap()
+            .is_none()
+    );
+
+    session.unmount().unwrap();
+    // Reopen from scratch and verify container integrity + compressed reads survive remount.
+    let cx2 = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen"));
+    let session2 = Session::open(cx2, oid, None, true).expect("reopen session");
+    assert_eq!(read_all(&session2, rand_id), rand_16k);
+    assert_eq!(read_all(&session2, clone_id), orig_data);
+    assert_eq!(read_all(&session2, orig_id), orig_data);
+}
+
+#[test]
+fn compress_enospc_reverts_cleanly_without_breaking_session() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 4 << 20])));
+    let opts = FormatOptions {
+        initial_volume: Some(VolumeOptions::new("Tight")),
+        ..Default::default()
+    };
+    format_container(Arc::clone(&dev) as Arc<dyn Device>, opts).expect("format");
+    let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+    let (_, oid) = *cx.volume_slots().first().expect("volume");
+    let session = Session::open(cx, oid, None, false).expect("session");
+
+    // Fill most of the 4 MiB container with an incompressible file so there is
+    // not enough free room to stage a second full copy as a kind-8 resource fork.
+    let mut x = 0xdead_beef_cafe_babeu64;
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024))
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let id = session
+        .change(Edit::Create { attributes: 0 }, |w, txn| {
+            w.create(txn, ROOT_DIR, b"incomp", FILE)
+        })
+        .unwrap();
+    for (i, chunk) in payload.chunks(65536).enumerate() {
+        let off = (i * 65536) as u64;
+        session
+            .change(
+                Edit::Write {
+                    offset: off,
+                    len: chunk.len(),
+                },
+                |w, txn| w.write_at(txn, id, off, chunk),
+            )
+            .unwrap();
+    }
+    session.sync().unwrap();
+
+    let err = session
+        .change(Edit::Compress { inode: id }, |w, txn| {
+            w.compress_file(txn, id)
+        })
+        .expect_err("must fail with NoSpace when fork cannot fit alongside original");
+    assert_eq!(err, apfuse_core::Error::NoSpace);
+    assert!(!session.is_broken(), "isolated compress must not break session");
+
+    // Original file must remain intact and uncompressed.
+    let held = session.read();
+    let vol = held.volume();
+    let ino = vol.inode(id).unwrap().unwrap();
+    assert!(vol.compression(&ino).unwrap().is_none());
+    let mut check = vec![0u8; 4096];
+    vol.read_stream(ino.val().private_id, payload.len() as u64, 0, &mut check)
+        .unwrap();
+    assert_eq!(&check[..], &payload[..4096]);
 }

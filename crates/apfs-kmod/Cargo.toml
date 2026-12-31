@@ -16,6 +16,11 @@ test = false
 doctest = false
 bench = false
 
+[features]
+# Enabled by default; requires explicit -o rw,experiment,own_keys at mount.
+default = ["own-keys"]
+own-keys = []
+
 [dependencies]
 apfuse-core = { path = "../apfuse-core", default-features = false }
 apfuse-crypto = { path = "../apfuse-crypto", default-features = false }
