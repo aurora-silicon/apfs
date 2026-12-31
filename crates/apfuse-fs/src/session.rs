@@ -1009,13 +1009,6 @@ impl Session {
             return Ok(());
         }
         let mut st = self.editing()?;
-        let unbacked = {
-            let open = st.open.as_ref().expect("open for editing");
-            open.writer.unbacked_blocks(&open.txn, ino, first, end)?
-        };
-        if unbacked.is_empty() {
-            return Ok(());
-        }
         let until = st
             .open
             .as_ref()
@@ -1024,6 +1017,12 @@ impl Session {
         loop {
             let open = st.open.as_ref().expect("open for editing");
             let txn = &open.txn;
+            // Asked again after each checkpoint: blocks unshared in the last
+            // transaction may be rewritten in place from then on.
+            let unbacked = open.writer.unbacked_blocks(txn, ino, first, end)?;
+            if unbacked.is_empty() {
+                return Ok(());
+            }
             let held = txn.held().blocks();
             let quota_room = open.writer.quota_room()?;
             let quota_tree = if quota_room.is_some() {
