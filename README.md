@@ -32,6 +32,9 @@ Mounting and writing
   (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
+- **Before you unplug a disk mounted with `apfuse-mount`:** wait until that
+  process has ended. `umount` returns earlier, and the last writes may not be
+  on the disk yet. If the process ends with an error, they may be missing.
 - **Inspection CLI (`apfuse`)** has commands that write (format, volume
   create/delete, snapshot management). Point them at images or disposable
   disks. `aurora-stub` (boot stub management, [docs/stub-updates.md](docs/stub-updates.md))

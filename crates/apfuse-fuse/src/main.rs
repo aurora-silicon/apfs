@@ -350,8 +350,7 @@ fn main() -> ExitCode {
         if !read_only {
             mounted
                 .session
-                .reap_orphans()
-                .and_then(|_| mounted.session.unmount())
+                .finish()
                 .map_err(std::io::Error::other)?;
         }
         match failure {
