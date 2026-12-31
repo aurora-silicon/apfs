@@ -379,9 +379,9 @@ int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 }
 
 /*
- * A new length. The page cache is cut first, and the tail of the block the
- * file will end in is cleared there, so the engine only records the length:
- * it writes nothing the page cache might still hold.
+ * A new length. The engine only records it: it writes nothing the page cache
+ * might still hold. The tail of the block the file ends in is cleared through
+ * the page cache, before the file grows over it, or once it has been cut.
  */
 static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		       struct apfs_setattr *attr, struct apfs_inode_attr *out)
@@ -392,9 +392,11 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	bool progressed = false;
 	int err;
 
-	err = apfs_zero_tail(inode, min(newsize, oldsize), max(newsize, oldsize));
-	if (err)
-		return err;
+	if (newsize > oldsize) {
+		err = apfs_zero_tail(inode, oldsize, newsize);
+		if (err)
+			return err;
+	}
 	if (newsize < oldsize) {
 		/*
 		 * No writeback may start between the wait and the new length: it
@@ -444,6 +446,13 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		return err;
 	if (newsize >= oldsize)
 		truncate_setsize(inode, newsize);
+	else
+		/*
+		 * Not sooner, as a refusal brings these bytes back. The file is
+		 * cut now, so a failure here is none of the caller's: whatever
+		 * makes the file longer clears the tail first.
+		 */
+		apfs_zero_tail(inode, newsize, oldsize);
 	return 0;
 }
 
