@@ -396,12 +396,19 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	if (err)
 		return err;
 	if (newsize < oldsize) {
+		/*
+		 * No writeback may start between the wait and the new length: it
+		 * would record the old one after the engine has cut the file.
+		 */
+		mutex_lock(&APFS_I(inode)->wb_lock);
 		err = filemap_fdatawait_range(inode->i_mapping,
 					      round_down(newsize, bs),
 					      oldsize - 1);
+		if (!err)
+			i_size_write(inode, newsize);
+		mutex_unlock(&APFS_I(inode)->wb_lock);
 		if (err)
 			return err;
-		i_size_write(inode, newsize);
 	}
 	attr->valid |= APFS_SET_SIZE;
 	attr->size = newsize;
