@@ -951,6 +951,17 @@ where
     match txn.commit() {
         Ok(()) => {}
         Err(Error::Refused(why)) => {
+            // An error reply alone does not prove the nonce stayed. Removing
+            // the new generation after it moved would strand every group.
+            let now = sep
+                .exchange(&bootpolicy::read(Read::BlessedLocal))
+                .and_then(|r| digest(&r));
+            if !matches!(&now, Ok(n) if *n == blessed) {
+                return Err(Error::Verify(format!(
+                    "the enclave declined the commit ({why}), but the nonce in force changed or cannot be \
+                     read: do not reboot; leave iSCPreboot as it is"
+                )));
+            }
             let files = isc.remove(&undo);
             let reset = bootpolicy::reset_local(b"")
                 .and_then(|r| sep.exchange(&r))
