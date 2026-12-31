@@ -53,10 +53,14 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	 * Data dirtied over blocks the file owns alone was promised no room, but
 	 * needs some once a snapshot holds those blocks. So nothing may be dirty
 	 * when the snapshot is taken: keep writers out and sync again.
+	 *
+	 * s_umount comes after the first lock, as writeback skips the volume
+	 * while someone waits for s_umount, and a throttled writer needs it.
+	 * It comes before the second, as a freeze waits for faults under it.
 	 */
 	percpu_down_write(&sbi->dirty_write_sem);
-	percpu_down_write(&sbi->dirty_fault_sem);
 	down_read(&sb->s_umount);
+	percpu_down_write(&sbi->dirty_fault_sem);
 	err = sync_filesystem(sb);
 	up_read(&sb->s_umount);
 	if (err)
