@@ -1644,6 +1644,13 @@ pub fn resize_container(cx: &Arc<Container>, new_block_count: u64) -> Result<Arc
         return Err(Error::Invalid("container size exceeds device size"));
     }
     if new_block_count == cx.block_count() {
+        // An earlier resize may have stopped before its copy to block zero.
+        let zero = cx.fetch(0)?;
+        if pod::read::<NxSuperblock>(&zero)
+            .is_none_or(|sb| sb.block_count.get() != new_block_count)
+        {
+            cx.record_clean_unmount()?;
+        }
         return Ok(Arc::clone(cx));
     }
 
@@ -3770,5 +3777,67 @@ mod tests {
         let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
         assert_eq!(cx.superblock().max_file_systems.get(), 5);
         check_invariants(&cx);
+    }
+
+    /// Fails writes to block zero while armed; everything else reaches `inner`.
+    struct FailBlockZero {
+        inner: Arc<MemDev>,
+        armed: core::sync::atomic::AtomicBool,
+    }
+
+    impl Device for FailBlockZero {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            if offset == 0 && self.armed.load(core::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected block zero failure"));
+            }
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn repeated_shrink_repairs_block_zero() {
+        const OLD: u64 = 16384;
+        const NEW: u64 = 12288;
+        let mem = MemDev::new(OLD as usize * 4096);
+        let dev = Arc::new(FailBlockZero {
+            inner: Arc::clone(&mem),
+            armed: core::sync::atomic::AtomicBool::new(false),
+        });
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let cx = push_commits(cx, 6);
+
+        // The checkpoint lands, the copy to block zero does not.
+        dev.armed.store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(resize_container(&cx, NEW), Err(Error::Io)));
+        drop(cx);
+        dev.armed.store(false, core::sync::atomic::Ordering::SeqCst);
+
+        // The user runs the same command again and is told it worked.
+        let cx = Arc::new(Container::open(dev.clone() as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.block_count(), NEW, "the ring already has the new size");
+        drop(resize_container(&cx, NEW).expect("retry"));
+        drop(cx);
+
+        // Then the partition is cut to match.
+        mem.data.lock().unwrap().truncate(NEW as usize * 4096);
+        let cx = Container::open(mem.clone() as Arc<dyn Device>)
+            .expect("container opens on the shrunk partition");
+        assert_eq!(cx.block_count(), NEW);
     }
 }
