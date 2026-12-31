@@ -1165,13 +1165,16 @@ impl VolumeWriter {
             for piece in &edit.pieces[..edit.nr as usize] {
                 self.write_pext(txn, piece.start, piece.blocks, p.owner, piece.users, p.kind)?;
             }
+            let next_at = at
+                .checked_add(edit.taken)
+                .ok_or(Error::Malformed("extent reference address overflow"))?;
             if edit.free_blocks {
                 txn.free_owned(at as Paddr, edit.taken, self.volume_oid)?;
                 self.note_blocks(-(edit.taken as i64))?;
+            } else if delta < 0 {
+                self.unshared_blocks.insert(at, next_at);
             }
-            at = at
-                .checked_add(edit.taken)
-                .ok_or(Error::Malformed("extent reference address overflow"))?;
+            at = next_at;
             left -= edit.taken;
         }
         Ok(())
@@ -2763,6 +2766,29 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
+    /// Whether one inode alone reads `stream`, in the published checkpoint as
+    /// well as in this transaction.
+    fn owns_stream(&self, txn: &Transaction, stream: u64) -> Result<bool> {
+        let record = stream & apfuse_core::jrec::OBJ_ID_MASK;
+        Ok(!self.unshared_streams.contains(&record) && self.stream_refcnt(txn, stream)? == 1)
+    }
+
+    #[cfg(feature = "rw")]
+    /// Remember that `stream` lost a reader in this transaction. Kept by the
+    /// identifier its record is stored under, which leaves out the top bits.
+    fn note_unshared_stream(&mut self, stream: u64) {
+        self.unshared_streams
+            .insert(stream & apfuse_core::jrec::OBJ_ID_MASK);
+    }
+
+    #[cfg(feature = "rw")]
+    /// Whether publishing this transaction makes more blocks rewritable in
+    /// place: some lost a sharer that the published checkpoint still has.
+    pub(crate) fn has_unshared(&self) -> bool {
+        !self.unshared_blocks.is_empty() || !self.unshared_streams.is_empty()
+    }
+
+    #[cfg(feature = "rw")]
     /// Take another inode reference to an existing data stream.
     pub(crate) fn retain_stream(&mut self, txn: &mut Transaction, stream: u64) -> Result<()> {
         let users = self.stream_refcnt(txn, stream)?;
@@ -2802,6 +2828,7 @@ impl VolumeWriter {
         }
         self.put_dstream_id(txn, mine, 1)?;
         self.put_dstream_id(txn, stream, refcnt - 1)?;
+        self.note_unshared_stream(stream);
 
         let (mut val, xfields) = self.read_inode(txn, id)?;
         val.private_id = mine;
@@ -3334,7 +3361,7 @@ impl VolumeWriter {
         // Only blocks within the recorded size or explicitly zero-initialized
         // by this session's `KEEP_SIZE` preallocation may be rewritten in place.
         let end = st.size.div_ceil(bs);
-        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        let exclusive = !self.retains_snapshots() && self.owns_stream(txn, stream)?;
         // Copy up to the first block that may be rewritten in place.
         let mut copy = count;
         let extents = if exclusive {
@@ -3452,7 +3479,7 @@ impl VolumeWriter {
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
         let eof_end = st.size.div_ceil(bs);
-        let exclusive = !self.retains_snapshots() && self.stream_refcnt(txn, stream)? == 1;
+        let exclusive = !self.retains_snapshots() && self.owns_stream(txn, stream)?;
         if !exclusive {
             return Ok(vec![(first, end)]);
         }
@@ -3518,15 +3545,20 @@ impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// Classify the physical extent run starting at `paddr` (clamped to `count`):
     /// returns `(exclusive, step)` where `exclusive` is true iff one reference
-    /// owns `[paddr, paddr + step)` alone.
+    /// owns `[paddr, paddr + step)` alone, in the published checkpoint as well.
     fn pext_unshared_step(&self, txn: &Transaction, paddr: u64, count: u64) -> Result<(bool, u64)> {
-        Ok(match self.pext_preceding(txn, paddr)? {
+        let (mine, step) = match self.pext_preceding(txn, paddr)? {
             Some(p) if p.start + p.len > paddr => (
                 p.refcnt == 1 && p.kind == pext_kind::NEW,
                 (p.start + p.len - paddr).min(count),
             ),
             _ => (false, 1),
-        })
+        };
+        if !mine {
+            return Ok((false, step));
+        }
+        let (unshared, run) = self.unshared_blocks.span(paddr, paddr + step);
+        Ok((!unshared, run))
     }
 
     #[cfg(feature = "rw")]
@@ -3850,7 +3882,7 @@ impl VolumeWriter {
         // returns (e.g. post-stage quota enforcement against promised blocks),
         // so direct in-place overwrites cannot be used there.
         let exclusive = !self.retains_snapshots()
-            && self.stream_refcnt(txn, stream)? == 1
+            && self.owns_stream(txn, stream)?
             && self.sb.fs_quota_block_count.get() == 0;
         let existing = self.extents_in(txn, stream, ns, ne)?;
 
@@ -3884,13 +3916,7 @@ impl VolumeWriter {
                 while blk < end_blk {
                     let phys = e.phys + (blk - base_blk);
                     let rem = end_blk - blk;
-                    let (unshared, step) = match self.pext_preceding(txn, phys)? {
-                        Some(p) if p.start + p.len > phys => (
-                            p.refcnt == 1 && p.kind == pext_kind::NEW,
-                            (p.start + p.len - phys).min(rem),
-                        ),
-                        _ => (false, 1),
-                    };
+                    let (unshared, step) = self.pext_unshared_step(txn, phys, rem)?;
                     let seg_from = blk * bs;
                     let seg_to = (blk + step) * bs;
                     if unshared {
@@ -4410,6 +4436,7 @@ impl VolumeWriter {
         let refcnt = Self::reference_count(counted.as_deref())?;
         if refcnt > 1 {
             self.put_dstream_id(txn, stream, refcnt - 1)?;
+            self.note_unshared_stream(stream);
             return Ok(true);
         }
 

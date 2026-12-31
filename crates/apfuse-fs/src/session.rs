@@ -681,6 +681,9 @@ impl Session {
             st.publish_or_revert(self.oid)?;
             st.begin(self.oid)?;
         }
+        if matches!(edit, Edit::SnapshotDelete) {
+            st.wait_for_queued(self.oid, DIRTY_LIMIT as u64)?;
+        }
         let open = st.open.as_ref().expect("open for editing");
         let (needed, quota_needed) = match edit {
             Edit::Unlink
@@ -1009,13 +1012,6 @@ impl Session {
             return Ok(());
         }
         let mut st = self.editing()?;
-        let unbacked = {
-            let open = st.open.as_ref().expect("open for editing");
-            open.writer.unbacked_blocks(&open.txn, ino, first, end)?
-        };
-        if unbacked.is_empty() {
-            return Ok(());
-        }
         let until = st
             .open
             .as_ref()
@@ -1024,6 +1020,12 @@ impl Session {
         loop {
             let open = st.open.as_ref().expect("open for editing");
             let txn = &open.txn;
+            // Asked again after each checkpoint: blocks unshared in the last
+            // transaction may be rewritten in place from then on.
+            let unbacked = open.writer.unbacked_blocks(txn, ino, first, end)?;
+            if unbacked.is_empty() {
+                return Ok(());
+            }
             let held = txn.held().blocks();
             let quota_room = open.writer.quota_room()?;
             let quota_tree = if quota_room.is_some() {
@@ -1054,10 +1056,12 @@ impl Session {
                 }
                 (space, quota)
             };
-            if space && !quota {
-                return Err(Error::QuotaExceeded);
-            }
-            if !txn.may_reclaim(until) {
+            // Publishing brings back released blocks, which helps a full
+            // container but not a used-up quota, and it makes blocks unshared
+            // in this transaction rewritable, which helps both. The next
+            // transaction starts with none unshared, so this ends.
+            let over_quota = space && !quota;
+            if !open.writer.has_unshared() && (over_quota || !txn.may_reclaim(until)) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
@@ -1502,6 +1506,28 @@ impl State {
             self.publish_or_revert(oid)?;
             self.begin(oid)?;
         }
+    }
+
+    /// Publish checkpoints until `room` blocks are free or everything released
+    /// before now has come back. Deleting a snapshot copies every record node
+    /// it touches before it gives anything back, so a full container needs
+    /// what is already queued. It is not an error if that is less than `room`:
+    /// a small snapshot needs far less.
+    fn wait_for_queued(&mut self, oid: Oid, room: u64) -> Result<()> {
+        let until = self
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(self.reclaim_until.unwrap_or(0));
+        while self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.txn.available_data() < room && o.txn.may_reclaim(until))
+        {
+            self.publish_or_revert(oid)?;
+            self.begin(oid)?;
+        }
+        Ok(())
     }
 
     /// Advance checkpoints until the main free queue is below pressure or
