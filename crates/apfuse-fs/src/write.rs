@@ -307,6 +307,12 @@ pub struct VolumeWriter {
     /// when the file grows, without reading disk blocks or risking stale
     /// exposure of foreign `F_PREALLOCATE` extents.
     pub(crate) prealloc: crate::collections::BTreeMap<u64, crate::runs::RunSet>,
+    /// Blocks and data streams that lost a sharer in this transaction. The
+    /// published checkpoint still shares them, so they must not be rewritten
+    /// in place before this one is published. A writer lives for one
+    /// transaction, so the next one starts with none.
+    pub(crate) unshared_blocks: crate::runs::RunSet,
+    pub(crate) unshared_streams: alloc::collections::BTreeSet<u64>,
 }
 
 /// Management operations can modify a volume without opening a catalog writer.
@@ -413,6 +419,8 @@ impl VolumeWriter {
             superblock_at: None,
             time: None,
             prealloc: crate::collections::BTreeMap::new(),
+            unshared_blocks: crate::runs::RunSet::new(),
+            unshared_streams: alloc::collections::BTreeSet::new(),
         })
     }
 
