@@ -72,11 +72,10 @@ pub enum ExtentCipher {
 
 impl Extent {
     pub(crate) fn from_catalog(cx: &Container, key: &[u8], value: &[u8]) -> Result<Self> {
-        let extent = apfuse_core::extent::FileExtent::from_catalog(
+        let extent = apfuse_core::extent::FileExtent::from_catalog_with_bounds(
             key,
             value,
-            cx.block_size() as u64,
-            cx.block_count(),
+            cx.address_bounds(),
         )
         .ok_or(Error::Malformed("invalid file extent"))?;
         Ok(Self {
@@ -218,11 +217,10 @@ impl<V: View> Reader<V> {
             let Some((k, v)) = cur.entry()? else {
                 return Ok(());
             };
-            let extent = apfuse_core::integrity::SealedExtent::parse(
+            let extent = apfuse_core::integrity::SealedExtent::parse_with_bounds(
                 k,
                 v,
-                self.container().block_size() as u32,
-                self.container().block_count(),
+                self.container().address_bounds(),
             )
             .ok_or(Error::Malformed("invalid sealed file extent"))?;
             let key = (extent.stream, extent.logical);
@@ -361,7 +359,7 @@ impl<V: View> Reader<V> {
 
         let cx = self.container();
         let bs = cx.block_size() as u64;
-        let limit = cx.block_count().saturating_mul(bs);
+        let bounds = cx.address_bounds();
         let end = offset + want as u64;
 
         // Pending run of device bytes to fetch: (device offset, buffer offset,
@@ -408,7 +406,7 @@ impl<V: View> Reader<V> {
                 .phys
                 .checked_mul(bs)
                 .and_then(|b| b.checked_add(start - ext.logical))
-                .filter(|s| s.saturating_add(n as u64) <= limit)
+                .filter(|&s| bounds.contains_bytes(s, n as u64))
             else {
                 failed = Some(Error::OutOfBounds {
                     paddr: ext.phys.min(i64::MAX as u64) as i64,
@@ -548,7 +546,7 @@ impl<V: View> Reader<V> {
 
         let cx = self.container();
         let bs = cx.block_size() as u64;
-        let limit = cx.block_count().saturating_mul(bs);
+        let bounds = cx.address_bounds();
         let end = offset + want as u64;
 
         let start_at = extents.partition_point(|e| e.end() <= offset);
@@ -582,7 +580,7 @@ impl<V: View> Reader<V> {
                 .phys
                 .checked_mul(bs)
                 .and_then(|b| b.checked_add(start - ext.logical))
-                .filter(|s| s.saturating_add(n as u64) <= limit)
+                .filter(|&s| bounds.contains_bytes(s, n as u64))
                 .ok_or(Error::OutOfBounds {
                     paddr: ext.phys.min(i64::MAX as u64) as i64,
                 })?;
@@ -632,7 +630,7 @@ impl<V: View> Reader<V> {
         let want = buf.len().min((size - offset) as usize);
         let buf = &mut buf[..want];
         let bs = self.container().block_size() as u64;
-        let limit = self.container().block_count().saturating_mul(bs);
+        let bounds = self.container().address_bounds();
         let end = offset + want as u64;
         let mut filled = 0usize;
 
@@ -659,7 +657,7 @@ impl<V: View> Reader<V> {
                 .phys
                 .checked_mul(bs)
                 .and_then(|b| b.checked_add(start - ext.logical))
-                .filter(|s| s.saturating_add(n as u64) <= limit)
+                .filter(|&s| bounds.contains_bytes(s, n as u64))
                 .ok_or(Error::OutOfBounds {
                     paddr: ext.phys.min(i64::MAX as u64) as i64,
                 })?;

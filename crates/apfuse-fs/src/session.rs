@@ -132,6 +132,9 @@ pub enum Edit {
     /// readies it to be written. On a compressed file that rewrites the file,
     /// so it runs in a transaction of its own.
     Expand { inode: u64 },
+    /// Compresses a regular file into `decmpfs` form. Runs in an isolated
+    /// transaction so an `ENOSPC` mid-compression reverts cleanly.
+    Compress { inode: u64 },
     /// Sets an extended attribute on `inode`, tracking both whether the
     /// attribute expands a compressed file and whether it is stored in a
     /// stream of its own (e.g. `com.apple.ResourceFork` or values larger than
@@ -451,7 +454,7 @@ impl Session {
                     bits: nx_rocompat,
                 });
             }
-            if cx.superblock().is_fusion() {
+            if cx.is_fusion() {
                 return Err(Error::Unsupported {
                     feature: "writing a Fusion container",
                     bits: cx.superblock().incompatible_features.get(),
@@ -462,6 +465,12 @@ impl Session {
                 return Err(Error::Unsupported {
                     feature: "volume read-only compatible",
                     bits: vol_rocompat,
+                });
+            }
+            if !vol.superblock().valid_key_upgrade_layout() {
+                return Err(Error::Unsupported {
+                    feature: "writing a volume with an unsupported key-upgrade layout",
+                    bits: vol.superblock().incompatible_features.get(),
                 });
             }
             crate::write::check_no_revert(&cx, vol.superblock())?;
@@ -637,7 +646,7 @@ impl Session {
                 } => {
                     streamed || (expands && open.writer.reader(&open.txn).is_compressed(inode)?)
                 }
-                Edit::SnapshotCreate | Edit::SnapshotDelete => true,
+                Edit::SnapshotCreate | Edit::SnapshotDelete | Edit::Compress { .. } => true,
                 _ => false,
             };
         // Preserve earlier accepted edits if the candidate exceeds its quota
@@ -703,8 +712,11 @@ impl Session {
             } => open
                 .writer
                 .fallocate_space_budget(&open.txn, inode, offset, len, keep_size, zero)?,
-            Edit::Data | Edit::Namespace | Edit::Expand { .. } => (1, 0),
-            Edit::SnapshotCreate => (8, 0),
+            Edit::Data | Edit::Namespace | Edit::Expand { .. } | Edit::Compress { .. } => (1, 0),
+            Edit::SnapshotCreate => {
+                let ku = open.writer.key_upgrade_tree_node_budget(&open.txn)?;
+                (8u64.saturating_add(ku), ku)
+            }
             Edit::Create { attributes } | Edit::CreateKeyed { attributes } => {
                 // Allow a leaf split for each of CRYPTO_STATE and DSTREAM_ID.
                 let n = 1 + 2 * u64::from(keyed_create)
@@ -824,6 +836,10 @@ impl Session {
     }
 
     /// Publish whatever is open, for `fsync` and for unmounting.
+    ///
+    /// File data rewritten in place changes no record, so there can be nothing
+    /// to publish and still data in the device's write cache. A commit flushes
+    /// that cache before its superblock; without one it is flushed here.
     pub fn sync(&self) -> Result<()> {
         let mut st = self.write_state();
         if st.broken.is_some() {
@@ -838,9 +854,14 @@ impl Session {
             .is_some_and(|o| o.mapped_at.is_none() && o.txn.edits() == 0)
         {
             st.close();
-            return Ok(());
         }
-        st.publish_or_revert(self.oid)
+        if st.open.is_some() {
+            return st.publish_or_revert(self.oid);
+        }
+        let cx = Arc::clone(&st.cx);
+        // The flush can take a while, and needs nothing the lock protects.
+        drop(st);
+        cx.device().flush().map_err(|_| Error::Io)
     }
 
     /// Publish an open transaction that has been sitting long enough.
@@ -1037,7 +1058,7 @@ impl Session {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
@@ -1132,7 +1153,7 @@ impl Session {
             let run_end = end.max(self.promised().run_end(ino, first, limit));
             let need_reclaim = {
                 let open = st.open.as_ref().expect("just opened");
-                open.txn.xid() < until && open.txn.available_data() < run_end - first
+                open.txn.may_reclaim(until) && open.txn.available_data() < run_end - first
             };
             if need_reclaim {
                 st.publish_or_revert(self.oid)?;
@@ -1145,7 +1166,7 @@ impl Session {
                 .writeback_target(&mut open.txn, ino, first, run_end - first)
             {
                 Ok(target) => break target,
-                Err(Error::NoSpace) if open.txn.xid() < until => {
+                Err(Error::NoSpace) if open.txn.may_reclaim(until) => {
                     st.publish_or_revert(self.oid)?;
                     st.begin(self.oid)?;
                 }
@@ -1474,7 +1495,7 @@ impl State {
             if space && !quota {
                 return Err(Error::QuotaExceeded);
             }
-            if txn.xid() >= until {
+            if !txn.may_reclaim(until) {
                 return Err(if space { Error::QuotaExceeded } else { Error::NoSpace });
             }
             // Only previously queued releases can extend this deadline.
@@ -1500,7 +1521,7 @@ impl State {
         loop {
             self.begin(oid)?;
             let open = self.open.as_ref().expect("open for draining");
-            if !open.txn.queue_pressure() || open.txn.xid() >= until {
+            if !open.txn.queue_pressure() || !open.txn.may_reclaim(until) {
                 self.reclaim_until = Some(open.txn.reclaim_until());
                 return Ok(());
             }

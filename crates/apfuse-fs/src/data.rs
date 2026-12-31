@@ -1765,6 +1765,8 @@ impl VolumeWriter {
     ) -> Result<usize> {
         // A compressed file keeps its bytes somewhere the data stream is not;
         // it becomes an ordinary file before anything is written to it.
+        let (inode, _) = self.read_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         self.inflate_compressed(txn, id)?;
         self.write_impl(txn, id, offset, data, WriteMode::User)
     }
@@ -2136,6 +2138,404 @@ impl VolumeWriter {
         Ok((inode, fields))
     }
 
+    /// Give a new, empty file its contents in the form macOS stores its own
+    /// system files: `fork` holds the compressed data and becomes the
+    /// resource fork, `header` is the decmpfs header that describes it.
+    ///
+    /// `read(at, buf)` supplies `fork_len` bytes in order. The caller answers
+    /// for the fork's layout, so it must read the file back.
+    #[cfg(feature = "rw")]
+    pub fn store_compressed(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        header: &[u8; apfuse_compress::format::HEADER_LEN],
+        fork_len: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::decmpfs::{RESOURCE_FORK, XATTR, parse};
+
+        let c = parse(header).ok_or(Error::Malformed("invalid decmpfs header"))?;
+        if !c.in_fork() || !c.readable() || c.size == 0 || c.size > MAX_FILE_SIZE || fork_len == 0 {
+            return Err(Error::Invalid("compressed contents"));
+        }
+        let (val, blob) = self.read_regular_inode(txn, id)?;
+        if Fields::parse(&blob)?.stream().is_some_and(|st| st.size != 0)
+            || val.bsd_flags & UF_COMPRESSED != 0
+            || self.xattr_layout(txn, id, RESOURCE_FORK)?.is_some()
+            || self.xattr_layout(txn, id, XATTR)?.is_some()
+        {
+            return Err(Error::Invalid("compressed contents need a new file"));
+        }
+        let bs = txn.block_size();
+        let mut buf = vec![0u8; (1usize << 20).next_multiple_of(bs)];
+        self.set_xattr_stream(txn, id, RESOURCE_FORK, fork_len, |_, cipher, txn, first, paddr, blocks| {
+            let mut done = 0;
+            while done < blocks {
+                let n = (blocks - done).min((buf.len() / bs) as u64);
+                let at = (first + done) * bs as u64;
+                let piece = &mut buf[..n as usize * bs];
+                let have = (fork_len - at).min(piece.len() as u64) as usize;
+                read(at, &mut piece[..have])?;
+                piece[have..].fill(0);
+                cipher.write(txn, paddr + done, first + done, piece)?;
+                done += n;
+            }
+            Ok(())
+        })?;
+        self.set_xattr(txn, id, XATTR, header, 0)?;
+        let (mut val, blob) = self.read_inode(txn, id)?;
+        val.bsd_flags |= UF_COMPRESSED;
+        val.internal_flags |= inode_flag::HAS_UNCOMPRESSED_SIZE;
+        val.uncompressed_size = c.size;
+        self.put_inode(txn, id, &val, &blob)
+    }
+
+    /// Write a new streamed attribute from a producer of allocated runs.
+    #[cfg(feature = "rw")]
+    fn set_xattr_stream(
+        &mut self,
+        txn: &mut Transaction,
+        id: u64,
+        name: &[u8],
+        len: u64,
+        mut fill: impl FnMut(&Self, &DataCipher, &mut Transaction, u64, u64, u64) -> Result<()>,
+    ) -> Result<()> {
+        let stream_id = self.take_catalog_ids(1, false)?;
+        let cipher = self.stream_cipher(txn, &mut Stream::default(), NEW_FILE_PROTECTION_CLASS)?;
+        let stream = self.allocate_stream(txn, stream_id, len, &cipher, |w, txn, first, paddr, blocks| {
+            fill(w, &cipher, txn, first, paddr, blocks)
+        })?;
+        self.link_xattr_stream(txn, id, name, stream_id, &stream)
+    }
+
+    /// Maximum uncompressed file size accepted by synchronous [`Self::compress_file`].
+    ///
+    /// Keeping the bound at 256 MiB caps the `decmpfs` chunk offset table at
+    /// 4,096 chunks (~16 KiB) and prevents huge sparse files from exhausting
+    /// kernel memory or stalling under `inode_lock` / `GFP_NOFS`.
+    #[cfg(feature = "rw")]
+    pub const MAX_COMPRESS_FILE_SIZE: u64 = 256 << 20;
+
+    /// Compress an ordinary regular file into APFS `decmpfs` LZVN form:
+    /// inline type 7 when the entire file fits within one 64 KiB chunk and the
+    /// 3802-byte `com.apple.decmpfs` inline limit, or resource-fork type 8
+    /// otherwise.
+    ///
+    /// Refuses to overwrite or hide an existing `com.apple.ResourceFork`
+    /// attribute (`Error::Exists`), refuses per-file-keyed files
+    /// (`Error::Unsupported`) because `decmpfs` and `com.apple.ResourceFork`
+    /// do not carry per-file encryption keys, refuses files larger than
+    /// [`Self::MAX_COMPRESS_FILE_SIZE`] (`Error::Invalid`), and leaves
+    /// already-compressed or zero-length files unchanged.
+    #[cfg(feature = "rw")]
+    pub fn compress_file(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
+        use crate::decmpfs::{RESOURCE_FORK, XATTR};
+        use apfuse_compress::format::{
+            CHUNK, HEADER_LEN, MAX_INLINE_WRITE, compress_lzvn_chunk, encode_header,
+        };
+        use apfuse_compress::lzvn::CompressWorkspace;
+
+        txn.select_volume_space(&self.sb)?;
+        let (val, blob) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&val)?;
+        let fields = Fields::parse(&blob)?;
+        let st = checked_stream(&fields)?;
+        if val.bsd_flags & UF_COMPRESSED != 0 && st.size == 0 {
+            return Ok(());
+        }
+        if self.file_keys() {
+            let mut has_file_key = Self::is_file_crypto_id(st.crypto);
+            if !has_file_key {
+                self.walk_extents(txn, val.private_id, 0, |e| {
+                    if !e.is_hole()
+                        && e.flags & apfuse_core::jrec::FEXT_CRYPTO_FLAG == 0
+                        && Self::is_file_crypto_id(e.crypto)
+                    {
+                        has_file_key = true;
+                        return false;
+                    }
+                    true
+                })?;
+            }
+            if has_file_key {
+                return Err(Error::Unsupported {
+                    feature: "compressing a file with its own encryption key",
+                    bits: 0,
+                });
+            }
+        }
+        if st.size == 0 {
+            return Ok(());
+        }
+        if self.xattr_layout(txn, id, RESOURCE_FORK)?.is_some() {
+            return Err(Error::Exists);
+        }
+
+        let size = st.size;
+        if size > Self::MAX_COMPRESS_FILE_SIZE {
+            return Err(Error::Invalid("file too large to compress"));
+        }
+        let old_stream = val.private_id;
+        let nchunks = size.div_ceil(CHUNK as u64);
+        let table_bytes = nchunks
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .filter(|&b| b <= u32::MAX as u64)
+            .ok_or(Error::Invalid("file too large to compress"))?;
+
+        let bs = txn.block_size();
+        let mut ws = CompressWorkspace::try_new()
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        let chunk_buf_len = size.min(CHUNK as u64) as usize;
+        let mut plain = Vec::new();
+        plain
+            .try_reserve_exact(chunk_buf_len)
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        plain.resize(chunk_buf_len, 0);
+        let mut comp = Vec::new();
+        comp.try_reserve_exact(chunk_buf_len + 1)
+            .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+        comp.resize(chunk_buf_len + 1, 0);
+
+        if size <= CHUNK as u64 {
+            if self.reader(txn).read_stream(old_stream, size, 0, &mut plain)? != plain.len() {
+                return Err(Error::Malformed("short file stream"));
+            }
+            let comp_len = compress_lzvn_chunk(&plain, &mut comp, &mut ws);
+            if HEADER_LEN + comp_len <= MAX_INLINE_WRITE {
+                let mut attr = Vec::with_capacity(HEADER_LEN + comp_len);
+                attr.extend_from_slice(&encode_header(7, size));
+                attr.extend_from_slice(&comp[..comp_len]);
+                self.set_xattr(txn, id, XATTR, &attr, 0)?;
+            } else {
+                let fork_len = 8u64 + comp_len as u64;
+                let blocks = fork_len.div_ceil(bs as u64);
+                if !txn.can_afford(blocks + blocks / 64 + 2) {
+                    return Err(Error::NoSpace);
+                }
+                let mut tbl = [0u8; 8];
+                tbl[0..4].copy_from_slice(&8u32.to_le_bytes());
+                tbl[4..8].copy_from_slice(&(8u32 + comp_len as u32).to_le_bytes());
+                let io_len = (fork_len.min(1 << 20) as usize).next_multiple_of(bs);
+                let mut io_buf = Vec::new();
+                io_buf
+                    .try_reserve_exact(io_len)
+                    .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+                io_buf.resize(io_len, 0);
+                let payload = &comp[..comp_len];
+                self.set_xattr_stream(
+                    txn,
+                    id,
+                    RESOURCE_FORK,
+                    fork_len,
+                    |_, cipher, txn, first, paddr, run_blocks| {
+                        let mut done = 0;
+                        while done < run_blocks {
+                            let n = (run_blocks - done).min((io_buf.len() / bs) as u64);
+                            let at = (first + done) * bs as u64;
+                            let piece = &mut io_buf[..n as usize * bs];
+                            let have = (fork_len - at).min(piece.len() as u64) as usize;
+                            let mut dst_at = 0usize;
+                            let mut cur = at;
+                            while dst_at < have {
+                                if cur < 8 {
+                                    let take = (8 - cur as usize).min(have - dst_at);
+                                    piece[dst_at..dst_at + take]
+                                        .copy_from_slice(&tbl[cur as usize..cur as usize + take]);
+                                    dst_at += take;
+                                    cur += take as u64;
+                                } else {
+                                    let off = (cur - 8) as usize;
+                                    let take = (payload.len() - off).min(have - dst_at);
+                                    piece[dst_at..dst_at + take]
+                                        .copy_from_slice(&payload[off..off + take]);
+                                    dst_at += take;
+                                    cur += take as u64;
+                                }
+                            }
+                            piece[have..].fill(0);
+                            cipher.write(txn, paddr + done, first + done, piece)?;
+                            done += n;
+                        }
+                        Ok(())
+                    },
+                )?;
+                let hdr = encode_header(8, size);
+                self.set_xattr(txn, id, XATTR, &hdr, 0)?;
+            }
+        } else {
+            // Two-pass streaming for multi-chunk files so large files stay
+            // bounded in memory; files whose compressed chunks fit under
+            // CACHE_LIMIT avoid re-reading in pass 2.
+            const CACHE_LIMIT: usize = 1 << 20;
+            let nchunks_usize = usize::try_from(nchunks)
+                .map_err(|_| Error::Invalid("file too large to compress"))?;
+            let mut offsets = Vec::new();
+            offsets
+                .try_reserve_exact(nchunks_usize + 1)
+                .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+            let mut running = table_bytes;
+            offsets.push(running as u32);
+            let mut cached: Option<Vec<u8>> = Some(Vec::new());
+
+            for chunk_idx in 0..nchunks {
+                let off = chunk_idx * CHUNK as u64;
+                let want = (size - off).min(CHUNK as u64) as usize;
+                if self
+                    .reader(txn)
+                    .read_stream(old_stream, size, off, &mut plain[..want])?
+                    != want
+                {
+                    return Err(Error::Malformed("short file stream"));
+                }
+                let n = compress_lzvn_chunk(&plain[..want], &mut comp, &mut ws);
+                running = running
+                    .checked_add(n as u64)
+                    .filter(|&r| r <= u32::MAX as u64)
+                    .ok_or(Error::Invalid("compressed file exceeds decmpfs fork limit"))?;
+                offsets.push(running as u32);
+                if let Some(ref mut buf) = cached {
+                    if buf.len() + n <= CACHE_LIMIT {
+                        buf.extend_from_slice(&comp[..n]);
+                    } else {
+                        cached = None;
+                    }
+                }
+            }
+
+            let fork_len = running;
+            let blocks = fork_len.div_ceil(bs as u64);
+            if !txn.can_afford(blocks + blocks / 64 + 2) {
+                return Err(Error::NoSpace);
+            }
+
+            let io_len = (fork_len.min(1 << 20) as usize).next_multiple_of(bs);
+            let mut io_buf = Vec::new();
+            io_buf
+                .try_reserve_exact(io_len)
+                .map_err(|_| Error::Invalid("out of memory compressing file"))?;
+            io_buf.resize(io_len, 0);
+            let mut loaded_chunk: Option<(usize, usize)> = None;
+            let mut cursor_chunk = 0usize;
+
+            self.set_xattr_stream(
+                txn,
+                id,
+                RESOURCE_FORK,
+                fork_len,
+                |w, cipher, txn, first, paddr, run_blocks| {
+                    let mut done = 0;
+                    while done < run_blocks {
+                        let n = (run_blocks - done).min((io_buf.len() / bs) as u64);
+                        let at = (first + done) * bs as u64;
+                        let piece = &mut io_buf[..n as usize * bs];
+                        let have = (fork_len - at).min(piece.len() as u64) as usize;
+                        let mut dst_at = 0usize;
+                        let mut cur = at;
+                        while dst_at < have {
+                            if cur < table_bytes {
+                                let idx = (cur / 4) as usize;
+                                let within = (cur % 4) as usize;
+                                let word = offsets[idx].to_le_bytes();
+                                let take = (4 - within).min(have - dst_at);
+                                piece[dst_at..dst_at + take]
+                                    .copy_from_slice(&word[within..within + take]);
+                                dst_at += take;
+                                cur += take as u64;
+                            } else if let Some(ref buf) = cached {
+                                let off = (cur - table_bytes) as usize;
+                                let take = (buf.len() - off).min(have - dst_at);
+                                piece[dst_at..dst_at + take]
+                                    .copy_from_slice(&buf[off..off + take]);
+                                dst_at += take;
+                                cur += take as u64;
+                            } else {
+                                while cursor_chunk + 1 < offsets.len()
+                                    && u64::from(offsets[cursor_chunk + 1]) <= cur
+                                {
+                                    cursor_chunk += 1;
+                                }
+                                let cstart = u64::from(offsets[cursor_chunk]);
+                                let cend = u64::from(offsets[cursor_chunk + 1]);
+                                let expected = (cend - cstart) as usize;
+                                if loaded_chunk != Some((cursor_chunk, expected)) {
+                                    let file_off = cursor_chunk as u64 * CHUNK as u64;
+                                    let want = (size - file_off).min(CHUNK as u64) as usize;
+                                    if w.reader(txn).read_stream(
+                                        old_stream,
+                                        size,
+                                        file_off,
+                                        &mut plain[..want],
+                                    )? != want
+                                    {
+                                        return Err(Error::Malformed("short file stream"));
+                                    }
+                                    let got =
+                                        compress_lzvn_chunk(&plain[..want], &mut comp, &mut ws);
+                                    if got != expected {
+                                        return Err(Error::Malformed(
+                                            "non-deterministic compressed chunk length",
+                                        ));
+                                    }
+                                    loaded_chunk = Some((cursor_chunk, expected));
+                                }
+                                let within = (cur - cstart) as usize;
+                                let take = (expected - within).min(have - dst_at);
+                                piece[dst_at..dst_at + take]
+                                    .copy_from_slice(&comp[within..within + take]);
+                                dst_at += take;
+                                cur += take as u64;
+                            }
+                        }
+                        piece[have..].fill(0);
+                        cipher.write(txn, paddr + done, first + done, piece)?;
+                        done += n;
+                    }
+                    Ok(())
+                },
+            )?;
+            let hdr = encode_header(8, size);
+            self.set_xattr(txn, id, XATTR, &hdr, 0)?;
+        }
+
+        let shared = self.drop_stream(txn, old_stream)?;
+        let (mut val, blob) = self.read_inode(txn, id)?;
+        let mut fields = Fields::parse(&blob)?;
+        let mut empty_stream = Stream::default();
+        if self.file_keys() {
+            empty_stream.crypto = st.crypto;
+        }
+        self.name_key_state(&mut empty_stream);
+        fields.set_stream(&empty_stream);
+        if shared {
+            val.private_id = self.take_catalog_ids(1, false)?;
+        }
+        val.internal_flags &= !inode_flag::IS_SPARSE;
+        val.bsd_flags |= UF_COMPRESSED;
+        val.internal_flags |= inode_flag::HAS_UNCOMPRESSED_SIZE;
+        val.uncompressed_size = size;
+        if let Some(now) = self.time {
+            val.change_time = now;
+        }
+        self.put_inode(txn, id, &val, &fields.encode()?)?;
+        txn.settle();
+        Ok(())
+    }
+
+    /// Expand a `decmpfs`-compressed regular file back into an ordinary data
+    /// stream, stamping `change_time` when the caller supplied a time.
+    #[cfg(feature = "rw")]
+    pub fn decompress_file(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
+        self.inflate_compressed(txn, id)?;
+        if let Some(now) = self.time {
+            let (mut val, blob) = self.read_inode(txn, id)?;
+            val.change_time = now;
+            self.put_inode(txn, id, &val, &blob)?;
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "rw")]
     /// Truncation to zero only discards the storage used by the compression kind.
     fn discard_compression(&mut self, txn: &mut Transaction, id: u64) -> Result<()> {
@@ -2455,6 +2855,8 @@ impl VolumeWriter {
         if size > MAX_FILE_SIZE {
             return Err(Error::Invalid("truncate length"));
         }
+        let (inode, _) = self.read_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         // Cutting a compressed file to nothing throws its contents away, which
         // is the one thing that does not need them expanded first — and a file
         // too large to expand in one go can still be emptied, as it can on
@@ -2925,6 +3327,7 @@ impl VolumeWriter {
     ) -> Result<Target> {
         let bs = txn.block_size() as u64;
         let (inode, blob) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         let stream = inode.private_id;
         let fields = Fields::parse(&blob)?;
         let st = checked_stream(&fields)?;
@@ -3617,6 +4020,7 @@ impl VolumeWriter {
         // Only a file has a data stream; a request for one against anything
         // else would put extents under a record that has no use for them.
         let (mut inode, mut blob) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         if inode.bsd_flags & UF_COMPRESSED != 0
             && checked_stream(&Fields::parse(&blob)?)?.size == 0
         {
@@ -3726,6 +4130,8 @@ impl VolumeWriter {
         if len == 0 {
             return Ok(());
         }
+        let (inode, _) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         self.check_zero_range_space(txn, id, offset, len, keep_size)?;
         self.inflate_compressed(txn, id)?;
 
@@ -3914,6 +4320,7 @@ impl VolumeWriter {
         }
         let requested_end = extent_end(offset, len, "hole range")?;
         let (inode, _) = self.read_regular_inode(txn, id)?;
+        Self::refuse_key_upgrade(&inode)?;
         let reader = self.reader(txn);
         let size = reader.stat_size(&reader.inode_required(id)?)?;
         let bs = txn.block_size() as u64;
@@ -4090,6 +4497,8 @@ impl VolumeWriter {
         // becomes an ordinary file first.
         let (mut source, src_fields) = self.read_inode(txn, src)?;
         let (dst_inode, _) = self.read_inode(txn, dst)?;
+        Self::refuse_key_upgrade(&source)?;
+        Self::refuse_key_upgrade(&dst_inode)?;
         if !source.is_reg() || !dst_inode.is_reg() {
             return Err(Error::NotPermitted);
         }

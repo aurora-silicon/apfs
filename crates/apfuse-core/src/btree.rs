@@ -20,7 +20,7 @@ pub const BTREE_NODE_HASH_SIZE_MAX: usize = 64;
 /// Bytes of `BtreeNodeHeader` that precede the node's storage area.
 const HDR_LEN: usize = 56;
 /// Width of an index node's child pointer.
-const CHILD_PTR_LEN: usize = 8;
+pub const CHILD_PTR_LEN: usize = 8;
 
 pub mod btnode {
     pub const ROOT: u16 = 0x0001;
@@ -353,6 +353,14 @@ impl<'a> Node<'a> {
     pub fn value(&self, i: usize) -> Option<&'a [u8]> {
         let (.., vo, vl) = self.locate(i)?;
         self.buf.get(vo..vo.checked_add(vl)?)
+    }
+
+    /// Byte range of entry `i`'s value inside the node buffer.
+    #[inline]
+    pub fn value_range(&self, i: usize) -> Option<core::ops::Range<usize>> {
+        let (.., vo, vl) = self.locate(i)?;
+        let end = vo.checked_add(vl)?;
+        (end <= self.buf.len()).then_some(vo..end)
     }
 
     #[inline]

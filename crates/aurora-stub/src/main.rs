@@ -40,6 +40,7 @@ macro_rules! eprintln {
     }};
 }
 
+mod aea;
 mod boot;
 // The SEP transport that calls these lands with the kernel interface.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -55,11 +56,13 @@ mod inspect;
 mod iscp;
 mod journal;
 mod json;
+mod kernel_check;
 mod keys;
 mod luks_shrink;
 mod m1n1;
 mod offer;
 mod owner;
+mod pack;
 mod plist;
 mod policy;
 mod qualify;

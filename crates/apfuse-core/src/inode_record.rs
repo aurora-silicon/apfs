@@ -25,6 +25,8 @@ pub mod inode_flag {
     pub const WANTS_TO_BE_PURGEABLE: u64 = 0x100000;
     pub const IS_SYNC_ROOT: u64 = 0x200000;
     pub const SNAPSHOT_COW_EXEMPTION: u64 = 0x400000;
+    /// File has an active entry in the volume's key-upgrade rolling B-tree.
+    pub const KEY_UPGRADE_IN_PROGRESS: u64 = 0x800000;
     /// Cleared when an inode is cloned into a new file.
     pub const INHERITED: u64 =
         MAINTAIN_DIR_STATS | IS_SPARSE | HAS_RSRC_FORK | NO_RSRC_FORK | HAS_FINDER_INFO;

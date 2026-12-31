@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT OR GPL-2.0-only
-# Test helper: set incompatible feature 0x40 (which macOS 27 sets on the
-# volumes it makes) on every volume superblock (APSB) of an image, and
-# refresh each one's Fletcher-64 checksum. It exercises the read-only
-# fallback of a writable mount.
+# Test helper: set incompatible feature 0x40 on every volume superblock (APSB)
+# of a plain test image without adding `fs_flags 0x100` or a physical
+# key-upgrade tree, and refresh each one's Fletcher-64 checksum. It exercises
+# the read-only fallback of a writable mount on an unsupported `0x40` layout.
 #
 #   set-incompat40.py IMAGE [BLOCK_SIZE]
 import struct, sys

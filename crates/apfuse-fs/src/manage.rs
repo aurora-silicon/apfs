@@ -1488,6 +1488,22 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         }
     }
 
+    // Per-file-key upgrade rolling tree (physical, present on `incompat 0x40` volumes).
+    let key_upgrade_root = sb.key_upgrade_tree_oid.get() as Paddr;
+    if key_upgrade_root != 0 {
+        let (_, nodes) = crate::write::key_upgrade_tree_nodes(key_upgrade_root, |at| {
+            let expected = if at == key_upgrade_root {
+                ObjType::BTREE
+            } else {
+                ObjType::BTREE_NODE
+            };
+            cx.read_checked(at, expected)
+        })?;
+        for node_paddr in nodes {
+            add_run(node_paddr as u64, 1)?;
+        }
+    }
+
     // Sealed/fext physical tree and every non-hole file extent recorded inside.
     let has_fext_tree = sb.fext_tree_oid.get() != 0
         && (sb.fext_tree_type.get() & Storage::MASK) == Storage::PHYSICAL;
@@ -1921,6 +1937,105 @@ mod tests {
             cx = next;
         }
         cx
+    }
+
+    /// Pages of a large device that were written; the rest read as zeros.
+    struct SparseDev {
+        size: u64,
+        pages: Mutex<std::collections::HashMap<u64, Box<[u8; 4096]>>>,
+    }
+
+    impl Device for SparseDev {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                match pages.get(&(at / 4096)) {
+                    Some(page) => buf[done..done + n].copy_from_slice(&page[from..from + n]),
+                    None => buf[done..done + n].fill(0),
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                let page = pages.entry(at / 4096).or_insert_with(|| Box::new([0; 4096]));
+                page[from..from + n].copy_from_slice(&buf[done..done + n]);
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> Option<u64> {
+            Some(self.size)
+        }
+    }
+
+    #[test]
+    fn mass_free_across_chunks_stays_within_the_pool_queue() {
+        // 48 GB: 358 chunks, and one node for the internal pool's queue.
+        let dev = Arc::new(SparseDev {
+            size: 48_000_000_000,
+            pages: Mutex::new(Default::default()),
+        });
+        let mut cx = format_container(dev.clone() as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let sm = cx.spaceman().expect("spaceman");
+        assert_eq!(sm.fq[SFQ_IP].tree_node_limit.get(), 1);
+        let per_chunk = u64::from(sm.blocks_per_chunk.get());
+
+        // Fill every whole chunk but the first, in order, so that neighbours
+        // have neighbouring bitmap blocks.
+        let mut txn = cx.begin().expect("begin fill");
+        let starts: Vec<Paddr> = (1..cx.block_count() / per_chunk)
+            .map(|_| txn.alloc_data(per_chunk).expect("a whole chunk"))
+            .collect();
+        assert_eq!(starts.len(), 356);
+        cx = txn.commit().expect("commit fill").1;
+
+        // One block from every other chunk, then one from each of the rest.
+        for odd in [0, 1] {
+            let mut txn = cx.begin().expect("begin free");
+            for &at in starts.iter().skip(odd).step_by(2) {
+                txn.free(at, 1).expect("free");
+            }
+            cx = txn.commit().expect("commit free").1;
+        }
+
+        // Reclaiming them retires 178 separate bitmap blocks in each of two
+        // consecutive checkpoints. A failure repeats after a reopen.
+        for i in 0..20 {
+            let txn = cx.begin().expect("begin empty");
+            cx = match txn.commit() {
+                Ok((_, next)) => next,
+                Err(first) => {
+                    let again = Container::open(dev.clone() as Arc<dyn Device>)
+                        .map(Arc::new)
+                        .and_then(|cx| cx.begin())
+                        .and_then(|txn| txn.commit())
+                        .map(|(xid, _)| xid);
+                    panic!("empty commit {i}: {first:?}; after a reopen: {again:?}");
+                }
+            };
+        }
+        let cx = Arc::new(Container::open(dev as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.spaceman().unwrap().fq[SFQ_MAIN].count.get(), 0);
+        check_invariants(&cx);
+        push_commits(cx, 1);
     }
 
     /// Stands in for a key the enclave holds: XOR under a key byte and the
@@ -3280,10 +3395,95 @@ mod tests {
     }
 
     #[test]
+    fn delete_volume_reclaims_key_upgrade_tree_blocks() {
+        use apfuse_core::btree::{BtreeNodeHeader, NLoc, btnode};
+
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone(),
+            FormatOptions {
+                max_file_systems: Some(3),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .unwrap();
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Hybrid")).unwrap();
+        let bs = cx.block_size() as usize;
+        let mut txn = cx.begin().unwrap();
+        let ku_root = txn.alloc(1).unwrap();
+        let mut block = txn.take_block();
+        let xid = txn.xid();
+        let hdr = BtreeNodeHeader {
+            o: ObjPhys {
+                cksum: U64::new(0),
+                oid: U64::new(ku_root as u64),
+                xid: U64::new(xid),
+                ty: U32::new(Storage::PHYSICAL | ObjType::BTREE.0),
+                subtype: U32::new(ObjType::KEY_UPGRADE_TREE.0),
+            },
+            flags: U16::new(btnode::ROOT | btnode::LEAF | btnode::FIXED_KV_SIZE),
+            level: U16::new(0),
+            nkeys: U32::new(0),
+            table_space: NLoc {
+                off: U16::new(0),
+                len: U16::new(32),
+            },
+            free_space: NLoc {
+                off: U16::new(0),
+                len: U16::new((bs - 56 - 32 - 40) as u16),
+            },
+            key_free_list: NLoc::default(),
+            val_free_list: NLoc::default(),
+        };
+        block[..56].copy_from_slice(pod::as_bytes(&hdr));
+        let info = BtreeInfo {
+            fixed: BtreeInfoFixed {
+                flags: U32::new(tree_flag::PHYSICAL),
+                node_size: U32::new(bs as u32),
+                key_size: U32::new(8),
+                val_size: U32::new(24),
+            },
+            longest_key: U32::new(0),
+            longest_val: U32::new(0),
+            key_count: U64::new(0),
+            node_count: U64::new(1),
+        };
+        block[bs - 40..].copy_from_slice(pod::as_bytes(&info));
+        checksum::seal(&mut block);
+        txn.stage(ku_root, block).unwrap();
+        let (_, cx) = txn.commit().unwrap();
+        cx.record_clean_unmount().unwrap();
+
+        let sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+        let mut image = dev.snapshot();
+        let sb_blk = &mut image[sb_paddr * bs..(sb_paddr + 1) * bs];
+        let sb = pod::read_mut::<ApfsSuperblock>(sb_blk).unwrap();
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | vol_incompat::KEY_UPGRADE_TREE);
+        sb.fs_flags = U64::new(
+            (sb.fs_flags.get() & !fs_flag::CRYPTO_FLAGS)
+                | fs_flag::HYBRID_PFK
+                | fs_flag::ALWAYS_CHECK_EXTENTREF,
+        );
+        sb.key_upgrade_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+        sb.key_upgrade_tree_oid = U64::new(ku_root as u64);
+        sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 1);
+        checksum::seal(sb_blk);
+
+        let dev = MemDev::from_bytes(image);
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        assert!(is_block_allocated(&cx, ku_root as u64));
+        let next = delete_volume(&cx, slot_sel(1)).unwrap();
+        let next = push_commits(next, 6);
+        assert!(!is_block_allocated(&next, ku_root as u64));
+        check_invariants(&next);
+    }
+
+    #[test]
     fn delete_volume_refuses_unsupported_features() {
         for (incompat, rocompat, locked) in [
-            (vol_incompat::RESERVED_40, 0, true),
             (0x80, 0, true),
+            (0x100, 0, true),
             (0, 1, false),
         ] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, locked);
@@ -3295,7 +3495,7 @@ mod tests {
 
     #[test]
     fn group_with_refuses_to_rewrite_unsupported_peer() {
-        for (incompat, rocompat) in [(vol_incompat::RESERVED_40, 0), (0, 1)] {
+        for (incompat, rocompat) in [(0x80, 0), (0, 1)] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, false);
             let mut opts = VolumeOptions::new("New");
             opts.group_with = Some(slot_sel(1));

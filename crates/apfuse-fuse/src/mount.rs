@@ -62,12 +62,6 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             Some("writing an encrypted volume is experimental (-o experiment)")
         }
         apfuse_core::Error::Unsupported {
-            feature: "volume incompatible",
-            bits,
-        } if *bits == apfuse_core::volume::incompat::RESERVED_40 => Some(
-            "it carries macOS 27's incompatible feature 0x40, which is not understood for writing",
-        ),
-        apfuse_core::Error::Unsupported {
             feature: "container read-only compatible",
             ..
         } => Some("the container carries an unsupported read-only-compatible feature"),
@@ -79,6 +73,10 @@ pub fn read_only_reason(e: &apfuse_core::Error) -> Option<&'static str> {
             feature: "volume read-only compatible",
             ..
         } => Some("the volume carries an unsupported read-only-compatible feature"),
+        apfuse_core::Error::Unsupported {
+            feature: "writing a volume with an unsupported key-upgrade layout",
+            ..
+        } => Some("the volume's key-upgrade feature layout is not supported for writing"),
         apfuse_core::Error::Unsupported { feature, .. }
             if *feature == apfuse_fs::write::REVERT_PENDING =>
         {
@@ -94,6 +92,7 @@ impl Mount {
     /// Mount a volume, or one of its snapshots when named.
     ///
     /// A snapshot is frozen, so it is read-only whatever was asked for.
+    #[allow(dead_code)]
     pub fn open_at(
         dev: Arc<dyn Device>,
         selector: apfuse_core::volume_select::VolumeSelector,
@@ -101,7 +100,23 @@ impl Mount {
         experiment: bool,
         snapshot: Option<&[u8]>,
     ) -> Result<Self> {
-        let (cx, slot) = apfuse_fs::keybag::open_selected(dev, selector)?;
+        Self::open_at_with_tier2(dev, None, selector, read_only, experiment, snapshot)
+    }
+
+    /// Mount a single-device or two-tier Fusion volume (read-only when `tier2`
+    /// is supplied).
+    pub fn open_at_with_tier2(
+        dev: Arc<dyn Device>,
+        tier2: Option<Arc<dyn Device>>,
+        selector: apfuse_core::volume_select::VolumeSelector,
+        read_only: bool,
+        experiment: bool,
+        snapshot: Option<&[u8]>,
+    ) -> Result<Self> {
+        let (cx, slot) = match tier2 {
+            Some(t2) => apfuse_fs::keybag::open_selected_fusion(dev, t2, selector)?,
+            None => apfuse_fs::keybag::open_selected(dev, selector)?,
+        };
         // Writing an encrypted volume is experimental in both frontends.
         if !read_only && !experiment && snapshot.is_none() && cx.volume_key().is_some() {
             return Err(apfuse_core::Error::Unsupported {
@@ -264,15 +279,15 @@ mod tests {
         );
         assert!(
             read_only_reason(&Error::Unsupported {
-                feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40,
+                feature: "writing a volume with an unsupported key-upgrade layout",
+                bits: apfuse_core::volume::incompat::KEY_UPGRADE_TREE,
             })
             .is_some()
         );
         assert!(
             read_only_reason(&Error::Unsupported {
                 feature: "volume incompatible",
-                bits: apfuse_core::volume::incompat::RESERVED_40 | 0x80,
+                bits: 0x80,
             })
             .is_none()
         );
