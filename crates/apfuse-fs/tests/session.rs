@@ -540,6 +540,68 @@ fn promised_blocks_excludes_already_allocated_extents() {
     assert_eq!(session.promised_blocks(f3), 2);
 }
 
+/// Fails one read, when told to.
+struct FailOneRead(MemDevice, AtomicBool);
+
+impl Device for FailOneRead {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if self.1.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected read failure"));
+        }
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn size(&self) -> Option<u64> {
+        self.0.size()
+    }
+}
+
+/// Writes already accepted reach the disk at the end of a mount, even if
+/// sweeping up files that were deleted while open fails.
+#[test]
+fn finish_publishes_accepted_writes_when_the_sweep_fails() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let image = MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024]));
+    let dev = Arc::new(FailOneRead(image, AtomicBool::new(false)));
+    let device = || Arc::clone(&dev) as Arc<dyn Device>;
+    let cx = format_container(device(), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Finish")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let create = |s: &Session, name: &[u8]| {
+        s.change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    };
+    // Enough names that the parked file's records are not in a node the write
+    // below has read already.
+    for i in 0..400 {
+        create(&session, format!("f{i}").as_bytes());
+    }
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, b"f0", true))
+        .expect("park");
+    session.sync().expect("sync");
+    drop(session);
+
+    let cx = Arc::new(Container::open(device()).expect("reopen"));
+    let session = Session::open(cx, oid, None, false).expect("open again");
+    let late = create(&session, b"late");
+    dev.1.store(true, Ordering::SeqCst);
+    assert!(session.finish().is_err(), "the failed sweep is reported");
+    assert!(!dev.1.load(Ordering::SeqCst), "the injected failure was hit");
+    drop(session);
+
+    let cx = Arc::new(Container::open(device()).expect("open the third time"));
+    let session = Session::open(cx, oid, None, false).expect("open the third time");
+    let volume = session.read();
+    assert!(volume.volume().inode(late).expect("look up").is_some(), "the write is on disk");
+}
+
 #[test]
 fn snapshot_delete_waits_for_queued_blocks_on_a_full_disk() {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};

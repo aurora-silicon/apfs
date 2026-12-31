@@ -900,6 +900,18 @@ impl Session {
         st.cx.record_clean_unmount()
     }
 
+    /// End a mount: sweep up what is still parked, then [`unmount`].
+    ///
+    /// The writes already accepted are published even if the sweep fails. The
+    /// next mount sweeps up what is left. Returns the first error.
+    ///
+    /// [`unmount`]: Self::unmount
+    pub fn finish(&self) -> Result<()> {
+        let swept = self.reap_orphans();
+        let published = self.unmount();
+        swept.and(published)
+    }
+
     /// Retire one bounded batch of extents from a parked orphan inode, or
     /// finish removing it once its stream is empty. Returns `Ok(None)` when
     /// more extents remain so callers (such as the kernel module) can yield
