@@ -829,6 +829,19 @@ impl Session {
             || st.open.as_ref().is_some_and(|o| {
                 o.txn.staged().len() >= DIRTY_LIMIT || o.age() >= MAX_AGE
             });
+        if publish_now {
+            // The batch is this edit alone. One the free queue has no room
+            // for is refused before the checkpoint is written, so dropping it
+            // leaves the volume as it was.
+            if let Err(e) = st.publish(self.oid) {
+                if e == Error::NoSpace {
+                    st.revert();
+                } else {
+                    st.break_with(e);
+                }
+                return Err(e);
+            }
+        }
         if pressured {
             st.drain_free_queue(self.oid)?;
         } else if full {
