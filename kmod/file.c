@@ -1443,8 +1443,16 @@ static long apfs_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 			       apfs_engine_fallocate(APFS_ENGINE(inode),
 						     inode->i_ino, mode, pos, len,
 						     apfs_time(now), &attr));
-	if (err)
+	if (err) {
+		/* Whole blocks may be gone already: read the range again. */
+		if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
+			atomic64_inc_return(&APFS_I(inode)->extent_seq);
+			invalidate_inode_pages2_range(mapping, pos >> PAGE_SHIFT,
+						      (pos + len - 1) >> PAGE_SHIFT);
+			apfs_changed(inode->i_sb);
+		}
 		goto out;
+	}
 	atomic64_inc_return(&APFS_I(inode)->extent_seq);
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
 		truncate_pagecache_range(inode, pos, pos + len - 1);
