@@ -24,6 +24,7 @@ use crate::firmware;
 use crate::hash::{hex, hex_upper, sha384};
 use crate::image4::{self, Im4p, Manifest};
 use crate::plist::{self, Value};
+use crate::source::{self, CurlOutcome};
 use crate::stub;
 
 /// Default Apple Ticket Signing Service endpoint (authenticated HTTPS).
@@ -568,6 +569,8 @@ impl Drop for TempCaFile {
     }
 }
 
+const TSS_MAX_ATTEMPTS: usize = 4;
+
 /// POST a TSS XML request to `url` over authenticated HTTPS using `curl` and
 /// extract `ApImg4Ticket`.
 pub fn send_request(url: &str, cacert: Option<&Path>, xml_body: &[u8]) -> Result<Vec<u8>> {
@@ -580,6 +583,17 @@ fn send_request_inner(
     xml_body: &[u8],
     extra_env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<Vec<u8>> {
+    send_request_with_retry(url, cacert, xml_body, extra_env, TSS_MAX_ATTEMPTS, source::sleep_backoff)
+}
+
+fn send_request_with_retry<S: FnMut(usize)>(
+    url: &str,
+    cacert: Option<&Path>,
+    xml_body: &[u8],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    max_attempts: usize,
+    sleep: S,
+) -> Result<Vec<u8>> {
     if !url.starts_with("https://") || https_host(url).is_none() {
         refuse!("--tss-url must use https:// (got {url:?})");
     }
@@ -588,7 +602,21 @@ fn send_request_inner(
     } else {
         None
     };
+    let effective_ca = cacert.or_else(|| bundled_ca.as_ref().map(TempCaFile::path));
 
+    let stdout = source::retry_transient(max_attempts, sleep, || {
+        send_request_once(url, effective_ca, xml_body, extra_env)
+    })
+    .map_err(|e| crate::Error::Refused(e.to_string()))?;
+    parse_response(&stdout)
+}
+
+fn send_request_once(
+    url: &str,
+    cacert: Option<&Path>,
+    xml_body: &[u8],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> CurlOutcome {
     // `-q` must be the very first argument so `curl` ignores any ambient
     // `.curlrc` (such as a user config setting `insecure`).
     let mut cmd = Command::new("curl");
@@ -615,8 +643,6 @@ fn send_request_inner(
     ]);
     if let Some(ca) = cacert {
         cmd.arg("--cacert").arg(ca);
-    } else if let Some(ca) = &bundled_ca {
-        cmd.arg("--cacert").arg(ca.path());
     }
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -647,7 +673,10 @@ fn send_request_inner(
     }
 
     let _sigpipe = IgnoreSigpipe::enter();
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return CurlOutcome::Fatal(e),
+    };
     let stdin = child.stdin.take();
     let (write_res, out_res) = std::thread::scope(|s| {
         let writer = s.spawn(move || -> std::io::Result<()> {
@@ -664,20 +693,35 @@ fn send_request_inner(
         let write_res = writer.join().unwrap_or(Ok(()));
         (write_res, out_res)
     });
-    let out = out_res?;
+    let out = match out_res {
+        Ok(o) => o,
+        Err(e) => return CurlOutcome::Fatal(e),
+    };
     if !out.status.success() {
-        let code = out
-            .status
-            .code()
+        let code = out.status.code();
+        let code_str = code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".into());
-        refuse!(
-            "TSS request to {url} failed (curl exit {code}): {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let trimmed = stderr.trim();
+        if source::is_proxy_auth_error(code, trimmed) {
+            return CurlOutcome::Fatal(std::io::Error::other(format!(
+                "TSS request to {url} failed: proxy authentication required (HTTP 407)"
+            )));
+        }
+        let err = std::io::Error::other(format!(
+            "TSS request to {url} failed (curl exit {code_str}): {trimmed}"
+        ));
+        return if source::is_transient_curl(code, trimmed) {
+            CurlOutcome::Transient(err)
+        } else {
+            CurlOutcome::Fatal(err)
+        };
     }
-    write_res?;
-    parse_response(&out.stdout)
+    if let Err(e) = write_res {
+        return CurlOutcome::Fatal(e);
+    }
+    CurlOutcome::Ok(out.stdout)
 }
 
 /// Verify a personalized `ApImg4Ticket` against the target hardware and nonce.
@@ -1782,5 +1826,183 @@ mod tests {
             .and_then(|(_, v)| v.as_data())
             .expect("snuf key present");
         assert_eq!(got, &snuf[..]);
+    }
+
+    #[test]
+    fn send_request_retries_transient_503_and_does_not_retry_403() {
+        let ticket = vec![0x30, 0x05, 0x16, 0x03, b't', b's', b's'];
+        let resp_xml = String::from_utf8(plist::to_xml(&Value::Dict(vec![(
+            "ApImg4Ticket".into(),
+            Value::Data(ticket.clone()),
+        )])))
+        .unwrap();
+        let ok_body = format!("STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING={resp_xml}");
+
+        // 1. First request returns HTTP 503 (transient), second returns 200 OK.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_body_for_srv = ok_body.clone();
+        let srv = thread::spawn(move || {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader.read_line(&mut line).unwrap();
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                if attempt == 0 {
+                    stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                } else {
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_body_for_srv}",
+                        ok_body_for_srv.len()
+                    );
+                    stream.write_all(http.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        // Multi-connection TLS wrapper for 2 attempts.
+        let suffix = hex(&random_bytes::<8>().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "aurora-stub-tss-retry-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cnf = dir.join("openssl.cnf");
+        let cert = dir.join("cert.pem");
+        let key = dir.join("key.pem");
+        fs::write(
+            &cnf,
+            "[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=127.0.0.1\n\
+             [v3]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n\
+             extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+        )
+        .unwrap();
+        assert!(
+            Command::new("openssl")
+                .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-config"])
+                .arg(&cnf)
+                .arg("-keyout")
+                .arg(&key)
+                .arg("-out")
+                .arg(&cert)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let py = r#"
+import socket, ssl, sys, threading
+cert, key, backend = sys.argv[1], sys.argv[2], int(sys.argv[3])
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(8)
+print(srv.getsockname()[1], flush=True)
+for _ in range(3):
+    conn, _ = srv.accept()
+    def handle(c):
+        try:
+            t = ctx.wrap_socket(c, server_side=True)
+            up = socket.create_connection(("127.0.0.1", backend))
+            def pump(a, b):
+                try:
+                    while True:
+                        d = a.recv(16384)
+                        if not d: break
+                        b.sendall(d)
+                except OSError: pass
+                finally:
+                    try: b.shutdown(socket.SHUT_WR)
+                    except OSError: pass
+            t1 = threading.Thread(target=pump, args=(t, up))
+            t2 = threading.Thread(target=pump, args=(up, t))
+            t1.start(); t2.start(); t1.join(); t2.join()
+        except OSError: pass
+        finally:
+            try: c.close()
+            except OSError: pass
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+sys.stdin.read()
+"#;
+        let mut tls = Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .arg(&cert)
+            .arg(&key)
+            .arg(addr.port().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port_s = String::new();
+        BufReader::new(tls.stdout.take().unwrap())
+            .read_line(&mut port_s)
+            .unwrap();
+        let tls_port: u16 = port_s.trim().parse().unwrap();
+        let url = format!("https://127.0.0.1:{tls_port}/TSS/controller?action=2");
+
+        let mut sleeps = Vec::new();
+        let got = send_request_with_retry(&url, Some(&cert), b"<plist/>", &[], 3, |n| sleeps.push(n))
+            .expect("transient 503 must succeed on retry");
+        assert_eq!(got, ticket);
+        assert_eq!(sleeps, vec![1]);
+        srv.join().unwrap();
+
+        // 2. HTTP 403 is fatal and must NOT sleep/retry.
+        let listener403 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr403 = listener403.local_addr().unwrap();
+        let srv403 = thread::spawn(move || {
+            let (mut stream, _) = listener403.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let proxy403 = test_tls::TlsProxy::start(Some(addr403));
+        let mut sleeps403 = Vec::new();
+        let err = send_request_with_retry(
+            &proxy403.url,
+            Some(proxy403.ca_cert()),
+            b"<plist/>",
+            &[],
+            4,
+            |n| sleeps403.push(n),
+        )
+        .unwrap_err();
+        proxy403.join();
+        srv403.join().unwrap();
+        assert!(sleeps403.is_empty(), "403 must not retry, slept: {sleeps403:?}");
+        assert!(err.to_string().contains("403"), "got: {err}");
+
+        let _ = tls.kill();
+        let _ = tls.wait();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

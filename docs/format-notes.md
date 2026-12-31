@@ -456,8 +456,9 @@ lookup to get the size right.
 The native Apple fixtures cover decmpfs kinds 3 and 4 (zlib) and 7 and 8
 (LZVN). Kinds 3 and 7 carry the payload after the 16-byte attribute header.
 The APFS xattr record itself can be embedded or stream-backed in either case.
-The readers also handle stored inline kinds 1 and 9. LZFSE and LZBITMAP
-remain unsupported.
+The readers also handle stored inline kinds 1 and 9, LZFSE kinds 11 and 12,
+and LZBITMAP kinds 13 and 14 (`ZBM\x09` streams and flat 64 KiB resource-fork
+chunk tables).
 
 Both fork layouts expand chunks of up to 64 KiB. Kind 8 begins with a flat
 array of little-endian offsets, including one past the last chunk. Kind 4
@@ -558,10 +559,20 @@ twenty-two-bit hash and a name of up to 255 bytes, so no cookie can say which
 entry a listing stopped at. This driver's is the hash and the entry's position
 within the run that shares it, which is what a resumed listing seeks to.
 
-That is exact unless an entry earlier in the same run is removed between two
-`readdir` calls, which shifts the positions after it and can step over one
-entry that was itself untouched. It needs a hash collision, a removal
-interleaved with the listing, and the buffer to have ended inside that run.
+That is exact unless entries earlier in the same run are removed between two
+`readdir` calls, which shifts the positions after them and steps over as many
+entries that were themselves untouched. On a hashed volume it needs a hash
+collision, a removal interleaved with the listing, and the buffer to have ended
+inside that run. A byte-exact volume has no hash: its cookie holds the first
+five bytes of the name, so the run is every name that shares them, and removing
+each batch of `file-0000`, `file-0001`, ... before reading the next would miss
+about half of the directory.
+
+The kernel module therefore keeps the last name it handed out with the open
+directory and resumes after that name, which is exact on both layouts. The
+position in the cookie serves a `seekdir` to anywhere else, and FUSE, which
+has no open directory to keep a name with.
+
 The alternative — a prefix of the name in the spare bits — trades a listing
 that can skip an entry for one that can repeat a group of names sharing that
 prefix indefinitely, which is worse: a caller makes no progress at all. The
@@ -692,3 +703,37 @@ case-sensitive volume — device nodes, fifos, set-user-ID binaries, capability
 attributes, access control lists, five hundred entries — leaves a volume that
 `fsck_apfs` still calls clean, and macOS lists the Linux attributes alongside
 its own.
+
+## Hybrid per-file-key volumes and the key-upgrade tree (`incompat 0x40`)
+
+Observed across 18 live macOS 27.2.1 volumes spanning five Apple silicon APFS
+containers (system boot, macOS System/Data, Recovery, and encrypted per-file-key
+test containers) and cross-checked by clean-room format analysis.
+
+Modern encrypted macOS volumes use a hybrid encryption mode flagged by
+`apfs_fs_flags & 0x100` (`HYBRID_PFK`, part of the mutually exclusive 3-bit
+encryption mode `apfs_fs_flags & 0x109` alongside `UNENCRYPTED` `0x1` and
+`ONEKEY` `0x8`). Unless the compact-footprint read-only-compatible feature
+(`0x2`) is set, every `HYBRID_PFK` volume also sets
+`apfs_incompatible_features & 0x40` (`KEY_UPGRADE_TREE`) and owns a physical
+fixed-KV B-tree (`key_upgrade_tree_type` at `+0x414 = 0x40000002`,
+`key_upgrade_tree_oid` at `+0x418 != 0`, subtype `0x20`, 8-byte inode
+`private_id` key, 24-byte rolling progress value) that tracks background
+re-encryption of volume-keyed extents to per-file-keyed extents.
+
+On a `HYBRID_PFK` volume:
+
+* Ordinary regular files and out-of-line extended attributes use the volume
+  encryption key (`default_crypto_id = 4`, `PROT_CLASS_EXPLICIT` clear) with
+  `FEXT_CRYPTO_FLAG` set and `fext.crypto_id = fext.phys_block_num`.
+* Per-file-keyed files (`default_crypto_id >= 16`, version 6.0 two-tier
+  wrapped keys) in protection classes 3, 4 or 7 must carry
+  `PROT_CLASS_EXPLICIT` (`0x8`) unless `KEY_UPGRADE_IN_PROGRESS` (`0x00800000`)
+  is set.
+* An inode carrying `KEY_UPGRADE_IN_PROGRESS` has an active entry in the
+  key-upgrade tree; writers that do not update that tree must refuse data,
+  extent, `ResourceFork` xattr, clone and last-link removal mutations on it.
+* Because the key-upgrade tree is `OBJ_PHYSICAL` rather than omap-mapped, its
+  blocks are preserved across checkpoints (along with extended superblock bytes
+  `+0x420..+0x478`), reclaimed on volume deletion, and snapshots must deep-copy
+  or refuse the volume rather than sharing the physical tree root.

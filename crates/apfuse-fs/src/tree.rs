@@ -92,6 +92,9 @@ impl Shape {
                 apfuse_core::object::ObjType::SNAPMETATREE => {
                     apfuse_core::snapshot::valid_index_node(buf, is_root)
                 }
+                apfuse_core::object::ObjType::FUSION_MIDDLE_TREE => {
+                    apfuse_core::fusion::valid_mt_node(buf, is_root)
+                }
                 _ => false,
             };
             if !valid {

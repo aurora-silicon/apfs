@@ -166,8 +166,8 @@ Writing an encrypted volume is newer, and takes `experiment` as well:
 
 A volume the driver will not write mounts read-only instead of failing, and
 the kernel log (`dmesg`) says why: an encrypted volume without `experiment`,
-a sealed System volume, a snapshot, or a volume made by macOS 27 (it carries
-incompatible feature 0x40, which is not understood for writing yet). Back
+a sealed System volume, a snapshot, or a volume whose key-upgrade feature
+layout (`0x40`/`0x100`) is not supported for writing. Back
 up first, and mount with `ro` anything you only mean to read.
 
 In `/etc/fstab`, if you have decided:

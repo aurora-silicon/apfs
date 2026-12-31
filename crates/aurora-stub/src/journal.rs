@@ -166,7 +166,7 @@ impl Journal {
     /// Return the original step count before an interrupted undo. Only an
     /// inverse of the newest recorded step can be settled as part of a retry.
     pub fn undo_prefix_len(&self) -> Result<usize> {
-        use crate::edit::{Op, inverse};
+        use crate::edit::{Content, Op, inverse};
         let count = self.steps.len();
         let Some(last) = self.steps.last().filter(|s| s.xid.is_none()) else {
             return Ok(count);
@@ -188,6 +188,10 @@ impl Journal {
                 (Op::Rename { from, to }, Done::Rename { from: f, to: t }) => {
                     from == f && to == t
                 }
+                (
+                    Op::Write { path, content: Content::Packed(saved), mode },
+                    Done::Write { path: p, size, sha256, mode: m },
+                ) => path == p && mode == m && saved.size == *size && saved.sha256 == *sha256,
                 _ => false,
             })
         {
@@ -288,6 +292,14 @@ impl Journal {
     }
 
     fn close_at(&mut self, time: std::time::Duration) -> Result<PathBuf> {
+        self.close_at_with(time, archive_exclusive)
+    }
+
+    fn close_at_with(
+        &mut self,
+        time: std::time::Duration,
+        archive: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<PathBuf> {
         let mut done = self
             .path
             .with_extension(format!("journal.done-{}", time.as_secs()));
@@ -295,7 +307,7 @@ impl Journal {
         if bytes != self.encode_prefix(self.steps.len()).as_bytes() {
             refuse!("journal changed before closing the update");
         }
-        if let Err(error) = archive_exclusive(&self.path, &done) {
+        if let Err(error) = archive(&self.path, &done) {
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(error.into());
             }
@@ -304,7 +316,7 @@ impl Journal {
             done = self
                 .path
                 .with_extension(format!("journal.done-{}", time.as_nanos()));
-            archive_exclusive(&self.path, &done)?;
+            archive(&self.path, &done)?;
         }
         sync_dir(&self.path)?;
         self.closed_sha256 = Some(hex(&crate::hash::sha256(&bytes)));
@@ -362,7 +374,7 @@ fn nothing_landed(stub: &Stub, step: &Step) -> Result<bool> {
             (Some(path), None)
         }
         Done::Rename { from, to } => (Some(to), Some(from)),
-        Done::Remove { path, .. } => (None, Some(path)),
+        Done::Remove { path, .. } | Done::SetAside { path, .. } => (None, Some(path)),
     };
     let exists = |p: &String| -> Result<bool> { Ok(stub.find(step.role, p)?.is_some()) };
     Ok(absent.map_or(Ok(true), |p| exists(p).map(|e| !e))? && present.map_or(Ok(true), exists)?)
@@ -382,6 +394,13 @@ fn format_op(op: &Done) -> String {
         Done::Symlink { path, target } => format!("symlink\t{path}\t{target}"),
         Done::Rename { from, to } => format!("rename\t{from}\t{to}"),
         Done::Remove { path, entries } => format!("remove\t{path}\t{entries}"),
+        Done::SetAside { path, saved, mode } => format!(
+            "setaside\t{path}\t{}\t{}\t{mode:o}\t{}\t{}",
+            saved.size,
+            crate::hash::hex(&saved.sha256),
+            saved.stored,
+            saved.path.display()
+        ),
     }
 }
 
@@ -404,12 +423,53 @@ fn parse_op(f: &[&str]) -> Option<Done> {
             from: from.to_string(),
             to: to.to_string(),
         },
+        ["setaside", path, size, sha256, mode, stored, saved] => Done::SetAside {
+            path: path.to_string(),
+            saved: crate::pack::Packed {
+                path: saved.into(),
+                size: size.parse().ok()?,
+                sha256: parse_hex(sha256)?,
+                stored: stored.parse().ok()?,
+            },
+            mode: u16::from_str_radix(mode, 8).ok()?,
+        },
         ["remove", path, entries] => Done::Remove {
             path: path.to_string(),
             entries: entries.parse().ok()?,
         },
         _ => return None,
     })
+}
+
+/// Keep every stale journal, even when the clock repeats a second.
+/// Only called at commit after the caller has established staleness.
+pub(crate) fn archive_stale(path: &Path) -> Result<PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    archive_stale_at(path, stamp)
+}
+
+fn archive_stale_at(path: &Path, stamp: u64) -> Result<PathBuf> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".stale-{stamp}"));
+    let mut kept = PathBuf::from(&name);
+    let mut suffix = 0u64;
+    loop {
+        match archive_exclusive(path, &kept) {
+            Ok(()) => {
+                sync_dir(path)?;
+                return Ok(kept);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix.checked_add(1).ok_or(e)?;
+                let mut next = name.clone();
+                next.push(format!(".{suffix}"));
+                kept = next.into();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -427,6 +487,11 @@ fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn archive_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+    archive_hard_link(from, to)
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn archive_hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::hard_link(from, to)?;
     fs::remove_file(from)
 }
@@ -473,42 +538,80 @@ mod tests {
 
     #[test]
     fn same_second_closes_keep_both_archives_and_refuse_an_exact_collision() {
-        let dir = std::env::temp_dir().join(format!("journal-close-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let path = dir.join("upgrade.journal");
-        let container = [7; 16];
-        let prepare = |xid| {
-            let mut j = Journal::load(&path, container).unwrap();
-            j.steps.push(Step {
-                name: "arm-finish".into(),
-                role: Role::System,
-                volume: [9; 16],
-                xid: Some(xid),
-                ops: vec![],
-            });
-            j.save().unwrap();
-            j
-        };
-        let time = std::time::Duration::new(1700000000, 42);
-        let a = prepare(1).close_at(time).unwrap();
-        let b = prepare(2).close_at(time).unwrap();
-        assert_eq!(a, dir.join("upgrade.journal.done-1700000000"));
-        assert_eq!(b, dir.join("upgrade.journal.done-1700000000000000042"));
-        let mut last = prepare(3);
-        assert!(matches!(
-            last.close_at(time),
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
-        ));
-        assert!(last.closed_sha256.is_none());
-        // A retry with a later timestamp in the same second can still finish.
-        let c = last
-            .close_at(std::time::Duration::new(1700000000, 43))
-            .unwrap();
-        assert!(!path.exists());
-        for (p, xid) in [(&a, 1), (&b, 2), (&c, 3)] {
-            let j = Journal::load(p, container).unwrap();
-            assert_eq!(j.steps[0].xid, Some(xid));
+        let cases: [(&str, fn(&Path, &Path) -> std::io::Result<()>); 2] = [
+            ("exclusive", archive_exclusive),
+            ("hardlink", archive_hard_link),
+        ];
+        for (label, archive) in cases {
+            let dir = std::env::temp_dir()
+                .join(format!("journal-close-{label}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("upgrade.journal");
+            let container = [7; 16];
+            let prepare = |xid| {
+                let mut j = Journal::load(&path, container).unwrap();
+                j.steps.push(Step {
+                    name: "arm-finish".into(),
+                    role: Role::System,
+                    volume: [9; 16],
+                    xid: Some(xid),
+                    ops: vec![],
+                });
+                j.save().unwrap();
+                j
+            };
+            let time = std::time::Duration::new(1700000000, 42);
+            let a = prepare(1).close_at_with(time, archive).unwrap();
+            let b = prepare(2).close_at_with(time, archive).unwrap();
+            assert_eq!(a, dir.join("upgrade.journal.done-1700000000"));
+            assert_eq!(b, dir.join("upgrade.journal.done-1700000000000000042"));
+            let mut last = prepare(3);
+            let active_before = fs::read(&path).unwrap();
+            assert!(matches!(
+                last.close_at_with(time, archive),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists
+            ));
+            assert!(last.closed_sha256.is_none());
+            // Third collision leaves both archives AND the active journal intact.
+            assert_eq!(fs::read(&path).unwrap(), active_before);
+            assert_eq!(Journal::load(&a, container).unwrap().steps[0].xid, Some(1));
+            assert_eq!(Journal::load(&b, container).unwrap().steps[0].xid, Some(2));
+            // A retry with a later timestamp in the same second can still finish.
+            let c = last
+                .close_at_with(std::time::Duration::new(1700000000, 43), archive)
+                .unwrap();
+            assert!(!path.exists());
+            for (p, xid) in [(&a, 1), (&b, 2), (&c, 3)] {
+                let j = Journal::load(p, container).unwrap();
+                assert_eq!(j.steps[0].xid, Some(xid));
+            }
+            fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn stale_archive_retries_collisions_but_not_a_missing_source() {
+        let dir = std::env::temp_dir().join(format!("stale-archive-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let live = dir.join("update.journal");
+        let first = dir.join("update.journal.stale-42");
+        let second = dir.join("update.journal.stale-42.1");
+        let third = dir.join("update.journal.stale-42.2");
+        fs::write(&live, b"first").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), first);
+        fs::write(&live, b"second").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), second);
+        fs::write(&live, b"third").unwrap();
+        assert_eq!(archive_stale_at(&live, 42).unwrap(), third);
+
+        // Restart after the move, before any new journal was created.
+        assert!(!live.exists());
+        assert!(matches!(archive_stale_at(&live, 42),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+        assert_eq!(fs::read(first).unwrap(), b"first");
+        assert_eq!(fs::read(second).unwrap(), b"second");
+        assert_eq!(fs::read(third).unwrap(), b"third");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::remove_dir_all(dir).unwrap();
     }
 

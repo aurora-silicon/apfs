@@ -44,6 +44,7 @@ struct apfs_mount_args {
 	const u8 *passphrase;	/* what unlocks an encrypted volume, or NULL */
 	size_t passphrase_len;
 	bool experiment;	/* writing an encrypted volume is allowed */
+	bool own_keys;		/* require SEP keys for new regular files */
 };
 
 /* Names are compared in a normal form, so the dcache must compare them too. */
@@ -58,6 +59,7 @@ struct apfs_mount_args {
 #define APFS_VOL_UNIQUE_UUID	BIT(4)
 /* The engine fell back to reading: the mount must be read-only. */
 #define APFS_VOL_READ_ONLY	BIT(5)
+#define APFS_VOL_OWN_KEYS	BIT(6)
 
 struct apfs_volume_info {
 	u32 block_size;
@@ -202,6 +204,9 @@ ssize_t apfs_engine_getxattr(const struct apfs_engine *engine, u64 ino,
 int apfs_engine_setattr(const struct apfs_engine *engine, u64 ino,
 			const struct apfs_setattr *attr,
 			struct apfs_inode_attr *out);
+int apfs_engine_set_compressed(const struct apfs_engine *engine, u64 ino,
+			       bool compress, struct apfs_time ctime,
+			       struct apfs_inode_attr *out);
 int apfs_engine_setxattr(const struct apfs_engine *engine, u64 ino,
 			 const char *name, size_t name_len, const void *value,
 			 size_t len, u32 flags, struct apfs_time ctime,
@@ -217,6 +222,7 @@ int apfs_engine_set_acl(const struct apfs_engine *engine, u64 ino,
 int apfs_engine_lookup(const struct apfs_engine *engine, u64 dir,
 		       const char *name, size_t len, u64 *ino, bool *exact);
 int apfs_engine_readdir(const struct apfs_engine *engine, u64 dir, u64 cookie,
+			const char *after, size_t after_len,
 			apfs_dirent_fn emit, void *ctx);
 bool apfs_engine_name_hash(const char *name, size_t len, bool fold, u32 *hash);
 bool apfs_engine_name_eq(const char *a, size_t a_len, const char *b,

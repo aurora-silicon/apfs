@@ -369,6 +369,22 @@ impl Engine {
         }
     }
 
+    fn set_compressed(&self, ino: u64, compress: bool, time: u64) -> KResult<InodeAttr> {
+        let edit = if compress {
+            Edit::Compress { inode: ino }
+        } else {
+            Edit::Expand { inode: ino }
+        };
+        Ok(self.session.change_at(edit, time, |w, txn| {
+            if compress {
+                w.compress_file(txn, ino)?;
+            } else {
+                w.decompress_file(txn, ino)?;
+            }
+            Ok(attr_of(&w.reader(txn), ino))
+        })??)
+    }
+
     /// Set an attribute with `setxattr`'s create and replace `flags`. Setting
     /// one that holds a compressed file's contents expands the file first.
     fn setxattr(&self, ino: u64, name: &[u8], value: &[u8], flags: u32, time: u64) -> KResult<InodeAttr> {
@@ -538,6 +554,28 @@ pub unsafe extern "C" fn apfs_engine_setattr(
 ) -> i32 {
     // SAFETY: per the contract above.
     unsafe { reply((*engine).setattr(ino, &*attr), out) }
+}
+
+/// Compress or decompress a regular file (`FS_COMPR_FL` / `chattr +c`/`-c`)
+/// at `ctime`, reporting the inode's updated attributes.
+///
+/// # Safety
+/// `engine` is open and `out` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_engine_set_compressed(
+    engine: *const Engine,
+    ino: u64,
+    compress: bool,
+    ctime: Time,
+    out: *mut InodeAttr,
+) -> i32 {
+    // SAFETY: per the contract above.
+    let engine = unsafe { &*engine };
+    let r = ctime
+        .stamp()
+        .and_then(|time| engine.set_compressed(ino, compress, time));
+    // SAFETY: per the contract above.
+    unsafe { reply(r, out) }
 }
 
 /// Set an attribute, with `setxattr`'s `flags`, at `ctime`. Reports what the

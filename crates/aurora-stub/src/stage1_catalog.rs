@@ -2,14 +2,14 @@
 //! Authenticated, channel-bound Stage 1 release metadata.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::DateTime;
-use ed25519_dalek::{Signature, VerifyingKey};
+mod hybrid;
 
 use crate::error::{Error, Result, refuse};
 use crate::hash::{hex, sha256};
@@ -28,10 +28,6 @@ const MEMBERS: [&str; 6] = [
     "data/execute-window.json",
 ];
 const MAX_SIZE: u64 = 64 << 20;
-// The distribution must publish reviewed key fingerprints before activation.
-// Neither a downloaded envelope nor an adjacent file can add a trust anchor.
-const PINS: &[(&str, &str)] = &[];
-
 fn invalid() -> Error {
     Error::Refused("invalid signed Stage 1 metadata".into())
 }
@@ -173,16 +169,9 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn verify(
-        raw: &[u8],
-        channel: &str,
-        key: &[u8; 32],
-        pins: &[(&str, &str)],
-        now: i64,
-    ) -> Result<Self> {
-        let fingerprint = hex(&sha256(key));
-        if !CHANNELS.contains(&channel) || !pins.contains(&(channel, fingerprint.as_str())) {
-            refuse!("no trusted Stage 1 signing key for this channel");
+    fn verify(raw: &[u8], channel: &str, pair: &hybrid::Pair, now: i64) -> Result<Self> {
+        if !CHANNELS.contains(&channel) {
+            return Err(invalid());
         }
         if raw.len() > 1_500_000 {
             return Err(invalid());
@@ -197,12 +186,15 @@ impl Catalog {
                 "key_fingerprint",
                 "manifest",
                 "signature",
+                "key_fingerprint_mldsa65",
+                "signature_mldsa65",
             ],
         )?;
-        if number(&envelope, "schema_version")? != 1
+        if number(&envelope, "schema_version")? != 2
             || field(&envelope, "domain")? != DOMAIN
             || field(&envelope, "channel")? != channel
-            || field(&envelope, "key_fingerprint")? != fingerprint
+            || field(&envelope, "key_fingerprint")? != hex(&sha256(&pair.ed))
+            || field(&envelope, "key_fingerprint_mldsa65")? != hex(&sha256(&pair.ml))
         {
             return Err(invalid());
         }
@@ -216,11 +208,11 @@ impl Catalog {
             return Err(invalid());
         }
         let message = [DOMAIN.as_bytes(), b"\0", channel.as_bytes(), b"\0", &bytes].concat();
-        let sig = Signature::from_slice(&decode("signature")?).map_err(|_| invalid())?;
-        VerifyingKey::from_bytes(key)
-            .map_err(|_| invalid())?
-            .verify_strict(&message, &sig)
-            .map_err(|_| Error::Refused("Stage 1 release signature did not verify".into()))?;
+        pair.verify(
+            &message,
+            &decode("signature")?,
+            &decode("signature_mldsa65")?,
+        )?;
         let doc = parse(&bytes)?;
         keys(
             &doc,
@@ -241,10 +233,22 @@ impl Catalog {
         {
             return Err(invalid());
         }
-        if timestamp(field(&doc, "issued_at")?)? > now
-            || timestamp(field(&doc, "expires_at")?)? <= now
-        {
+        let issued = timestamp(field(&doc, "issued_at")?)?;
+        let expires = timestamp(field(&doc, "expires_at")?)?;
+        if issued > now || expires <= now {
             refuse!("Stage 1 release metadata is expired or not yet valid");
+        }
+        if !pair.validity.contains(&issued) || !pair.validity.contains(&now) {
+            refuse!("Stage 1 release metadata outside signing certificate validity");
+        }
+        let days = match channel {
+            "stable" => 90,
+            "beta" => 30,
+            "edge" | "nightly" => 14,
+            _ => return Err(invalid()),
+        };
+        if expires - issued > days * 86400 {
+            refuse!("Stage 1 release metadata exceeds channel lifetime");
         }
         let entries = doc
             .get("releases")
@@ -296,10 +300,20 @@ impl Catalog {
         Ok(release)
     }
 
-    fn check_sequence(&self, saved: &str) -> Result<()> {
-        let (n, hash) = saved.trim_end().split_once(' ').ok_or_else(invalid)?;
-        let n = n.parse::<u64>().map_err(|_| invalid())?;
-        if !digest(hash, 64) || self.sequence < n || (self.sequence == n && self.hash != hash) {
+    fn check_sequence(&self, path: &Path, saved: &[u8]) -> Result<()> {
+        let malformed = || {
+            Error::Refused(format!(
+                "invalid local Stage 1 sequence record at {}",
+                path.display()
+            ))
+        };
+        let saved = std::str::from_utf8(saved).map_err(|_| malformed())?;
+        let (n, hash) = saved.trim_end().split_once(' ').ok_or_else(malformed)?;
+        let n = n.parse::<u64>().map_err(|_| malformed())?;
+        if !digest(hash, 64) {
+            return Err(malformed());
+        }
+        if self.sequence < n || (self.sequence == n && self.hash != hash) {
             refuse!("stale or conflicting Stage 1 release metadata");
         }
         Ok(())
@@ -321,8 +335,8 @@ impl Catalog {
         } else {
             None
         };
-        match fs::read_to_string(&path) {
-            Ok(saved) => self.check_sequence(&saved)?,
+        match fs::read(&path) {
+            Ok(saved) => self.check_sequence(&path, &saved)?,
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
         }
@@ -353,6 +367,7 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
         refuse!("debug artifact in Stage 1 archive");
     }
     let mut raw = None;
+    let mut macho = None;
     let mut remaining = MAX_SIZE;
     for name in MEMBERS {
         let item = release
@@ -372,9 +387,12 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
         check_file(item, Some(&bytes))?;
         if name == "aura.bin" {
             raw = Some(bytes);
+        } else if name == "aura-boot.macho" {
+            macho = Some(bytes);
         }
     }
     let bytes = raw.ok_or_else(invalid)?;
+    let macho_bytes = Some(macho.ok_or_else(invalid)?);
     let version = field(release, "version")?;
     if bytes.len() % m1n1::PAGE != 0
         || !bytes.ends_with(b"STACKBOT")
@@ -389,6 +407,7 @@ fn unpack(release: &Value, archive: Vec<u8>) -> Result<ResolvedStage1> {
     Ok(ResolvedStage1 {
         sha256: sha256(&bytes),
         bytes,
+        macho_bytes,
         format: m1n1::Format::Raw,
         version: Some(version.to_owned()),
         source_label: format!("signed Aura {version}"),
@@ -419,51 +438,27 @@ fn configured_channel() -> Result<String> {
 }
 
 fn fetch(channel: &str) -> Result<Catalog> {
-    if !CHANNELS.contains(&channel) || !PINS.iter().any(|(id, _)| *id == channel) {
+    if channel != "beta" {
         refuse!("no packaged signing key pin for the {channel} Stage 1 channel");
     }
     let dir = Path::new("/usr/share/aurora-stub/keys/stage1-metadata");
-    let mut keys = Vec::new();
-    for suffix in [".pub", ".successor.pub"] {
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(dir.join(format!("{channel}{suffix}")))
-        {
-            Err(e) if suffix == ".successor.pub" && e.kind() == ErrorKind::NotFound => continue,
-            other => other?,
-        };
-        let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.uid() != 0
-            || meta.gid() != 0
-            || meta.mode() & 0o7777 != 0o644
-            || meta.len() != 32
-        {
-            refuse!("invalid packaged Stage 1 signing key file");
-        }
-        let mut key = [0; 32];
-        file.read_exact(&mut key)?;
-        let hash = hex(&sha256(&key));
-        if !PINS.contains(&(channel, &hash)) {
-            refuse!("packaged Stage 1 key fingerprint mismatch");
-        }
-        keys.push(key);
-    }
+    let now = || -> Result<i64> {
+        Ok(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| invalid())?
+            .as_secs() as i64)
+    };
+    // Refuse incomplete packages before making any network request.
+    hybrid::load(dir, channel, now()?)?;
     let url = format!(
         "https://aurorasilicon.org/aurora-distributions/stage1/channels/{channel}/manifest.signed.json"
     );
     let raw = download(&url, 1_500_000)?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid())?
-        .as_secs() as i64;
-    let fp = parse(&raw)?;
-    let key = keys
-        .iter()
-        .find(|k| Some(hex(&sha256(*k)).as_str()) == fp.str_field("key_fingerprint"))
-        .ok_or_else(invalid)?;
-    let catalog = Catalog::verify(&raw, channel, key, PINS, now)?;
+    // The certificate can expire or be revoked during the download.
+    // Authenticate the installed pair and envelope at one instant.
+    let verified_at = now()?;
+    let pair = hybrid::load(dir, channel, verified_at)?;
+    let catalog = Catalog::verify(&raw, channel, &pair, verified_at)?;
     catalog.sequence_guard(channel, false)?;
     Ok(catalog)
 }
@@ -526,6 +521,12 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
 
+    fn test_keys() -> (SigningKey, hybrid::Pair) {
+        let signer = SigningKey::from_bytes(&[42; 32]);
+        let pair = hybrid::test_pair(signer.verifying_key().to_bytes());
+        (signer, pair)
+    }
+
     fn signed(channel: &str, manifest: &str, key: &SigningKey) -> Vec<u8> {
         let bytes = [
             DOMAIN.as_bytes(),
@@ -537,14 +538,16 @@ mod tests {
         .concat();
         let sig = key.sign(&bytes);
         let fingerprint = hex(&sha256(&key.verifying_key().to_bytes()));
-        format!(r#"{{"schema_version":1,"domain":"{DOMAIN}","channel":"{channel}","key_fingerprint":"{fingerprint}","manifest":"{}","signature":"{}"}}"#,
-            STANDARD.encode(manifest),STANDARD.encode(sig.to_bytes())).into_bytes()
+        let (ml, ml_sig) = hybrid::test_signature(&bytes);
+        let ml_fp = hex(&sha256(&ml));
+        format!(r#"{{"schema_version":2,"domain":"{DOMAIN}","channel":"{channel}","key_fingerprint":"{fingerprint}","key_fingerprint_mldsa65":"{ml_fp}","manifest":"{}","signature":"{}","signature_mldsa65":"{}"}}"#,
+            STANDARD.encode(manifest),STANDARD.encode(sig.to_bytes()),STANDARD.encode(ml_sig)).into_bytes()
     }
 
-    fn fixture() -> (Vec<u8>, String) {
+    fn fixture(version: &str) -> (Vec<u8>, String) {
         let mut raw = vec![0; m1n1::PAGE];
-        let version = b"chosen.aurora,aura-stage1-version=1.0.0b21.1\0";
-        raw[..version.len()].copy_from_slice(version);
+        let marker = format!("chosen.aurora,aura-stage1-version={version}\0");
+        raw[..marker.len()].copy_from_slice(marker.as_bytes());
         raw[128..144].copy_from_slice(b"AURORA-S1-CFG01\0");
         raw[m1n1::PAGE - 8..].copy_from_slice(b"STACKBOT");
         let files = MEMBERS
@@ -576,13 +579,13 @@ mod tests {
         let payload = format!(
             r#"{{
             "schema_version":1,"channel":"beta","sequence":7,
-            "issued_at":"2026-01-01T00:00:00Z","expires_at":"2027-01-01T00:00:00Z",
-            "default_tag":"v1.0.0b21.1","releases":[{{
-                "tag":"v1.0.0b21.1","version":"1.0.0b21.1","commit":"{}","prerelease":true,
-                "release_url":"https://github.com/aurora-silicon/aura/releases/tag/v1.0.0b21.1",
+            "issued_at":"2026-06-01T00:00:00Z","expires_at":"2026-06-15T00:00:00Z",
+            "default_tag":"v{version}","releases":[{{
+                "tag":"v{version}","version":"{version}","commit":"{}","prerelease":true,
+                "release_url":"https://github.com/aurora-silicon/aura/releases/tag/v{version}",
                 "format":"slim-stage1-v1","min_firmware":"27.2","socs":["t6000"],
-                "archive":{{"name":"aura-1.0.0b21.1-stage1.zip","size":{},"sha256":"{}",
-                "url":"https://github.com/aurora-silicon/aura/releases/download/v1.0.0b21.1/aura-1.0.0b21.1-stage1.zip"}},
+                "archive":{{"name":"aura-{version}-stage1.zip","size":{},"sha256":"{}",
+                "url":"https://github.com/aurora-silicon/aura/releases/download/v{version}/aura-{version}-stage1.zip"}},
                 "members":{{{members}}}
             }}]}}"#,
             "a".repeat(40),
@@ -593,15 +596,32 @@ mod tests {
     }
 
     #[test]
+    fn beta_default_and_named_b23_resolve_the_same_stage1() {
+        let (archive, doc) = fixture("1.0.0b23");
+        let (signer, key) = test_keys();
+        let now = timestamp("2026-06-01T00:00:00Z").unwrap();
+        let bytes = signed("beta", &doc, &signer);
+        let catalog = Catalog::verify(&bytes, "beta", &key, now).unwrap();
+        for requested in [None, Some("v1.0.0b23"), Some("1.0.0b23")] {
+            let entry = catalog.select(requested, "t6000", "27.2").unwrap();
+            let image = unpack(entry, archive.clone()).unwrap();
+            assert_eq!(image.version.as_deref(), Some("1.0.0b23"));
+            assert_eq!(
+                image.macho_bytes.as_deref(),
+                Some(b"aura-boot.macho".as_slice())
+            );
+        }
+        assert!(catalog.select(Some("v1.0.0b21"), "t6000", "27.2").is_err());
+    }
+
+    #[test]
     fn authenticated_channels_tags_and_archive() {
-        let (archive, doc) = fixture();
-        let signer = SigningKey::from_bytes(&[42; 32]);
-        let key = signer.verifying_key().to_bytes();
-        let pin = hex(&sha256(&key));
+        let (archive, doc) = fixture("1.0.0b21.1");
+        let (signer, key) = test_keys();
         let now = timestamp("2026-06-01T00:00:00Z").unwrap();
         for channel in CHANNELS {
             let bytes = signed(channel, &doc.replace("beta", channel), &signer);
-            let catalog = Catalog::verify(&bytes, channel, &key, &[(channel, &pin)], now).unwrap();
+            let catalog = Catalog::verify(&bytes, channel, &key, now).unwrap();
             for version in [None, Some("1.0.0b21.1"), Some("v1.0.0b21.1")] {
                 let entry = catalog.select(version, "t6000", "27.2").unwrap();
                 assert_eq!(
@@ -619,18 +639,21 @@ mod tests {
             ] {
                 assert!(catalog.select(Some(bad), "t6000", "27.2").is_err());
             }
-            assert!(
-                catalog
-                    .check_sequence(&format!("8 {}", catalog.hash))
-                    .is_err()
-            );
-            assert!(
-                catalog
-                    .check_sequence(&format!("7 {}", "a".repeat(64)))
-                    .is_err()
-            );
+            let path = Path::new("/var/lib/aurora-stub/stage1/beta");
+            for bad in [b"oops".as_slice(), b"x bad", b"7 bad", b"\xff"] {
+                let err = catalog.check_sequence(path, bad).unwrap_err().to_string();
+                assert!(err.contains("invalid local Stage 1 sequence record"));
+                assert!(err.contains(path.to_str().unwrap()));
+            }
+            for saved in [
+                format!("8 {}", catalog.hash),
+                format!("7 {}", "a".repeat(64)),
+            ] {
+                let err = catalog.check_sequence(path, saved.as_bytes()).unwrap_err();
+                assert!(err.to_string().contains("stale or conflicting"));
+            }
             catalog
-                .check_sequence(&format!("7 {}", catalog.hash))
+                .check_sequence(path, format!("7 {}", catalog.hash).as_bytes())
                 .unwrap();
             let mut other = archive.clone();
             other[0] ^= 1;
@@ -639,25 +662,59 @@ mod tests {
     }
 
     #[test]
+    fn beta_delegation_at_issue_and_lifetime() {
+        let (_, doc) = fixture("1.0.0b21.1");
+        let (signer, mut pair) = test_keys();
+        pair.validity =
+            timestamp("2026-12-10T00:00:00Z").unwrap()..timestamp("2027-02-01T00:00:00Z").unwrap();
+        let now = timestamp("2026-12-18T00:00:00Z").unwrap();
+        for (issued, expires, accepted) in [
+            ("2026-12-09", "2027-01-05T00:00:00Z", false),
+            ("2026-12-10", "2027-01-10T00:00:00Z", false),
+            ("2026-12-10", "2027-01-09T00:00:01Z", false),
+            ("2026-12-10", "2027-01-09T00:00:00Z", true),
+        ] {
+            let body = doc
+                .replace("2026-06-01", issued)
+                .replace("2026-06-15T00:00:00Z", expires);
+            let raw = signed("beta", &body, &signer);
+            assert_eq!(
+                Catalog::verify(&raw, "beta", &pair, now).is_ok(),
+                accepted,
+                "{issued} to {expires}"
+            );
+        }
+    }
+
+    #[test]
     fn refuses_wrong_key_time_channel_signature_or_member() {
-        let (archive, doc) = fixture();
-        let signer = SigningKey::from_bytes(&[42; 32]);
-        let key = signer.verifying_key().to_bytes();
-        let pin = hex(&sha256(&key));
-        let pins = [("beta", pin.as_str()), ("edge", pin.as_str())];
+        let (archive, doc) = fixture("1.0.0b21.1");
+        let (signer, key) = test_keys();
         let now = timestamp("2026-06-01T00:00:00Z").unwrap();
         let sig = signed("beta", &doc, &signer);
-        assert!(Catalog::verify(&sig, "beta", &key, &[], now).is_err());
-        assert!(Catalog::verify(&sig, "edge", &key, &pins, now).is_err());
+        let mut wrong = hybrid::test_pair(key.ed);
+        wrong.ed[0] ^= 1;
+        assert!(Catalog::verify(&sig, "beta", &wrong, now).is_err());
+        assert!(Catalog::verify(&sig, "edge", &key, now).is_err());
         for t in ["2025-12-31T23:59:59Z", "2027-01-01T00:00:00Z"] {
-            assert!(Catalog::verify(&sig, "beta", &key, &pins, timestamp(t).unwrap()).is_err());
+            assert!(Catalog::verify(&sig, "beta", &key, timestamp(t).unwrap()).is_err());
+        }
+        let text = std::str::from_utf8(&sig).unwrap();
+        for name in ["signature", "signature_mldsa65"] {
+            let marker = format!("\"{name}\":\"");
+            let pos = text.find(&marker).unwrap() + marker.len();
+            let mut forged = sig.clone();
+            forged[pos] = if forged[pos] == b'A' { b'B' } else { b'A' };
+            assert!(Catalog::verify(&forged, "beta", &key, now).is_err());
+            let missing = text.replace(&marker, "\"missing\":\"");
+            assert!(Catalog::verify(missing.as_bytes(), "beta", &key, now).is_err());
         }
         let mut damaged = String::from_utf8(sig).unwrap();
         damaged = damaged.replace(
             &STANDARD.encode(&doc),
             &STANDARD.encode(doc.replace("t6000", "t8112")),
         );
-        assert!(Catalog::verify(damaged.as_bytes(), "beta", &key, &pins, now).is_err());
+        assert!(Catalog::verify(damaged.as_bytes(), "beta", &key, now).is_err());
         for bad in [
             doc.replace("v1.0.0b21.1", "v1.0.0b20"),
             doc.replace("27.2", "26.6.2"),
@@ -665,13 +722,10 @@ mod tests {
             doc.replace("build_tag.h", "missing.h"),
             doc.replace("\"sequence\":7", "\"sequence\":7,\"sequence\":9"),
         ] {
-            assert!(
-                Catalog::verify(&signed("beta", &bad, &signer), "beta", &key, &pins, now).is_err()
-            );
+            assert!(Catalog::verify(&signed("beta", &bad, &signer), "beta", &key, now).is_err());
         }
         let bad = doc.replace(&hex(&sha256(b"build_cfg.h")), &"a".repeat(64));
-        let verified =
-            Catalog::verify(&signed("beta", &bad, &signer), "beta", &key, &pins, now).unwrap();
+        let verified = Catalog::verify(&signed("beta", &bad, &signer), "beta", &key, now).unwrap();
         assert!(unpack(&verified.entries[0], archive).is_err());
     }
 }

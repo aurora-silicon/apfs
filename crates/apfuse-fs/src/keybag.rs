@@ -715,6 +715,16 @@ pub fn open(dev: crate::sync::Arc<dyn crate::Device>) -> Result<Container> {
     Ok(cx)
 }
 
+/// Open a two-tier Fusion container, unlocking it if a password has been set.
+pub fn open_fusion(
+    dev_a: crate::sync::Arc<dyn crate::Device>,
+    dev_b: crate::sync::Arc<dyn crate::Device>,
+) -> Result<Container> {
+    let mut cx = Container::open_fusion(dev_a, dev_b)?;
+    unlock_configured(&mut cx, None)?;
+    Ok(cx)
+}
+
 pub fn open_volume(dev: crate::sync::Arc<dyn crate::Device>, slot: usize) -> Result<Container> {
     let selector = apfuse_core::volume_select::VolumeSelector {
         slot: Some(slot),
@@ -729,8 +739,23 @@ pub fn open_selected(
     dev: crate::sync::Arc<dyn crate::Device>,
     selector: apfuse_core::volume_select::VolumeSelector,
 ) -> Result<(Container, usize)> {
+    select_and_unlock(Container::open(dev)?, selector)
+}
+
+/// Resolve the volume on a two-tier Fusion container before unlocking it.
+pub fn open_selected_fusion(
+    dev_a: crate::sync::Arc<dyn crate::Device>,
+    dev_b: crate::sync::Arc<dyn crate::Device>,
+    selector: apfuse_core::volume_select::VolumeSelector,
+) -> Result<(Container, usize)> {
+    select_and_unlock(Container::open_fusion(dev_a, dev_b)?, selector)
+}
+
+fn select_and_unlock(
+    mut cx: Container,
+    selector: apfuse_core::volume_select::VolumeSelector,
+) -> Result<(Container, usize)> {
     use apfuse_core::volume_select::LookupError;
-    let mut cx = Container::open(dev)?;
     let (slot, oid) = selector
         .resolve(cx.superblock(), |slot, _| {
             crate::Volume::superblock_in_slot(&cx, slot).map(|sb| sb.vol_uuid)

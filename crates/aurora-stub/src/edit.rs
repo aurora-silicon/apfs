@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use apfuse_core::jrec::{dt, ino};
@@ -23,6 +24,7 @@ use apfuse_fs::{Container, Device, Volume};
 
 use crate::error::{Error, Result, refuse};
 use crate::hash::{Sha256, hex};
+use crate::pack::Packed;
 use crate::stub::{self, GROUP, Kind, OWNER, Role, Stub};
 
 /// Who owns the entries a step creates.
@@ -52,6 +54,8 @@ pub enum Content {
         len: u64,
         fill: Fill,
     },
+    /// Stored compressed, as macOS stores its own system files.
+    Packed(Packed),
 }
 
 impl Content {
@@ -59,6 +63,7 @@ impl Content {
         match self {
             Content::Bytes(b) => b.len() as u64,
             Content::Stream { len, .. } => *len,
+            Content::Packed(p) => p.size,
         }
     }
 }
@@ -84,13 +89,22 @@ pub enum Op {
     Remove {
         path: String,
     },
+    /// Delete a file whose contents are kept in `saved`, to be put back on undo.
+    SetAside {
+        path: String,
+        saved: Packed,
+        mode: u16,
+    },
 }
 
 impl Op {
     /// Paths are stored in the journal one per tab-separated field.
     fn paths(&self) -> Vec<&str> {
         match self {
-            Op::Mkdir { path } | Op::Write { path, .. } | Op::Remove { path } => vec![path],
+            Op::Mkdir { path }
+            | Op::Write { path, .. }
+            | Op::Remove { path }
+            | Op::SetAside { path, .. } => vec![path],
             Op::Symlink { path, target } => vec![path, target],
             Op::Rename { from, to } => vec![from, to],
         }
@@ -120,6 +134,11 @@ pub enum Done {
     Remove {
         path: String,
         entries: u64,
+    },
+    SetAside {
+        path: String,
+        saved: Packed,
+        mode: u16,
     },
 }
 
@@ -183,6 +202,9 @@ impl fmt::Display for Op {
                 if let Content::Bytes(b) = content {
                     write!(f, ", sha256 {}", hex(&crate::hash::sha256(b)))?;
                 }
+                if let Content::Packed(p) = content {
+                    write!(f, ", {} bytes compressed, sha256 {}", p.stored, hex(&p.sha256))?;
+                }
                 f.write_str(")")
             }
             Op::Symlink { path, target } => write!(
@@ -201,6 +223,12 @@ impl fmt::Display for Op {
                 f,
                 "remove  /{}  (and everything under it)",
                 redact_ecid_in_path(path)
+            ),
+            Op::SetAside { path, saved, .. } => write!(
+                f,
+                "remove  /{}  (kept in {})",
+                redact_ecid_in_path(path),
+                saved.path.display()
             ),
         }
     }
@@ -244,6 +272,35 @@ fn dir_in(w: &VolumeWriter, txn: &Transaction, path: &str) -> Result<u64> {
 /// with what is about to land: the journal writes its intent there, so a
 /// crash during the commit leaves a record of what may have landed.
 pub fn apply(
+    stub: &mut Stub,
+    role: Role,
+    ops: &[Op],
+    record: impl FnOnce(&[Done]) -> Result<()>,
+) -> Result<(u64, Vec<Done>)> {
+    let packed = ops.iter().map(|op| match op {
+        Op::Write { content: Content::Packed(p), .. } => p.stored + p.stored / 64,
+        _ => 0,
+    });
+    settle(stub, role, packed.sum())?;
+    apply_now(stub, role, ops, record)
+}
+
+/// Wait for deleted files' space, until `need` bytes are free. APFS gives it
+/// back once no kept checkpoint refers to it, so a crash can't lose data;
+/// a few checkpoints that change nothing get there.
+pub fn settle(stub: &mut Stub, role: Role, need: u64) -> Result<()> {
+    for _ in 0..16 {
+        let free = stub.free_bytes()?;
+        // Enough, or not to be had by waiting: the caller decides.
+        if free >= need || free + stub.queued_bytes()? < need {
+            break;
+        }
+        apply_now(stub, role, &[], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+fn apply_now(
     stub: &mut Stub,
     role: Role,
     ops: &[Op],
@@ -309,6 +366,19 @@ fn stage(w: &mut VolumeWriter, txn: &mut Transaction, op: &Op, owner: Owner) -> 
         } => {
             let (dir, name) = free(w, txn, path)?;
             let id = w.create(txn, dir, &name, attrs(0o100000 | (mode & 0o7777)))?;
+            if let Content::Packed(packed) = content {
+                let file = packed.open()?;
+                w.store_compressed(txn, id, &packed.header(), packed.stored, |at, buf| {
+                    file.read_exact_at(buf, at).map_err(|_| apfuse_core::Error::Io)
+                })?;
+                // Verification reads the file back through its compression.
+                return Ok(Done::Write {
+                    path: path.clone(),
+                    size: packed.size,
+                    sha256: packed.sha256,
+                    mode: mode & 0o7777,
+                });
+            }
             let mut hash = Sha256::new();
             let mut at = 0u64;
             let mut put = |chunk: &[u8]| -> Result<()> {
@@ -327,6 +397,7 @@ fn stage(w: &mut VolumeWriter, txn: &mut Transaction, op: &Op, owner: Owner) -> 
             match content {
                 Content::Bytes(bytes) => put(bytes)?,
                 Content::Stream { fill, .. } => fill(&mut put)?,
+                Content::Packed(_) => unreachable!("written above"),
             }
             if at != content.len() {
                 refuse!("wrote {at} bytes, expected {}", content.len());
@@ -364,6 +435,16 @@ fn stage(w: &mut VolumeWriter, txn: &mut Transaction, op: &Op, owner: Owner) -> 
                 from: from.clone(),
                 to: to.clone(),
             }
+        }
+        Op::SetAside { path, saved, mode } => {
+            let (parent, name) = split(path)?;
+            let dir = dir_in(w, txn, parent)?;
+            match w.lookup(txn, dir, name.as_bytes())? {
+                Some((_, dt::REG)) => w.unlink(txn, dir, name.as_bytes())?,
+                Some(_) => refuse!("/{path} is not a file"),
+                None => refuse!("/{path} does not exist"),
+            }
+            Done::SetAside { path: path.clone(), saved: saved.clone(), mode: *mode }
         }
         Op::Remove { path } => {
             // Walk the live transaction tree so paths created or renamed
@@ -468,7 +549,7 @@ fn expectations(done: &[Done]) -> BTreeMap<String, (String, Expect)> {
                 out.insert(key(from), (from.clone(), Expect::Absent));
                 out.insert(key(to), (to.clone(), e));
             }
-            Done::Remove { path, .. } => {
+            Done::Remove { path, .. } | Done::SetAside { path, .. } => {
                 drop_under(&mut out, path);
                 out.insert(key(path), (path.clone(), Expect::Absent));
             }
@@ -634,6 +715,14 @@ pub fn inverse(done: &[Done]) -> Result<Vec<Op>> {
                     from: to.clone(),
                     to: from.clone(),
                 },
+                Done::SetAside { path, saved, mode } => {
+                    saved.open()?;
+                    Op::Write {
+                        path: path.clone(),
+                        content: Content::Packed(saved.clone()),
+                        mode: *mode,
+                    }
+                }
                 Done::Remove { path, .. } => refuse!(
                     "/{} was deleted and cannot be restored",
                     redact_ecid_in_path(path)
