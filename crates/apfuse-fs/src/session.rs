@@ -900,13 +900,19 @@ impl Session {
         st.cx.record_clean_unmount()
     }
 
-    /// End a mount: sweep up what is still parked, then [`unmount`].
+    /// End a mount: publish what is open, sweep up what is still parked, then
+    /// [`unmount`].
     ///
-    /// The writes already accepted are published even if the sweep fails. The
-    /// next mount sweeps up what is left. Returns the first error.
+    /// The writes already accepted go first: a sweep that fails part-way
+    /// breaks the session and drops the open batch. The next mount sweeps up
+    /// what is left. Returns the first error.
     ///
     /// [`unmount`]: Self::unmount
     pub fn finish(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.sync()?;
         let swept = self.reap_orphans();
         let published = self.unmount();
         swept.and(published)

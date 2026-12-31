@@ -540,12 +540,16 @@ fn promised_blocks_excludes_already_allocated_extents() {
     assert_eq!(session.promised_blocks(f3), 2);
 }
 
-/// Fails one read, when told to.
-struct FailOneRead(MemDevice, AtomicBool);
+/// Fails one read: the one after as many as the counter says.
+struct FailOneRead(MemDevice, AtomicU64);
 
 impl Device for FailOneRead {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-        if self.1.swap(false, Ordering::SeqCst) {
+        let left = self.1.load(Ordering::SeqCst);
+        if left != u64::MAX {
+            self.1.store(left.wrapping_sub(1), Ordering::SeqCst);
+        }
+        if left == 0 {
             return Err(std::io::Error::other("injected read failure"));
         }
         self.0.read_at(offset, buf)
@@ -561,45 +565,102 @@ impl Device for FailOneRead {
     }
 }
 
-/// Writes already accepted reach the disk at the end of a mount, even if
+/// Writes already accepted reach the disk at the end of a mount, wherever
 /// sweeping up files that were deleted while open fails.
 #[test]
 fn finish_publishes_accepted_writes_when_the_sweep_fails() {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
 
-    let image = MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024]));
-    let dev = Arc::new(FailOneRead(image, AtomicBool::new(false)));
-    let device = || Arc::clone(&dev) as Arc<dyn Device>;
-    let cx = format_container(device(), FormatOptions::default()).expect("format");
-    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Finish")).expect("create_volume");
-    let session = Session::open(cx, oid, None, false).expect("open");
+    const NEVER: u64 = u64::MAX;
     let create = |s: &Session, name: &[u8]| {
         s.change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
             .expect("create")
     };
-    // Enough names that the parked file's records are not in a node the write
-    // below has read already.
-    for i in 0..400 {
-        create(&session, format!("f{i}").as_bytes());
+    let mem = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&mem) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Finish")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    // Names and separate blocks enough to spread the parked files' records
+    // over many nodes, so that removing them goes on reading after its first
+    // change.
+    let ids: Vec<_> = (0..400)
+        .map(|i| create(&session, format!("f{i}").as_bytes()))
+        .collect();
+    let bs = session.block_size();
+    let block = vec![0x5au8; bs];
+    for i in 0..300 {
+        for at in [0, 200, 399] {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, ids[at], offset, &block)
+                })
+                .expect("write");
+        }
     }
+    for name in [b"f0".as_slice(), b"f200", b"f399"] {
+        session
+            .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, name, true))
+            .expect("park");
+    }
+    session.sync().expect("sync");
+    drop(session);
+    let image = mem.0.lock().unwrap().clone();
+
+    // Fail the first read of the end of the mount, then the second, and so on.
+    let mut broke = 0;
+    for nth in 0.. {
+        let dev = Arc::new(FailOneRead(
+            MemDevice(Mutex::new(image.clone())),
+            AtomicU64::new(NEVER),
+        ));
+        let device = || Arc::clone(&dev) as Arc<dyn Device>;
+        let cx = Arc::new(Container::open(device()).expect("reopen"));
+        let session = Session::open(cx, oid, None, false).expect("open again");
+        let late = create(&session, b"late");
+        dev.1.store(nth, Ordering::SeqCst);
+        let finished = session.finish();
+        let hit = dev.1.swap(NEVER, Ordering::SeqCst) == NEVER;
+        broke += usize::from(session.is_broken());
+        drop(session);
+
+        assert_eq!(finished.is_err(), hit, "read {nth}: a failure is reported");
+        let cx = Arc::new(Container::open(device()).expect("open the third time"));
+        let session = Session::open(cx, oid, None, false).expect("open the third time");
+        let found = session.read().volume().inode(late).expect("look up");
+        assert!(found.is_some(), "read {nth}: the accepted write is on disk");
+        if !hit {
+            break;
+        }
+    }
+    assert!(broke > 0, "at least one failure hit a sweep under way");
+}
+
+/// A read-only mount has nothing to sweep up or publish.
+#[test]
+fn finish_leaves_a_read_only_mount_alone() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let mem = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let dev = || Arc::clone(&mem) as Arc<dyn Device>;
+    let cx = format_container(dev(), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Parked")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
     session
-        .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, b"f0", true))
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"f", FILE))
+        .expect("create");
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, b"f", true))
         .expect("park");
     session.sync().expect("sync");
     drop(session);
 
-    let cx = Arc::new(Container::open(device()).expect("reopen"));
-    let session = Session::open(cx, oid, None, false).expect("open again");
-    let late = create(&session, b"late");
-    dev.1.store(true, Ordering::SeqCst);
-    assert!(session.finish().is_err(), "the failed sweep is reported");
-    assert!(!dev.1.load(Ordering::SeqCst), "the injected failure was hit");
-    drop(session);
-
-    let cx = Arc::new(Container::open(device()).expect("open the third time"));
-    let session = Session::open(cx, oid, None, false).expect("open the third time");
-    let volume = session.read();
-    assert!(volume.volume().inode(late).expect("look up").is_some(), "the write is on disk");
+    let before = mem.0.lock().unwrap().clone();
+    let cx = Arc::new(Container::open(dev()).expect("reopen"));
+    let session = Session::open(cx, oid, None, true).expect("open read-only");
+    session.finish().expect("nothing to do");
+    assert!(*mem.0.lock().unwrap() == before, "the disk is unchanged");
 }
 
 #[test]
