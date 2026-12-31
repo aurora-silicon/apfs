@@ -398,16 +398,18 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		/*
 		 * No writeback may start between the wait and the new length: it
 		 * would record the old one after the engine has cut the file.
+		 * Nor before the engine has agreed: it would drop the dirty data
+		 * past the new length, which a refusal brings back.
 		 */
 		mutex_lock(&APFS_I(inode)->wb_lock);
 		err = filemap_fdatawait_range(inode->i_mapping,
 					      round_down(newsize, bs),
 					      oldsize - 1);
-		if (!err)
-			i_size_write(inode, newsize);
-		mutex_unlock(&APFS_I(inode)->wb_lock);
-		if (err)
+		if (err) {
+			mutex_unlock(&APFS_I(inode)->wb_lock);
 			return err;
+		}
+		i_size_write(inode, newsize);
 	}
 	attr->valid |= APFS_SET_SIZE;
 	attr->size = newsize;
@@ -415,6 +417,11 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		err = apfs_retry_nospc(inode->i_sb,
 				       apfs_engine_setattr(engine, inode->i_ino,
 							   attr, out));
+		if (!progressed && newsize < oldsize) {
+			if (err && err != -EAGAIN)
+				i_size_write(inode, oldsize);
+			mutex_unlock(&APFS_I(inode)->wb_lock);
+		}
 		if (!err || err == -EAGAIN) {
 			progressed = true;
 			atomic64_inc_return(&APFS_I(inode)->extent_seq);
@@ -432,11 +439,8 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 					      round_up(newsize, bs), U64_MAX);
 		mutex_unlock(&APFS_I(inode)->wb_lock);
 	}
-	if (err) {
-		if (!progressed && newsize < oldsize)
-			i_size_write(inode, oldsize);
+	if (err)
 		return err;
-	}
 	if (newsize >= oldsize)
 		truncate_setsize(inode, newsize);
 	return 0;
