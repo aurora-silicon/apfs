@@ -607,6 +607,69 @@ fn snapshot_delete_waits_for_queued_blocks_on_a_full_disk() {
     assert!(session.snapshots().expect("list").is_empty());
 }
 
+/// The queue of freed blocks has a size limit that grows with the container. A
+/// snapshot that would free more separate runs than fit is refused, and the
+/// session goes on as if nothing had been asked.
+#[test]
+fn snapshot_delete_too_large_for_the_free_queue_is_refused_cleanly() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    const EXTENTS: u64 = 3000;
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024]))) as Arc<dyn Device>;
+    let cx = format_container(Arc::clone(&dev), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("SnapBig")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size();
+
+    // Written a block at a time in turn, so no two blocks of a file touch.
+    let ids = [b"a", b"b"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    });
+    let block = vec![0x5au8; bs];
+    for i in 0..EXTENTS {
+        for id in ids {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, id, offset, &block)
+                })
+                .expect("write");
+        }
+    }
+    session.create_snapshot(b"s").expect("snapshot");
+    session.unlink(ROOT_DIR, b"a").expect("unlink a");
+    session.sync().expect("sync");
+
+    assert_eq!(session.delete_snapshot(b"s"), Err(apfuse_core::Error::NoSpace));
+    assert!(!session.is_broken(), "a refused delete keeps the session");
+
+    // Nothing of the delete is left, and writing goes on.
+    let late = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"late", FILE))
+        .expect("create after the refusal");
+    session
+        .change(Edit::Write { offset: 0, len: bs }, |w, txn| {
+            w.write_at(txn, late, 0, &block)
+        })
+        .expect("write after the refusal");
+    session.unmount().expect("unmount");
+    drop(session);
+
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+    let session = Session::open(cx, oid, None, false).expect("open again");
+    let left = session.snapshots().expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].name, b"s");
+    let mut got = vec![0u8; bs];
+    let volume = session.read();
+    let inode = volume.volume().inode(late).expect("look up").expect("still there");
+    volume.volume().read(&inode, 0, &mut got).expect("read back");
+    assert_eq!(got, block);
+}
+
 #[test]
 fn snapshot_edits_publish_atomically_before_releasing_lock() {
     let Some(image) = corpus("written.img") else {
