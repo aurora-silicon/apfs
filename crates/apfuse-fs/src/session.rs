@@ -913,6 +913,24 @@ impl Session {
         st.cx.record_clean_unmount()
     }
 
+    /// End a mount: publish what is open, sweep up what is still parked, then
+    /// [`unmount`].
+    ///
+    /// The writes already accepted go first: a sweep that fails part-way
+    /// breaks the session and drops the open batch. The next mount sweeps up
+    /// what is left. Returns the first error.
+    ///
+    /// [`unmount`]: Self::unmount
+    pub fn finish(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.sync()?;
+        let swept = self.reap_orphans();
+        let published = self.unmount();
+        swept.and(published)
+    }
+
     /// Retire one bounded batch of extents from a parked orphan inode, or
     /// finish removing it once its stream is empty. Returns `Ok(None)` when
     /// more extents remain so callers (such as the kernel module) can yield
