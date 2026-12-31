@@ -38,7 +38,7 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	if (sb_rdonly(sb))
 		return -EROFS;
 
-	/* Write most of the dirty data now, to keep the freeze below short. */
+	/* Write most of the dirty data now, so writers wait only briefly below. */
 	down_read(&sb->s_umount);
 	err = sync_filesystem(sb);
 	up_read(&sb->s_umount);
@@ -48,21 +48,19 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	err = mnt_want_write_file(file);
 	if (err)
 		return err;
-	/* Freezing waits for every writer, this one included. */
-	mnt_drop_write_file(file);
 
 	/*
 	 * Data dirtied over blocks the file owns alone was promised no room, but
 	 * needs some once a snapshot holds those blocks. So nothing may be dirty
 	 * when the snapshot is taken: keep writers out and sync again.
 	 */
-	err = freeze_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, sbi);
+	percpu_down_write(&sbi->dirty_write_sem);
+	percpu_down_write(&sbi->dirty_fault_sem);
+	down_read(&sb->s_umount);
+	err = sync_filesystem(sb);
+	up_read(&sb->s_umount);
 	if (err)
-		return err;
-	if (sb_rdonly(sb)) {
-		err = -EROFS;
-		goto thaw;
-	}
+		goto unlock;
 
 	scoped_guard(rwsem_write, &sbi->swap_lock) {
 		if (atomic_read(&sbi->swapfiles) > 0) {
@@ -86,8 +84,10 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 			up_write(&sbi->snap_rwsem);
 		}
 	}
-thaw:
-	thaw_super(sb, FREEZE_HOLDER_KERNEL | FREEZE_EXCL, sbi);
+unlock:
+	percpu_up_write(&sbi->dirty_fault_sem);
+	percpu_up_write(&sbi->dirty_write_sem);
+	mnt_drop_write_file(file);
 	return err;
 }
 

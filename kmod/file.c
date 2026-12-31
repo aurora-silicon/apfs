@@ -1252,6 +1252,7 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	bool direct = !!(iocb->ki_flags & IOCB_DIRECT);
 	bool dio_done = false;
 	loff_t start_pos;
@@ -1260,6 +1261,7 @@ static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		return -EAGAIN;
 	inode_lock(inode);
+	percpu_down_read(&sbi->dirty_write_sem);
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
@@ -1302,6 +1304,7 @@ static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					      end >> PAGE_SHIFT);
 	}
 out:
+	percpu_up_read(&sbi->dirty_write_sem);
 	inode_unlock(inode);
 	if (ret > 0 && !dio_done)
 		ret = generic_write_sync(iocb, ret);
@@ -1320,6 +1323,7 @@ static int apfs_file_open(struct inode *inode, struct file *file)
 static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	struct folio *folio = page_folio(vmf->page);
 	struct apfs_resv_hold hold;
 	loff_t pos, size, rlen = 0;
@@ -1329,6 +1333,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
+	percpu_down_read(&sbi->dirty_fault_sem);
 	filemap_invalidate_lock_shared(inode->i_mapping);
 	if (unlikely(atomic_read(&APFS_I(inode)->remapping))) {
 		filemap_invalidate_unlock_shared(inode->i_mapping);
@@ -1354,6 +1359,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 		filemap_invalidate_unlock(inode->i_mapping);
 	else
 		filemap_invalidate_unlock_shared(inode->i_mapping);
+	percpu_up_read(&sbi->dirty_fault_sem);
 	sb_end_pagefault(inode->i_sb);
 	return ret;
 }

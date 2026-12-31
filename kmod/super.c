@@ -120,6 +120,8 @@ static void apfs_kill_sb(struct super_block *sb)
 	if (sbi) {
 		apfs_teardown(sbi);
 		kfree(sbi->snapshot);
+		percpu_free_rwsem(&sbi->dirty_fault_sem);
+		percpu_free_rwsem(&sbi->dirty_write_sem);
 		kfree(sbi);
 	}
 }
@@ -458,6 +460,12 @@ static int apfs_fill_volume(struct super_block *sb, struct fs_context *fc)
 	init_rwsem(&sbi->snap_rwsem);
 	atomic_set(&sbi->inflight_wb, 0);
 	init_waitqueue_head(&sbi->inflight_wq);
+	err = percpu_init_rwsem(&sbi->dirty_write_sem);
+	if (err)
+		return err;
+	err = percpu_init_rwsem(&sbi->dirty_fault_sem);
+	if (err)
+		return err;
 	sbi->dev.bdev = sb->s_bdev;
 	if (ctx->snapshot) {
 		sbi->snapshot = kstrdup(ctx->snapshot, GFP_KERNEL);

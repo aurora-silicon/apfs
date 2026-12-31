@@ -391,7 +391,9 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	bool progressed = false;
 	int err;
 
-	err = apfs_zero_tail(inode, min(newsize, oldsize), max(newsize, oldsize));
+	scoped_guard(percpu_read, &APFS_SB(inode->i_sb)->dirty_write_sem)
+		err = apfs_zero_tail(inode, min(newsize, oldsize),
+				     max(newsize, oldsize));
 	if (err)
 		return err;
 	if (newsize < oldsize) {
