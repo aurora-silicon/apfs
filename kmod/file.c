@@ -1419,6 +1419,7 @@ static long apfs_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	struct address_space *mapping = inode->i_mapping;
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
+	pgoff_t tail;
 	int err;
 
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
@@ -1438,6 +1439,16 @@ static long apfs_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	err = filemap_write_and_wait(mapping);
 	if (err)
 		goto out;
+	/*
+	 * The engine clears the tail of the last block on the disk before the
+	 * file grows over it. The page cache may still hold what was there.
+	 */
+	tail = i_size_read(inode) >> PAGE_SHIFT;
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && pos + len > i_size_read(inode)) {
+		err = invalidate_inode_pages2_range(mapping, tail, tail);
+		if (err)
+			goto out;
+	}
 	now = current_time(inode);
 	err = apfs_retry_nospc(inode->i_sb,
 			       apfs_engine_fallocate(APFS_ENGINE(inode),
@@ -1509,7 +1520,8 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 			goto out;
 	}
 	rounding = max_t(loff_t, i_blocksize(dst), PAGE_SIZE);
-	start = round_down(dst_pos, rounding);
+	/* From the old end of the file, whose tail the engine clears. */
+	start = round_down(min(dst_pos, i_size_read(dst)), rounding);
 	end = round_up(dst_pos + len, rounding) - 1;
 	first = start >> PAGE_SHIFT;
 	last = end >> PAGE_SHIFT;

@@ -450,7 +450,7 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		/*
 		 * Not sooner, as a refusal brings these bytes back. The file is
 		 * cut now, so a failure here is none of the caller's: whatever
-		 * makes the file longer clears the tail first.
+		 * makes the file longer clears the tail first, or drops it.
 		 */
 		apfs_zero_tail(inode, newsize, oldsize);
 	return 0;
