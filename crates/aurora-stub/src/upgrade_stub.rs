@@ -531,7 +531,9 @@ impl StageProgress {
 
     // Capture the last state issued by this writer, never a replacement
     // read from disk. A failed rename may leave either exact journal.
-    fn record_reset(&self, path: &Path) -> Result<()> {
+    // `saved` is the record expected on disk: this writer's own, or the
+    // commit intent built from it once the hook has finished.
+    fn record_reset(&self, path: &Path, saved: &UpgradeState) -> Result<()> {
         let mut next = self.state.clone();
         if next.phase != Phase::PolicyRetired || !next.retired_policy {
             refuse!("cannot identify the interrupted policy update");
@@ -539,7 +541,7 @@ impl StageProgress {
         next.phase = Phase::PolicyReset;
         let journal = crate::journal::Journal::load(path, self.container)?;
         Self::check_reset(&next, &journal)?;
-        if UpgradeState::load(&self.path, &self.container, &self.group)?.as_ref() != Some(&self.state) {
+        if UpgradeState::load(&self.path, &self.container, &self.group)?.as_ref() != Some(saved) {
             refuse!("upgrade record changed while resetting the proposal");
         }
         next.save(&self.path)
@@ -3170,9 +3172,15 @@ where
                     "Full-Security policy commit returned without committed confirmation; do not reboot or restore old policies".into(),
                 ));
             }
-            Err(err @ (Error::Refused(_) | Error::Io(_))) if !hook_marked_commit_sent => {
-                // abort() preserves these error types only after a confirmed
-                // reset. A refused reset returns Verify and remains ambiguous.
+            Err(err)
+                if matches!(err, Error::Refused(_))
+                    || (matches!(err, Error::Io(_)) && !hook_marked_commit_sent) =>
+            {
+                // The policy transaction preserves these error types only after
+                // a confirmed cleanup and reset, and for a declined commit only
+                // with the old nonce still in force. Anything else is Verify and
+                // remains ambiguous. So does I/O after the hook: a failed write
+                // may have left the new generation behind.
                 let err = match err {
                     Error::Refused(why) => Error::Refused(policy::redact(&why)),
                     other => other,
@@ -3182,7 +3190,8 @@ where
                 {
                     // Never fall back to automatic unwind after a tracked write.
                     // record_reset checks the saved state and both possible digests.
-                    if progress.record_reset(&path).is_ok() {
+                    let saved = if hook_marked_commit_sent { &state } else { &progress.state };
+                    if progress.record_reset(&path, saved).is_ok() {
                         warn_line!("Boot file update stopped. Keep the fallback selected. Review --rollback without --commit.");
                     } else {
                         warn_line!("Could not save the reset record. Keep the fallback and upgrade records.");
@@ -5431,6 +5440,8 @@ mod tests {
         proposed: Option<u8>,
         owner_ok: bool,
         decline_commit: bool,
+        /// The nonce moves although the reply to 0x03 is an error.
+        decline_but_move: bool,
         fail_after_commit: bool,
         fail_reset: bool,
         committed: bool,
@@ -5444,6 +5455,7 @@ mod tests {
                 proposed: None,
                 owner_ok: false,
                 decline_commit: false,
+                decline_but_move: false,
                 fail_after_commit: false,
                 fail_reset: false,
                 committed: false,
@@ -5498,6 +5510,10 @@ mod tests {
                 0x04 => {
                     self.proposed = None;
                     Self::reply(0, &[])
+                }
+                0x03 if self.decline_but_move => {
+                    self.blessed = self.proposed.take().unwrap();
+                    Self::reply(11, &[])
                 }
                 0x03 if self.decline_commit => Self::reply(11, &[]),
                 0x03 => {
@@ -8763,6 +8779,52 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
         assert!(!args.journal.as_ref().unwrap().exists());
         assert!(!boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
         assert!(boot::policies_opt(&env.isc_img, &uuid_text(&env.vgid)).unwrap().is_some());
+    }
+
+    fn full_policy_run(args: &Args, startup: &mut MockStartup, sep: &mut SimEnclave) -> Result<()> {
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        run_upgrade_with_hooks(
+            args, startup, Some(sep), Some(auth),
+            Some(|proposed: [u8; 48]| Ok(make_snuf_ticket_for_272(proposed))),
+            Some(|| Ok(())),
+        )
+    }
+
+    #[test]
+    fn full_policy_declined_by_the_enclave_can_be_rolled_back() {
+        let env = build_env("full-declined", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        sep.decline_commit = true;
+        let err = full_policy_run(&args, &mut startup, &mut sep).unwrap_err();
+        assert!(matches!(&err, Error::Refused(m) if m.contains("nothing changed")), "{err}");
+        assert_eq!((sep.blessed, sep.proposed), (1, None));
+        let st = UpgradeState::load(args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid)
+            .unwrap().unwrap();
+        assert_eq!(st.phase, Phase::PolicyReset);
+        check_reset_cancellation(&args, &mut startup, &env);
+    }
+
+    #[test]
+    fn full_policy_is_kept_if_the_nonce_moved_despite_a_refusal() {
+        let env = build_env("full-declined-moved", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        sep.decline_but_move = true;
+        assert!(full_policy_run(&args, &mut startup, &mut sep).is_err());
+        let st = UpgradeState::load(args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid)
+            .unwrap().unwrap();
+        assert_eq!(st.phase, Phase::PolicyCommitAmbiguous);
+        assert!(run_rollback(&args, &mut startup).is_err());
+        let listing = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
+        assert!(
+            listing[&SIBLING_VGID].contains_key(&hex_upper(&[2u8; 48])),
+            "the other system lost its policies for the nonce in force"
+        );
     }
 
     #[test]
