@@ -31,7 +31,6 @@ static void apfs_inode_init_once(void *p)
 	INIT_LIST_HEAD(&ai->resv_list);
 	spin_lock_init(&ai->ioend_lock);
 	INIT_LIST_HEAD(&ai->ioends);
-	INIT_WORK(&ai->ioend_work, apfs_end_io);
 }
 
 int apfs_init_inode_cache(void)
@@ -61,6 +60,8 @@ struct inode *apfs_alloc_inode(struct super_block *sb)
 	ai->writable = false;
 	ai->parked = false;
 	ai->dio_ctx = NULL;
+	/* Not in the constructor: debugobjects forgets the work on free. */
+	INIT_WORK(&ai->ioend_work, apfs_end_io);
 	atomic64_set(&ai->extent_seq, 0);
 	atomic_set(&ai->remapping, 0);
 	return &ai->vfs_inode;
