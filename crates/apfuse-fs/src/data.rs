@@ -1165,15 +1165,16 @@ impl VolumeWriter {
             for piece in &edit.pieces[..edit.nr as usize] {
                 self.write_pext(txn, piece.start, piece.blocks, p.owner, piece.users, p.kind)?;
             }
+            let next_at = at
+                .checked_add(edit.taken)
+                .ok_or(Error::Malformed("extent reference address overflow"))?;
             if edit.free_blocks {
                 txn.free_owned(at as Paddr, edit.taken, self.volume_oid)?;
                 self.note_blocks(-(edit.taken as i64))?;
             } else if delta < 0 {
-                self.unshared_blocks.insert(at, at + edit.taken);
+                self.unshared_blocks.insert(at, next_at);
             }
-            at = at
-                .checked_add(edit.taken)
-                .ok_or(Error::Malformed("extent reference address overflow"))?;
+            at = next_at;
             left -= edit.taken;
         }
         Ok(())
@@ -2768,8 +2769,23 @@ impl VolumeWriter {
     /// Whether one inode alone reads `stream`, in the published checkpoint as
     /// well as in this transaction.
     fn owns_stream(&self, txn: &Transaction, stream: u64) -> Result<bool> {
-        Ok(self.unshared_streams.count(stream, stream + 1) == 0
-            && self.stream_refcnt(txn, stream)? == 1)
+        let record = stream & apfuse_core::jrec::OBJ_ID_MASK;
+        Ok(!self.unshared_streams.contains(&record) && self.stream_refcnt(txn, stream)? == 1)
+    }
+
+    #[cfg(feature = "rw")]
+    /// Remember that `stream` lost a reader in this transaction. Kept by the
+    /// identifier its record is stored under, which leaves out the top bits.
+    fn note_unshared_stream(&mut self, stream: u64) {
+        self.unshared_streams
+            .insert(stream & apfuse_core::jrec::OBJ_ID_MASK);
+    }
+
+    #[cfg(feature = "rw")]
+    /// Whether publishing this transaction makes more blocks rewritable in
+    /// place: some lost a sharer that the published checkpoint still has.
+    pub(crate) fn has_unshared(&self) -> bool {
+        !self.unshared_blocks.is_empty() || !self.unshared_streams.is_empty()
     }
 
     #[cfg(feature = "rw")]
@@ -2812,7 +2828,7 @@ impl VolumeWriter {
         }
         self.put_dstream_id(txn, mine, 1)?;
         self.put_dstream_id(txn, stream, refcnt - 1)?;
-        self.unshared_streams.insert(stream, stream + 1);
+        self.note_unshared_stream(stream);
 
         let (mut val, xfields) = self.read_inode(txn, id)?;
         val.private_id = mine;
@@ -4420,7 +4436,7 @@ impl VolumeWriter {
         let refcnt = Self::reference_count(counted.as_deref())?;
         if refcnt > 1 {
             self.put_dstream_id(txn, stream, refcnt - 1)?;
-            self.unshared_streams.insert(stream, stream + 1);
+            self.note_unshared_stream(stream);
             return Ok(true);
         }
 

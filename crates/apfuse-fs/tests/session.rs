@@ -4197,18 +4197,22 @@ fn blocks_unshared_in_the_open_transaction_are_not_rewritten_in_place() {
 }
 
 /// Blocks unshared in the open transaction become rewritable by publishing it,
-/// so a full volume must not refuse an overwrite that needs no room then.
+/// so a volume without room left, or at its quota, must not refuse an
+/// overwrite that needs no room then.
 #[test]
 fn a_full_volume_still_takes_an_overwrite_of_blocks_just_unshared() {
     use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
 
     // Once reserved first, as buffered writes are, once not, as direct ones.
-    for direct in [false, true] {
+    for (direct, quota) in [(false, 0), (true, 0), (false, 700), (true, 700)] {
+        let case = format!("direct={direct} quota={quota}");
         let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+        let mut volume = VolumeOptions::new("Full");
+        volume.quota_blocks = quota;
         let cx = format_container(
             Arc::clone(&dev) as Arc<dyn Device>,
             FormatOptions {
-                initial_volume: Some(VolumeOptions::new("Full")),
+                initial_volume: Some(volume),
                 ..FormatOptions::default()
             },
         )
@@ -4237,24 +4241,25 @@ fn a_full_volume_still_takes_an_overwrite_of_blocks_just_unshared() {
         while step > 0 {
             match session.reserve(filler, at * bs, step * bs) {
                 Ok(()) => at += step,
-                Err(apfuse_core::Error::NoSpace) => step /= 2,
-                Err(e) => panic!("{e}"),
+                Err(apfuse_core::Error::NoSpace) if quota == 0 => step /= 2,
+                Err(apfuse_core::Error::QuotaExceeded) if quota != 0 => step /= 2,
+                Err(e) => panic!("{case}: {e}"),
             }
         }
         session.sync().expect("publish the clone");
         session.unlink(ROOT_DIR, b"b").expect("unlink b");
 
         if !direct {
-            session.reserve(a, 0, count * bs).expect("room for an overwrite in place");
+            let room = session.reserve(a, 0, count * bs);
+            assert!(room.is_ok(), "{case}: an overwrite in place was refused: {room:?}");
         }
         let mut first = 0;
         while first < count {
             let t = session
                 .writeback_target(a, first * bs, (count - first) * bs, count * bs)
-                .expect("target");
-            if t.held {
-                session.release(t.paddr, t.count);
-            }
+                .unwrap_or_else(|e| panic!("{case}: no target: {e}"));
+            let done = session.written(a, t.first, t.count, t.paddr, count * bs);
+            assert!(done.is_ok(), "{case}: the write was refused: {done:?}");
             first = t.first + t.count;
         }
     }

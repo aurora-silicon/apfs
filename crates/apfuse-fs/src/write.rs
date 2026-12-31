@@ -312,7 +312,7 @@ pub struct VolumeWriter {
     /// in place before this one is published. A writer lives for one
     /// transaction, so the next one starts with none.
     pub(crate) unshared_blocks: crate::runs::RunSet,
-    pub(crate) unshared_streams: crate::runs::RunSet,
+    pub(crate) unshared_streams: alloc::collections::BTreeSet<u64>,
 }
 
 /// Management operations can modify a volume without opening a catalog writer.
@@ -420,7 +420,7 @@ impl VolumeWriter {
             time: None,
             prealloc: crate::collections::BTreeMap::new(),
             unshared_blocks: crate::runs::RunSet::new(),
-            unshared_streams: crate::runs::RunSet::new(),
+            unshared_streams: alloc::collections::BTreeSet::new(),
         })
     }
 

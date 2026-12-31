@@ -1053,10 +1053,12 @@ impl Session {
                 }
                 (space, quota)
             };
-            if space && !quota {
-                return Err(Error::QuotaExceeded);
-            }
-            if !txn.may_reclaim(until) {
+            // Publishing brings back released blocks, which helps a full
+            // container but not a used-up quota, and it makes blocks unshared
+            // in this transaction rewritable, which helps both. The next
+            // transaction starts with none unshared, so this ends.
+            let over_quota = space && !quota;
+            if !open.writer.has_unshared() && (over_quota || !txn.may_reclaim(until)) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
