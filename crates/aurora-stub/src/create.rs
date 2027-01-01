@@ -29,7 +29,7 @@ use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
 use apfuse_fs::keybag::{self, Keybag};
-use apfuse_fs::{Container, Device, Volume};
+use apfuse_fs::{Container, Device, FileDevice, Volume};
 use apfuse_fs::manage::{
     FormatOptions, VolumeEncryption, VolumeOptions, create_encrypted_volume, create_volume,
     default_max_file_systems, format_container,
@@ -465,6 +465,83 @@ fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
         return Some("a FAT filesystem / ESP");
     }
     None
+}
+
+/// The other partitions of the disk that the partition `device` is on, from a
+/// `/sys/class/block`-shaped directory. None for anything but a partition.
+fn other_partitions(device: &Path, sysfs: &Path) -> Result<Vec<PathBuf>> {
+    let device = fs::canonicalize(device)?;
+    let Some(name) = device.file_name() else {
+        return Ok(Vec::new());
+    };
+    let node = sysfs.join(name);
+    if !device.starts_with("/dev") || !node.join("partition").exists() {
+        return Ok(Vec::new());
+    }
+    let node = fs::canonicalize(node)?;
+    let Some(disk) = node.parent() else {
+        refuse!("cannot tell which disk {} is on", device.display());
+    };
+    let mut others = Vec::new();
+    for entry in fs::read_dir(disk)? {
+        let entry = entry?;
+        if entry.file_name() != name && entry.path().join("partition").exists() {
+            others.push(Path::new("/dev").join(entry.file_name()));
+        }
+    }
+    others.sort();
+    Ok(others)
+}
+
+/// A `--vgid` or `--container-uuid` must not belong to an APFS container in
+/// `others`: macOS, the enclave's volume keys and the startup policies all
+/// tell systems apart by these. One that looks like APFS but cannot be read
+/// is refused too.
+fn check_uuids_unused(others: &[PathBuf], args: &CreateArgs) -> Result<()> {
+    for path in others {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, true)?);
+        let mut head = [0u8; 36];
+        if dev.size().is_some_and(|n| n < head.len() as u64) {
+            continue;
+        }
+        dev.read_at(0, &mut head)?;
+        if head[32..] != *b"NXSB" {
+            continue;
+        }
+        let cx = match Container::open(dev) {
+            Ok(cx) => cx,
+            Err(e) => refuse!(
+                "cannot read the APFS container on {} ({e}) to check that the given UUIDs are unused",
+                path.display()
+            ),
+        };
+        if args.container_uuid == Some(cx.superblock().uuid) {
+            refuse!(
+                "--container-uuid is the UUID of the APFS container on {}; leave it out to get a new one",
+                path.display()
+            );
+        }
+        let Some(vgid) = args.vgid else {
+            continue;
+        };
+        for (_, oid) in cx.volume_slots() {
+            let sb = match Volume::superblock_of(&cx, oid, cx.xid()) {
+                Ok(sb) => sb,
+                Err(e) => refuse!(
+                    "cannot read a volume on {} ({e}) to check that --vgid is unused",
+                    path.display()
+                ),
+            };
+            if sb.vol_uuid == vgid || sb.group_id() == Some(&vgid) {
+                refuse!(
+                    "--vgid belongs to {:?} on {}; leave it out to get a new one (--owner-volume-group names a macOS install)",
+                    String::from_utf8_lossy(sb.name()),
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Inspect `dev` before formatting and before consulting `--force`.
@@ -992,6 +1069,10 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
     check_target_before_format(&dev, dev_size, args)?;
+    if args.vgid.is_some() || args.container_uuid.is_some() {
+        let others = other_partitions(&args.device, Path::new("/sys/class/block"))?;
+        check_uuids_unused(&others, args)?;
+    }
     let keys = data_keys(args)?;
 
     let isc_identity = match &args.isc {
@@ -1641,7 +1722,6 @@ mod tests {
     use std::thread;
 
     use apfuse_core::volume::feature;
-    use apfuse_fs::FileDevice;
 
     const SYSTEM_INO_SPACE_BASE: u64 = 0x0fff_ffff_0000_0000;
     const TEST_ECID: u64 = 0x0012_3456_789A_BCDE;
@@ -2395,6 +2475,67 @@ mod tests {
             commit: false,
             owner: None,
         }
+    }
+
+    #[test]
+    fn uuids_of_another_container_are_refused() {
+        let tmp = TempDir::new("uuids-in-use");
+        let (data, group, free) = ([0xA1; 16], [0xA2; 16], [0xA3; 16]);
+        let macos = tmp.path().join("macos.img");
+        crate::owner::test_macos_container(&macos, &[("Macintosh HD", data, group)]);
+        let container = Container::open(stub::open_device(&macos, false).unwrap())
+            .unwrap()
+            .superblock()
+            .uuid;
+        let linux = tmp.path().join("linux.img");
+        fs::write(&linux, [0u8; 8192]).unwrap();
+        let tiny = tmp.path().join("tiny.img");
+        fs::write(&tiny, [0u8; 8]).unwrap();
+        let broken = tmp.path().join("broken.img");
+        let mut bytes = vec![0u8; 8192];
+        bytes[32..36].copy_from_slice(b"NXSB");
+        fs::write(&broken, bytes).unwrap();
+
+        let check = |others: &[&PathBuf], vgid, container_uuid| {
+            let mut args = base_args(linux.clone(), Path::new("unused.ipsw"));
+            args.vgid = vgid;
+            args.container_uuid = container_uuid;
+            let others: Vec<PathBuf> = others.iter().map(|p| p.to_path_buf()).collect();
+            check_uuids_unused(&others, &args).map_err(|e| e.to_string())
+        };
+        let others = [&linux, &tiny, &macos];
+        for used in [group, data] {
+            let e = check(&others, Some(used), None).unwrap_err();
+            assert!(e.contains("--vgid belongs to") && e.contains("Macintosh HD"), "{e}");
+        }
+        let e = check(&others, None, Some(container)).unwrap_err();
+        assert!(e.contains("--container-uuid is the UUID of"), "{e}");
+        check(&others, Some(free), Some(free)).unwrap();
+        let e = check(&[&broken], Some(free), None).unwrap_err();
+        assert!(e.contains("cannot read the APFS container"), "{e}");
+    }
+
+    #[test]
+    fn other_partitions_are_those_of_the_same_disk() {
+        let tmp = TempDir::new("other-partitions");
+        let disk = tmp.path().join("devices/null-disk");
+        let class = tmp.path().join("class");
+        fs::create_dir_all(&class).unwrap();
+        for part in ["null", "p2", "p3"] {
+            fs::create_dir_all(disk.join(part)).unwrap();
+            fs::write(disk.join(part).join("partition"), "1").unwrap();
+        }
+        fs::create_dir_all(disk.join("queue")).unwrap();
+        let null = Path::new("/dev/null");
+        assert!(other_partitions(null, &class).unwrap().is_empty(), "a whole disk");
+        std::os::unix::fs::symlink(disk.join("null"), class.join("null")).unwrap();
+        assert_eq!(
+            other_partitions(null, &class).unwrap(),
+            [PathBuf::from("/dev/p2"), PathBuf::from("/dev/p3")]
+        );
+        let image = tmp.path().join("null");
+        fs::write(&image, "").unwrap();
+        assert!(other_partitions(&image, &class).unwrap().is_empty(), "an image file");
     }
 
     #[test]

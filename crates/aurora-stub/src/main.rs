@@ -115,7 +115,8 @@ commands:
       --no-personalize         skip TSS personalization and boot/<nsih> creation
       --system-firmware <ver>  target Mac system firmware version for offline builds
                                (required when --isc does not provide SFR/current/SystemVersion.plist)
-      --vgid <uuid>            explicit Data / volume-group UUID (default random)
+      --vgid <uuid>            explicit Data / volume-group UUID (default random);
+                               one in use on the same disk is refused
       --data encrypted|plain   the Data volume: encrypted under new Secure Enclave
                                keys as macOS makes it (default on a partition;
                                needs the APFS module's /dev/apfs-keys), or plain
