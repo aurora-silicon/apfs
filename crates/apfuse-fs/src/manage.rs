@@ -1947,6 +1947,78 @@ mod tests {
         cx
     }
 
+    fn container_with_checkpoints() -> (Arc<MemDev>, apfuse_core::object::Xid) {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let newest = push_commits(cx, 2).xid();
+        (dev, newest)
+    }
+
+    #[test]
+    fn torn_block_zero_does_not_hide_intact_checkpoints() {
+        // The first sector says where the checkpoints are, so any other one
+        // can be from an older write, or be damaged.
+        for sector in 1..8 {
+            let (dev, newest) = container_with_checkpoints();
+            for byte in &mut dev.data.lock().unwrap()[sector * 512..(sector + 1) * 512] {
+                *byte ^= 0xa5;
+            }
+            let cx = Container::open(dev.clone() as Arc<dyn Device>)
+                .unwrap_or_else(|e| panic!("sector {sector}: {e:?}"));
+            assert_eq!(cx.xid(), newest);
+
+            // The next unmount repairs it, from the checkpoint.
+            cx.record_clean_unmount().expect("rewrite block zero");
+            let image = dev.snapshot();
+            assert!(checksum::verify(&image[..4096]), "sector {sector}");
+            let cx = Container::open(dev as Arc<dyn Device>).expect("repaired");
+            assert_eq!(cx.xid(), newest);
+        }
+    }
+
+    #[test]
+    fn torn_block_zero_is_not_believed_about_anything_else() {
+        let refused = |change: &dyn Fn(&mut NxSuperblock), seal: bool| {
+            let (dev, _) = container_with_checkpoints();
+            {
+                let mut image = dev.data.lock().unwrap();
+                let mut sb = *pod::read::<NxSuperblock>(&image[..4096]).unwrap();
+                change(&mut sb);
+                let bytes = pod::as_bytes(&sb);
+                image[..bytes.len()].copy_from_slice(bytes);
+                if seal {
+                    checksum::seal(&mut image[..4096]);
+                }
+            }
+            Container::open(dev as Arc<dyn Device>).err()
+        };
+        // Another container's identifier, a ring somewhere else, and a size
+        // the device does not have.
+        let damages: [&dyn Fn(&mut NxSuperblock); 3] = [
+            &|sb| sb.uuid[3] ^= 1,
+            &|sb| sb.xp_desc_base = (sb.xp_desc_base.get() + 1).into(),
+            &|sb| sb.block_count = u64::MAX.into(),
+        ];
+        for (i, damage) in damages.iter().enumerate() {
+            assert!(
+                matches!(refused(damage, false), Some(Error::Checksum { paddr: 0 })),
+                "damage {i}"
+            );
+            // With a right checksum it says what is wrong instead.
+            assert!(
+                matches!(refused(damage, true), Some(Error::Malformed(_))),
+                "damage {i}, sealed"
+            );
+        }
+    }
+
     /// Pages of a large device that were written; the rest read as zeros.
     struct SparseDev {
         size: u64,
