@@ -727,7 +727,8 @@ impl Engine {
 /// needed and the call fails with `EOVERFLOW`. A volume, group or user this
 /// container does not hold, or a volume no password protects, is `ENOKEY`,
 /// whichever it was; a container without the enclave's keybag is
-/// `EOPNOTSUPP`.
+/// `EOPNOTSUPP`. A keybag that cannot be read or is damaged, and an enclave
+/// that does not answer, keep their own error.
 ///
 /// # Safety
 /// `engine` is open and `dev` is its mount's device, both held for the
@@ -784,8 +785,9 @@ pub unsafe extern "C" fn apfs_engine_owner_records(
     );
     let records = match found {
         Ok(r) => r,
-        Err(Errno::IO) => return status(Err(Errno::IO)),
-        Err(_) => return status(Err(Errno::NOKEY)),
+        // Every miss is `NOKEY` already, whichever it was. Anything else is
+        // not a miss: a damaged keybag, or an enclave that is still starting.
+        Err(e) => return status(Err(e)),
     };
     // SAFETY: per the contract above: `unlock` and `key` are writable for
     // the lengths given, and the lengths are written back.
