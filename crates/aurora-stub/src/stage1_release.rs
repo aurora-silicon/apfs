@@ -245,7 +245,10 @@ fn check_custom_image(bytes: &[u8], soc: &str) -> Result<(Format, String)> {
         refuse!("custom Stage 1 has inconsistent Aura version information");
     }
     if !fits_chip(bytes, soc) {
-        refuse!("cannot establish custom Stage 1 compatibility with {soc}");
+        refuse!(
+            "this custom Stage 1 doesn't name this Mac's {soc} as a chip it supports. Nothing was \
+             changed. Use a release build, or build Stage 1 with support for this chip"
+        );
     }
     Ok((format, version))
 }
@@ -288,7 +291,11 @@ pub fn check_chip(bytes: &[u8], soc: &str) -> Result<()> {
     let named = named_chips(bytes);
     if !named.is_empty() && !fits_chip(bytes, soc) {
         let named: Vec<_> = named.into_iter().collect();
-        refuse!("this Stage 1 is for {}, not for this Mac's {soc}", named.join(", "));
+        refuse!(
+            "this Stage 1 is for {}, not for this Mac's {soc}. Nothing was changed. \
+             Use a release build of Stage 1",
+            named.join(", ")
+        );
     }
     Ok(())
 }
