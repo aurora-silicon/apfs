@@ -4282,6 +4282,7 @@ mod tests {
         build("t8103 t6040");
         let error = stage1::stage(&mut s, &args).unwrap_err().to_string();
         assert!(error.contains(&chip) && error.contains("t6040, t8103"), "{error}");
+        assert!(error.contains("Nothing was changed. Use a release build"), "{error}");
         assert_eq!(s.stub.cx.xid(), xid, "nothing is written");
 
         // `create` has the same check.
