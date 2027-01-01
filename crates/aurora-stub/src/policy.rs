@@ -232,8 +232,12 @@ pub fn run<E: Enclave>(
     let blessed = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
     let bl = hex_upper(&blessed);
     let listing = isc.listing()?;
-    if listing.contains_key(&inp.vgid) {
-        refuse!("the stub's volume group already has LocalPolicy files on iSCPreboot");
+    // Files for any other nonce are not in force. A run that was interrupted
+    // before its commit leaves some, and must not block the next one.
+    if listing.get(&inp.vgid).is_some_and(|g| g.contains_key(&bl)) {
+        refuse!(
+            "the stub's volume group already has a LocalPolicy on iSCPreboot for the nonce in force"
+        );
     }
     let mut old: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, gens) in &listing {
@@ -379,7 +383,9 @@ pub fn run<E: Enclave>(
         }
     }
     files.push((iscp::path(&inp.vgid, &ph, Part::Recovery), fresh.clone()));
-    // One transaction: if it fails, nothing of it landed.
+    // One transaction: all of the files land, or none. An error does not say
+    // which, because the result is checked after it landed. Files left that way
+    // are for a nonce that is never in force, and the next run passes over them.
     let undo = t!(isc.write_new(&files));
     let checked = (|| -> Result<()> {
         for (path, bytes) in &files {
@@ -1516,6 +1522,27 @@ mod tests {
         let mut inp = inputs();
         inp.vgid = GROUP;
         assert!(run(&mut sep, &mut open(&path), &inp, Phase::Plan, &mut |_| {}).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn files_of_an_interrupted_run_do_not_block_the_next_one() {
+        let path = isc_image("policy-leftover");
+        let left = iscp::path(&NEW, &hex_upper(&[9u8; 48]), Part::Recovery);
+        open(&path)
+            .write_new(&[(left.clone(), b"left over".to_vec())])
+            .unwrap();
+        let mut sep = fake();
+        let mut go = |phase| run(&mut sep, &mut open(&path), &inputs(), phase, &mut |_| {});
+        go(Phase::Plan).unwrap();
+        go(Phase::Commit).unwrap();
+        // The new policy is in force, and the file left over is as it was.
+        let parts = &open(&path).listing().unwrap()[&NEW];
+        assert_eq!(parts.len(), 2);
+        assert!(parts[&hex_upper(&[2u8; 48])].contains(&Part::Recovery));
+        assert_eq!(open(&path).read(&left).unwrap(), b"left over");
+        // Now there is one for the nonce in force, so another run is refused.
+        assert!(matches!(go(Phase::Plan), Err(Error::Refused(_))));
         std::fs::remove_file(path).unwrap();
     }
 
