@@ -515,6 +515,17 @@ impl VolumeWriter {
         let Some(at) = all.iter().position(|s| s.name == name) else {
             return Err(Error::NotFound);
         };
+        // macOS may have stopped halfway through joining a deleted snapshot's
+        // extent counts to its neighbour's. Joining them again could count a
+        // release twice and free blocks still in use, and the flag does not say
+        // which neighbour it was, so macOS has to finish first.
+        let merging = apfuse_core::jrec::snap_meta_flag::MERGE_IN_PROGRESS;
+        if let Some(s) = all.iter().find(|s| s.flags & merging != 0) {
+            return Err(Error::Unsupported {
+                feature: "unfinished snapshot merge",
+                bits: s.flags.into(),
+            });
+        }
         let target = all[at].clone();
         let next = all.get(at + 1).cloned();
 
@@ -1043,8 +1054,8 @@ mod tests {
         assert_eq!(xids, [1, 2]);
     }
 
-    #[test]
-    fn delete_snapshot_preserves_successor_flags() {
+    /// A volume with snapshots `s1`, `s2` and `s3`, and `flags` set on `flagged`.
+    fn session_with_flagged_snapshot(flagged: &[u8], want_flags: u32) -> crate::session::Session {
         use crate::manage::{FormatOptions, VolumeOptions, format_container};
         use crate::session::{Edit as SessionEdit, Session};
 
@@ -1086,56 +1097,89 @@ mod tests {
         session
             .create_snapshot(b"s2")
             .expect("create s2");
+        session
+            .create_snapshot(b"s3")
+            .expect("create s3");
 
-        // Stamp non-zero flags (e.g. PENDING_DATALESS = 0x1 | custom bit) onto s2's metadata.
-        let want_flags: u32 = 0x0000_0003;
-        let find_s2 = || {
+        let find = || {
             session
                 .snapshots()
                 .expect("list snapshots")
                 .into_iter()
-                .find(|s| s.name == b"s2")
-                .expect("s2 present")
+                .find(|s| s.name == flagged)
+                .expect("snapshot present")
         };
-        let s2 = find_s2();
+        let s = find();
         session
             .change(SessionEdit::Metadata, |w, txn| {
                 let value = metadata_value(
-                    s2.extentref_tree_oid,
-                    s2.sblock_oid,
-                    s2.create_time,
-                    s2.change_time,
-                    s2.inum,
+                    s.extentref_tree_oid,
+                    s.sblock_oid,
+                    s.create_time,
+                    s.change_time,
+                    s.inum,
                     want_flags,
-                    &s2.name,
+                    &s.name,
                 );
                 let (root, owned) = crate::write::edit_physical_tree(
                     txn,
                     w.volume_oid,
                     w.sb.snap_meta_tree_oid.get(),
                     ObjType::SNAPMETATREE,
-                    &metadata_key(s2.xid),
+                    &metadata_key(s.xid),
                     crate::btree_write::Edit::Put(&value),
-                    snap_cmp(s2.xid, RecType::SNAP_METADATA, &[]),
+                    snap_cmp(s.xid, RecType::SNAP_METADATA, &[]),
                 )?;
                 w.note_owned_blocks(owned)?;
                 w.sb.snap_meta_tree_oid = U64::new(root);
                 Ok(())
             })
-            .expect("stamp flags on s2");
+            .expect("stamp flags");
         session.sync().expect("sync flags");
-        assert_eq!(find_s2().flags, want_flags);
+        assert_eq!(find().flags, want_flags);
+        session
+    }
+
+    fn snapshot_flags(session: &crate::session::Session) -> Vec<(Vec<u8>, u32)> {
+        let all = session.snapshots().expect("list snapshots");
+        all.into_iter().map(|s| (s.name, s.flags)).collect()
+    }
+
+    #[test]
+    fn delete_snapshot_preserves_successor_flags() {
+        // PENDING_DATALESS and a bit this driver has no name for.
+        let want_flags = 0x0000_0005;
+        let session = session_with_flagged_snapshot(b"s2", want_flags);
 
         // Deleting s1 rewrites s2's metadata record to adopt the merged extentref tree;
         // s2's flags must survive untouched.
         session
             .delete_snapshot(b"s1")
             .expect("delete s1");
-        let after = find_s2();
         assert_eq!(
-            after.flags, want_flags,
+            snapshot_flags(&session),
+            [(b"s2".to_vec(), want_flags), (b"s3".to_vec(), 0)],
             "deleting older snapshot must preserve successor snapshot flags"
         );
+    }
+
+    #[test]
+    fn delete_snapshot_refuses_an_unfinished_merge() {
+        let merging = apfuse_core::jrec::snap_meta_flag::MERGE_IN_PROGRESS;
+        for flagged in [&b"s1"[..], b"s2", b"s3"] {
+            let session = session_with_flagged_snapshot(flagged, merging);
+            let before = snapshot_flags(&session);
+            for name in [&b"s1"[..], b"s2", b"s3"] {
+                let refused = session.delete_snapshot(name);
+                assert!(
+                    matches!(refused, Err(Error::Unsupported { .. })),
+                    "{flagged:?} is being merged, deleting {name:?}: {refused:?}"
+                );
+            }
+            assert_eq!(snapshot_flags(&session), before);
+            // A refusal costs nothing else: the volume can still be written.
+            session.create_snapshot(b"s4").expect("session still works");
+        }
     }
 
     #[test]
