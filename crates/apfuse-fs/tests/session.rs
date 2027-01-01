@@ -540,6 +540,259 @@ fn promised_blocks_excludes_already_allocated_extents() {
     assert_eq!(session.promised_blocks(f3), 2);
 }
 
+/// Fails one read: the one after as many as the counter says.
+struct FailOneRead(MemDevice, AtomicU64);
+
+impl Device for FailOneRead {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let left = self.1.load(Ordering::SeqCst);
+        if left != u64::MAX {
+            self.1.store(left.wrapping_sub(1), Ordering::SeqCst);
+        }
+        if left == 0 {
+            return Err(std::io::Error::other("injected read failure"));
+        }
+        self.0.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+        self.0.write_at(offset, buf)
+    }
+    fn flush(&self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+    fn size(&self) -> Option<u64> {
+        self.0.size()
+    }
+}
+
+/// Writes already accepted reach the disk at the end of a mount, wherever
+/// sweeping up files that were deleted while open fails.
+#[test]
+fn finish_publishes_accepted_writes_when_the_sweep_fails() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    const NEVER: u64 = u64::MAX;
+    let create = |s: &Session, name: &[u8]| {
+        s.change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    };
+    let mem = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let cx = format_container(Arc::clone(&mem) as Arc<dyn Device>, FormatOptions::default())
+        .expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Finish")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    // Names and separate blocks enough to spread the parked files' records
+    // over many nodes, so that removing them goes on reading after its first
+    // change.
+    let ids: Vec<_> = (0..400)
+        .map(|i| create(&session, format!("f{i}").as_bytes()))
+        .collect();
+    let bs = session.block_size();
+    let block = vec![0x5au8; bs];
+    for i in 0..300 {
+        for at in [0, 200, 399] {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, ids[at], offset, &block)
+                })
+                .expect("write");
+        }
+    }
+    for name in [b"f0".as_slice(), b"f200", b"f399"] {
+        session
+            .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, name, true))
+            .expect("park");
+    }
+    session.sync().expect("sync");
+    drop(session);
+    let image = mem.0.lock().unwrap().clone();
+
+    // Fail the first read of the end of the mount, then the second, and so on.
+    let mut broke = 0;
+    for nth in 0.. {
+        let dev = Arc::new(FailOneRead(
+            MemDevice(Mutex::new(image.clone())),
+            AtomicU64::new(NEVER),
+        ));
+        let device = || Arc::clone(&dev) as Arc<dyn Device>;
+        let cx = Arc::new(Container::open(device()).expect("reopen"));
+        let session = Session::open(cx, oid, None, false).expect("open again");
+        let late = create(&session, b"late");
+        dev.1.store(nth, Ordering::SeqCst);
+        let finished = session.finish();
+        let hit = dev.1.swap(NEVER, Ordering::SeqCst) == NEVER;
+        broke += usize::from(session.is_broken());
+        drop(session);
+
+        assert_eq!(finished.is_err(), hit, "read {nth}: a failure is reported");
+        let cx = Arc::new(Container::open(device()).expect("open the third time"));
+        let session = Session::open(cx, oid, None, false).expect("open the third time");
+        let found = session.read().volume().inode(late).expect("look up");
+        assert!(found.is_some(), "read {nth}: the accepted write is on disk");
+        if !hit {
+            break;
+        }
+    }
+    assert!(broke > 0, "at least one failure hit a sweep under way");
+}
+
+/// A read-only mount has nothing to sweep up or publish.
+#[test]
+fn finish_leaves_a_read_only_mount_alone() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    let mem = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+    let dev = || Arc::clone(&mem) as Arc<dyn Device>;
+    let cx = format_container(dev(), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("Parked")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"f", FILE))
+        .expect("create");
+    session
+        .change(Edit::Unlink, |w, txn| w.unlink_keeping(txn, ROOT_DIR, b"f", true))
+        .expect("park");
+    session.sync().expect("sync");
+    drop(session);
+
+    let before = mem.0.lock().unwrap().clone();
+    let cx = Arc::new(Container::open(dev()).expect("reopen"));
+    let session = Session::open(cx, oid, None, true).expect("open read-only");
+    session.finish().expect("nothing to do");
+    assert!(*mem.0.lock().unwrap() == before, "the disk is unchanged");
+}
+
+#[test]
+fn snapshot_delete_waits_for_queued_blocks_on_a_full_disk() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    const EXTENTS: u64 = 3000;
+    const PARKED: u64 = 600;
+    const LEFT: u64 = 32;
+
+    // Large enough that the queue of freed blocks takes the whole snapshot.
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 512 * 1024 * 1024]))) as Arc<dyn Device>;
+    let cx = format_container(Arc::clone(&dev), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("SnapFull")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size();
+
+    // Two files written a block at a time in turn: 6000 extent references that
+    // cannot merge, so at least 50 leaves.
+    let ids = [b"a", b"b"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    });
+    let block = vec![0x5au8; bs];
+    for i in 0..EXTENTS {
+        for id in ids {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, id, offset, &block)
+                })
+                .expect("write");
+        }
+    }
+    session.create_snapshot(b"s").expect("snapshot");
+    session.unlink(ROOT_DIR, b"a").expect("unlink a");
+    session.sync().expect("sync");
+    drop(session);
+
+    // Let everything queued come back, then leave LEFT blocks free and PARKED
+    // more waiting in the free queue.
+    let mut cx = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+    for _ in 0..6 {
+        cx = cx.begin().expect("begin").commit().expect("commit").1;
+    }
+    let mut txn = cx.begin().expect("begin fill");
+    let parked = txn.alloc_data(PARKED).expect("park");
+    let mut step = 1 << 14;
+    while txn.free_blocks() > LEFT {
+        let n = step.min(txn.free_blocks() - LEFT);
+        if txn.alloc_data(n).is_err() {
+            assert!(step > 1, "fill");
+            step /= 2;
+        }
+    }
+    cx = txn.commit().expect("commit fill").1;
+    let mut txn = cx.begin().expect("begin release");
+    txn.free(parked, PARKED).expect("release");
+    cx = txn.commit().expect("commit release").1;
+
+    let session = Session::open(cx, oid, None, false).expect("open full");
+    session
+        .delete_snapshot(b"s")
+        .expect("the queued blocks are enough to delete the snapshot");
+    assert!(!session.is_broken());
+    assert!(session.snapshots().expect("list").is_empty());
+}
+
+/// The queue of freed blocks has a size limit that grows with the container. A
+/// snapshot that would free more separate runs than fit is refused, and the
+/// session goes on as if nothing had been asked.
+#[test]
+fn snapshot_delete_too_large_for_the_free_queue_is_refused_cleanly() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, create_volume, format_container};
+
+    const EXTENTS: u64 = 3000;
+
+    let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 64 * 1024 * 1024]))) as Arc<dyn Device>;
+    let cx = format_container(Arc::clone(&dev), FormatOptions::default()).expect("format");
+    let (oid, cx) = create_volume(&cx, VolumeOptions::new("SnapBig")).expect("create_volume");
+    let session = Session::open(cx, oid, None, false).expect("open");
+    let bs = session.block_size();
+
+    // Written a block at a time in turn, so no two blocks of a file touch.
+    let ids = [b"a", b"b"].map(|name| {
+        session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+            .expect("create")
+    });
+    let block = vec![0x5au8; bs];
+    for i in 0..EXTENTS {
+        for id in ids {
+            let offset = i * bs as u64;
+            session
+                .change(Edit::Write { offset, len: bs }, |w, txn| {
+                    w.write_at(txn, id, offset, &block)
+                })
+                .expect("write");
+        }
+    }
+    session.create_snapshot(b"s").expect("snapshot");
+    session.unlink(ROOT_DIR, b"a").expect("unlink a");
+    session.sync().expect("sync");
+
+    assert_eq!(session.delete_snapshot(b"s"), Err(apfuse_core::Error::NoSpace));
+    assert!(!session.is_broken(), "a refused delete keeps the session");
+
+    // Nothing of the delete is left, and writing goes on.
+    let late = session
+        .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"late", FILE))
+        .expect("create after the refusal");
+    session
+        .change(Edit::Write { offset: 0, len: bs }, |w, txn| {
+            w.write_at(txn, late, 0, &block)
+        })
+        .expect("write after the refusal");
+    session.unmount().expect("unmount");
+    drop(session);
+
+    let cx = Arc::new(Container::open(Arc::clone(&dev)).expect("reopen"));
+    let session = Session::open(cx, oid, None, false).expect("open again");
+    let left = session.snapshots().expect("list");
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].name, b"s");
+    let mut got = vec![0u8; bs];
+    let volume = session.read();
+    let inode = volume.volume().inode(late).expect("look up").expect("still there");
+    volume.volume().read(&inode, 0, &mut got).expect("read back");
+    assert_eq!(got, block);
+}
+
 #[test]
 fn snapshot_edits_publish_atomically_before_releasing_lock() {
     let Some(image) = corpus("written.img") else {
@@ -3561,6 +3814,106 @@ fn read_only_compatible_and_fusion_refuse_writable_session_and_clean_unmount() {
     assert_eq!(*dev.0.lock().unwrap(), image, "no writes on volume rocompat");
 }
 
+#[test]
+fn a_volume_macos_has_yet_to_revert_is_not_written() {
+    use apfuse_core::le::U64;
+    use apfuse_core::omap::OmapPhys;
+    use apfuse_core::volume::ApfsSuperblock;
+    use apfuse_core::volume_select::VolumeSelector;
+    use apfuse_core::{Error, checksum, pod};
+    use apfuse_fs::manage::{
+        FormatOptions, VolumeOptions, create_volume, delete_volume, format_container,
+    };
+    use apfuse_fs::write::VolumeWriter;
+
+    // revert_to_xid, revert_to_sblock_oid, and the object map's
+    // pending_revert_min and pending_revert_max.
+    for (xid, sblock, min, max) in [(1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 2)] {
+        let case = format!("xid={xid} sblock={sblock} omap={min}..{max}");
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 8 << 20])));
+        let opts = || FormatOptions {
+            initial_volume: Some(VolumeOptions::new("Revert")),
+            max_file_systems: Some(2),
+            ..Default::default()
+        };
+        let cx = format_container(Arc::clone(&dev) as Arc<dyn Device>, opts()).expect("format");
+        let (_, oid) = *cx.volume_slots().first().expect("volume");
+        let bs = cx.block_size();
+        let omap_at = Volume::superblock_of(&cx, oid, cx.xid())
+            .expect("volume superblock")
+            .omap_oid
+            .get() as usize
+            * bs;
+        assert!(VolumeWriter::open(&cx, oid).is_ok(), "{case}: writable before");
+        // Grouping a new volume with it would rewrite its superblock.
+        let grouped = || {
+            let mut opts = VolumeOptions::new("Peer");
+            opts.group_with = Some(VolumeSelector::default());
+            opts
+        };
+        drop(cx);
+
+        {
+            let mut image = dev.0.lock().expect("not poisoned");
+            let mut patched = false;
+            for block in image.chunks_exact_mut(bs) {
+                if &block[32..36] == b"APSB" && checksum::verify(block) {
+                    let sb = pod::read_mut::<ApfsSuperblock>(block).expect("superblock");
+                    sb.revert_to_xid = U64::new(xid);
+                    sb.revert_to_sblock_oid = U64::new(sblock);
+                    checksum::seal(block);
+                    patched = true;
+                }
+            }
+            assert!(patched, "{case}: no volume superblock found");
+            let block = &mut image[omap_at..omap_at + bs];
+            assert!(checksum::verify(block), "{case}: object map");
+            let omap = pod::read_mut::<OmapPhys>(block).expect("object map");
+            omap.pending_revert_min = U64::new(min);
+            omap.pending_revert_max = U64::new(max);
+            checksum::seal(block);
+        }
+
+        let before = dev.0.lock().expect("not poisoned").clone();
+        let cx = Arc::new(Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("open"));
+        assert!(
+            matches!(
+                Session::open(Arc::clone(&cx), oid, None, false),
+                Err(Error::Unsupported { .. })
+            ),
+            "{case}: a writable session"
+        );
+        assert!(
+            matches!(VolumeWriter::open(&cx, oid), Err(Error::Unsupported { .. })),
+            "{case}: a writer"
+        );
+        assert!(
+            matches!(
+                delete_volume(&cx, VolumeSelector::default()),
+                Err(Error::Unsupported { .. })
+            ),
+            "{case}: deletion"
+        );
+        assert!(
+            matches!(create_volume(&cx, grouped()), Err(Error::Unsupported { .. })),
+            "{case}: a new volume in its group"
+        );
+        assert!(
+            Session::open(cx, oid, None, true).is_ok(),
+            "{case}: reading stays possible"
+        );
+        assert!(
+            *dev.0.lock().expect("not poisoned") == before,
+            "{case}: a refusal writes nothing"
+        );
+
+        // The same volume without a revert can be grouped, so there was room.
+        let cx = format_container(Arc::new(MemDevice(Mutex::new(vec![0u8; 8 << 20]))), opts())
+            .expect("format");
+        assert!(create_volume(&cx, grouped()).is_ok(), "{case}: grouped without a revert");
+    }
+}
+
 /// A device that counts cache flushes, and fails them when told to.
 struct FlushDevice {
     image: MemDevice,
@@ -4123,4 +4476,144 @@ fn compress_enospc_reverts_cleanly_without_breaking_session() {
     vol.read_stream(ino.val().private_id, payload.len() as u64, 0, &mut check)
         .unwrap();
     assert_eq!(&check[..], &payload[..4096]);
+}
+
+#[test]
+fn blocks_unshared_in_the_open_transaction_are_not_rewritten_in_place() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    // Once with shared extents (FICLONE), once with a shared stream (clonefile).
+    for whole_file in [false, true] {
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Unshared")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, oid, None, false).expect("open");
+        let bs = session.block_size() as u64;
+        let old = vec![0x11u8; (2 * bs) as usize];
+
+        let a = session
+            .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"a", FILE))
+            .expect("create a");
+        session
+            .change(Edit::Write { offset: 0, len: old.len() }, |w, txn| {
+                w.write_at(txn, a, 0, &old)
+            })
+            .expect("write a");
+        let b = if whole_file {
+            session
+                .change(Edit::Namespace, |w, txn| w.clone_file(txn, a, ROOT_DIR, b"b"))
+                .expect("clone_file")
+        } else {
+            let b = session
+                .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, b"b", FILE))
+                .expect("create b");
+            session
+                .change(Edit::Data, |w, txn| w.clone_range(txn, a, 0, b, 0, 2 * bs))
+                .expect("clone_range");
+            b
+        };
+        session.sync().expect("publish the clone");
+
+        // B goes, but only in the open transaction.
+        session.unlink(ROOT_DIR, b"b").expect("unlink b");
+        assert!(
+            session.read().published().inode(b).expect("inode").is_some(),
+            "the published checkpoint must still name b, or this proves nothing"
+        );
+
+        session.reserve(a, 0, 2 * bs).expect("reserve");
+        let t = session.writeback_target(a, 0, 2 * bs, 2 * bs).expect("target");
+        assert!(t.held, "whole_file={whole_file}: a published checkpoint still shares these blocks");
+        dev.write_at(t.paddr * bs, &vec![0x22u8; (t.count * bs) as usize]).expect("device write");
+
+        // The crash: mount what is on the device, without a sync.
+        let cx = Container::open(Arc::clone(&dev) as Arc<dyn Device>).expect("reopen");
+        let vol = Volume::open(&cx, oid).expect("mount");
+        let inode = vol.inode(b).expect("inode").expect("b is back");
+        let mut got = vec![0u8; old.len()];
+        assert_eq!(vol.read(&inode, 0, &mut got).expect("read b"), old.len());
+        assert_eq!(got, old, "b came back with a's new bytes");
+        session.release(t.paddr, t.count);
+
+        // Once published, the blocks are a's alone and are rewritten in place.
+        session.sync().expect("publish the unlink");
+        let t = session.writeback_target(a, 0, 2 * bs, 2 * bs).expect("target");
+        assert!(!t.held, "whole_file={whole_file}: exclusive once published");
+    }
+}
+
+/// Blocks unshared in the open transaction become rewritable by publishing it,
+/// so a volume without room left, or at its quota, must not refuse an
+/// overwrite that needs no room then.
+#[test]
+fn a_full_volume_still_takes_an_overwrite_of_blocks_just_unshared() {
+    use apfuse_fs::manage::{FormatOptions, VolumeOptions, format_container};
+
+    // Once reserved first, as buffered writes are, once not, as direct ones.
+    for (direct, quota) in [(false, 0), (true, 0), (false, 700), (true, 700)] {
+        let case = format!("direct={direct} quota={quota}");
+        let dev = Arc::new(MemDevice(Mutex::new(vec![0u8; 16 << 20])));
+        let mut volume = VolumeOptions::new("Full");
+        volume.quota_blocks = quota;
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(volume),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, oid, None, false).expect("open");
+        let bs = session.block_size() as u64;
+        let make = |name: &[u8]| {
+            session
+                .change(Edit::Namespace, |w, txn| w.create(txn, ROOT_DIR, name, FILE))
+                .expect("create")
+        };
+        let (a, b, filler) = (make(b"a"), make(b"b"), make(b"filler"));
+        let count = 256;
+        let data = vec![0x11u8; (count * bs) as usize];
+        session
+            .change(Edit::Write { offset: 0, len: data.len() }, |w, txn| {
+                w.write_at(txn, a, 0, &data)
+            })
+            .expect("write a");
+        session
+            .change(Edit::Data, |w, txn| w.clone_range(txn, a, 0, b, 0, count * bs))
+            .expect("clone_range");
+        // Promise all the room there is to another file.
+        let (mut at, mut step) = (0, count);
+        while step > 0 {
+            match session.reserve(filler, at * bs, step * bs) {
+                Ok(()) => at += step,
+                Err(apfuse_core::Error::NoSpace) if quota == 0 => step /= 2,
+                Err(apfuse_core::Error::QuotaExceeded) if quota != 0 => step /= 2,
+                Err(e) => panic!("{case}: {e}"),
+            }
+        }
+        session.sync().expect("publish the clone");
+        session.unlink(ROOT_DIR, b"b").expect("unlink b");
+
+        if !direct {
+            let room = session.reserve(a, 0, count * bs);
+            assert!(room.is_ok(), "{case}: an overwrite in place was refused: {room:?}");
+        }
+        let mut first = 0;
+        while first < count {
+            let t = session
+                .writeback_target(a, first * bs, (count - first) * bs, count * bs)
+                .unwrap_or_else(|e| panic!("{case}: no target: {e}"));
+            let done = session.written(a, t.first, t.count, t.paddr, count * bs);
+            assert!(done.is_ok(), "{case}: the write was refused: {done:?}");
+            first = t.first + t.count;
+        }
+    }
 }

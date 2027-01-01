@@ -473,6 +473,7 @@ impl Session {
                     bits: vol.superblock().incompatible_features.get(),
                 });
             }
+            crate::write::check_no_revert(&cx, vol.superblock())?;
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {
@@ -681,6 +682,9 @@ impl Session {
             st.publish_or_revert(self.oid)?;
             st.begin(self.oid)?;
         }
+        if matches!(edit, Edit::SnapshotDelete) {
+            st.wait_for_queued(self.oid, DIRTY_LIMIT as u64)?;
+        }
         let open = st.open.as_ref().expect("open for editing");
         let (needed, quota_needed) = match edit {
             Edit::Unlink
@@ -826,6 +830,19 @@ impl Session {
             || st.open.as_ref().is_some_and(|o| {
                 o.txn.staged().len() >= DIRTY_LIMIT || o.age() >= MAX_AGE
             });
+        if publish_now {
+            // The batch is this edit alone. One the free queue has no room
+            // for is refused before the checkpoint is written, so dropping it
+            // leaves the volume as it was.
+            if let Err(e) = st.publish(self.oid) {
+                if e == Error::NoSpace {
+                    st.revert();
+                } else {
+                    st.break_with(e);
+                }
+                return Err(e);
+            }
+        }
         if pressured {
             st.drain_free_queue(self.oid)?;
         } else if full {
@@ -895,6 +912,24 @@ impl Session {
         self.sync()?;
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.cx.record_clean_unmount()
+    }
+
+    /// End a mount: publish what is open, sweep up what is still parked, then
+    /// [`unmount`].
+    ///
+    /// The writes already accepted go first: a sweep that fails part-way
+    /// breaks the session and drops the open batch. The next mount sweeps up
+    /// what is left. Returns the first error.
+    ///
+    /// [`unmount`]: Self::unmount
+    pub fn finish(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        self.sync()?;
+        let swept = self.reap_orphans();
+        let published = self.unmount();
+        swept.and(published)
     }
 
     /// Retire one bounded batch of extents from a parked orphan inode, or
@@ -1009,13 +1044,6 @@ impl Session {
             return Ok(());
         }
         let mut st = self.editing()?;
-        let unbacked = {
-            let open = st.open.as_ref().expect("open for editing");
-            open.writer.unbacked_blocks(&open.txn, ino, first, end)?
-        };
-        if unbacked.is_empty() {
-            return Ok(());
-        }
         let until = st
             .open
             .as_ref()
@@ -1024,6 +1052,12 @@ impl Session {
         loop {
             let open = st.open.as_ref().expect("open for editing");
             let txn = &open.txn;
+            // Asked again after each checkpoint: blocks unshared in the last
+            // transaction may be rewritten in place from then on.
+            let unbacked = open.writer.unbacked_blocks(txn, ino, first, end)?;
+            if unbacked.is_empty() {
+                return Ok(());
+            }
             let held = txn.held().blocks();
             let quota_room = open.writer.quota_room()?;
             let quota_tree = if quota_room.is_some() {
@@ -1054,10 +1088,12 @@ impl Session {
                 }
                 (space, quota)
             };
-            if space && !quota {
-                return Err(Error::QuotaExceeded);
-            }
-            if !txn.may_reclaim(until) {
+            // Publishing brings back released blocks, which helps a full
+            // container but not a used-up quota, and it makes blocks unshared
+            // in this transaction rewritable, which helps both. The next
+            // transaction starts with none unshared, so this ends.
+            let over_quota = space && !quota;
+            if !open.writer.has_unshared() && (over_quota || !txn.may_reclaim(until)) {
                 return Err(if space {
                     Error::QuotaExceeded
                 } else {
@@ -1502,6 +1538,28 @@ impl State {
             self.publish_or_revert(oid)?;
             self.begin(oid)?;
         }
+    }
+
+    /// Publish checkpoints until `room` blocks are free or everything released
+    /// before now has come back. Deleting a snapshot copies every record node
+    /// it touches before it gives anything back, so a full container needs
+    /// what is already queued. It is not an error if that is less than `room`:
+    /// a small snapshot needs far less.
+    fn wait_for_queued(&mut self, oid: Oid, room: u64) -> Result<()> {
+        let until = self
+            .open
+            .as_ref()
+            .map_or(0, |o| o.txn.reclaim_until())
+            .max(self.reclaim_until.unwrap_or(0));
+        while self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.txn.available_data() < room && o.txn.may_reclaim(until))
+        {
+            self.publish_or_revert(oid)?;
+            self.begin(oid)?;
+        }
+        Ok(())
     }
 
     /// Advance checkpoints until the main free queue is below pressure or

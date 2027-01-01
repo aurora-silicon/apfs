@@ -38,7 +38,7 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	if (sb_rdonly(sb))
 		return -EROFS;
 
-	/* Flush all dirty page cache data before freezing the snapshot. */
+	/* Write most of the dirty data now, so writers wait only briefly below. */
 	down_read(&sb->s_umount);
 	err = sync_filesystem(sb);
 	up_read(&sb->s_umount);
@@ -48,6 +48,23 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 	err = mnt_want_write_file(file);
 	if (err)
 		return err;
+
+	/*
+	 * Data dirtied over blocks the file owns alone was promised no room, but
+	 * needs some once a snapshot holds those blocks. So nothing may be dirty
+	 * when the snapshot is taken: keep writers out and sync again.
+	 *
+	 * s_umount comes after the first lock, as writeback skips the volume
+	 * while someone waits for s_umount, and a throttled writer needs it.
+	 * It comes before the second, as a freeze waits for faults under it.
+	 */
+	percpu_down_write(&sbi->dirty_write_sem);
+	down_read(&sb->s_umount);
+	percpu_down_write(&sbi->dirty_fault_sem);
+	err = sync_filesystem(sb);
+	up_read(&sb->s_umount);
+	if (err)
+		goto unlock;
 
 	scoped_guard(rwsem_write, &sbi->swap_lock) {
 		if (atomic_read(&sbi->swapfiles) > 0) {
@@ -71,6 +88,9 @@ static int apfs_ioctl_snap_create(struct file *file, void __user *argp)
 			up_write(&sbi->snap_rwsem);
 		}
 	}
+unlock:
+	percpu_up_write(&sbi->dirty_fault_sem);
+	percpu_up_write(&sbi->dirty_write_sem);
 	mnt_drop_write_file(file);
 	return err;
 }

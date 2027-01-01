@@ -841,6 +841,7 @@ fn create_volume_with(
             peer_sb.volume_group_id
         } else {
             crate::write::check_volume_write_features(&peer_sb)?;
+            crate::write::check_no_revert(cx, &peer_sb)?;
             let gid = peer_sb.vol_uuid;
             if gid == [0u8; 16] {
                 return Err(Error::Malformed("peer volume has zero UUID"));
@@ -884,6 +885,16 @@ fn create_volume_with(
                 _ => existing.volume_group_id,
             };
             if existing_gid == volume_group_id && existing.role() == opts.role {
+                return Err(Error::Exists);
+            }
+        }
+    }
+
+    // Two volumes with one UUID could no longer be told apart by it, and their
+    // keys are kept under it. Only a UUID the caller chose can be in use.
+    if let Some(uuid) = opts.uuid {
+        for (existing_slot, _) in cx.volume_slots() {
+            if Volume::superblock_in_slot(cx, existing_slot)?.vol_uuid == uuid {
                 return Err(Error::Exists);
             }
         }
@@ -1369,12 +1380,13 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
     if sb.num_snapshots.get() != 0 {
         return Err(Error::NotPermitted);
     }
-    if sb.er_state_oid.get() != 0 || sb.revert_to_xid.get() != 0 {
+    if sb.er_state_oid.get() != 0 {
         return Err(Error::Unsupported {
-            feature: "deleting volume with active encryption roll or revert",
+            feature: "deleting volume with active encryption roll",
             bits: 0,
         });
     }
+    crate::write::check_no_revert(cx, &sb)?;
     let bs = cx.block_size() as u64;
     let total_blocks = cx.block_count();
 
@@ -1644,6 +1656,13 @@ pub fn resize_container(cx: &Arc<Container>, new_block_count: u64) -> Result<Arc
         return Err(Error::Invalid("container size exceeds device size"));
     }
     if new_block_count == cx.block_count() {
+        // An earlier resize may have stopped before its copy to block zero.
+        let zero = cx.fetch(0)?;
+        if pod::read::<NxSuperblock>(&zero)
+            .is_none_or(|sb| sb.block_count.get() != new_block_count)
+        {
+            cx.record_clean_unmount()?;
+        }
         return Ok(Arc::clone(cx));
     }
 
@@ -1938,6 +1957,78 @@ mod tests {
         cx
     }
 
+    fn container_with_checkpoints() -> (Arc<MemDev>, apfuse_core::object::Xid) {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let newest = push_commits(cx, 2).xid();
+        (dev, newest)
+    }
+
+    #[test]
+    fn torn_block_zero_does_not_hide_intact_checkpoints() {
+        // The first sector says where the checkpoints are, so any other one
+        // can be from an older write, or be damaged.
+        for sector in 1..8 {
+            let (dev, newest) = container_with_checkpoints();
+            for byte in &mut dev.data.lock().unwrap()[sector * 512..(sector + 1) * 512] {
+                *byte ^= 0xa5;
+            }
+            let cx = Container::open(dev.clone() as Arc<dyn Device>)
+                .unwrap_or_else(|e| panic!("sector {sector}: {e:?}"));
+            assert_eq!(cx.xid(), newest);
+
+            // The next unmount repairs it, from the checkpoint.
+            cx.record_clean_unmount().expect("rewrite block zero");
+            let image = dev.snapshot();
+            assert!(checksum::verify(&image[..4096]), "sector {sector}");
+            let cx = Container::open(dev as Arc<dyn Device>).expect("repaired");
+            assert_eq!(cx.xid(), newest);
+        }
+    }
+
+    #[test]
+    fn torn_block_zero_is_not_believed_about_anything_else() {
+        let refused = |change: &dyn Fn(&mut NxSuperblock), seal: bool| {
+            let (dev, _) = container_with_checkpoints();
+            {
+                let mut image = dev.data.lock().unwrap();
+                let mut sb = *pod::read::<NxSuperblock>(&image[..4096]).unwrap();
+                change(&mut sb);
+                let bytes = pod::as_bytes(&sb);
+                image[..bytes.len()].copy_from_slice(bytes);
+                if seal {
+                    checksum::seal(&mut image[..4096]);
+                }
+            }
+            Container::open(dev as Arc<dyn Device>).err()
+        };
+        // Another container's identifier, a ring somewhere else, and a size
+        // the device does not have.
+        let damages: [&dyn Fn(&mut NxSuperblock); 3] = [
+            &|sb| sb.uuid[3] ^= 1,
+            &|sb| sb.xp_desc_base = (sb.xp_desc_base.get() + 1).into(),
+            &|sb| sb.block_count = u64::MAX.into(),
+        ];
+        for (i, damage) in damages.iter().enumerate() {
+            assert!(
+                matches!(refused(damage, false), Some(Error::Checksum { paddr: 0 })),
+                "damage {i}"
+            );
+            // With a right checksum it says what is wrong instead.
+            assert!(
+                matches!(refused(damage, true), Some(Error::Malformed(_))),
+                "damage {i}, sealed"
+            );
+        }
+    }
+
     /// Pages of a large device that were written; the rest read as zeros.
     struct SparseDev {
         size: u64,
@@ -1982,6 +2073,38 @@ mod tests {
         fn size(&self) -> Option<u64> {
             Some(self.size)
         }
+    }
+
+    #[test]
+    fn create_volume_refuses_a_uuid_in_use() {
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let with_uuid = |name: &str, uuid| {
+            let mut opts = VolumeOptions::new(name);
+            opts.uuid = Some(uuid);
+            opts
+        };
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                max_file_systems: Some(4),
+                initial_volume: Some(with_uuid("First", [7; 16])),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        let before = dev.snapshot();
+        let refused = create_volume(&cx, with_uuid("Second", [7; 16]));
+        assert!(matches!(refused, Err(Error::Exists)));
+        assert!(dev.snapshot() == before, "a refusal writes nothing");
+
+        // The first volume can still be named by its UUID.
+        let (_, cx) = create_volume(&cx, with_uuid("Second", [8; 16])).expect("a free UUID");
+        let by_uuid = VolumeSelector {
+            slot: None,
+            uuid: Some([7; 16]),
+        };
+        assert_eq!(resolve_slot(&cx, by_uuid).expect("still unique").0, 0);
     }
 
     #[test]
@@ -3770,5 +3893,67 @@ mod tests {
         let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
         assert_eq!(cx.superblock().max_file_systems.get(), 5);
         check_invariants(&cx);
+    }
+
+    /// Fails writes to block zero while armed; everything else reaches `inner`.
+    struct FailBlockZero {
+        inner: Arc<MemDev>,
+        armed: core::sync::atomic::AtomicBool,
+    }
+
+    impl Device for FailBlockZero {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            if offset == 0 && self.armed.load(core::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected block zero failure"));
+            }
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn repeated_shrink_repairs_block_zero() {
+        const OLD: u64 = 16384;
+        const NEW: u64 = 12288;
+        let mem = MemDev::new(OLD as usize * 4096);
+        let dev = Arc::new(FailBlockZero {
+            inner: Arc::clone(&mem),
+            armed: core::sync::atomic::AtomicBool::new(false),
+        });
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let cx = push_commits(cx, 6);
+
+        // The checkpoint lands, the copy to block zero does not.
+        dev.armed.store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(resize_container(&cx, NEW), Err(Error::Io)));
+        drop(cx);
+        dev.armed.store(false, core::sync::atomic::Ordering::SeqCst);
+
+        // The user runs the same command again and is told it worked.
+        let cx = Arc::new(Container::open(dev.clone() as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.block_count(), NEW, "the ring already has the new size");
+        drop(resize_container(&cx, NEW).expect("retry"));
+        drop(cx);
+
+        // Then the partition is cut to match.
+        mem.data.lock().unwrap().truncate(NEW as usize * 4096);
+        let cx = Container::open(mem.clone() as Arc<dyn Device>)
+            .expect("container opens on the shrunk partition");
+        assert_eq!(cx.block_count(), NEW);
     }
 }

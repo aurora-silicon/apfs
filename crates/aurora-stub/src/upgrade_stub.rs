@@ -3506,13 +3506,15 @@ fn prepare_stage1_replacement(
             }
         }
     } else {
-        stage1_release::resolve(&Stage1Spec {
+        let resolved = stage1_release::resolve(&Stage1Spec {
             spec: args.stage1.clone().unwrap_or_else(|| "latest".into()),
             format: args.stage1_format,
             expected_sha256: args.stage1_sha256.clone(),
             manifest: args.stage1_manifest.clone(),
             allow_unqualified: args.dev_allow_unqualified,
-        })?
+        })?;
+        stage1_release::check_chip(&resolved.bytes, &qualify::soc_from_chip_id(&installed.chip)?)?;
+        resolved
     };
     let Some(current_stage1) = sys.active_stage1() else {
         refuse!("current Finish Installation boot.bin is missing");

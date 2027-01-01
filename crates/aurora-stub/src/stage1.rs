@@ -52,6 +52,9 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         refuse!("the current boot.bin carries no variables to carry over");
     };
     let object = crate::window::read_local(&args.object)?;
+    let installed = crate::firmware::installed_release(&s.stub)?;
+    let soc = crate::qualify::soc_from_chip_id(&installed.chip)?;
+    crate::stage1_release::check_chip(&object, &soc)?;
     let new = m1n1::prepare(&object, args.format, &vars)?;
     if let Some((ver, _)) = &sys.version {
         crate::firmware::check_fuos_alignment(new.len(), None, ver, "Stage 1 object")?;
@@ -75,7 +78,6 @@ pub fn stage(s: &mut Session, args: &Stage1Args) -> Result<()> {
         .as_deref()
         .or(sys.step2.as_deref())
         .unwrap_or_default();
-    let installed = crate::firmware::installed_release(&s.stub)?;
     crate::window::check(&installed.chip, &new, enrolling)?;
     if !m1n1::step2_enrolls(enrolling, args.format) {
         refuse!(

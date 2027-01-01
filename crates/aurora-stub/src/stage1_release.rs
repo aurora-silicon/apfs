@@ -244,17 +244,60 @@ fn check_custom_image(bytes: &[u8], soc: &str) -> Result<(Format, String)> {
     if !bytes.windows(marker.len()).any(|w| w == marker.as_bytes()) {
         refuse!("custom Stage 1 has inconsistent Aura version information");
     }
-    // Universal builds contain exact, NUL-terminated driver compatibility
-    // strings. Do not accept a substring of another SoC or a filename hint.
-    if soc.len() != 5 || !soc.starts_with('t') || !soc.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
-        || !["mcc", "apcie", "atc-phy", "usb-drd", "pmgr2"].iter().any(|driver| {
-            let id = format!("{driver},{soc}");
-            bytes.split(|b| *b == 0).any(|s| s == id.as_bytes())
-        })
-    {
-        refuse!("cannot establish custom Stage 1 compatibility with {soc}");
+    if !fits_chip(bytes, soc) {
+        refuse!(
+            "this custom Stage 1 doesn't name this Mac's {soc} as a chip it supports. Nothing was \
+             changed. Use a release build, or build Stage 1 with support for this chip"
+        );
     }
     Ok((format, version))
+}
+
+/// The chips a Stage 1 build names in its drivers' compatible strings.
+///
+/// Universal builds contain exact, NUL-terminated strings. A substring of
+/// another one doesn't count.
+fn named_chips(bytes: &[u8]) -> std::collections::BTreeSet<&str> {
+    bytes
+        .split(|b| *b == 0)
+        .filter_map(|s| std::str::from_utf8(s).ok()?.split_once(','))
+        .filter(|(driver, soc)| {
+            ["mcc", "apcie", "atc-phy", "usb-drd", "pmgr2"].contains(driver)
+                && soc.len() == 5
+                && soc.starts_with('t')
+                && soc.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|(_, soc)| soc)
+        .collect()
+}
+
+/// Whether a Stage 1 build names `soc`, or the chip whose drivers it shares:
+/// Max and Ultra chips have no strings of their own where the drivers are the
+/// same.
+fn fits_chip(bytes: &[u8], soc: &str) -> bool {
+    let shared = match soc {
+        "t6001" | "t6002" => "t6000",
+        "t6021" | "t6022" => "t6020",
+        "t6032" | "t6034" => "t6031",
+        _ => soc,
+    };
+    let named = named_chips(bytes);
+    named.contains(soc) || named.contains(shared)
+}
+
+/// Refuse a Stage 1 build that names other chips but not this one. A build
+/// that names none is let through: nothing is known about it.
+pub fn check_chip(bytes: &[u8], soc: &str) -> Result<()> {
+    let named = named_chips(bytes);
+    if !named.is_empty() && !fits_chip(bytes, soc) {
+        let named: Vec<_> = named.into_iter().collect();
+        refuse!(
+            "this Stage 1 is for {}, not for this Mac's {soc}. Nothing was changed. \
+             Use a release build of Stage 1",
+            named.join(", ")
+        );
+    }
+    Ok(())
 }
 
 
@@ -827,6 +870,27 @@ impl source::Source for MemSource {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn chip_check_knows_which_chips_share_drivers() {
+        // The strings of a release build. It names no Max or Ultra of M1 and M2,
+        // nor the smaller M3 Max and the M3 Ultra.
+        let build = b"x\0mcc,t6000\0apcie,t6020\0mcc,t6031\0atc-phy,t8112\0usb-drd,t6050\0";
+        for soc in ["t6000", "t6001", "t6002", "t6020", "t6021", "t6022", "t6031", "t6032",
+                    "t6034", "t6050", "t8112"] {
+            assert!(fits_chip(build, soc), "{soc}");
+            check_chip(build, soc).unwrap();
+        }
+        for soc in ["t6030", "t6040", "t6041", "t8103", "t8132"] {
+            assert!(!fits_chip(build, soc), "{soc}");
+            assert!(check_chip(build, soc).is_err(), "{soc}");
+        }
+        // Only whole strings count, and a build that names no chip isn't refused.
+        for build in [&b"\0mcc,t8112x\0"[..], b"\0other,t8112\0", b"\0xmcc,t8112\0", b""] {
+            assert!(!fits_chip(build, "t8112"));
+            check_chip(build, "t8103").unwrap();
+        }
+    }
 
     #[test]
     fn parses_and_orders_aura_versions_for_anti_downgrade() {

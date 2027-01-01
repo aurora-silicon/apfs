@@ -31,7 +31,6 @@ static void apfs_inode_init_once(void *p)
 	INIT_LIST_HEAD(&ai->resv_list);
 	spin_lock_init(&ai->ioend_lock);
 	INIT_LIST_HEAD(&ai->ioends);
-	INIT_WORK(&ai->ioend_work, apfs_end_io);
 }
 
 int apfs_init_inode_cache(void)
@@ -61,6 +60,8 @@ struct inode *apfs_alloc_inode(struct super_block *sb)
 	ai->writable = false;
 	ai->parked = false;
 	ai->dio_ctx = NULL;
+	/* Not in the constructor: debugobjects forgets the work on free. */
+	INIT_WORK(&ai->ioend_work, apfs_end_io);
 	atomic64_set(&ai->extent_seq, 0);
 	atomic_set(&ai->remapping, 0);
 	return &ai->vfs_inode;
@@ -378,9 +379,9 @@ int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 }
 
 /*
- * A new length. The page cache is cut first, and the tail of the block the
- * file will end in is cleared there, so the engine only records the length:
- * it writes nothing the page cache might still hold.
+ * A new length. The engine only records it: it writes nothing the page cache
+ * might still hold. The tail of the block the file ends in is cleared through
+ * the page cache, before the file grows over it, or once it has been cut.
  */
 static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		       struct apfs_setattr *attr, struct apfs_inode_attr *out)
@@ -391,15 +392,26 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	bool progressed = false;
 	int err;
 
-	err = apfs_zero_tail(inode, min(newsize, oldsize), max(newsize, oldsize));
-	if (err)
-		return err;
+	if (newsize > oldsize) {
+		err = apfs_zero_tail(inode, oldsize, newsize);
+		if (err)
+			return err;
+	}
 	if (newsize < oldsize) {
+		/*
+		 * No writeback may start between the wait and the new length: it
+		 * would record the old one after the engine has cut the file.
+		 * Nor before the engine has agreed: it would drop the dirty data
+		 * past the new length, which a refusal brings back.
+		 */
+		mutex_lock(&APFS_I(inode)->wb_lock);
 		err = filemap_fdatawait_range(inode->i_mapping,
 					      round_down(newsize, bs),
 					      oldsize - 1);
-		if (err)
+		if (err) {
+			mutex_unlock(&APFS_I(inode)->wb_lock);
 			return err;
+		}
 		i_size_write(inode, newsize);
 	}
 	attr->valid |= APFS_SET_SIZE;
@@ -408,6 +420,11 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		err = apfs_retry_nospc(inode->i_sb,
 				       apfs_engine_setattr(engine, inode->i_ino,
 							   attr, out));
+		if (!progressed && newsize < oldsize) {
+			if (err && err != -EAGAIN)
+				i_size_write(inode, oldsize);
+			mutex_unlock(&APFS_I(inode)->wb_lock);
+		}
 		if (!err || err == -EAGAIN) {
 			progressed = true;
 			atomic64_inc_return(&APFS_I(inode)->extent_seq);
@@ -425,13 +442,17 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 					      round_up(newsize, bs), U64_MAX);
 		mutex_unlock(&APFS_I(inode)->wb_lock);
 	}
-	if (err) {
-		if (!progressed && newsize < oldsize)
-			i_size_write(inode, oldsize);
+	if (err)
 		return err;
-	}
 	if (newsize >= oldsize)
 		truncate_setsize(inode, newsize);
+	else
+		/*
+		 * Not sooner, as a refusal brings these bytes back. The file is
+		 * cut now, so a failure here is none of the caller's: whatever
+		 * makes the file longer clears the tail first, or drops it.
+		 */
+		apfs_zero_tail(inode, newsize, oldsize);
 	return 0;
 }
 
@@ -553,6 +574,11 @@ int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 				  !IS_ALIGNED(min(iattr->ia_size, oldsize),
 					      i_blocksize(inode));
 
+		/*
+		 * Clearing the tail dirties data. Before the invalidate lock,
+		 * which a write's source buffer may fault on.
+		 */
+		guard(percpu_read)(&APFS_SB(inode->i_sb)->dirty_write_sem);
 		if (tail_write ||
 		    (iattr->ia_size &&
 		     (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED))) {

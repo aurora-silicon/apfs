@@ -29,7 +29,7 @@ use apfuse_core::nx::{NX_DEFAULT_BLOCK_SIZE, NX_MINIMUM_CONTAINER_SIZE};
 use apfuse_core::volume::{APFS_VOLNAME_LEN, VolumeRole};
 use apfuse_core::volume_select::VolumeSelector;
 use apfuse_fs::keybag::{self, Keybag};
-use apfuse_fs::{Container, Device, Volume};
+use apfuse_fs::{Container, Device, FileDevice, Volume};
 use apfuse_fs::manage::{
     FormatOptions, VolumeEncryption, VolumeOptions, create_encrypted_volume, create_volume,
     default_max_file_systems, format_container,
@@ -467,6 +467,83 @@ fn detect_protected_non_apfs(probe: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// The other partitions of the disk that the partition `device` is on, from a
+/// `/sys/class/block`-shaped directory. None for anything but a partition.
+fn other_partitions(device: &Path, sysfs: &Path) -> Result<Vec<PathBuf>> {
+    let device = fs::canonicalize(device)?;
+    let Some(name) = device.file_name() else {
+        return Ok(Vec::new());
+    };
+    let node = sysfs.join(name);
+    if !device.starts_with("/dev") || !node.join("partition").exists() {
+        return Ok(Vec::new());
+    }
+    let node = fs::canonicalize(node)?;
+    let Some(disk) = node.parent() else {
+        refuse!("cannot tell which disk {} is on", device.display());
+    };
+    let mut others = Vec::new();
+    for entry in fs::read_dir(disk)? {
+        let entry = entry?;
+        if entry.file_name() != name && entry.path().join("partition").exists() {
+            others.push(Path::new("/dev").join(entry.file_name()));
+        }
+    }
+    others.sort();
+    Ok(others)
+}
+
+/// A `--vgid` or `--container-uuid` must not belong to an APFS container in
+/// `others`: macOS, the enclave's volume keys and the startup policies all
+/// tell systems apart by these. One that looks like APFS but cannot be read
+/// is refused too.
+fn check_uuids_unused(others: &[PathBuf], args: &CreateArgs) -> Result<()> {
+    for path in others {
+        let dev: Arc<dyn Device> = Arc::new(FileDevice::open(path, true)?);
+        let mut head = [0u8; 36];
+        if dev.size().is_some_and(|n| n < head.len() as u64) {
+            continue;
+        }
+        dev.read_at(0, &mut head)?;
+        if head[32..] != *b"NXSB" {
+            continue;
+        }
+        let cx = match Container::open(dev) {
+            Ok(cx) => cx,
+            Err(e) => refuse!(
+                "cannot read the APFS container on {} ({e}) to check that the given UUIDs are unused",
+                path.display()
+            ),
+        };
+        if args.container_uuid == Some(cx.superblock().uuid) {
+            refuse!(
+                "--container-uuid is the UUID of the APFS container on {}; leave it out to get a new one",
+                path.display()
+            );
+        }
+        let Some(vgid) = args.vgid else {
+            continue;
+        };
+        for (_, oid) in cx.volume_slots() {
+            let sb = match Volume::superblock_of(&cx, oid, cx.xid()) {
+                Ok(sb) => sb,
+                Err(e) => refuse!(
+                    "cannot read a volume on {} ({e}) to check that --vgid is unused",
+                    path.display()
+                ),
+            };
+            if sb.vol_uuid == vgid || sb.group_id() == Some(&vgid) {
+                refuse!(
+                    "--vgid belongs to {:?} on {}; leave it out to get a new one (--owner-volume-group names a macOS install)",
+                    String::from_utf8_lossy(sb.name()),
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Inspect `dev` before formatting and before consulting `--force`.
 ///
 /// - Any existing APFS container is inspected unconditionally: protected
@@ -531,7 +608,11 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     sb.num_snapshots.get()
                 );
             }
-            if !matches!(
+            // A macOS system firmware update (seen with 27.2.1) adds a plain
+            // Update volume to a stub. `Stub::open` below takes one and no
+            // more, and the stub's own markers still decide.
+            let update = sb.role() == VolumeRole::UPDATE;
+            if !update && !matches!(
                 sb.role(),
                 VolumeRole::SYSTEM | VolumeRole::DATA | VolumeRole::PREBOOT | VolumeRole::RECOVERY
             ) {
@@ -541,7 +622,7 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     sb.role()
                 );
             }
-            if PROTECTED_VOLUME_NAMES
+            if !update && PROTECTED_VOLUME_NAMES
                 .iter()
                 .any(|p| vol_name.eq_ignore_ascii_case(p))
             {
@@ -992,6 +1073,10 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         );
     }
     check_target_before_format(&dev, dev_size, args)?;
+    if args.vgid.is_some() || args.container_uuid.is_some() {
+        let others = other_partitions(&args.device, Path::new("/sys/class/block"))?;
+        check_uuids_unused(&others, args)?;
+    }
     let keys = data_keys(args)?;
 
     let isc_identity = match &args.isc {
@@ -1188,6 +1273,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         let launcher = step2_template.as_deref().or_else(|| {
             std::str::from_utf8(resource("step2.sh")?).ok()
         });
+        let soc = crate::qualify::soc_from_chip_id(&plan.release.chip)?;
+        crate::stage1_release::check_chip(bytes, &soc)?;
         crate::window::check(&plan.release.chip, bytes, launcher.unwrap_or_default())?;
     }
     check_stage1_alignment(
@@ -1641,7 +1728,6 @@ mod tests {
     use std::thread;
 
     use apfuse_core::volume::feature;
-    use apfuse_fs::FileDevice;
 
     const SYSTEM_INO_SPACE_BASE: u64 = 0x0fff_ffff_0000_0000;
     const TEST_ECID: u64 = 0x0012_3456_789A_BCDE;
@@ -2395,6 +2481,67 @@ mod tests {
             commit: false,
             owner: None,
         }
+    }
+
+    #[test]
+    fn uuids_of_another_container_are_refused() {
+        let tmp = TempDir::new("uuids-in-use");
+        let (data, group, free) = ([0xA1; 16], [0xA2; 16], [0xA3; 16]);
+        let macos = tmp.path().join("macos.img");
+        crate::owner::test_macos_container(&macos, &[("Macintosh HD", data, group)]);
+        let container = Container::open(stub::open_device(&macos, false).unwrap())
+            .unwrap()
+            .superblock()
+            .uuid;
+        let linux = tmp.path().join("linux.img");
+        fs::write(&linux, [0u8; 8192]).unwrap();
+        let tiny = tmp.path().join("tiny.img");
+        fs::write(&tiny, [0u8; 8]).unwrap();
+        let broken = tmp.path().join("broken.img");
+        let mut bytes = vec![0u8; 8192];
+        bytes[32..36].copy_from_slice(b"NXSB");
+        fs::write(&broken, bytes).unwrap();
+
+        let check = |others: &[&PathBuf], vgid, container_uuid| {
+            let mut args = base_args(linux.clone(), Path::new("unused.ipsw"));
+            args.vgid = vgid;
+            args.container_uuid = container_uuid;
+            let others: Vec<PathBuf> = others.iter().map(|p| p.to_path_buf()).collect();
+            check_uuids_unused(&others, &args).map_err(|e| e.to_string())
+        };
+        let others = [&linux, &tiny, &macos];
+        for used in [group, data] {
+            let e = check(&others, Some(used), None).unwrap_err();
+            assert!(e.contains("--vgid belongs to") && e.contains("Macintosh HD"), "{e}");
+        }
+        let e = check(&others, None, Some(container)).unwrap_err();
+        assert!(e.contains("--container-uuid is the UUID of"), "{e}");
+        check(&others, Some(free), Some(free)).unwrap();
+        let e = check(&[&broken], Some(free), None).unwrap_err();
+        assert!(e.contains("cannot read the APFS container"), "{e}");
+    }
+
+    #[test]
+    fn other_partitions_are_those_of_the_same_disk() {
+        let tmp = TempDir::new("other-partitions");
+        let disk = tmp.path().join("devices/null-disk");
+        let class = tmp.path().join("class");
+        fs::create_dir_all(&class).unwrap();
+        for part in ["null", "p2", "p3"] {
+            fs::create_dir_all(disk.join(part)).unwrap();
+            fs::write(disk.join(part).join("partition"), "1").unwrap();
+        }
+        fs::create_dir_all(disk.join("queue")).unwrap();
+        let null = Path::new("/dev/null");
+        assert!(other_partitions(null, &class).unwrap().is_empty(), "a whole disk");
+        std::os::unix::fs::symlink(disk.join("null"), class.join("null")).unwrap();
+        assert_eq!(
+            other_partitions(null, &class).unwrap(),
+            [PathBuf::from("/dev/p2"), PathBuf::from("/dev/p3")]
+        );
+        let image = tmp.path().join("null");
+        fs::write(&image, "").unwrap();
+        assert!(other_partitions(&image, &class).unwrap().is_empty(), "an image file");
     }
 
     #[test]
@@ -4108,6 +4255,55 @@ mod tests {
     }
 
     #[test]
+    fn a_stage1_for_another_chip_is_refused() {
+        let tmp = TempDir::new("stage1-chip");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 128 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        let chip = format!("t{TEST_CHIP_ID:x}");
+        let object = tmp.path().join("other.macho");
+        let esp = tmp.path().join("esp");
+        let build = |chips: &str| {
+            let mut bytes = b"\xcf\xfa\xed\xfe synthetic Mach-O\0".to_vec();
+            for chip in chips.split(' ') {
+                bytes.extend_from_slice(format!("mcc,{chip}\0").as_bytes());
+            }
+            bytes.extend_from_slice(
+                b"STACKBOTchainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin\n\0\0\0\0",
+            );
+            bytes.resize(1 << 20, 0);
+            fs::write(&object, bytes).unwrap();
+        };
+        let args = stage1::Stage1Args {
+            object: object.clone(),
+            format: Format::MachO,
+            step2: None,
+            esp: Some(esp.clone()),
+        };
+        fs::create_dir_all(esp.join("m1n1")).unwrap();
+        fs::write(esp.join("m1n1/boot.bin"), b"##aura_ver##v1.0.0b99").unwrap();
+        let xid = s.stub.cx.xid();
+        build("t8103 t6040");
+        let error = stage1::stage(&mut s, &args).unwrap_err().to_string();
+        assert!(error.contains(&chip) && error.contains("t6040, t8103"), "{error}");
+        assert!(error.contains("Nothing was changed. Use a release build"), "{error}");
+        assert_eq!(s.stub.cx.xid(), xid, "nothing is written");
+
+        // `create` has the same check.
+        let mut create = base_args(tmp.path().join("new.img"), &ipsw);
+        blank_image(&create.device, 128 << 20);
+        create.object = Some(object.clone());
+        create.format = Format::MachO;
+        create.apticket = Some(tmp.path().join("offline.im4m"));
+        let error = run(&create).unwrap_err().to_string();
+        assert!(error.contains("t6040, t8103"), "{error}");
+
+        build(&format!("t8103 {chip}"));
+        stage1::stage(&mut s, &args).unwrap();
+        assert!(SystemState::read(&s.stub).unwrap().has_staged_stage1());
+    }
+
+    #[test]
     fn firmware_upgrade_preserves_group_owners_padded_stage1_and_rolls_back() {
         let tmp = TempDir::new("firmware-preserve");
         // Sparse headroom keeps the real space policy active during the test.
@@ -5523,8 +5719,24 @@ mod tests {
         refresh_inode(img);
     }
 
+    /// Give a small image the volume slots a container of stub size has.
+    fn allow_volumes(img: &Path, slots: u32) {
+        use apfuse_core::nx::NxSuperblock;
+        use apfuse_core::{checksum, pod};
+
+        let mut image = fs::read(img).unwrap();
+        for block in image.chunks_exact_mut(NX_DEFAULT_BLOCK_SIZE as usize) {
+            if &block[32..36] == b"NXSB" && checksum::verify(block) {
+                pod::read_mut::<NxSuperblock>(block).unwrap().max_file_systems = slots.into();
+                checksum::seal(block);
+            }
+        }
+        fs::write(img, image).unwrap();
+        refresh_inode(img);
+    }
+
     #[test]
-    fn replaces_a_stub_whose_data_volume_is_encrypted() {
+    fn replaces_a_stub_with_an_update_or_encrypted_data_volume() {
         let tmp = TempDir::new("encrypted-data-stub");
         let ipsw = tmp.path().join("good.ipsw");
         write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
@@ -5554,6 +5766,27 @@ mod tests {
             refresh_inode(img);
             out
         };
+
+        // With the Update volume a macOS 27.2.1 system firmware update adds: it
+        // is still our stub. A second one is not something macOS makes.
+        let add_update = |img: &Path, name: &str| {
+            allow_volumes(img, 8);
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, false).unwrap());
+            let mut opts = VolumeOptions::new(name);
+            opts.role = VolumeRole::UPDATE;
+            create_volume(&Arc::new(Container::open(dev).unwrap()), opts).unwrap();
+            refresh_inode(img);
+        };
+        let img = make_stub("with-update.img");
+        let old = uuid_of(&img);
+        add_update(&img, "Update");
+        replace(&img).expect("a stub with an Update volume is replaced");
+        assert_ne!(uuid_of(&img), old);
+        let old = uuid_of(&img);
+        add_update(&img, "Update");
+        add_update(&img, "Update 2");
+        replace(&img).expect_err("two Update volumes are not a stub's");
+        assert_eq!(uuid_of(&img), old);
 
         // The stub's Data volume (slot 0) encrypted: it is still our stub.
         let img = make_stub("data-encrypted.img");

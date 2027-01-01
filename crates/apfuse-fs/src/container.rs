@@ -17,7 +17,7 @@ use apfuse_core::checksum;
 use apfuse_core::le::U64;
 use apfuse_core::nx::{CheckpointMapPhysHeader, CheckpointMapping, NxSuperblock};
 use apfuse_core::object::{ObjPhys, ObjType, Oid, Paddr, Xid};
-use apfuse_core::omap::{OmapPhys, OmapVal};
+use apfuse_core::omap::{OmapPhys, OmapRecord, OmapVal};
 use apfuse_core::pod;
 use apfuse_core::{Error, Result};
 
@@ -253,7 +253,7 @@ impl core::fmt::Debug for Omap {
     }
 }
 
-/// Direct-mapped memo of `(oid, xid) -> OmapVal`.
+/// Direct-mapped memo of `(oid, xid) -> OmapRecord`, live mappings only.
 ///
 /// A mounted transaction never changes, so entries need no invalidation. The
 /// table is sized to cover the interior of a large volume's map; a miss just
@@ -277,7 +277,7 @@ type OmapShard = crate::sync::Mutex<Option<Box<[OmapEntry]>>>;
 struct OmapEntry {
     oid: Oid,
     xid: Xid,
-    val: OmapVal,
+    record: OmapRecord,
     valid: bool,
 }
 
@@ -319,20 +319,20 @@ impl OmapCache {
         )
     }
 
-    fn get(&self, oid: Oid, xid: Xid) -> Option<OmapVal> {
+    fn get(&self, oid: Oid, xid: Xid) -> Option<OmapRecord> {
         let (s, i) = self.slot(oid);
         let guard = self.shards[s].lock().ok()?;
         let e = guard.as_ref()?[i];
-        (e.valid && e.oid == oid && e.xid == xid).then_some(e.val)
+        (e.valid && e.oid == oid && e.xid == xid).then_some(e.record)
     }
 
-    fn put(&self, oid: Oid, xid: Xid, val: OmapVal) {
+    fn put(&self, oid: Oid, xid: Xid, record: OmapRecord) {
         let (s, i) = self.slot(oid);
         if let Ok(mut guard) = self.shards[s].lock() {
             guard.get_or_insert_with(Self::table)[i] = OmapEntry {
                 oid,
                 xid,
-                val,
+                record,
                 valid: true,
             };
         }
@@ -366,8 +366,9 @@ pub struct Container {
     fusion: Option<Arc<crate::fusion::FusionState>>,
 }
 
-/// Probe block 0 of a candidate APFS container device and verify its checksum.
-fn probe_block0(dev: &dyn Device) -> Result<(Box<NxSuperblock>, usize)> {
+/// Read the copy of the container superblock in block zero, and say whether
+/// its checksum is right. Without that, it is no more than a hint.
+fn probe_block0(dev: &dyn Device) -> Result<(Box<NxSuperblock>, usize, bool)> {
     let mut probe = Block::zeroed(4096);
     dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
     let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
@@ -386,20 +387,26 @@ fn probe_block0(dev: &dyn Device) -> Result<(Box<NxSuperblock>, usize)> {
         dev.read_at(0, &mut probe).map_err(|_| Error::Io)?;
     }
     let head = pod::read::<NxSuperblock>(&probe).ok_or(Error::Io)?;
-    if !checksum::verify(&probe) {
-        return Err(Error::Checksum { paddr: 0 });
-    }
-    Ok((pod::boxed(head), block_size))
+    Ok((pod::boxed(head), block_size, checksum::verify(&probe)))
 }
 
 impl Container {
     /// Mount the newest complete checkpoint in the container.
     pub fn open(dev: Arc<dyn Device>) -> Result<Self> {
-        let (head, block_size) = probe_block0(&*dev)?;
+        let (head, block_size, whole) = probe_block0(&*dev)?;
+        // Block zero only says where the checkpoints are. A power cut can leave
+        // half of it written, or it can go bad, while they are intact. It is
+        // then used to find them, and nothing else: the superblock chosen has
+        // a checksum of its own, and repeats the identifier and the position
+        // that led to it. When that finds nothing, block zero is the reason.
+        let blame = |e| match e {
+            Error::Malformed(_) if !whole => Error::Checksum { paddr: 0 },
+            e => e,
+        };
         // Trust the device over the superblock: every block address is bounded
         // by this, and a claim larger than the device is a corrupt image.
         if !head.valid_geometry(block_size, dev.size()) {
-            return Err(Error::Malformed("invalid container geometry"));
+            return Err(blame(Error::Malformed("invalid container geometry")));
         }
 
         let block_count = head.block_count.get();
@@ -420,7 +427,7 @@ impl Container {
             fusion: None,
         };
 
-        let (nxsb, desc_index, desc_len) = cx.latest_checkpoint()?;
+        let (nxsb, desc_index, desc_len) = cx.latest_checkpoint().map_err(blame)?;
         cx.block_count = nxsb.block_count.get();
         cx.xid = nxsb.o.xid.get();
         cx.nxsb = nxsb;
@@ -447,8 +454,12 @@ impl Container {
     /// write-back cache list are loaded so every subsequent metadata or data
     /// read resolves tier-2 addresses through WBC -> middle tree -> tier 2.
     pub fn open_fusion(dev_a: Arc<dyn Device>, dev_b: Arc<dyn Device>) -> Result<Self> {
-        let (sb_a, bs_a) = probe_block0(&*dev_a)?;
-        let (sb_b, bs_b) = probe_block0(&*dev_b)?;
+        let (sb_a, bs_a, whole_a) = probe_block0(&*dev_a)?;
+        let (sb_b, bs_b, whole_b) = probe_block0(&*dev_b)?;
+        // The second device has no checkpoints to compare its copy with.
+        if !whole_a || !whole_b {
+            return Err(Error::Checksum { paddr: 0 });
+        }
         if !sb_a.is_fusion() || !sb_b.is_fusion() {
             return Err(Error::Malformed("container is not a Fusion container"));
         }
@@ -1458,16 +1469,29 @@ impl Container {
     /// Entries are memoised: the map is immutable for a mounted transaction,
     /// and this sits on the path of every node fetch in every virtual tree.
     pub fn omap_lookup(&self, omap: &Omap, oid: Oid, xid: Xid) -> Result<Option<OmapVal>> {
-        if let Some(v) = omap.0.cache.get(oid, xid) {
-            return Ok(Some(v));
+        Ok(self
+            .omap_mapping(omap, oid, xid)?
+            .map(|record| record.value))
+    }
+
+    /// As [`omap_lookup`](Self::omap_lookup), with the transaction the mapping
+    /// was made in.
+    pub(crate) fn omap_mapping(
+        &self,
+        omap: &Omap,
+        oid: Oid,
+        xid: Xid,
+    ) -> Result<Option<OmapRecord>> {
+        if let Some(record) = omap.0.cache.get(oid, xid) {
+            return Ok(Some(record));
         }
-        let value = self
+        let record = self
             .omap_version(omap, oid, xid)?
-            .and_then(apfuse_core::omap::OmapRecord::live);
-        if let Some(mapping) = value {
-            omap.0.cache.put(oid, xid, mapping);
+            .filter(|record| !record.value.is_deleted());
+        if let Some(record) = record {
+            omap.0.cache.put(oid, xid, record);
         }
-        Ok(value)
+        Ok(record)
     }
 
     fn omap_version(
