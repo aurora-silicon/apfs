@@ -1269,6 +1269,8 @@ fn run_with_output(args: &CreateArgs, out: &mut impl std::io::Write) -> Result<(
         let launcher = step2_template.as_deref().or_else(|| {
             std::str::from_utf8(resource("step2.sh")?).ok()
         });
+        let soc = crate::qualify::soc_from_chip_id(&plan.release.chip)?;
+        crate::stage1_release::check_chip(bytes, &soc)?;
         crate::window::check(&plan.release.chip, bytes, launcher.unwrap_or_default())?;
     }
     check_stage1_alignment(
@@ -4246,6 +4248,54 @@ mod tests {
             expected.read_exact(&mut b[..n]).unwrap();
             assert_eq!(&a[..n], &b[..n], "dry-run changed image bytes");
         }
+    }
+
+    #[test]
+    fn a_stage1_for_another_chip_is_refused() {
+        let tmp = TempDir::new("stage1-chip");
+        let (img, ipsw, isc) = upgrade_fixture(&tmp, 128 << 20);
+        let mut s = upgrade_session(&tmp, &img, &isc, true);
+        stage1::disarm(&mut s).unwrap();
+        let chip = format!("t{TEST_CHIP_ID:x}");
+        let object = tmp.path().join("other.macho");
+        let esp = tmp.path().join("esp");
+        let build = |chips: &str| {
+            let mut bytes = b"\xcf\xfa\xed\xfe synthetic Mach-O\0".to_vec();
+            for chip in chips.split(' ') {
+                bytes.extend_from_slice(format!("mcc,{chip}\0").as_bytes());
+            }
+            bytes.extend_from_slice(
+                b"STACKBOTchainload=99999999-8888-7777-6666-555555555555;m1n1/boot.bin\n\0\0\0\0",
+            );
+            bytes.resize(1 << 20, 0);
+            fs::write(&object, bytes).unwrap();
+        };
+        let args = stage1::Stage1Args {
+            object: object.clone(),
+            format: Format::MachO,
+            step2: None,
+            esp: Some(esp.clone()),
+        };
+        fs::create_dir_all(esp.join("m1n1")).unwrap();
+        fs::write(esp.join("m1n1/boot.bin"), b"##aura_ver##v1.0.0b99").unwrap();
+        let xid = s.stub.cx.xid();
+        build("t8103 t6040");
+        let error = stage1::stage(&mut s, &args).unwrap_err().to_string();
+        assert!(error.contains(&chip) && error.contains("t6040, t8103"), "{error}");
+        assert_eq!(s.stub.cx.xid(), xid, "nothing is written");
+
+        // `create` has the same check.
+        let mut create = base_args(tmp.path().join("new.img"), &ipsw);
+        blank_image(&create.device, 128 << 20);
+        create.object = Some(object.clone());
+        create.format = Format::MachO;
+        create.apticket = Some(tmp.path().join("offline.im4m"));
+        let error = run(&create).unwrap_err().to_string();
+        assert!(error.contains("t6040, t8103"), "{error}");
+
+        build(&format!("t8103 {chip}"));
+        stage1::stage(&mut s, &args).unwrap();
+        assert!(SystemState::read(&s.stub).unwrap().has_staged_stage1());
     }
 
     #[test]
