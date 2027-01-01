@@ -51,10 +51,69 @@ pub fn edit_physical_tree(
     let mut store = PhysicalStore {
         txn,
         volume,
+        subtype,
         owned: 0,
     };
     let root = edit(&mut store, root, subtype, xid, key, change, cmp)?;
     Ok((root, store.owned))
+}
+
+fn node_header(block: &Block) -> Result<ObjPhys> {
+    pod::get::<ObjPhys>(block).ok_or(Error::Malformed("short node"))
+}
+
+/// Check that a node of a physical tree is the one its parent names.
+///
+/// A checksum only says that a block is whole. When the disk confirmed a write
+/// and then lost it, the address still holds what was there before, and that
+/// is whole too. Rebuilding such a node would seal the wrong records under the
+/// right name, so nothing could find the fault any more.
+fn check_physical_node(block: &Block, at: u64) -> Result<()> {
+    let header = node_header(block)?;
+    if header.oid.get() != at || !header.storage().is_physical() {
+        return Err(Error::Malformed("physical tree node is not the one named"));
+    }
+    Ok(())
+}
+
+/// Read a node of the filesystem tree, and check that it is the one the object
+/// map names: the same object, written in the transaction the mapping is from.
+///
+/// See [`check_physical_node`] for why the checksum is not enough. A node in
+/// `moved` was written by this transaction, so there is no mapping to compare.
+fn read_fs_node(
+    txn: &Transaction,
+    omap: &Omap,
+    moved: &crate::collections::HashMap<Oid, Paddr>,
+    oid: Oid,
+) -> Result<crate::sync::Arc<Block>> {
+    let (paddr, written) = match moved.get(&oid) {
+        Some(&paddr) => (paddr, None),
+        None => {
+            let xid = txn.xid();
+            let record = txn
+                .container()
+                .omap_mapping(omap, oid, xid)?
+                .ok_or(Error::NoMapping { oid, xid })?;
+            (record.value.paddr.get(), Some(record.xid))
+        }
+    };
+    let block = txn.read(paddr)?;
+    let header = node_header(&block)?;
+    if header.oid.get() != oid
+        || !header.storage().is_virtual()
+        || header.subkind() != ObjType::FSTREE
+    {
+        return Err(Error::Malformed(
+            "filesystem tree node is not the one mapped",
+        ));
+    }
+    if written.is_some_and(|xid| header.xid.get() != xid) {
+        return Err(Error::Malformed(
+            "filesystem tree node is from another transaction",
+        ));
+    }
+    Ok(block)
 }
 
 /// A physical tree: nodes are named by their address, so rewriting one changes
@@ -64,6 +123,8 @@ struct PhysicalStore<'a> {
     /// The volume whose tally these blocks count against, or zero when the
     /// tree belongs to the container.
     volume: Oid,
+    /// What kind of tree this is, which every node of it says in its header.
+    subtype: ObjType,
     /// Net change to the blocks the volume holds. A block goes off the volume's
     /// books as soon as it is released — the container's free queue owns it
     /// from then on, even though it stays marked allocated until reclaimed.
@@ -72,7 +133,12 @@ struct PhysicalStore<'a> {
 
 impl NodeStore for PhysicalStore<'_> {
     fn fetch(&mut self, id: u64) -> Result<crate::sync::Arc<Block>> {
-        self.txn.read(id as Paddr)
+        let block = self.txn.read(id as Paddr)?;
+        check_physical_node(&block, id)?;
+        if node_header(&block)?.subkind() != self.subtype {
+            return Err(Error::Malformed("node belongs to another kind of tree"));
+        }
+        Ok(block)
     }
 
     fn replace(
@@ -170,8 +236,7 @@ impl VirtualStore<'_> {
 
 impl NodeStore for VirtualStore<'_> {
     fn fetch(&mut self, id: u64) -> Result<crate::sync::Arc<Block>> {
-        let paddr = self.locate(id)?;
-        self.txn.read(paddr)
+        read_fs_node(self.txn, &self.omap, &self.moved, id)
     }
 
     fn replace(
@@ -714,8 +779,8 @@ impl VolumeWriter {
         mut cmp: impl FnMut(&[u8]) -> Ordering,
         inspect: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
-        let root = txn.read(self.locate(txn, self.sb.root_tree_oid.get())?)?;
-        let (leaf, info) = find_leaf(root, &mut cmp, |child| txn.read(self.locate(txn, child)?))?;
+        let root = self.fs_root_block(txn)?;
+        let (leaf, info) = find_leaf(root, &mut cmp, |child| self.fs_node(txn, child))?;
         exact_value(&leaf, &info, &mut cmp)?
             .map(inspect)
             .transpose()
@@ -1063,8 +1128,12 @@ impl VolumeWriter {
 
     /// The filesystem tree's root block, mid-transaction.
     pub fn fs_root_block(&self, txn: &Transaction) -> Result<crate::sync::Arc<Block>> {
-        let paddr = self.locate(txn, self.sb.root_tree_oid.get())?;
-        txn.read(paddr)
+        self.fs_node(txn, self.sb.root_tree_oid.get())
+    }
+
+    /// A node of the filesystem tree, mid-transaction.
+    pub(crate) fn fs_node(&self, txn: &Transaction, oid: Oid) -> Result<crate::sync::Arc<Block>> {
+        read_fs_node(txn, &self.omap, &self.moved, oid)
     }
 
     /// How many more blocks the volume's quota lets it own, counting what
@@ -1506,14 +1575,17 @@ impl crate::tree::NodeSource for TxnSource<'_> {
         kind: crate::tree::ChildKind,
         _expect: Option<&[u8]>,
     ) -> Result<crate::sync::Arc<Block>> {
-        let paddr = match kind {
-            crate::tree::ChildKind::Virtual => self.writer.locate(self.txn, oid)?,
-            crate::tree::ChildKind::Physical => oid as Paddr,
-            crate::tree::ChildKind::Ephemeral => {
-                return Err(Error::Malformed("ephemeral node in a volume tree"));
+        match kind {
+            crate::tree::ChildKind::Virtual => self.writer.fs_node(self.txn, oid),
+            crate::tree::ChildKind::Physical => {
+                let block = self.txn.read(oid as Paddr)?;
+                check_physical_node(&block, oid)?;
+                Ok(block)
             }
-        };
-        self.txn.read(paddr)
+            crate::tree::ChildKind::Ephemeral => {
+                Err(Error::Malformed("ephemeral node in a volume tree"))
+            }
+        }
     }
 }
 
