@@ -17,7 +17,7 @@ use apfuse_core::checksum;
 use apfuse_core::le::U64;
 use apfuse_core::nx::{CheckpointMapPhysHeader, CheckpointMapping, NxSuperblock};
 use apfuse_core::object::{ObjPhys, ObjType, Oid, Paddr, Xid};
-use apfuse_core::omap::{OmapPhys, OmapVal};
+use apfuse_core::omap::{OmapPhys, OmapRecord, OmapVal};
 use apfuse_core::pod;
 use apfuse_core::{Error, Result};
 
@@ -253,7 +253,7 @@ impl core::fmt::Debug for Omap {
     }
 }
 
-/// Direct-mapped memo of `(oid, xid) -> OmapVal`.
+/// Direct-mapped memo of `(oid, xid) -> OmapRecord`, live mappings only.
 ///
 /// A mounted transaction never changes, so entries need no invalidation. The
 /// table is sized to cover the interior of a large volume's map; a miss just
@@ -277,7 +277,7 @@ type OmapShard = crate::sync::Mutex<Option<Box<[OmapEntry]>>>;
 struct OmapEntry {
     oid: Oid,
     xid: Xid,
-    val: OmapVal,
+    record: OmapRecord,
     valid: bool,
 }
 
@@ -319,20 +319,20 @@ impl OmapCache {
         )
     }
 
-    fn get(&self, oid: Oid, xid: Xid) -> Option<OmapVal> {
+    fn get(&self, oid: Oid, xid: Xid) -> Option<OmapRecord> {
         let (s, i) = self.slot(oid);
         let guard = self.shards[s].lock().ok()?;
         let e = guard.as_ref()?[i];
-        (e.valid && e.oid == oid && e.xid == xid).then_some(e.val)
+        (e.valid && e.oid == oid && e.xid == xid).then_some(e.record)
     }
 
-    fn put(&self, oid: Oid, xid: Xid, val: OmapVal) {
+    fn put(&self, oid: Oid, xid: Xid, record: OmapRecord) {
         let (s, i) = self.slot(oid);
         if let Ok(mut guard) = self.shards[s].lock() {
             guard.get_or_insert_with(Self::table)[i] = OmapEntry {
                 oid,
                 xid,
-                val,
+                record,
                 valid: true,
             };
         }
@@ -1458,16 +1458,29 @@ impl Container {
     /// Entries are memoised: the map is immutable for a mounted transaction,
     /// and this sits on the path of every node fetch in every virtual tree.
     pub fn omap_lookup(&self, omap: &Omap, oid: Oid, xid: Xid) -> Result<Option<OmapVal>> {
-        if let Some(v) = omap.0.cache.get(oid, xid) {
-            return Ok(Some(v));
+        Ok(self
+            .omap_mapping(omap, oid, xid)?
+            .map(|record| record.value))
+    }
+
+    /// As [`omap_lookup`](Self::omap_lookup), with the transaction the mapping
+    /// was made in.
+    pub(crate) fn omap_mapping(
+        &self,
+        omap: &Omap,
+        oid: Oid,
+        xid: Xid,
+    ) -> Result<Option<OmapRecord>> {
+        if let Some(record) = omap.0.cache.get(oid, xid) {
+            return Ok(Some(record));
         }
-        let value = self
+        let record = self
             .omap_version(omap, oid, xid)?
-            .and_then(apfuse_core::omap::OmapRecord::live);
-        if let Some(mapping) = value {
-            omap.0.cache.put(oid, xid, mapping);
+            .filter(|record| !record.value.is_deleted());
+        if let Some(record) = record {
+            omap.0.cache.put(oid, xid, record);
         }
-        Ok(value)
+        Ok(record)
     }
 
     fn omap_version(

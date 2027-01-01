@@ -432,7 +432,7 @@ impl VolumeWriter {
         let mut seek = CatalogSeek::new(self.sb.root_tree_oid.get(), crate::tree::MAX_DEPTH as u16);
         let mut compare = keys::fs_head(id, RecType::DIR_REC);
         loop {
-            let block = txn.read(self.locate(txn, seek.oid())?)?;
+            let block = self.fs_node(txn, seek.oid())?;
             match seek.step(&block, &mut compare).map_err(Error::Malformed)? {
                 Step::Next => {}
                 Step::Found(key, _) => return Ok(compare(key) != core::cmp::Ordering::Equal),
