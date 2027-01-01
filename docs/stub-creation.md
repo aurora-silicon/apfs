@@ -135,7 +135,8 @@ any bytes to `--device`:
   XFS, HFS+, FAT/ESP, or unreadable `NXSB`) — are always refused, even with
   `--force`. An encrypted volume is protected too, except the Data volume of a
   container that carries every positive Aurora stub marker (a stub's Data
-  volume is encrypted). Replacing an existing unsealed disposable Aurora stub
+  volume is encrypted). The same goes for one plain `Update` volume, which a
+  macOS system firmware update can add to a stub. Replacing an existing unsealed disposable Aurora stub
   requires both `--force` and `--replace-container <exact-existing-uuid>`. The
   replaced container's volume key records (only those under its own volumes'
   UUIDs) are read through its media key before anything is written (an

@@ -608,7 +608,11 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     sb.num_snapshots.get()
                 );
             }
-            if !matches!(
+            // A macOS system firmware update (seen with 27.2.1) adds a plain
+            // Update volume to a stub. `Stub::open` below takes one and no
+            // more, and the stub's own markers still decide.
+            let update = sb.role() == VolumeRole::UPDATE;
+            if !update && !matches!(
                 sb.role(),
                 VolumeRole::SYSTEM | VolumeRole::DATA | VolumeRole::PREBOOT | VolumeRole::RECOVERY
             ) {
@@ -618,7 +622,7 @@ fn check_target_before_format(dev: &Arc<dyn Device>, dev_size: u64, args: &Creat
                     sb.role()
                 );
             }
-            if PROTECTED_VOLUME_NAMES
+            if !update && PROTECTED_VOLUME_NAMES
                 .iter()
                 .any(|p| vol_name.eq_ignore_ascii_case(p))
             {
@@ -5664,8 +5668,24 @@ mod tests {
         refresh_inode(img);
     }
 
+    /// Give a small image the volume slots a container of stub size has.
+    fn allow_volumes(img: &Path, slots: u32) {
+        use apfuse_core::nx::NxSuperblock;
+        use apfuse_core::{checksum, pod};
+
+        let mut image = fs::read(img).unwrap();
+        for block in image.chunks_exact_mut(NX_DEFAULT_BLOCK_SIZE as usize) {
+            if &block[32..36] == b"NXSB" && checksum::verify(block) {
+                pod::read_mut::<NxSuperblock>(block).unwrap().max_file_systems = slots.into();
+                checksum::seal(block);
+            }
+        }
+        fs::write(img, image).unwrap();
+        refresh_inode(img);
+    }
+
     #[test]
-    fn replaces_a_stub_whose_data_volume_is_encrypted() {
+    fn replaces_a_stub_with_an_update_or_encrypted_data_volume() {
         let tmp = TempDir::new("encrypted-data-stub");
         let ipsw = tmp.path().join("good.ipsw");
         write_synthetic_ipsw(&ipsw, &FixtureOpts::default());
@@ -5695,6 +5715,27 @@ mod tests {
             refresh_inode(img);
             out
         };
+
+        // With the Update volume a macOS 27.2.1 system firmware update adds: it
+        // is still our stub. A second one is not something macOS makes.
+        let add_update = |img: &Path, name: &str| {
+            allow_volumes(img, 8);
+            let dev: Arc<dyn Device> = Arc::new(FileDevice::open(img, false).unwrap());
+            let mut opts = VolumeOptions::new(name);
+            opts.role = VolumeRole::UPDATE;
+            create_volume(&Arc::new(Container::open(dev).unwrap()), opts).unwrap();
+            refresh_inode(img);
+        };
+        let img = make_stub("with-update.img");
+        let old = uuid_of(&img);
+        add_update(&img, "Update");
+        replace(&img).expect("a stub with an Update volume is replaced");
+        assert_ne!(uuid_of(&img), old);
+        let old = uuid_of(&img);
+        add_update(&img, "Update");
+        add_update(&img, "Update 2");
+        replace(&img).expect_err("two Update volumes are not a stub's");
+        assert_eq!(uuid_of(&img), old);
 
         // The stub's Data volume (slot 0) encrypted: it is still our stub.
         let img = make_stub("data-encrypted.img");
