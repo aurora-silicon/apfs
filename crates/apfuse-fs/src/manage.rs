@@ -890,6 +890,16 @@ fn create_volume_with(
         }
     }
 
+    // Two volumes with one UUID could no longer be told apart by it, and their
+    // keys are kept under it. Only a UUID the caller chose can be in use.
+    if let Some(uuid) = opts.uuid {
+        for (existing_slot, _) in cx.volume_slots() {
+            if Volume::superblock_in_slot(cx, existing_slot)?.vol_uuid == uuid {
+                return Err(Error::Exists);
+            }
+        }
+    }
+
     // Reserve accounting: a fresh volume owns INITIAL_VOL_OWNED_BLOCKS (5) blocks.
     let reserves = txn.volume_reserves();
     let new_reserved = reserves
@@ -1991,6 +2001,38 @@ mod tests {
         fn size(&self) -> Option<u64> {
             Some(self.size)
         }
+    }
+
+    #[test]
+    fn create_volume_refuses_a_uuid_in_use() {
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let with_uuid = |name: &str, uuid| {
+            let mut opts = VolumeOptions::new(name);
+            opts.uuid = Some(uuid);
+            opts
+        };
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                max_file_systems: Some(4),
+                initial_volume: Some(with_uuid("First", [7; 16])),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        let before = dev.snapshot();
+        let refused = create_volume(&cx, with_uuid("Second", [7; 16]));
+        assert!(matches!(refused, Err(Error::Exists)));
+        assert!(dev.snapshot() == before, "a refusal writes nothing");
+
+        // The first volume can still be named by its UUID.
+        let (_, cx) = create_volume(&cx, with_uuid("Second", [8; 16])).expect("a free UUID");
+        let by_uuid = VolumeSelector {
+            slot: None,
+            uuid: Some([7; 16]),
+        };
+        assert_eq!(resolve_slot(&cx, by_uuid).expect("still unique").0, 0);
     }
 
     #[test]
