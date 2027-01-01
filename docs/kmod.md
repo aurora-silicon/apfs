@@ -359,7 +359,9 @@ object map's node identities, levels, separators, ordering and totals before
 retiring entries. A deletion marker owns no physical storage. For older images
 with extra live mappings, the writer verifies the catalog generations reached
 from the deleted snapshot, the live volume and every retained snapshot before
-reclaiming legacy nodes.
+reclaiming legacy nodes. While a snapshot of the volume carries
+`MERGE_IN_PROGRESS`, which macOS sets for a deletion it has not finished, no
+snapshot can be deleted from Linux.
 
 On 4 KiB and 16 KiB disposable images, the workload removed 2,400 of 3,200
 files and replaced each surviving file's attribute twice. The independent
