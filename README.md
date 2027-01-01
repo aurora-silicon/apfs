@@ -28,7 +28,9 @@ Mounting and writing
   `crates/apfuse-fuse/src/mount.rs`). Sealed System volumes, snapshots, and
   volumes with an unsupported key-upgrade layout (such as incompatible feature
   `0x40` without hybrid encryption `fs_flags 0x100`) also mount read-only,
-  with a note, whatever was asked for. Writes are covered by the KVM suites
+  with a note, whatever was asked for. To mount such a volume in a second
+  place while it is mounted, give `-o ro` there: without it Linux says
+  "busy", because it asks for writing. Writes are covered by the KVM suites
   (write, crash, fsx, ENOSPC, namespace, FUSE:
   [docs/kvm-write-suites.md](docs/kvm-write-suites.md)) and by bare-metal
   runs on a MacBook Neo (J700) and a MacBook Air M2 (J413).
