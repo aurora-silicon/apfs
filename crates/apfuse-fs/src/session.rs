@@ -473,6 +473,7 @@ impl Session {
                     bits: vol.superblock().incompatible_features.get(),
                 });
             }
+            crate::write::check_no_revert(&cx, vol.superblock())?;
         }
         let cache = Arc::clone(cx.cache());
         Ok(Self {

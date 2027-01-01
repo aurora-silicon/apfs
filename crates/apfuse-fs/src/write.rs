@@ -326,6 +326,28 @@ pub(crate) fn check_volume_write_features(sb: &ApfsSuperblock) -> Result<()> {
     Ok(())
 }
 
+/// Refuse to change a volume macOS has yet to put back to a snapshot.
+///
+/// The next macOS mount finishes the revert, and that discards the volume's
+/// current state: everything written here would go with it.
+pub fn check_no_revert(cx: &Container, sb: &ApfsSuperblock) -> Result<()> {
+    let omap = cx.load_omap(sb.omap_oid.get() as Paddr)?;
+    let bits = sb.revert_to_xid.get()
+        | sb.revert_to_sblock_oid.get()
+        | omap.phys().pending_revert_min.get()
+        | omap.phys().pending_revert_max.get();
+    if bits != 0 {
+        return Err(Error::Unsupported {
+            feature: REVERT_PENDING,
+            bits,
+        });
+    }
+    Ok(())
+}
+
+/// What [`check_no_revert`] refuses with.
+pub const REVERT_PENDING: &str = "a pending revert to a snapshot";
+
 impl VolumeWriter {
     /// Open one writer and give its allocator access to the selected volume's
     /// reserve. Unbound container transactions protect every volume's reserve.
@@ -370,6 +392,7 @@ impl VolumeWriter {
                 bits: sb.er_state_oid.get(),
             });
         }
+        check_no_revert(cx, &sb)?;
         if sb.has_key_upgrade_tree() {
             let paddr = sb.key_upgrade_tree_oid.get() as Paddr;
             let block = cx.read_checked(paddr, ObjType::BTREE)?;

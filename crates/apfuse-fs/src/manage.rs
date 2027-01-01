@@ -841,6 +841,7 @@ fn create_volume_with(
             peer_sb.volume_group_id
         } else {
             crate::write::check_volume_write_features(&peer_sb)?;
+            crate::write::check_no_revert(cx, &peer_sb)?;
             let gid = peer_sb.vol_uuid;
             if gid == [0u8; 16] {
                 return Err(Error::Malformed("peer volume has zero UUID"));
@@ -1369,12 +1370,13 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
     if sb.num_snapshots.get() != 0 {
         return Err(Error::NotPermitted);
     }
-    if sb.er_state_oid.get() != 0 || sb.revert_to_xid.get() != 0 {
+    if sb.er_state_oid.get() != 0 {
         return Err(Error::Unsupported {
-            feature: "deleting volume with active encryption roll or revert",
+            feature: "deleting volume with active encryption roll",
             bits: 0,
         });
     }
+    crate::write::check_no_revert(cx, &sb)?;
     let bs = cx.block_size() as u64;
     let total_blocks = cx.block_count();
 
