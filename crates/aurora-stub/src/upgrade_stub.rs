@@ -958,7 +958,12 @@ pub fn run(args: &Args) -> Result<()> {
         Action::Status => run_status(args),
         Action::Verify => run_verify(args),
         Action::Finalize => run_finalize(args),
-        Action::Rollback => run_rollback(args, &mut startup),
+        Action::Rollback => {
+            if settle_interrupted(args, crate::sepdev::SepPnon::open)? {
+                run_rollback(args, &mut startup)?;
+            }
+            Ok(())
+        }
         Action::Upgrade if args.policy_mode == PolicyMode::Stage1Only => run_aura(args, &mut startup),
         Action::Upgrade => {
             if args.commit && args.policy_mode.uses_sep() {
@@ -1271,6 +1276,12 @@ fn state_path_for(args: &Args, container: &[u8; 16]) -> PathBuf {
 /// A saved intent is not evidence of the current startup selection. A lost
 /// reply can leave either volume selected while the same phase is on disk.
 fn handoff_warning(st: &UpgradeState) -> Option<&'static str> {
+    if st.phase == Phase::PolicyCommitSent
+        && !st.policy_commit_ambiguous
+        && st.policy_mode == PolicyMode::FullMainAndRecovery
+    {
+        return Some("Policy commit outcome unknown. Do not restore old policies by hand. Run --rollback without --commit: it asks the Secure Enclave and changes nothing.");
+    }
     if st.policy_commit_ambiguous
         || matches!(st.phase, Phase::PolicyCommitSent | Phase::PolicyCommitAmbiguous)
         || (st.policy_commit_sent && !st.policy_committed)
@@ -1446,7 +1457,13 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
             println!("  rollback safe:   {}", yes(false));
         }
         Some(st) => {
-            let selection = status_selection(&s, &st, retired_policy, live_policy, startup);
+            // --rollback first records the reset of a stopped boot file update.
+            let stopped = (st.phase == Phase::PolicyRetired)
+                .then(|| reset_record(&st, &s.journal).ok().flatten())
+                .flatten();
+            let selection = status_selection(
+                &s, stopped.as_ref().unwrap_or(&st), retired_policy, live_policy, startup,
+            );
             let interrupted = interrupted_handoff(
                 &st, sys.markers(), retired_policy, live_policy, selection.is_ok(),
             );
@@ -2092,6 +2109,117 @@ fn check_selection<S: StartupControl>(st: &UpgradeState, startup: &S) -> Result<
         return Ok(true);
     }
     refuse!("startup selection has changed, keeping the current selection and upgrade records");
+}
+
+/// The record of a policy update that a power cut or a kill stopped, as
+/// [`StageProgress::record_reset`] would have left it. `None`: no such stop.
+/// Only the enclave can say that a sent commit did not happen; the caller asks.
+fn reset_record(
+    st: &UpgradeState,
+    journal: &crate::journal::Journal,
+) -> Result<Option<UpgradeState>> {
+    if st.policy_mode != PolicyMode::FullMainAndRecovery
+        || st.policy_kind != Some(PolicyKind::FullMainAndRecovery)
+    {
+        return Ok(None);
+    }
+    let mut next = st.clone();
+    match st.phase {
+        // Stopped while the boot files were rewritten.
+        Phase::PolicyRetired if st.staging_before.is_some() || st.staging_after.is_some() => {}
+        // Stopped after the intent to commit was saved. The saved digest covers
+        // the rewritten boot files: go back to the one of the staging alone.
+        Phase::PolicyCommitSent if !st.policy_committed && !st.policy_commit_ambiguous => {
+            let Some(count) = journal
+                .steps
+                .iter()
+                .rposition(|s| s.name == "arm-finish" && s.role == Role::System)
+                .map(|at| at + 1)
+            else {
+                refuse!("the staging journal is incomplete, keep the upgrade records");
+            };
+            let prefix = |n: usize| hex(&sha256(journal.encode_prefix(n).as_bytes()));
+            let all = prefix(journal.steps.len());
+            let recorded = if count == journal.steps.len() {
+                st.staged_journal_sha256.as_ref()
+            } else {
+                st.rollback_prefixes.get(count - 1)
+            };
+            if st.staged_journal_sha256.as_ref() != Some(&all) || recorded != Some(&prefix(count)) {
+                refuse!("the staging journal does not match this upgrade, keep the upgrade records");
+            }
+            next.staged_journal_sha256 = Some(prefix(count));
+            next.rollback_prefixes.truncate(count - 1);
+            next.staging_before = Some(all);
+            next.staging_after = None;
+            next.boot_restitched = false;
+            next.proposed_lpnh_sha256 = None;
+            next.policy_commit_sent = false;
+        }
+        _ => return Ok(None),
+    }
+    next.phase = Phase::PolicyReset;
+    StageProgress::check_reset(&next, journal)?;
+    Ok(Some(next))
+}
+
+/// Before `--rollback`: a run that was cut off around the policy commit left a
+/// record that no rollback accepts. Show that the commit did not happen, take
+/// away the policies it wrote for a nonce that never came into force, and
+/// record the reset. `false`: this was a plan, there is nothing to roll back yet.
+fn settle_interrupted<T: crate::bootpolicy::Transport>(
+    args: &Args,
+    open_sep: impl FnOnce() -> Result<T>,
+) -> Result<bool> {
+    let ro = Session::open(
+        Options {
+            device: args.device.clone(),
+            container: args.container,
+            journal: args.journal.clone(),
+            isc: Some(args.isc.clone()),
+            commit: false,
+        },
+        false,
+    )?;
+    let (container, vgid) = (ro.stub.uuid, ro.stub.vgid);
+    let state_path = state_path_for(args, &container);
+    let Some(st) = UpgradeState::load(&state_path, &container, &vgid)? else {
+        return Ok(true);
+    };
+    let Some(next) = reset_record(&st, &ro.journal)? else {
+        return Ok(true);
+    };
+    let old_boot = ro.journal.baseline.as_ref().map_or_else(String::new, |b| b.active.clone());
+    drop(ro);
+    // Opened for writing it is exclusive: an upgrade that still runs holds it.
+    let mut isc = Isc::open(&args.isc, args.commit)?;
+    if st.phase == Phase::PolicyCommitSent {
+        let mut sep = open_sep().map_err(|err| {
+            Error::Refused(format!(
+                "cannot ask the Secure Enclave whether the new policy is in force ({err}). \
+                 Nothing was changed. Keep the upgrade records"
+            ))
+        })?;
+        let left = policy::uncommitted(
+            &mut sep, &isc, &vgid, st.proposed_lpnh_sha256.as_deref(), &old_boot,
+        )?;
+        say!("The Secure Enclave still uses the old policy: the commit did not happen.");
+        if args.commit {
+            policy::drop_uncommitted(&mut sep, &mut isc, &left)?;
+        }
+    } else {
+        say!("The upgrade stopped while it rewrote the boot files, before the policy commit.");
+    }
+    if !args.commit {
+        say!("--rollback --commit can undo this upgrade. Plan only: nothing was written.");
+        return Ok(false);
+    }
+    drop(isc);
+    if UpgradeState::load(&state_path, &container, &vgid)?.as_ref() != Some(&st) {
+        refuse!("upgrade record changed during the check, keep the upgrade records");
+    }
+    next.save(&state_path)?;
+    Ok(true)
 }
 
 /// `--rollback`: strictly pre-commit rollback. Permanently refuses if a SEP
@@ -5514,7 +5642,7 @@ mod tests {
             if op == 0x03
                 && let Some((from, to)) = &self.copy_at_commit
             {
-                fs::copy(from, to).unwrap();
+                if from.is_dir() { copy_tree(from, to) } else { fs::copy(from, to).map(drop).unwrap() }
             }
             let slot = |at: usize| -> Vec<u8> {
                 let n = u64::from_le_bytes(req[at..at + 8].try_into().unwrap()) as usize;
@@ -8851,6 +8979,202 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
         assert!(boot::has_retired_policy(&env.isc_img, &uuid_text(&env.vgid)).unwrap());
         let live = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
         assert_eq!(live[&env.vgid].keys().collect::<Vec<_>>(), [&hex_upper(&[2u8; 48])]);
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// Every file of an upgrade as a power cut at `point` leaves it, and the
+    /// Mac back on the fallback. Returns what was there before the upgrade too.
+    fn cut_at(point: &str) -> (Env, Args, MockStartup, Vec<u8>, Vec<u8>) {
+        let env = build_env(&format!("cut-{point}"), "27.2", false);
+        let keep = TestDir::new(&format!("cut-keep-{point}"));
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::FullMainAndRecovery;
+        let policies = |env: &Env| {
+            let isc = Isc::open(&env.isc_img, false).unwrap();
+            let mut all = Vec::new();
+            for (vg, generations) in isc.listing().unwrap() {
+                for (stem, parts) in generations {
+                    for part in parts {
+                        let path = iscp::path(&vg, &stem, part);
+                        all.extend(path.as_bytes());
+                        all.extend(isc.read(&path).unwrap());
+                    }
+                }
+            }
+            all
+        };
+        let before = policies(&env);
+        let mut startup = MockStartup::new(env.vgid, "Macintosh HD", SIBLING_VGID);
+        let mut sep = SimEnclave::new();
+        if point == "commit" {
+            sep.copy_at_commit = Some((env.tmp.0.clone(), keep.0.clone()));
+        }
+        let auth = (SecretBytes::from_vec(b"test-owner-pw".to_vec()), vec![1], vec![2]);
+        run_upgrade_with_hooks(
+            &args, &mut startup, Some(&mut sep), Some(auth),
+            Some(|proposed: [u8; 48]| {
+                if point == "ticket" { copy_tree(&env.tmp.0, &keep.0); }
+                Ok(make_snuf_ticket_for_272(proposed))
+            }),
+            Some(|| {
+                if point == "restitch" { copy_tree(&env.tmp.0, &keep.0); }
+                Ok(())
+            }),
+        ).unwrap();
+        for name in ["upgrade.journal", "upgrade-state.json"] {
+            fs::remove_file(env.tmp.0.join(name)).unwrap();
+        }
+        copy_tree(&keep.0, &env.tmp.0);
+        startup.set_default_by_name("Macintosh HD").unwrap();
+        let at_cut = policies(&env);
+        assert_eq!(at_cut != before, point == "commit", "new policies exist only at the commit");
+        (env, args, startup, before, at_cut)
+    }
+
+    #[test]
+    fn a_power_cut_around_the_commit_can_be_rolled_back() {
+        for (point, pending) in [("ticket", false), ("restitch", false), ("commit", false), ("commit", true)] {
+            let (env, args, mut startup, before, at_cut) = cut_at(point);
+            let sep = || {
+                let mut sep = SimEnclave::new();
+                // A kill without a restart leaves the proposal open.
+                sep.proposed = pending.then_some(2);
+                sep
+            };
+            let read = |env: &Env| {
+                let isc = Isc::open(&env.isc_img, false).unwrap();
+                let mut all = Vec::new();
+                for (vg, generations) in isc.listing().unwrap() {
+                    for (stem, parts) in generations {
+                        for part in parts {
+                            let path = iscp::path(&vg, &stem, part);
+                            all.extend(path.as_bytes());
+                            all.extend(isc.read(&path).unwrap());
+                        }
+                    }
+                }
+                all
+            };
+            // The plan asks and writes nothing.
+            let mut plan = base_upgrade_args(&env);
+            plan.policy_mode = PolicyMode::FullMainAndRecovery;
+            plan.commit = false;
+            let record = fs::read(args.state_path.as_ref().unwrap()).unwrap();
+            assert_eq!(settle_interrupted(&plan, || Ok(sep())).unwrap(), point == "ticket");
+            assert_eq!(fs::read(args.state_path.as_ref().unwrap()).unwrap(), record);
+            assert!(read(&env) == at_cut, "{point}: the plan changed iSCPreboot");
+            if point == "restitch" {
+                let st = UpgradeState::load(args.state_path.as_ref().unwrap(), &env.container_uuid, &env.vgid)
+                    .unwrap().unwrap();
+                let s = Session::open(Options {
+                    device: args.device.clone(), container: args.container, journal: args.journal.clone(),
+                    isc: Some(args.isc.clone()), commit: false,
+                }, false).unwrap();
+                let next = reset_record(&st, &s.journal).unwrap().unwrap();
+                assert!(status_selection(&s, &next, false, true, &startup).is_ok());
+            }
+
+            assert!(settle_interrupted(&args, || Ok(sep())).unwrap(), "{point}");
+            run_rollback(&args, &mut startup).unwrap();
+            assert!(read(&env) == before, "{point}: the policies are not the old ones");
+            assert_eq!(startup.current_default().unwrap(), env.vgid, "{point}");
+            assert!(!args.state_path.as_ref().unwrap().exists(), "{point}");
+            assert!(!args.journal.as_ref().unwrap().exists(), "{point}");
+            // Everything is back: the same upgrade goes through afterwards.
+            fs::rename(env.tmp.0.join("backups"), env.tmp.0.join("backups-1")).unwrap();
+            full_policy_run(&args, &mut startup, &mut SimEnclave::new()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cut_commit_is_only_rolled_back_if_the_enclave_did_not_move() {
+        let (env, args, mut startup, _, at_cut) = cut_at("commit");
+        let record = fs::read(args.state_path.as_ref().unwrap()).unwrap();
+        let moved = |blessed| {
+            let mut sep = SimEnclave::new();
+            sep.blessed = blessed;
+            sep
+        };
+        // The commit got through; a nonce the stub has no policy for; no answer;
+        // a proposal that cannot be abandoned.
+        let err = settle_interrupted(&args, || Ok(moved(2))).unwrap_err().to_string();
+        assert!(err.contains("new policy is in force"), "{err}");
+        let err = settle_interrupted(&args, || Ok(moved(7))).unwrap_err().to_string();
+        assert!(err.contains("no policy for the nonce in force"), "{err}");
+        let err = settle_interrupted(&args, || -> Result<SimEnclave> { Err(Error::Refused("busy".into())) })
+            .unwrap_err().to_string();
+        assert!(err.contains("Nothing was changed"), "{err}");
+        let mut stuck = moved(1);
+        (stuck.proposed, stuck.fail_reset) = (Some(2), true);
+        assert!(settle_interrupted(&args, || Ok(stuck)).is_err());
+        assert!(run_rollback(&args, &mut startup).is_err());
+        assert_eq!(startup.current_default().unwrap(), SIBLING_VGID);
+        assert_eq!(fs::read(args.state_path.as_ref().unwrap()).unwrap(), record);
+        let listing = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
+        for group in [&env.vgid, &SIBLING_VGID] {
+            assert!(listing[group].contains_key(&hex_upper(&[2u8; 48])), "a new policy was removed");
+        }
+        assert!(!at_cut.is_empty());
+        // A journal that is not the one of this upgrade.
+        let journal = args.journal.as_ref().unwrap();
+        let mut other = fs::read(journal).unwrap();
+        other.extend(b"\n");
+        fs::write(journal, other).unwrap();
+        assert!(settle_interrupted(&args, || Ok(moved(1))).is_err());
+    }
+
+    /// Another system re-signs the policies in force and moves the nonce on
+    /// before --rollback runs. What they name tells if the commit got through.
+    #[test]
+    fn a_cut_commit_is_judged_by_the_policy_in_force() {
+        for (signed_again, committed) in [(2u8, true), (1, false)] {
+            let (env, args, mut startup, _, _) = cut_at("commit");
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            let listing = isc.listing().unwrap();
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            for (vg, generations) in &listing {
+                for (stem, parts) in generations.iter().filter(|(s, _)| **s == hex_upper(&[signed_again; 48])) {
+                    for part in parts {
+                        let path = iscp::path(vg, stem, *part);
+                        new.push((iscp::path(vg, &hex_upper(&[3u8; 48]), *part), isc.read(&path).unwrap()));
+                        old.push(path);
+                    }
+                }
+            }
+            isc.write_new(&new).unwrap();
+            isc.remove(&old).unwrap();
+            drop(isc);
+            let record = fs::read(args.state_path.as_ref().unwrap()).unwrap();
+            let sep = || {
+                let mut sep = SimEnclave::new();
+                sep.blessed = 3;
+                sep
+            };
+            if committed {
+                let err = settle_interrupted(&args, || Ok(sep())).unwrap_err().to_string();
+                assert!(err.contains("may have been in force"), "{err}");
+                assert!(run_rollback(&args, &mut startup).is_err());
+                assert_eq!(fs::read(args.state_path.as_ref().unwrap()).unwrap(), record);
+                let now = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
+                assert!(now[&env.vgid].contains_key(&hex_upper(&[3u8; 48])));
+            } else {
+                assert!(settle_interrupted(&args, || Ok(sep())).unwrap());
+                run_rollback(&args, &mut startup).unwrap();
+                assert_eq!(startup.current_default().unwrap(), env.vgid);
+            }
+        }
     }
 
     #[test]
