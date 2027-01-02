@@ -401,7 +401,7 @@ fn report(s: &Session) -> Result<()> {
 
 // A replacement policy can precede enrollment. Even an enrolled object
 // cannot tell us whether Linux has booted from this volume since the update.
-fn changed_baseline_hint(markers: Markers, enrolled: bool) -> &'static str {
+pub(crate) fn changed_baseline_hint(markers: Markers, enrolled: bool) -> &'static str {
     match (markers, enrolled) {
         (Markers::Inconsistent, _) => {
             "Installation markers disagree. Keep the journal and check the stub."

@@ -220,12 +220,14 @@ impl Session {
         Ok(boots_ok && recs_ok)
     }
 
-    /// Refuse to add to an update whose 1TR step has already run.
+    /// Replacement policies can be present before enrollment completes.
     pub fn check_open_update(&self) -> Result<()> {
         if !self.baseline_unchanged()? {
+            let markers = crate::system::SystemState::read(&self.stub)?.markers();
+            let enrolled = boot::enrolled(&self.stub)?.is_some();
             refuse!(
-                "the stub's boot policy changed since this update began (Finish Installation ran); \
-                 finish it with `update-firmware --finalize` first"
+                "the stub's boot policy changed since this update began. {}",
+                crate::inspect::changed_baseline_hint(markers, enrolled)
             );
         }
         Ok(())
