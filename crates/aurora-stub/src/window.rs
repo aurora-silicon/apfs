@@ -113,7 +113,7 @@ fn code_address(header: &[u8], kind: u32) -> Option<u64> {
     code
 }
 
-fn valid_object(bytes: &[u8]) -> bool {
+pub(crate) fn valid_object(bytes: &[u8]) -> bool {
     if bytes.len() != SIZE || &bytes[CODE + 0x808..CODE + 0x810] != b"AURALOAD" {
         return false;
     }
@@ -135,10 +135,65 @@ fn valid_object(bytes: &[u8]) -> bool {
 
 // Deliberately support only the direct, single-line launcher here.
 // Reject ambiguous scripts instead of inferring flags from prose or comments.
+// After enrolling, the launcher must leave the installing state as the Finish
+// Installation app does; otherwise the stub stays armed, its 1TR keeps
+// offering Finish Installation and the upgrade can't be finalized.
+// recoveryOS mounts the volume read-only, so bare renames fail there (K114s,
+// 23 December). Only this whole block, taken from the shipped launcher, counts.
+const LEAVE_START: &str = "leave_installing() {";
+const LEAVE_LOOP: &str = "while ! leave_installing; do";
+
+fn code_lines(script: &str) -> impl Iterator<Item = &str> {
+    script
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+}
+
+/// The lines of the shipped launcher that leave the installing state.
+fn leave_block() -> Vec<&'static str> {
+    let mut lines: Vec<_> = code_lines(EXECUTE_WINDOW_STEP2)
+        .skip_while(|l| *l != LEAVE_START)
+        .collect();
+    // Up to the end of the retry loop: a script cut inside it enrolls and dies.
+    let end = lines
+        .iter()
+        .position(|l| *l == LEAVE_LOOP)
+        .and_then(|at| Some(at + lines[at..].iter().position(|l| *l == "done")? + 1))
+        .unwrap_or(0);
+    lines.truncate(end);
+    lines
+}
+
+/// The direct launcher used when the target pads and no `--step2` is given.
+pub const EXECUTE_WINDOW_STEP2: &str = include_str!("../data/step2-execute-window.sh.in");
+
+/// The launcher to stage when the user gives no `--step2`: the shipped
+/// direct launcher for a padded Mach-O on an execute-window chip, else none
+/// (the stub keeps its current step2.sh).
+pub fn default_step2(chip: &str, format: crate::m1n1::Format) -> Result<Option<&'static str>> {
+    Ok((format == crate::m1n1::Format::MachO && uses_execute_window(chip)?).then_some(EXECUTE_WINDOW_STEP2))
+}
+
 fn compressed_launcher(template: &str) -> bool {
+    let block = leave_block();
+    let lines: Vec<_> = code_lines(template).collect();
+    let mut starts = (0..lines.len()).filter(|&i| !block.is_empty() && lines[i..].starts_with(&block));
+    let (Some(start), None) = (starts.next(), starts.next()) else {
+        return false;
+    };
     let mut found = false;
-    for line in template.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    for (i, &line) in lines.iter().enumerate() {
+        if (start..start + block.len()).contains(&i) {
+            // Marker edits only after enrollment.
+            if !found {
+                return false;
+            }
+            continue;
+        }
+        if (line.contains("IAPhysicalMedia") || line.contains("SystemVersion")) && !line.starts_with("echo ") {
+            return false;
+        }
         if !line.contains("kmutil configure-boot") || line.starts_with("echo ") {
             continue;
         }
@@ -163,11 +218,213 @@ fn compressed_launcher(template: &str) -> bool {
     found
 }
 
+/// Execute-window chips on which a release Stage 1, padded by this tool, was
+/// enrolled in Recovery and started Linux. Add a chip only with such a run: a
+/// pass on one chip says nothing about the next.
+const ENROLLED_ON_HARDWARE: &[&str] = &["0x6050"];
+
+/// Refuse to pad a release Stage 1 for a chip nobody has tried it on.
+pub fn check_tried(chip: &str) -> Result<()> {
+    if uses_execute_window(chip)? && !ENROLLED_ON_HARDWARE.contains(&chip) {
+        refuse!(
+            "upgrading Stage 1 from Linux has not been tried on this chip ({chip}) yet, so \
+             nothing was changed. Update the boot loader with the Aurora Installer in macOS instead"
+        );
+    }
+    Ok(())
+}
+
 /// Whether this chip requires a padded execute-window Mach-O Stage 1
 /// (`AuraStage1Format.usesExecuteWindow` / `data/execute-window.json` v1).
 pub fn uses_execute_window(chip: &str) -> Result<bool> {
     let id = crate::tss::parse_u64(chip, "ApChipID")?;
     Ok(matches!(id, 0x8130..=0x8fff | 0x6040..=0x6fff))
+}
+
+const VA_BASE: u64 = 0xFFFF_FE00_0700_4000;
+const LC_SYMTAB: u32 = 0x2;
+const LC_UNIXTHREAD: u32 = 0x5;
+const LC_DYSYMTAB: u32 = 0xB;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_UUID: u32 = 0x1B;
+const LC_BUILD_VERSION: u32 = 0x32;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const LC_FILESET_ENTRY: u32 = 0x8000_0035;
+const PROT_R: u32 = 1;
+const PROT_W: u32 = 2;
+const PROT_X: u32 = 4;
+const S_ATTR_INSTRUCTIONS: u32 = 0x8000_0400;
+const PRIMARY_MEMBER: &[u8] = b"com.apple.kernel";
+
+fn put32(out: &mut Vec<u8>, values: &[u32]) {
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn put64(out: &mut Vec<u8>, values: &[u64]) {
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn name16(out: &mut Vec<u8>, name: &str) {
+    let mut field = [0u8; 16];
+    field[..name.len()].copy_from_slice(name.as_bytes());
+    out.extend_from_slice(&field);
+}
+
+/// A fully file-backed segment whose file offset equals its virtual offset.
+fn segment(name: &str, vmaddr: u64, size: u64, prot: u32, sections: &[(&str, u64, u64, u32)]) -> Vec<u8> {
+    let mut c = Vec::new();
+    put32(&mut c, &[LC_SEGMENT_64, 72 + 80 * sections.len() as u32]);
+    name16(&mut c, name);
+    put64(&mut c, &[vmaddr, size, vmaddr - VA_BASE, size]);
+    put32(&mut c, &[prot, prot, sections.len() as u32, 0]);
+    for &(section, address, length, flags) in sections {
+        name16(&mut c, section);
+        name16(&mut c, name);
+        put64(&mut c, &[address, length]);
+        put32(&mut c, &[(address - VA_BASE) as u32, 0, 0, 0, flags, 0, 0, 0]);
+    }
+    c
+}
+
+fn header(filetype: u32, flags: u32, commands: &[Vec<u8>]) -> Vec<u8> {
+    let payload: Vec<u8> = commands.concat();
+    let mut h = Vec::new();
+    put32(
+        &mut h,
+        &[0xfeedfacf, 0x0100000c, 0xC000_0002, filetype, commands.len() as u32, payload.len() as u32, flags, 0],
+    );
+    h.extend_from_slice(&payload);
+    h
+}
+
+/// Build the configured Aura boot object for the execute window from a
+/// filled raw image, as Aura `tools/macho_boot_object.py --execute-window`
+/// does for a raw input: wrap it in a fileset without __TEXT_BOOT_EXEC and
+/// pad __TEXT_EXEC to hold Aura's 16 MiB slot and an aligned 128 MiB window.
+/// The result is byte for byte that tool's output (the padding is zeros).
+pub fn wrap_execute_window(raw: &[u8]) -> Result<Vec<u8>> {
+    if raw.starts_with(&0xfeedfacfu32.to_le_bytes()) {
+        refuse!("Stage 1 is already a Mach-O image; pass the raw aura.bin to pad it");
+    }
+    if raw.get(0x808..0x810) != Some(b"AURALOAD".as_slice()) {
+        refuse!("raw image lacks Aura's load header after its entry point");
+    }
+    let loaded = u64_at(raw, 0x818);
+    if raw.len() > SLOT || loaded > SLOT as u64 {
+        refuse!("Aura does not fit the 16 MiB room kept for it in the execute window");
+    }
+    let identity: [u8; 16] = crate::hash::sha256(raw)[..16].try_into().unwrap();
+    let text = VA_BASE;
+    let kernel = VA_BASE + HEADER as u64;
+    let image = VA_BASE + CODE as u64;
+    let info = image + EXEC as u64;
+    let data = info + PAGE as u64;
+    let linkedit = data + PAGE as u64;
+    let end = linkedit + PAGE as u64;
+    let entry = image + 0x800;
+
+    let prelink = crate::plist::to_xml(&crate::plist::Value::Dict(vec![
+        ("KMBuildVersion".into(), crate::plist::Value::String("Aura".into())),
+        ("ManagerVersion".into(), crate::plist::Value::Integer(1)),
+        ("OSPrelinkInfoContainsUUIDs".into(), crate::plist::Value::Bool(true)),
+        ("_PrelinkInfoDictionary".into(), crate::plist::Value::Array(vec![])),
+        ("_PrelinkKCID".into(), crate::plist::Value::Data(identity.to_vec())),
+    ]));
+    if prelink.len() > PAGE {
+        refuse!("prelink information does not fit its page");
+    }
+    let segments = [
+        segment("__TEXT", text, HEADER as u64, PROT_R, &[]),
+        segment(
+            "__PRELINK_TEXT",
+            kernel,
+            HEADER as u64,
+            PROT_R,
+            &[("__text", kernel, HEADER as u64, S_ATTR_INSTRUCTIONS)],
+        ),
+        segment("__TEXT_EXEC", image, EXEC as u64, PROT_R | PROT_X, &[]),
+        segment(
+            "__PRELINK_INFO",
+            info,
+            PAGE as u64,
+            PROT_R | PROT_W,
+            &[("__info", info, prelink.len() as u64, 0)],
+        ),
+        segment("__DATA", data, PAGE as u64, PROT_R | PROT_W, &[]),
+        segment("__LINKEDIT", linkedit, PAGE as u64, PROT_R, &[]),
+    ];
+    // A valid fixup table with no fixups: Aura relocates itself at entry.
+    let mut fixups = Vec::new();
+    let count = segments.len() as u32;
+    let starts_len = 4 + 4 * count;
+    put32(&mut fixups, &[0, 28, 28 + starts_len, 28 + starts_len, 0, 1, 0, count]);
+    put32(&mut fixups, &vec![0; segments.len()]);
+
+    let member_size = ((32 + PRIMARY_MEMBER.len() + 1 + 7) & !7) as u32;
+    let mut member = Vec::new();
+    put32(&mut member, &[LC_FILESET_ENTRY, member_size]);
+    put64(&mut member, &[kernel, kernel - VA_BASE]);
+    put32(&mut member, &[32, 0]);
+    member.extend_from_slice(PRIMARY_MEMBER);
+    member.resize(member_size as usize, 0);
+
+    let mut uuid = Vec::new();
+    put32(&mut uuid, &[LC_UUID, 24]);
+    uuid.extend_from_slice(&identity);
+    let mut build = Vec::new();
+    put32(&mut build, &[LC_BUILD_VERSION, 24, 0, 0, 0, 0]);
+    // kmutil 27.2 records x16 as kcev; point it at __TEXT_EXEC like the BootKC.
+    let mut registers = [0u64; 34];
+    registers[16] = image;
+    registers[32] = entry;
+    let mut thread = Vec::new();
+    put32(&mut thread, &[LC_UNIXTHREAD, 16 + 34 * 8, 6, 0x44]);
+    put64(&mut thread, &registers);
+    let common = [uuid, build, thread];
+
+    let mut chained = Vec::new();
+    put32(&mut chained, &[LC_DYLD_CHAINED_FIXUPS, 16, (linkedit - VA_BASE) as u32, fixups.len() as u32]);
+    let mut outer_cmds: Vec<Vec<u8>> = common.to_vec();
+    outer_cmds.push(chained);
+    outer_cmds.extend(segments.iter().cloned());
+    outer_cmds.push(member);
+    let outer = header(12, 0, &outer_cmds);
+
+    let mut symtab = Vec::new();
+    put32(&mut symtab, &[LC_SYMTAB, 24, 0, 0, 0, 0]);
+    let mut dysymtab = Vec::new();
+    put32(&mut dysymtab, &[LC_DYSYMTAB, 80]);
+    put32(&mut dysymtab, &[0; 18]);
+    let mut primary_cmds = vec![
+        segment("__TEXT", kernel, HEADER as u64, PROT_R, &[]),
+        segments[2].clone(),
+        segments[4].clone(),
+        segments[5].clone(),
+        symtab,
+        dysymtab,
+    ];
+    primary_cmds.extend(common.iter().cloned());
+    let primary = header(2, 0x8020_0001, &primary_cmds);
+    if outer.len() > HEADER || primary.len() > HEADER {
+        refuse!("Mach-O headers do not fit their pages");
+    }
+
+    let mut out = vec![0u8; (end - VA_BASE) as usize];
+    out[..outer.len()].copy_from_slice(&outer);
+    out[HEADER..HEADER + primary.len()].copy_from_slice(&primary);
+    out[CODE..CODE + raw.len()].copy_from_slice(raw);
+    let at = (info - VA_BASE) as usize;
+    out[at..at + prelink.len()].copy_from_slice(&prelink);
+    let at = (linkedit - VA_BASE) as usize;
+    out[at..at + fixups.len()].copy_from_slice(&fixups);
+    if out.len() != SIZE || !valid_object(&out) {
+        refuse!("the padded Stage 1 object failed its own layout check");
+    }
+    Ok(out)
 }
 
 pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
@@ -179,7 +436,7 @@ pub fn check(chip: &str, bytes: &[u8], launcher: &str) -> Result<()> {
         }
         if !compressed_launcher(launcher) {
             refuse!(
-                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher"
+                "execute-window Stage 1 requires a direct kmutil configure-boot --compress launcher followed by the leave_installing step of Aurora's own. upgrade-aura brings one; for other commands pass crates/aurora-stub/data/step2-execute-window.sh.in with --step2"
             );
         }
     } else if bytes.len() > OBJECT_LIMIT {
@@ -555,13 +812,235 @@ pub fn expanded_sha256(object: &[u8]) -> Option<[u8; 32]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    // Local check against Aura's own tools: AURA_RAW = a release aura.bin,
+    // AURA_PADDED = tools/macho_boot_object.py --execute-window output for
+    // the same image filled by tools/fill_stage1_config.py.
+    #[test]
+    #[ignore]
+    fn release_image_pads_like_aura_tools() {
+        let raw = std::fs::read(std::env::var("AURA_RAW").unwrap()).unwrap();
+        let want = std::fs::read(std::env::var("AURA_PADDED").unwrap()).unwrap();
+        let vars = crate::m1n1::variables(&want[CODE..CODE + raw.len()]).unwrap();
+        let filled = crate::m1n1::prepare(&raw, crate::m1n1::Format::Raw, &vars).unwrap();
+        let got = wrap_execute_window(&filled).unwrap();
+        assert_eq!(got.len(), want.len());
+        assert!(got == want, "first difference at {:?}", got.iter().zip(&want).position(|(a, b)| a != b));
+    }
+
+    /// `line` opens a retry loop, as in the shipped launcher.
+    fn with_markers(line: &str) -> String {
+        format!("{line}\nread x\ndone\n{}\n", leave_block().join("\n"))
+    }
+
+    #[test]
+    fn only_tried_chips_get_a_padded_release() {
+        check_tried("0x6050").unwrap();
+        // No execute window: nothing to pad, nothing to refuse.
+        for chip in ["0x8103", "0x6000", "0x8112", "0x8122"] {
+            check_tried(chip).unwrap();
+        }
+        for chip in ["0x8132", "0x8140", "0x8142", "0x6040", "0x6041", "0x6051"] {
+            let e = check_tried(chip).unwrap_err().to_string();
+            assert!(e.contains(chip) && e.contains("nothing was changed"), "{e}");
+        }
+    }
+
+    #[test]
+    fn launcher_must_leave_the_installing_state_after_enrolling() {
+        let line = "while ! kmutil configure-boot --compress -v \"$SYS_VOL\" -c boot.bin; do";
+        assert!(compressed_launcher(&with_markers(line)));
+        let sound = std::process::Command::new("sh").args(["-nc", &with_markers(line)]).status().unwrap();
+        assert!(sound.success());
+        // A launcher cut off anywhere before the end of the step is refused.
+        let shipped: Vec<_> = EXECUTE_WINDOW_STEP2.lines().collect();
+        let end = shipped.iter().rposition(|l| *l == "done").unwrap();
+        for cut in 0..end {
+            assert!(!compressed_launcher(&shipped[..=cut].join("\n")), "{}", shipped[cut]);
+        }
+        // Enrolling alone leaves the stub armed (J616s, 17 December).
+        assert!(!compressed_launcher(line));
+        // So do bare renames: recoveryOS mounts the volume read-only.
+        let renames: Vec<_> = leave_block()
+            .into_iter()
+            .filter_map(|l| l.strip_suffix(" || return 1"))
+            .filter(|l| l.starts_with("mv -f "))
+            .collect();
+        assert_eq!(renames.len(), 2);
+        assert!(!compressed_launcher(&format!("{line}\n{}\n", renames.join("\n"))));
+        // Each line of the step counts, above all the remount.
+        let block = leave_block();
+        assert_eq!(block[1], "mount -u -w \"$SYS_VOL\" || return 1");
+        for skip in 0..block.len() {
+            let mut cut = block.clone();
+            cut.remove(skip);
+            assert!(!compressed_launcher(&format!("{line}\n{}\n", cut.join("\n"))), "{}", block[skip]);
+        }
+        // Before enrollment, twice, or with other marker edits: refused.
+        assert!(!compressed_launcher(&format!("{}\n{line}\n", block.join("\n"))));
+        assert!(!compressed_launcher(&format!("{}{}\n", with_markers(line), block.join("\n"))));
+        assert!(!compressed_launcher(&format!(
+            "{}rm -f \"$SYS_VOL/.IAPhysicalMedia\"\n",
+            with_markers(line)
+        )));
+        // The shipped launcher passes and is what users get by default.
+        assert!(compressed_launcher(EXECUTE_WINDOW_STEP2));
+        assert!(EXECUTE_WINDOW_STEP2.contains("bputil -nc -v \"$VGID\""));
+        // Pairing is read like the installer's enrolment gate, never by substring.
+        assert!(EXECUTE_WINDOW_STEP2.contains(r#"if (pairing == "Paired" && env == "one true recoveryos") print "paired""#));
+        assert!(EXECUTE_WINDOW_STEP2.contains("if (current > 1 || count != 1) exit 1"));
+        assert!(!EXECUTE_WINDOW_STEP2.contains("/: Paired/"));
+        use crate::m1n1::Format;
+        assert_eq!(default_step2("0x6040", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
+        assert_eq!(default_step2("0x8132", Format::MachO).unwrap(), Some(EXECUTE_WINDOW_STEP2));
+        assert_eq!(default_step2("0x6000", Format::MachO).unwrap(), None);
+        assert_eq!(default_step2("0x6040", Format::Raw).unwrap(), None);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub(crate) enum Fault {
+        None,
+        /// The volume can't be made writable.
+        Mount,
+        /// The second rename fails.
+        SecondMv,
+        /// `mv` reports success and does nothing.
+        IdleMv,
+    }
+
+    /// Runs a launcher against a volume that starts read-only, as
+    /// recoveryOS mounts it. Returns its output and the commands it ran.
+    /// `renamed`: how many markers an earlier try already renamed. `fault`:
+    /// what goes wrong. `real`: mount the volume read-only for real (needs
+    /// user namespaces) instead of a failing `mv`.
+    pub(crate) fn run_launcher(name: &str, script: &str, renamed: u8, fault: Fault, real: bool) -> (std::path::PathBuf, String, String) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aurora-stub-launcher-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (vol, bin) = (dir.join("My Linux"), dir.join("bin"));
+        let app = vol.join("Finish Installation.app/Contents/Resources");
+        let core = vol.join("System/Library/CoreServices");
+        for d in [&app, &core, &bin] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let first = if renamed > 0 { "IAPhysicalMedia-disabled.plist" } else { ".IAPhysicalMedia" };
+        std::fs::write(vol.join(first), "app").unwrap();
+        let second = if renamed > 1 { "SystemVersion.plist" } else { "SystemVersion-disabled.plist" };
+        std::fs::write(core.join(second), "version").unwrap();
+        std::fs::write(app.join("step2.sh"), script.replace("##DISTRO##", "Test Linux")).unwrap();
+        let log = "echo \"${0##*/} $*\" >> \"$T/log\"\n";
+        let remount = match (fault != Fault::Mount, real) {
+            (false, _) => "exit 1",
+            (true, false) => ": > \"$T/rw\"",
+            (true, true) => "[ \"$1 $2\" = \"-u -w\" ] && exec \"$REAL_MOUNT\" -o remount,bind,rw \"$3\"",
+        };
+        let mv = if fault == Fault::SecondMv {
+            "case \"$2\" in *SystemVersion*) exit 1 ;; esac\nexec \"$REAL_MV\" \"$@\""
+        } else if fault == Fault::IdleMv {
+            "exit 0"
+        } else if real {
+            "exec \"$REAL_MV\" \"$@\""
+        } else {
+            "[ -e \"$T/rw\" ] || { echo \"mv: Read-only file system\" >&2; exit 1; }\nexec \"$REAL_MV\" \"$@\""
+        };
+        for (tool, body) in [
+            ("bputil", "[ \"$1\" = -d ] && printf 'Current OS environment: One True recoveryOS\\nOS Pairing Status: Paired\\n'\nexit 0"),
+            ("kmutil", "exit 0"),
+            ("mount", remount),
+            ("mv", mv),
+            ("sleep", "exit 0"),
+            ("reboot", "exit 0"),
+            ("shutdown", "exit 0"),
+        ] {
+            let path = bin.join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\n{log}{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let find = |tool: &str| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|d| d.join(tool))
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("no {tool}"))
+        };
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut cmd = if real {
+            let mut c = std::process::Command::new("unshare");
+            c.args(["-rm", "sh", "-ec"]).arg(
+                "\"$REAL_MOUNT\" --bind \"$T/My Linux\" \"$T/My Linux\"; \"$REAL_MOUNT\" -o remount,bind,ro \"$T/My Linux\"\n\
+                 if touch \"$T/My Linux/probe\" 2>/dev/null; then echo NOT READ-ONLY; exit 9; fi\n\
+                 PATH=\"$T/bin:$PATH\" sh \"$T/My Linux/Finish Installation.app/Contents/Resources/step2.sh\"",
+            );
+            c
+        } else {
+            let mut c = std::process::Command::new("sh");
+            c.arg(app.join("step2.sh")).env("PATH", path);
+            c
+        };
+        let mut child = cmd
+            .env("T", &dir)
+            .env("REAL_MV", find("mv"))
+            .env("REAL_MOUNT", if real { find("mount") } else { "/nonexistent".into() })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        // One more try, then give up.
+        let _ = child.stdin.take().unwrap().write_all(b"\nr\n");
+        let out = child.wait_with_output().unwrap();
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        (dir, String::from_utf8_lossy(&out.stdout).into_owned(), log)
+    }
+
+    pub(crate) fn assert_finished((dir, out, log): (std::path::PathBuf, String, String)) {
+        let vol = dir.join("My Linux");
+        let core = vol.join("System/Library/CoreServices");
+        assert!(out.contains("Done. Restarting into "), "{out}\n{log}");
+        assert!(!vol.join(".IAPhysicalMedia").exists() && !core.join("SystemVersion-disabled.plist").exists());
+        assert_eq!(std::fs::read(vol.join("IAPhysicalMedia-disabled.plist")).unwrap(), b"app");
+        assert_eq!(std::fs::read(core.join("SystemVersion.plist")).unwrap(), b"version");
+        let at = |what: &str| log.lines().position(|l| l.starts_with(what)).unwrap_or_else(|| panic!("no {what}: {log}"));
+        assert!(at("kmutil configure-boot ") < at("mount -u -w ") && log.lines().position(|l| l.starts_with("mv -f ")).is_none_or(|mv| at("mount -u -w ") < mv));
+        assert_eq!(log.lines().filter(|l| *l == "reboot ").count(), 1, "{log}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launcher_finishes_on_a_read_only_volume() {
+        assert_finished(run_launcher("ro", EXECUTE_WINDOW_STEP2, 0, Fault::None, false));
+        // An earlier try stopped between the two renames.
+        assert_finished(run_launcher("half", EXECUTE_WINDOW_STEP2, 1, Fault::None, false));
+        assert_finished(run_launcher("again", EXECUTE_WINDOW_STEP2, 2, Fault::None, false));
+    }
+
+    /// The same on a real read-only mount: `cargo test -- --ignored real_read_only`.
+    #[test]
+    #[ignore = "needs unprivileged user namespaces"]
+    fn launcher_finishes_on_a_real_read_only_mount() {
+        assert_finished(run_launcher("real", EXECUTE_WINDOW_STEP2, 0, Fault::None, true));
+        assert_finished(run_launcher("real-half", EXECUTE_WINDOW_STEP2, 1, Fault::None, true));
+    }
+
+    #[test]
+    fn launcher_never_reports_success_while_the_stub_is_armed() {
+        for (name, fault) in [("mount", Fault::Mount), ("second", Fault::SecondMv), ("idle", Fault::IdleMv)] {
+            let (dir, out, log) = run_launcher(name, EXECUTE_WINDOW_STEP2, 0, fault, false);
+            assert!(!out.contains("Done.") && out.contains("still marked as being installed"), "{name}: {out}");
+            assert!(dir.join("My Linux/System/Library/CoreServices/SystemVersion-disabled.plist").exists());
+            // Tried twice, then restarted because the user asked for it.
+            assert_eq!(log.lines().filter(|l| l.starts_with("mount ")).count(), 2, "{name}: {log}");
+            assert_eq!(log.lines().filter(|l| *l == "reboot ").count(), 1, "{name}: {log}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn direct_launcher_requires_compression() {
         let line = "while ! kmutil configure-boot --compress -v \"$SYS_VOL\" -c \"$BOOT_BIN\"; do";
-        assert!(compressed_launcher(line));
+        assert!(compressed_launcher(&with_markers(line)));
         for bad in [
             "# kmutil configure-boot --compress",
             "echo kmutil configure-boot --compress",
@@ -570,9 +1049,9 @@ mod tests {
             "kmutil configure-boot --compress -v /Volumes/System -c other.bin",
             "kmutil configure-boot -c boot.bin; echo --compress",
         ] {
-            assert!(!compressed_launcher(bad));
+            assert!(!compressed_launcher(&with_markers(bad)));
         }
-        assert!(!compressed_launcher(&format!("{line}\n{line}")));
+        assert!(!compressed_launcher(&with_markers(&format!("{line}\n{line}"))));
     }
 
     fn header(kind: u32, exec: usize) -> Vec<u8> {
@@ -636,6 +1115,29 @@ mod tests {
         bytes
     }
 
+    #[test]
+    fn raw_release_images_are_wrapped_for_the_window() {
+        let configured = configured_wrapper(true);
+        let filled = &configured[CODE..CODE + SLIM_SIZE];
+        let padded = wrap_execute_window(filled).unwrap();
+        assert_eq!(padded.len(), 153_190_400);
+        assert!(valid_object(&padded));
+        let line = &with_markers("kmutil configure-boot --compress -c boot.bin -v /Volumes/System");
+        check("0x6040", &padded, line).unwrap();
+        assert_eq!(&padded[CODE..CODE + SLIM_SIZE], filled);
+        assert!(padded[CODE + SLIM_SIZE..CODE + EXEC].iter().all(|&b| b == 0));
+        // An unfilled image, a Mach-O and an oversized image are refused.
+        let mut raw = filled.to_vec();
+        raw[0x1010..0x1100].fill(0);
+        raw[0x1010] = 1;
+        assert!(wrap_execute_window(&raw).is_err());
+        assert!(wrap_execute_window(&padded).is_err());
+        let mut big = filled.to_vec();
+        big.resize(SLOT + PAGE, 0);
+        assert!(wrap_execute_window(&big).is_err());
+        assert!(uses_execute_window("0x6040").unwrap() && uses_execute_window("0x8132").unwrap() && !uses_execute_window("0x6000").unwrap());
+    }
+
     fn select_local(bytes: Vec<u8>, soc: &str) -> Vec<u8> {
         use std::io::Write;
         let path = std::env::temp_dir().join(format!("aurora-window-{}", std::process::id()));
@@ -654,7 +1156,7 @@ mod tests {
 
     #[test]
     fn configured_wrappers_follow_the_target_and_launcher() {
-        let line = "kmutil configure-boot --compress -c boot.bin -v /Volumes/System";
+        let line = &with_markers("kmutil configure-boot --compress -c boot.bin -v /Volumes/System");
         let plain = "kmutil configure-boot -c boot.bin -v /Volumes/System";
         let small = select_local(configured_wrapper(false), "t6000");
         assert_eq!(small.len(), 917_504);

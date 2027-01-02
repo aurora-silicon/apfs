@@ -144,9 +144,16 @@ fn logical_sha256(
     payload: &[u8],
     compression: Option<crate::image4::Compression>,
 ) -> Result<[u8; 32]> {
+    Ok(sha256(&logical_bytes(payload, compression)?))
+}
+
+fn logical_bytes(
+    payload: &[u8],
+    compression: Option<crate::image4::Compression>,
+) -> Result<std::borrow::Cow<'_, [u8]>> {
     use crate::error::Error;
     let Some(info) = compression else {
-        return Ok(sha256(payload));
+        return Ok(payload.into());
     };
     if info.algorithm != 1 || !(1..=OBJECT_LIMIT).contains(&info.uncompressed_size) {
         refuse!("unsupported fuOS compression or invalid expanded length");
@@ -159,7 +166,26 @@ fn logical_sha256(
     decoded.resize(size, 0);
     apfuse_compress::lzfse::decompress_exact(payload, &mut decoded)
         .map_err(|_| Error::Image4("invalid compressed fuOS payload or length"))?;
-    Ok(sha256(&decoded))
+    Ok(decoded.into())
+}
+
+/// The boot object `kmutil configure-boot` was given for the enrolled Stage 1
+/// named by `coih`, unpacked if kmutil compressed it. These are the bytes to
+/// give kmutil to enroll the same Stage 1 again.
+pub fn enrolled_object(stub: &Stub, coih: &str) -> Result<Vec<u8>> {
+    let Some(active) = active(stub, Role::Preboot)? else {
+        refuse!("Preboot has no boot/active");
+    };
+    let path = format!(
+        "{}/boot/{active}/{KERNELCACHES}/{CUSTOM}{coih}",
+        stub.vgid_text()
+    );
+    let bytes = stub.read(Role::Preboot, &path, OBJECT_LIMIT)?;
+    let img = Img4::parse(&bytes)?;
+    if &img.im4p.kind != b"fuos" {
+        refuse!("the enrolled Stage 1 is not a fuOS object");
+    }
+    Ok(logical_bytes(img.im4p.payload, img.im4p.compression)?.into_owned())
 }
 
 impl Enrolled {
