@@ -27,6 +27,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::boot;
 use crate::bootpolicy::{
     self, NonceTransaction, OWNER_MARKER, RECOVERY_MODE, Read, SECURITY_FULL, Transport, check,
     create_main, create_paired, created_policy, paired, parse_reply, resign, resigned_policy,
@@ -34,6 +35,7 @@ use crate::bootpolicy::{
 };
 use crate::error::{Error, Result, refuse};
 use crate::hash::{hex, hex_upper, sha256};
+use crate::image4::{Img4, Manifest};
 use crate::iscp::{self, APTICKET, Isc, Part};
 
 /// How far a run goes.
@@ -221,12 +223,15 @@ fn undo_declined<E: Enclave>(
 /// What a run left that was cut off after it announced its commit: the policy
 /// files for its nonce, of every group. Refuses unless the enclave shows that
 /// the commit did not happen: the nonce in force is not the proposed one, and
-/// the stub still has its policy pair for it. Writes nothing.
+/// the stub still has its policy pair for it, naming `old_boot`, the boot
+/// directory from before the upgrade. Another system may have moved the nonce
+/// on after a commit that got through. Writes nothing.
 pub fn uncommitted<T: Transport>(
     sep: &mut T,
     isc: &Isc,
     vgid: &[u8; 16],
     proposed_sha256: Option<&str>,
+    old_boot: &str,
 ) -> Result<Vec<String>> {
     let Some(proposed) = proposed_sha256 else {
         refuse!("the upgrade record does not name the new policy, keep the upgrade records");
@@ -248,6 +253,18 @@ pub fn uncommitted<T: Transport>(
             "the stub has no policy for the nonce in force. Keep the fallback selected and the \
              upgrade records"
         );
+    }
+    for part in [Part::Main, Part::Recovery] {
+        let bytes = isc.read(&iscp::path(vgid, &hex_upper(&blessed), part))?;
+        let manifest = Manifest::parse(Img4::parse(&bytes)?.im4m)?;
+        if old_boot.is_empty()
+            || boot::policy_hash(&manifest, "nsih").as_deref() != Some(old_boot)
+        {
+            refuse!(
+                "the policy in force is not for the startup files from before the upgrade, so the \
+                 new one may have been in force. Do not restore old policies. Keep the upgrade records"
+            );
+        }
     }
     let mut left = Vec::new();
     for (vg, generations) in &listing {

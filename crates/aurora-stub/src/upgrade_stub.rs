@@ -2189,6 +2189,7 @@ fn settle_interrupted<T: crate::bootpolicy::Transport>(
     let Some(next) = reset_record(&st, &ro.journal)? else {
         return Ok(true);
     };
+    let old_boot = ro.journal.baseline.as_ref().map_or_else(String::new, |b| b.active.clone());
     drop(ro);
     // Opened for writing it is exclusive: an upgrade that still runs holds it.
     let mut isc = Isc::open(&args.isc, args.commit)?;
@@ -2199,7 +2200,9 @@ fn settle_interrupted<T: crate::bootpolicy::Transport>(
                  Nothing was changed. Keep the upgrade records"
             ))
         })?;
-        let left = policy::uncommitted(&mut sep, &isc, &vgid, st.proposed_lpnh_sha256.as_deref())?;
+        let left = policy::uncommitted(
+            &mut sep, &isc, &vgid, st.proposed_lpnh_sha256.as_deref(), &old_boot,
+        )?;
         say!("The Secure Enclave still uses the old policy: the commit did not happen.");
         if args.commit {
             policy::drop_uncommitted(&mut sep, &mut isc, &left)?;
@@ -9130,6 +9133,48 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
         other.extend(b"\n");
         fs::write(journal, other).unwrap();
         assert!(settle_interrupted(&args, || Ok(moved(1))).is_err());
+    }
+
+    /// Another system re-signs the policies in force and moves the nonce on
+    /// before --rollback runs. What they name tells if the commit got through.
+    #[test]
+    fn a_cut_commit_is_judged_by_the_policy_in_force() {
+        for (signed_again, committed) in [(2u8, true), (1, false)] {
+            let (env, args, mut startup, _, _) = cut_at("commit");
+            let mut isc = Isc::open(&env.isc_img, true).unwrap();
+            let listing = isc.listing().unwrap();
+            let (mut new, mut old) = (Vec::new(), Vec::new());
+            for (vg, generations) in &listing {
+                for (stem, parts) in generations.iter().filter(|(s, _)| **s == hex_upper(&[signed_again; 48])) {
+                    for part in parts {
+                        let path = iscp::path(vg, stem, *part);
+                        new.push((iscp::path(vg, &hex_upper(&[3u8; 48]), *part), isc.read(&path).unwrap()));
+                        old.push(path);
+                    }
+                }
+            }
+            isc.write_new(&new).unwrap();
+            isc.remove(&old).unwrap();
+            drop(isc);
+            let record = fs::read(args.state_path.as_ref().unwrap()).unwrap();
+            let sep = || {
+                let mut sep = SimEnclave::new();
+                sep.blessed = 3;
+                sep
+            };
+            if committed {
+                let err = settle_interrupted(&args, || Ok(sep())).unwrap_err().to_string();
+                assert!(err.contains("may have been in force"), "{err}");
+                assert!(run_rollback(&args, &mut startup).is_err());
+                assert_eq!(fs::read(args.state_path.as_ref().unwrap()).unwrap(), record);
+                let now = Isc::open(&env.isc_img, false).unwrap().listing().unwrap();
+                assert!(now[&env.vgid].contains_key(&hex_upper(&[3u8; 48])));
+            } else {
+                assert!(settle_interrupted(&args, || Ok(sep())).unwrap());
+                run_rollback(&args, &mut startup).unwrap();
+                assert_eq!(startup.current_default().unwrap(), env.vgid);
+            }
+        }
     }
 
     #[test]
