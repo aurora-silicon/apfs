@@ -33,7 +33,7 @@ use crate::bootpolicy::{
     verify_pairing,
 };
 use crate::error::{Error, Result, refuse};
-use crate::hash::hex_upper;
+use crate::hash::{hex, hex_upper, sha256};
 use crate::iscp::{self, APTICKET, Isc, Part};
 
 /// How far a run goes.
@@ -216,6 +216,85 @@ fn undo_declined<E: Enclave>(
             },
         )),
     }
+}
+
+/// What a run left that was cut off after it announced its commit: the policy
+/// files for its nonce, of every group. Refuses unless the enclave shows that
+/// the commit did not happen: the nonce in force is not the proposed one, and
+/// the stub still has its policy pair for it. Writes nothing.
+pub fn uncommitted<T: Transport>(
+    sep: &mut T,
+    isc: &Isc,
+    vgid: &[u8; 16],
+    proposed_sha256: Option<&str>,
+) -> Result<Vec<String>> {
+    let Some(proposed) = proposed_sha256 else {
+        refuse!("the upgrade record does not name the new policy, keep the upgrade records");
+    };
+    let blessed = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
+    if hex(&sha256(&blessed)).eq_ignore_ascii_case(proposed) {
+        refuse!(
+            "the new policy is in force, so the upgrade can no longer be rolled back. \
+             Do not restore old policies. Keep the upgrade records"
+        );
+    }
+    let listing = isc.listing()?;
+    if !listing
+        .get(vgid)
+        .and_then(|g| g.get(&hex_upper(&blessed)))
+        .is_some_and(|p| p.contains(&Part::Main) && p.contains(&Part::Recovery))
+    {
+        refuse!(
+            "the stub has no policy for the nonce in force. Keep the fallback selected and the \
+             upgrade records"
+        );
+    }
+    let mut left = Vec::new();
+    for (vg, generations) in &listing {
+        for (stem, parts) in generations {
+            if nonce_of(stem).is_some_and(|n| hex(&sha256(&n)).eq_ignore_ascii_case(proposed)) {
+                left.extend(parts.iter().map(|p| iscp::path(vg, stem, *p)));
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Abandon the proposal `uncommitted` judged, if the enclave still holds one,
+/// and remove the files it found. The nonce in force must not move meanwhile.
+pub fn drop_uncommitted<T: Transport>(
+    sep: &mut T,
+    isc: &mut Isc,
+    left: &[String],
+) -> Result<()> {
+    let mut read = |what| sep.exchange(&bootpolicy::read(what)).and_then(|r| digest(&r));
+    let blessed = read(Read::BlessedLocal)?;
+    // A restart ends a proposal, and a reset without one may be an error.
+    let pending = !matches!(read(Read::ProposedLocal), Ok(p) if p == blessed);
+    let reset = if pending {
+        bootpolicy::reset_local(b"")
+            .and_then(|r| sep.exchange(&r))
+            .and_then(|r| body(&r).map(drop))
+    } else {
+        Ok(())
+    };
+    let mut read = |what| sep.exchange(&bootpolicy::read(what)).and_then(|r| digest(&r));
+    if read(Read::BlessedLocal)? != blessed {
+        return Err(Error::Verify("the nonce in force changed, leave iSCPreboot as it is".into()));
+    }
+    if let Err(e) = reset
+        && matches!(read(Read::ProposedLocal), Ok(p) if p != blessed)
+    {
+        refuse!("the enclave keeps the interrupted proposal ({e}), restart the Mac and try again");
+    }
+    isc.remove(left)
+}
+
+fn nonce_of(stem: &str) -> Option<Vec<u8>> {
+    (0..stem.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(stem.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Run the steps up to `phase`. `log` gets one line per step, with no nonce,
