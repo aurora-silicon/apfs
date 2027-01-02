@@ -4138,7 +4138,7 @@ fn check_upgrade_power(growing: bool) -> Result<()> {
 }
 
 fn check_ac_power_in(root: &Path, require_battery: bool) -> Result<()> {
-    use crate::growth_power::read_supply;
+    use crate::growth_power::{is_external_power_type, read_supply};
 
     fn optional(path: &Path) -> std::io::Result<Option<String>> {
         match read_supply(path) {
@@ -4177,7 +4177,7 @@ fn check_ac_power_in(root: &Path, require_battery: bool) -> Result<()> {
                 }
                 has_battery = true;
             }
-            "Mains" | "USB" => {
+            kind if is_external_power_type(kind) => {
                 if optional(&p.join("online"))
                     .map_err(unreadable)?
                     .is_some_and(|s| s.trim() == "1")
@@ -4835,6 +4835,47 @@ mod tests {
         assert!(matches!(check(), Err(Error::Refused(_))));
         fs::write(ac.join("online"), "1\n").unwrap();
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn power_check_accepts_usb_pd_types_matching_growth_power() {
+        use crate::growth_power::check_growth_power_in;
+        for kind in [
+            "USB_PD",
+            "USB_PD_DRP",
+            "USB_C",
+            "USB_DCP",
+            "USB_CDP",
+            "USB_ACA",
+        ] {
+            let dir = TestDir::new(&format!("power-usb-pd-{kind}"));
+            let root = &dir.0;
+            let battery = root.join("battery");
+            let pd = root.join("charger");
+            fs::create_dir(&battery).unwrap();
+            fs::create_dir(&pd).unwrap();
+            fs::write(battery.join("type"), "Battery\n").unwrap();
+            fs::write(battery.join("present"), "1\n").unwrap();
+            fs::write(battery.join("capacity"), "80\n").unwrap();
+            fs::write(battery.join("status"), "Charging\n").unwrap();
+            fs::write(pd.join("type"), format!("{kind}\n")).unwrap();
+            fs::write(pd.join("online"), "1\n").unwrap();
+            check_growth_power_in(root, true).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            check_ac_power_in(root, true).unwrap_or_else(|e| panic!("{kind}: {e}"));
+
+            fs::write(pd.join("online"), "0\n").unwrap();
+            assert!(
+                check_ac_power_in(root, true).is_err(),
+                "{kind}: offline charger must be refused"
+            );
+
+            fs::write(pd.join("online"), "1\n").unwrap();
+            fs::write(pd.join("scope"), "Device\n").unwrap();
+            assert!(
+                check_ac_power_in(root, true).is_err(),
+                "{kind}: peripheral Device-scope supply must be ignored"
+            );
+        }
     }
 
     // ---- Minimal DER / Image4 / ZIP helpers for offline synthetic fixtures ----
