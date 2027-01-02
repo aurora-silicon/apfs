@@ -234,6 +234,32 @@ impl Isc {
         Ok(())
     }
 
+    /// After a nonce commit: set aside every generation of a group except
+    /// `keep`, in one transaction, where [`Isc::rename_policies`] puts them.
+    pub fn retire_older(&mut self, vgid: &[u8; 16], keep: &str) -> Result<()> {
+        let live = format!("{}/LocalPolicy", uuid_text(vgid));
+        let aside = format!("{live}{RETIRED}");
+        let listing = self.listing()?;
+        let Some(gens) = listing.get(vgid).filter(|g| g.contains_key(keep)) else {
+            refuse!("iSCPreboot:/{live} does not hold the new policies");
+        };
+        if stub::find(&self.volume()?, &aside)?.is_some() {
+            refuse!("iSCPreboot:/{aside} already exists");
+        }
+        let mut ops = vec![Op::Mkdir { path: aside.clone() }];
+        for (stem, parts) in gens.iter().filter(|(stem, _)| *stem != keep) {
+            for part in parts {
+                let from = path(vgid, stem, *part);
+                let to = from.replacen(&live, &aside, 1);
+                ops.push(Op::Rename { from, to });
+            }
+        }
+        let (_, cx, _) =
+            edit::apply_volume_as(&self.dev, &self.cx, Role::Preboot, self.oid, &ops, ROOT_WHEEL)?;
+        self.cx = cx;
+        Ok(())
+    }
+
     /// Remove `paths` (what [`Isc::write_new`] returned) in one transaction.
     pub fn remove(&mut self, paths: &[String]) -> Result<()> {
         if paths.is_empty() {

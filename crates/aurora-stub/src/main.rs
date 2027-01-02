@@ -1743,6 +1743,7 @@ fn policy_steps(a: Args, device: PathBuf, container: Option<[u8; 16]>) -> Result
                 uid,
             },
             phase,
+            false,
             |proposed| {
                 let target = tss::TargetIdentity {
                     ecid: isc_id.ecid,
