@@ -3,6 +3,7 @@
 
 build() {
     add_module 'apfs' || return
+    add_module 'apple_sep?'
     add_module 'xts?'
     add_module 'aes?'
 
