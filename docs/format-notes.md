@@ -180,6 +180,19 @@ exactly `apfs_root_tree_oid`, at every level of the tree.
 The accompanying hash is SHA-256 over the whole 4 KiB block, zeroed object
 header included.
 
+When macOS stages a software update on a live sealed System volume
+(`com.apple.os.update-MSUPrepareUpdate`), APFS sets `APFS_SEAL_BROKEN`
+(`0x1`) and `broken_xid` in `IntegrityMetaPhys` while leaving the previous
+booted `com.apple.os.update-<digest>` snapshot intact and sealed. The live
+volume keeps its `SEALED_VOLUME` layout (`BTNODE_HASHED | BTNODE_NOHEADER`,
+`OMAP_VAL_NOHEADER`, relative child object IDs, and physical `fext_tree`), but
+APFS stops updating cryptographic hashes on blocks modified after `broken_xid`:
+`root_tree` no longer matches `root_hash`, index entries for modified children
+carry zeroed or stale digests, and newly staged files omit `FILE_INFO` hash
+records. Readers therefore treat `APFS_SEAL_BROKEN` as an unverified read-only
+view — checking Fletcher-64 metadata/omap/`fext_tree` checksums and B-tree
+node structure, never treating the broken seal as a verified digest.
+
 ## `BTNODE_NOHEADER` keeps the header bytes, it just leaves them empty
 
 The documentation reads as though a headerless node begins directly with

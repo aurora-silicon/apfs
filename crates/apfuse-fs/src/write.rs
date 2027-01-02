@@ -472,7 +472,7 @@ impl VolumeWriter {
         let mapping = cx
             .omap_lookup(&omap, root_oid, cx.xid())?
             .ok_or(Error::NoMapping { oid: root_oid, xid: cx.xid() })?;
-        let root = cx.read_mapped(&mapping, ObjType::BTREE, None)?;
+        let root = cx.read_mapped(&mapping, ObjType::BTREE, crate::container::NodeCheck::Checksum)?;
         let tree = crate::tree::Tree::new(&ctx, root, crate::tree::ChildKind::Virtual)?;
         // The cursor is used where it was returned: moving half a kilobyte of
         // path out of the result would only copy it on the stack.
@@ -1573,7 +1573,7 @@ impl crate::tree::NodeSource for TxnSource<'_> {
         &self,
         oid: u64,
         kind: crate::tree::ChildKind,
-        _expect: Option<&[u8]>,
+        _check: crate::container::NodeCheck<'_>,
     ) -> Result<crate::sync::Arc<Block>> {
         match kind {
             crate::tree::ChildKind::Virtual => self.writer.fs_node(self.txn, oid),

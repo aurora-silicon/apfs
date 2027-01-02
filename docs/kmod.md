@@ -949,10 +949,15 @@ file-info record names the fork stream and covers expanded logical bytes.
 An embedded decmpfs payload can be entirely covered by its catalog leaf.
 Partial reads verify complete hash ranges, including padding at EOF.
 
-`seal_sha256=<64 hex digits>` requires the mount to match a root obtained
-independently. `apfuse info` reports the verified on-disk digest. The reader
-does not validate Apple's boot signatures. Kernel support currently covers
-unencrypted APFS System volumes with intact SHA-256 seals.
+`seal_sha256=<64 hex digits>` requires the mount to match an intact root
+obtained independently; a broken seal is refused. `apfuse info` reports the
+verified on-disk digest when intact, or `seal status  broken ...` when APFS
+set `APFS_SEAL_BROKEN`. When `APFS_SEAL_BROKEN` is set (for example on a live
+macOS System volume after `MSUPrepareUpdate` stages an update), both the kernel
+module and FUSE still mount the volume read-only, log that metadata, omap and
+`fext_tree` checksums are verified while catalog tree and file data hashes are
+not verified, and keep writes refused. The reader does not validate Apple's
+boot signatures.
 
 The M2 Pro kernel and FUSE compared 574,407,776 bytes across 1,176 regular-file
 paths on the System volume, plus symlink metadata, partial reads and mmap samples. The

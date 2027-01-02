@@ -286,7 +286,7 @@ impl<V: View> Reader<V> {
     /// and cover the file's contents (see `decmpfs`). Such a stream is read as
     /// it lies, and checked when it is expanded.
     fn hashed_as_expanded(&self, ino: u64, name: &[u8]) -> Result<bool> {
-        Ok(self.superblock().is_sealed()
+        Ok(self.is_seal_verified()
             && name == XATTR_RESOURCE_FORK
             && self.is_compressed(ino)?)
     }

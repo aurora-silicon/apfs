@@ -10,6 +10,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
 
+use apfuse_core::integrity::SealStatus;
 use apfuse_core::object::Oid;
 use apfuse_core::volume_select::{LookupError, VolumeSelector};
 use apfuse_core::{Error, Result};
@@ -174,6 +175,25 @@ impl Engine {
         }
         let block_size = cx.block_size() as u64;
         let session = open_session(cx.into(), slot, oid, snapshot, writable)?;
+        match session.read().published().seal_status() {
+            Some(SealStatus::Intact(_)) => {
+                crate::kinfo_once!(
+                    "apfs: volume {slot} seal verified (SHA-256 catalog tree and file data hashes checked)"
+                );
+            }
+            Some(SealStatus::Broken { broken_xid }) => {
+                if broken_xid != 0 {
+                    crate::kwarn_once!(
+                        "apfs: volume {slot} seal broken at xid {broken_xid}; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+                    );
+                } else {
+                    crate::kwarn_once!(
+                        "apfs: volume {slot} seal broken; read-only without seal verification: metadata/omap/fext checksums verified, catalog tree and file data hashes NOT verified"
+                    );
+                }
+            }
+            None => {}
+        }
         let engine = Box::new(Self {
             session,
             slot,

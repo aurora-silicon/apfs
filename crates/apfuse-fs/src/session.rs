@@ -1433,6 +1433,13 @@ impl View for Current<'_> {
         }
     }
     #[inline]
+    fn is_seal_verified(&self) -> bool {
+        match self {
+            Self::Published(v) => v.is_seal_verified(),
+            Self::Open(_) => false,
+        }
+    }
+    #[inline]
     fn read_data(&self, at: u64, buf: &mut [u8]) -> Result<()> {
         match self {
             Self::Published(v) => v.read_data(at, buf),

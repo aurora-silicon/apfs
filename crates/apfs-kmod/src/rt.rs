@@ -107,6 +107,7 @@ impl Write for Line {
 pub(crate) enum Level {
     Error = 3,
     Warning = 4,
+    Info = 6,
 }
 
 /// Not rate limited: for a line said once per mount.
@@ -114,6 +115,10 @@ const LOG_ONCE: u32 = 0x100;
 
 pub(crate) fn log(level: Level, args: fmt::Arguments<'_>) {
     log_as(level as u32, args)
+}
+
+pub(crate) fn log_once(level: Level, args: fmt::Arguments<'_>) {
+    log_as(level as u32 | LOG_ONCE, args)
 }
 
 fn log_as(level: u32, args: fmt::Arguments<'_>) {
@@ -128,6 +133,18 @@ fn log_as(level: u32, args: fmt::Arguments<'_>) {
 #[doc(hidden)]
 macro_rules! kwarn {
     ($($arg:tt)*) => { $crate::rt::log($crate::rt::Level::Warning, format_args!($($arg)*)) };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! kwarn_once {
+    ($($arg:tt)*) => { $crate::rt::log_once($crate::rt::Level::Warning, format_args!($($arg)*)) };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! kinfo_once {
+    ($($arg:tt)*) => { $crate::rt::log_once($crate::rt::Level::Info, format_args!($($arg)*)) };
 }
 
 #[macro_export]

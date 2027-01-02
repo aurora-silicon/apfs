@@ -20,14 +20,14 @@ use alloc::{
 
 use crate::sync::Arc;
 
-use apfuse_core::integrity::IntegrityMetaPhys;
+use apfuse_core::integrity::{IntegrityMetaPhys, SealStatus};
 use apfuse_core::object::{ObjType, Oid, Paddr, Xid};
 use apfuse_core::pod;
 use apfuse_core::volume::ApfsSuperblock;
 use apfuse_core::{Error, Result};
 
 use crate::block::Block;
-use crate::container::{Container, CxRef, Omap, TreeCtx};
+use crate::container::{Container, CxRef, NodeCheck, Omap, TreeCtx};
 use crate::tree::{ChildKind, NodeSource, Tree};
 
 /// One state of a volume, as much of it as reading needs.
@@ -50,6 +50,14 @@ pub trait View {
     /// The tree recording who references each run of the volume's blocks,
     /// when it has one.
     fn extentref_tree(&self) -> Result<Option<Tree<'_, dyn NodeSource + '_>>>;
+    /// Whether this view's cryptographic volume seal is intact and verified.
+    ///
+    /// Returns `false` for unsealed volumes and for sealed volumes whose
+    /// `IntegrityMetaPhys` carries `APFS_SEAL_BROKEN`.
+    #[inline]
+    fn is_seal_verified(&self) -> bool {
+        false
+    }
     /// Read file data at byte offset `at` of the container, through the
     /// volume's cipher when it has one.
     fn read_data(&self, at: u64, buf: &mut [u8]) -> Result<()>;
@@ -94,6 +102,11 @@ impl<V: View> Reader<V> {
     pub fn extentref_tree(&self) -> Result<Option<Tree<'_, dyn NodeSource + '_>>> {
         self.0.extentref_tree()
     }
+    /// Whether the volume's cryptographic seal is intact and verified.
+    #[inline]
+    pub fn is_seal_verified(&self) -> bool {
+        self.0.is_seal_verified()
+    }
 }
 
 /// A mounted APFS volume: a [`Reader`] over the checkpoint it was mounted
@@ -115,7 +128,7 @@ pub struct Mounted<'c> {
     snap_meta_tree: Option<Arc<Block>>,
     fext_tree: Option<Arc<Block>>,
     /// Seal state, present only on a sealed volume.
-    integrity: Option<(IntegrityMetaPhys, [u8; 32])>,
+    integrity: Option<(IntegrityMetaPhys, SealStatus)>,
     xid: Xid,
 }
 
@@ -301,7 +314,7 @@ impl<'c> Volume<'c> {
                 let val = cx
                     .omap_lookup(&omap, oid, xid)?
                     .ok_or(Error::NoMapping { oid, xid })?;
-                let block = cx.read_mapped(&val, ObjType::INTEGRITY_META, None)?;
+                let block = cx.read_mapped(&val, ObjType::INTEGRITY_META, NodeCheck::Checksum)?;
                 let meta = *pod::read::<IntegrityMetaPhys>(&block)
                     .ok_or(Error::Malformed("short integrity metadata"))?;
                 if meta.o.oid.get() != oid || meta.o.subtype.get() != 0 {
@@ -313,11 +326,10 @@ impl<'c> Volume<'c> {
                         bits: meta.hash_type.get() as u64,
                     });
                 }
-                let root_hash: [u8; 32] = meta
-                    .root_hash(&block)
-                    .and_then(|h| h.try_into().ok())
+                let status = meta
+                    .sha256_seal_status(&block)
                     .ok_or(Error::Malformed("unusable volume seal"))?;
-                Some((meta, root_hash))
+                Some((meta, status))
             }
         };
 
@@ -327,8 +339,12 @@ impl<'c> Volume<'c> {
                     oid: sb.root_tree_oid.get(),
                     xid,
                 })?;
-        let root_digest = integrity.as_ref().map(|(_, h)| h.as_slice());
-        let root_tree = cx.read_mapped(&root_val, ObjType::BTREE, root_digest)?;
+        let root_check = match &integrity {
+            None => NodeCheck::Checksum,
+            Some((_, SealStatus::Intact(hash))) => NodeCheck::Sha256(hash.as_slice()),
+            Some((_, SealStatus::Broken { .. })) => NodeCheck::UnverifiedNoHeader,
+        };
+        let root_tree = cx.read_mapped(&root_val, ObjType::BTREE, root_check)?;
 
         if sb.is_sealed() && !apfuse_core::integrity::valid_tree_node(&root_tree, true, true) {
             return Err(Error::Malformed("invalid sealed filesystem root"));
@@ -375,8 +391,20 @@ impl<'c> Volume<'c> {
         self.0.integrity()
     }
 
+    #[inline]
+    pub fn seal_status(&self) -> Option<SealStatus> {
+        self.0.seal_status()
+    }
+
+    /// The verified SHA-256 root digest of an intact sealed volume.
+    ///
+    /// Returns `None` when the volume is unsealed or when its seal is broken
+    /// (`APFS_SEAL_BROKEN`), so a broken seal is never accepted as a verified one.
     pub fn seal_sha256(&self) -> Option<&[u8; 32]> {
-        self.0.integrity.as_ref().map(|(_, hash)| hash)
+        match self.0.integrity.as_ref() {
+            Some((_, SealStatus::Intact(hash))) => Some(hash),
+            _ => None,
+        }
     }
 
     pub fn snap_meta_tree(&self) -> Result<Option<Tree<'_, TreeCtx<'c>>>> {
@@ -395,6 +423,11 @@ impl Mounted<'_> {
     #[inline]
     fn integrity(&self) -> Option<&IntegrityMetaPhys> {
         self.integrity.as_ref().map(|(meta, _)| meta)
+    }
+
+    #[inline]
+    pub fn seal_status(&self) -> Option<SealStatus> {
+        self.integrity.as_ref().map(|(_, status)| *status)
     }
 }
 
@@ -429,9 +462,21 @@ impl View for Mounted<'_> {
                 feature: "sealed volume hash",
                 bits: self.integrity().map_or(0, |im| im.hash_type.get() as u64),
             })?;
-        Ok(tree
+        let tree = tree
             .with_hash_size(hash_size)
-            .with_oid_base(self.sb.root_tree_oid.get()))
+            .with_oid_base(self.sb.root_tree_oid.get());
+        match self.seal_status() {
+            Some(SealStatus::Intact(_)) => Ok(tree),
+            Some(SealStatus::Broken { .. }) => Ok(tree.with_unverified_hashes()),
+            None => Err(Error::Malformed(
+                "hashed filesystem tree without integrity metadata",
+            )),
+        }
+    }
+
+    #[inline]
+    fn is_seal_verified(&self) -> bool {
+        matches!(self.seal_status(), Some(SealStatus::Intact(_)))
     }
 
     fn fext_tree(&self) -> Result<Option<Tree<'_, dyn NodeSource + '_>>> {
