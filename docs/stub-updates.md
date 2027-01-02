@@ -280,7 +280,12 @@ Not done by the tool:
 
 `update-firmware --dry-run` checks the same marker, journal and occupied-path
 preconditions as staging and prints the seven-rule audit before its operation
-list. A firmware update preserves the current Stage 1: if `boot.bin.next` or
+list. If the kernel does not support the target firmware, the required
+system firmware version is unknown, or the container lacks space, the
+preview exits with an error and omits the Recovery steps. The operation
+list remains available for diagnosis. Check the exit status before proceeding.
+
+A firmware update preserves the current Stage 1: if `boot.bin.next` or
 `step2.sh.next` exists, finish or roll back that separate update first. State
 inspection accepts existing padded objects up to the boot-object reader's
 256 MiB bound, including their full padding and variables.
