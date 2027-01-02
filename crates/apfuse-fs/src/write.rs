@@ -51,10 +51,69 @@ pub fn edit_physical_tree(
     let mut store = PhysicalStore {
         txn,
         volume,
+        subtype,
         owned: 0,
     };
     let root = edit(&mut store, root, subtype, xid, key, change, cmp)?;
     Ok((root, store.owned))
+}
+
+fn node_header(block: &Block) -> Result<ObjPhys> {
+    pod::get::<ObjPhys>(block).ok_or(Error::Malformed("short node"))
+}
+
+/// Check that a node of a physical tree is the one its parent names.
+///
+/// A checksum only says that a block is whole. When the disk confirmed a write
+/// and then lost it, the address still holds what was there before, and that
+/// is whole too. Rebuilding such a node would seal the wrong records under the
+/// right name, so nothing could find the fault any more.
+fn check_physical_node(block: &Block, at: u64) -> Result<()> {
+    let header = node_header(block)?;
+    if header.oid.get() != at || !header.storage().is_physical() {
+        return Err(Error::Malformed("physical tree node is not the one named"));
+    }
+    Ok(())
+}
+
+/// Read a node of the filesystem tree, and check that it is the one the object
+/// map names: the same object, written in the transaction the mapping is from.
+///
+/// See [`check_physical_node`] for why the checksum is not enough. A node in
+/// `moved` was written by this transaction, so there is no mapping to compare.
+fn read_fs_node(
+    txn: &Transaction,
+    omap: &Omap,
+    moved: &crate::collections::HashMap<Oid, Paddr>,
+    oid: Oid,
+) -> Result<crate::sync::Arc<Block>> {
+    let (paddr, written) = match moved.get(&oid) {
+        Some(&paddr) => (paddr, None),
+        None => {
+            let xid = txn.xid();
+            let record = txn
+                .container()
+                .omap_mapping(omap, oid, xid)?
+                .ok_or(Error::NoMapping { oid, xid })?;
+            (record.value.paddr.get(), Some(record.xid))
+        }
+    };
+    let block = txn.read(paddr)?;
+    let header = node_header(&block)?;
+    if header.oid.get() != oid
+        || !header.storage().is_virtual()
+        || header.subkind() != ObjType::FSTREE
+    {
+        return Err(Error::Malformed(
+            "filesystem tree node is not the one mapped",
+        ));
+    }
+    if written.is_some_and(|xid| header.xid.get() != xid) {
+        return Err(Error::Malformed(
+            "filesystem tree node is from another transaction",
+        ));
+    }
+    Ok(block)
 }
 
 /// A physical tree: nodes are named by their address, so rewriting one changes
@@ -64,6 +123,8 @@ struct PhysicalStore<'a> {
     /// The volume whose tally these blocks count against, or zero when the
     /// tree belongs to the container.
     volume: Oid,
+    /// What kind of tree this is, which every node of it says in its header.
+    subtype: ObjType,
     /// Net change to the blocks the volume holds. A block goes off the volume's
     /// books as soon as it is released — the container's free queue owns it
     /// from then on, even though it stays marked allocated until reclaimed.
@@ -72,7 +133,12 @@ struct PhysicalStore<'a> {
 
 impl NodeStore for PhysicalStore<'_> {
     fn fetch(&mut self, id: u64) -> Result<crate::sync::Arc<Block>> {
-        self.txn.read(id as Paddr)
+        let block = self.txn.read(id as Paddr)?;
+        check_physical_node(&block, id)?;
+        if node_header(&block)?.subkind() != self.subtype {
+            return Err(Error::Malformed("node belongs to another kind of tree"));
+        }
+        Ok(block)
     }
 
     fn replace(
@@ -170,8 +236,7 @@ impl VirtualStore<'_> {
 
 impl NodeStore for VirtualStore<'_> {
     fn fetch(&mut self, id: u64) -> Result<crate::sync::Arc<Block>> {
-        let paddr = self.locate(id)?;
-        self.txn.read(paddr)
+        read_fs_node(self.txn, &self.omap, &self.moved, id)
     }
 
     fn replace(
@@ -307,6 +372,12 @@ pub struct VolumeWriter {
     /// when the file grows, without reading disk blocks or risking stale
     /// exposure of foreign `F_PREALLOCATE` extents.
     pub(crate) prealloc: crate::collections::BTreeMap<u64, crate::runs::RunSet>,
+    /// Blocks and data streams that lost a sharer in this transaction. The
+    /// published checkpoint still shares them, so they must not be rewritten
+    /// in place before this one is published. A writer lives for one
+    /// transaction, so the next one starts with none.
+    pub(crate) unshared_blocks: crate::runs::RunSet,
+    pub(crate) unshared_streams: alloc::collections::BTreeSet<u64>,
 }
 
 /// Management operations can modify a volume without opening a catalog writer.
@@ -314,8 +385,33 @@ pub(crate) fn check_volume_write_features(sb: &ApfsSuperblock) -> Result<()> {
     if sb.unsupported_rocompat() != 0 || sb.unsupported_incompat() != 0 {
         return Err(Error::ReadOnly);
     }
+    if !sb.valid_key_upgrade_layout() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
     Ok(())
 }
+
+/// Refuse to change a volume macOS has yet to put back to a snapshot.
+///
+/// The next macOS mount finishes the revert, and that discards the volume's
+/// current state: everything written here would go with it.
+pub fn check_no_revert(cx: &Container, sb: &ApfsSuperblock) -> Result<()> {
+    let omap = cx.load_omap(sb.omap_oid.get() as Paddr)?;
+    let bits = sb.revert_to_xid.get()
+        | sb.revert_to_sblock_oid.get()
+        | omap.phys().pending_revert_min.get()
+        | omap.phys().pending_revert_max.get();
+    if bits != 0 {
+        return Err(Error::Unsupported {
+            feature: REVERT_PENDING,
+            bits,
+        });
+    }
+    Ok(())
+}
+
+/// What [`check_no_revert`] refuses with.
+pub const REVERT_PENDING: &str = "a pending revert to a snapshot";
 
 impl VolumeWriter {
     /// Open one writer and give its allocator access to the selected volume's
@@ -361,6 +457,12 @@ impl VolumeWriter {
                 bits: sb.er_state_oid.get(),
             });
         }
+        check_no_revert(cx, &sb)?;
+        if sb.has_key_upgrade_tree() {
+            let paddr = sb.key_upgrade_tree_oid.get() as Paddr;
+            let block = cx.read_checked(paddr, ObjType::BTREE)?;
+            validate_key_upgrade_root(paddr, &block)?;
+        }
         let omap_header = sb.omap_oid.get() as Paddr;
         let omap = cx.load_omap(omap_header)?;
         // Catalog keys sort by object ID first. One descent to the rightmost
@@ -405,6 +507,8 @@ impl VolumeWriter {
             superblock_at: None,
             time: None,
             prealloc: crate::collections::BTreeMap::new(),
+            unshared_blocks: crate::runs::RunSet::new(),
+            unshared_streams: alloc::collections::BTreeSet::new(),
         })
     }
 
@@ -675,8 +779,8 @@ impl VolumeWriter {
         mut cmp: impl FnMut(&[u8]) -> Ordering,
         inspect: impl FnOnce(&[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
-        let root = txn.read(self.locate(txn, self.sb.root_tree_oid.get())?)?;
-        let (leaf, info) = find_leaf(root, &mut cmp, |child| txn.read(self.locate(txn, child)?))?;
+        let root = self.fs_root_block(txn)?;
+        let (leaf, info) = find_leaf(root, &mut cmp, |child| self.fs_node(txn, child))?;
         exact_value(&leaf, &info, &mut cmp)?
             .map(inspect)
             .transpose()
@@ -754,6 +858,88 @@ impl VolumeWriter {
             txn.free_owned(at, 1, self.volume_oid)?;
         }
         self.note_owned_blocks(-(nodes.len() as i64))
+    }
+
+    /// Number of blocks needed to deep-copy this volume's physical key-upgrade
+    /// tree on snapshot creation, or zero when the volume has none.
+    pub(crate) fn key_upgrade_tree_node_budget(&self, txn: &Transaction) -> Result<u64> {
+        if !self.sb.valid_key_upgrade_layout() {
+            return Err(Error::Malformed("invalid key-upgrade tree layout"));
+        }
+        let root = self.sb.key_upgrade_tree_oid.get() as Paddr;
+        if root == 0 {
+            return Ok(0);
+        }
+        let block = txn.read(root)?;
+        let info = validate_key_upgrade_root(root, &block)?;
+        let count = info.node_count.get();
+        if count == 0 || count > txn.container().block_count() {
+            return Err(Error::Malformed("key-upgrade tree node count out of range"));
+        }
+        Ok(count)
+    }
+
+    /// Deep-copy the volume's physical key-upgrade rolling B-tree (`incompat
+    /// 0x40`, `o_subtype = 0x20`) into newly allocated physical blocks.
+    ///
+    /// Validates the entire source tree before allocating any blocks, then
+    /// copies nodes post-order so every internal child pointer is rewritten to
+    /// its newly allocated child block and each node's `o_oid`, `o_xid`, and
+    /// Fletcher-64 checksum are updated.
+    pub(crate) fn deep_copy_key_upgrade_tree(
+        &mut self,
+        txn: &mut Transaction,
+        old_root: Paddr,
+    ) -> Result<Paddr> {
+        use alloc::collections::BTreeMap;
+
+        if old_root == 0 {
+            return Err(Error::Malformed("missing key-upgrade tree root"));
+        }
+        let (info, nodes) = key_upgrade_tree_nodes(old_root, |at| txn.read(at))?;
+        let xid = txn.xid();
+        let mut remapped: BTreeMap<Paddr, Paddr> = BTreeMap::new();
+
+        // `nodes` is pre-order (every parent before its children), so
+        // iterating in reverse allocates and maps every child before its parent.
+        for &old_paddr in nodes.iter().rev() {
+            let src = txn.read(old_paddr)?;
+            let node = node_view(&src, &info)?;
+            let new_paddr = txn.alloc(1)?;
+            let mut dst = txn.take_block();
+            dst.copy_from_slice(&src);
+            {
+                let hdr = pod::read_mut::<ObjPhys>(&mut dst)
+                    .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+                hdr.oid = U64::new(new_paddr as u64);
+                hdr.xid = U64::new(xid);
+            }
+            if !node.is_leaf() {
+                for i in 0..node.len() {
+                    let old_child = node
+                        .child(i)
+                        .ok_or(Error::Malformed("key-upgrade index child missing"))?
+                        as Paddr;
+                    let &new_child = remapped
+                        .get(&old_child)
+                        .ok_or(Error::Malformed("key-upgrade child missing from copy map"))?;
+                    let range = node
+                        .value_range(i)
+                        .filter(|r| r.len() == apfuse_core::btree::CHILD_PTR_LEN)
+                        .ok_or(Error::Malformed("invalid key-upgrade index child slot"))?;
+                    dst[range].copy_from_slice(pod::as_bytes(&U64::new(new_child as u64)));
+                }
+            }
+            apfuse_core::checksum::seal(&mut dst);
+            txn.stage(new_paddr, dst)?;
+            remapped.insert(old_paddr, new_paddr);
+        }
+
+        self.note_owned_blocks(nodes.len() as i64)?;
+        remapped
+            .get(&old_root)
+            .copied()
+            .ok_or(Error::Malformed("key-upgrade tree root missing after copy"))
     }
 
     /// Every mapping in the volume's object map, oldest transaction first.
@@ -942,8 +1128,12 @@ impl VolumeWriter {
 
     /// The filesystem tree's root block, mid-transaction.
     pub fn fs_root_block(&self, txn: &Transaction) -> Result<crate::sync::Arc<Block>> {
-        let paddr = self.locate(txn, self.sb.root_tree_oid.get())?;
-        txn.read(paddr)
+        self.fs_node(txn, self.sb.root_tree_oid.get())
+    }
+
+    /// A node of the filesystem tree, mid-transaction.
+    pub(crate) fn fs_node(&self, txn: &Transaction, oid: Oid) -> Result<crate::sync::Arc<Block>> {
+        read_fs_node(txn, &self.omap, &self.moved, oid)
     }
 
     /// How many more blocks the volume's quota lets it own, counting what
@@ -1172,6 +1362,92 @@ fn exact_value<'b>(
     )
 }
 
+fn validate_key_upgrade_root(root: Paddr, block: &Block) -> Result<BtreeInfo> {
+    let hdr = pod::read::<ObjPhys>(block)
+        .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+    if !hdr.storage().is_physical()
+        || hdr.oid.get() != root as u64
+        || hdr.kind() != ObjType::BTREE
+        || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+    {
+        return Err(Error::Malformed("invalid key-upgrade tree header"));
+    }
+    let info = tree_info(block)?;
+    if info.fixed.key_size.get() != 8
+        || info.fixed.val_size.get() != 24
+        || info.is_hashed()
+        || info.child_noheader()
+    {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
+    let node = node_view(block, &info)?;
+    if !node.is_root() || !node.is_fixed() {
+        return Err(Error::Malformed("invalid key-upgrade tree layout"));
+    }
+    Ok(info)
+}
+
+/// Every node of a physical key-upgrade rolling B-tree (`incompat 0x40`,
+/// `o_subtype = 0x20`, fixed 8-byte keys / 24-byte values), validated in full.
+pub(crate) fn key_upgrade_tree_nodes(
+    root: Paddr,
+    mut read: impl FnMut(Paddr) -> Result<crate::sync::Arc<Block>>,
+) -> Result<(BtreeInfo, Vec<Paddr>)> {
+    if root == 0 {
+        return Err(Error::Malformed("missing key-upgrade tree root"));
+    }
+    let root_block = read(root)?;
+    let info = validate_key_upgrade_root(root, &root_block)?;
+    let nodes = physical_tree_nodes(root, |at| {
+        let block = read(at)?;
+        let expected = if at == root {
+            ObjType::BTREE
+        } else {
+            ObjType::BTREE_NODE
+        };
+        let hdr = pod::read::<ObjPhys>(&block)
+            .ok_or(Error::Malformed("short key-upgrade tree header"))?;
+        if !hdr.storage().is_physical()
+            || hdr.oid.get() != at as u64
+            || hdr.kind() != expected
+            || hdr.subkind() != ObjType::KEY_UPGRADE_TREE
+        {
+            return Err(Error::Malformed("invalid key-upgrade tree node"));
+        }
+        let node = node_view(&block, &info)?;
+        if !node.is_fixed() {
+            return Err(Error::Malformed("non-fixed key-upgrade tree node"));
+        }
+        if node.len() > node.capacity() {
+            return Err(Error::Malformed("key-upgrade tree node key count exceeds table"));
+        }
+        if !node.is_leaf() {
+            let mut slots = Vec::with_capacity(node.len());
+            for i in 0..node.len() {
+                let child = node
+                    .child(i)
+                    .ok_or(Error::Malformed("key-upgrade index child missing"))?;
+                let range = node
+                    .value_range(i)
+                    .ok_or(Error::Malformed("invalid key-upgrade index child slot"))?;
+                if child == 0 || range.len() != apfuse_core::btree::CHILD_PTR_LEN {
+                    return Err(Error::Malformed("invalid key-upgrade index child pointer"));
+                }
+                slots.push((range.start, range.end));
+            }
+            slots.sort_unstable_by_key(|&(start, _)| start);
+            if slots.windows(2).any(|w| w[0].1 > w[1].0) {
+                return Err(Error::Malformed("overlapping key-upgrade index child slots"));
+            }
+        }
+        Ok(block)
+    })?;
+    if info.node_count.get() != nodes.len() as u64 {
+        return Err(Error::Malformed("key-upgrade tree node count mismatch"));
+    }
+    Ok((info, nodes))
+}
+
 /// Every node of a physical tree, each parent before its children.
 ///
 /// A node reached a second time is an error: a tree whose index nodes share a
@@ -1299,14 +1575,17 @@ impl crate::tree::NodeSource for TxnSource<'_> {
         kind: crate::tree::ChildKind,
         _expect: Option<&[u8]>,
     ) -> Result<crate::sync::Arc<Block>> {
-        let paddr = match kind {
-            crate::tree::ChildKind::Virtual => self.writer.locate(self.txn, oid)?,
-            crate::tree::ChildKind::Physical => oid as Paddr,
-            crate::tree::ChildKind::Ephemeral => {
-                return Err(Error::Malformed("ephemeral node in a volume tree"));
+        match kind {
+            crate::tree::ChildKind::Virtual => self.writer.fs_node(self.txn, oid),
+            crate::tree::ChildKind::Physical => {
+                let block = self.txn.read(oid as Paddr)?;
+                check_physical_node(&block, oid)?;
+                Ok(block)
             }
-        };
-        self.txn.read(paddr)
+            crate::tree::ChildKind::Ephemeral => {
+                Err(Error::Malformed("ephemeral node in a volume tree"))
+            }
+        }
     }
 }
 

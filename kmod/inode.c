@@ -5,6 +5,7 @@
  */
 #include <linux/blk_types.h>
 #include <linux/blkdev.h>
+#include <linux/capability.h>
 #include <linux/fs.h>
 #include <linux/fileattr.h>
 #include <linux/mm.h>
@@ -30,7 +31,6 @@ static void apfs_inode_init_once(void *p)
 	INIT_LIST_HEAD(&ai->resv_list);
 	spin_lock_init(&ai->ioend_lock);
 	INIT_LIST_HEAD(&ai->ioends);
-	INIT_WORK(&ai->ioend_work, apfs_end_io);
 }
 
 int apfs_init_inode_cache(void)
@@ -60,6 +60,8 @@ struct inode *apfs_alloc_inode(struct super_block *sb)
 	ai->writable = false;
 	ai->parked = false;
 	ai->dio_ctx = NULL;
+	/* Not in the constructor: debugobjects forgets the work on free. */
+	INIT_WORK(&ai->ioend_work, apfs_end_io);
 	atomic64_set(&ai->extent_seq, 0);
 	atomic_set(&ai->remapping, 0);
 	return &ai->vfs_inode;
@@ -268,22 +270,28 @@ int apfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 }
 
 /*
- * `chattr`: the immutable, append-only and no-dump flags, which APFS keeps as
- * BSD flags. Compression can be reported but not asked for.
+ * `chattr`: the immutable, append-only and no-dump flags (stored as APFS BSD
+ * flags), plus `FS_COMPR_FL` to compress or decompress a regular file using
+ * APFS `decmpfs` LZVN.
  */
 int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 		      struct file_kattr *fa)
 {
 	struct inode *inode = d_inode(dentry);
-	u32 compressed = APFS_I(inode)->flags & APFS_INODE_COMPRESSED;
+	struct apfs_inode_info *ai = APFS_I(inode);
+	u32 cur_flags = READ_ONCE(ai->flags);
+	bool compressed = cur_flags & APFS_INODE_COMPRESSED;
+	bool want_compr = fa->flags & FS_COMPR_FL;
 	struct apfs_setattr attr = { .valid = APFS_SET_FLAGS | APFS_SET_CTIME };
 	struct apfs_inode_attr out;
-	int err;
+	struct apfs_time now;
+	u32 cur_other = cur_flags & (APFS_INODE_IMMUTABLE |
+				     APFS_INODE_APPEND |
+				     APFS_INODE_NODUMP);
+	int err = 0;
 
 	if (fileattr_has_fsx(fa) ||
 	    fa->flags & ~(FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_COMPR_FL))
-		return -EOPNOTSUPP;
-	if (!!(fa->flags & FS_COMPR_FL) != !!compressed)
 		return -EOPNOTSUPP;
 	if (fa->flags & FS_IMMUTABLE_FL)
 		attr.flags |= APFS_INODE_IMMUTABLE;
@@ -291,7 +299,74 @@ int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 		attr.flags |= APFS_INODE_APPEND;
 	if (fa->flags & FS_NODUMP_FL)
 		attr.flags |= APFS_INODE_NODUMP;
-	attr.ctime = apfs_time(current_time(inode));
+
+	if (IS_IMMUTABLE(inode) || IS_APPEND(inode)) {
+		if (!capable(CAP_LINUX_IMMUTABLE))
+			return -EPERM;
+		if (want_compr != compressed &&
+		    (attr.flags & (APFS_INODE_IMMUTABLE | APFS_INODE_APPEND)))
+			return -EPERM;
+	}
+
+	now = apfs_time(current_time(inode));
+
+	if (want_compr != compressed) {
+		bool denied = false;
+
+		if (!S_ISREG(inode->i_mode))
+			return -EOPNOTSUPP;
+		if (want_compr) {
+			if (IS_SWAPFILE(inode))
+				return -EBUSY;
+			if (mapping_deny_writable(inode->i_mapping))
+				return -EBUSY;
+			denied = true;
+		}
+		inode_dio_wait(inode);
+		apfs_hold_readers(inode);
+		if (want_compr) {
+			err = filemap_write_and_wait(inode->i_mapping);
+			/*
+			 * Drop all iomap-owned folios (which carry
+			 * iomap_folio_state in folio->private on
+			 * 16K-page kernels) while apfs_aops is still
+			 * active, before switching mapping->a_ops to
+			 * apfs_copy_aops.
+			 */
+			if (!err)
+				err = invalidate_inode_pages2(inode->i_mapping);
+		}
+		if (!err)
+			err = apfs_retry_nospc(inode->i_sb,
+				apfs_engine_set_compressed(APFS_ENGINE(inode),
+							   inode->i_ino,
+							   want_compr, now,
+							   &out));
+		if (!err) {
+			atomic64_inc_return(&ai->extent_seq);
+			if (want_compr) {
+				apfs_after_compress(inode, &out);
+			} else {
+				apfs_after_expand(inode, &out);
+				if (out.flags & APFS_INODE_WRITABLE)
+					WRITE_ONCE(ai->writable, true);
+			}
+			apfs_refresh(inode, &out);
+			inode_set_ctime_to_ts(inode, apfs_timespec(out.ctime));
+			apfs_changed(inode->i_sb);
+		}
+		apfs_release_readers(inode);
+		if (denied) {
+			smp_mb__before_atomic();
+			mapping_allow_writable(inode->i_mapping);
+		}
+		if (err)
+			return err;
+		if (attr.flags == cur_other)
+			return 0;
+	}
+
+	attr.ctime = now;
 	scoped_guard(apfs_nofs)
 		err = apfs_engine_setattr(APFS_ENGINE(inode), inode->i_ino,
 					  &attr, &out);
@@ -304,9 +379,9 @@ int apfs_fileattr_set(apfs_idmap_t *idmap, struct dentry *dentry,
 }
 
 /*
- * A new length. The page cache is cut first, and the tail of the block the
- * file will end in is cleared there, so the engine only records the length:
- * it writes nothing the page cache might still hold.
+ * A new length. The engine only records it: it writes nothing the page cache
+ * might still hold. The tail of the block the file ends in is cleared through
+ * the page cache, before the file grows over it, or once it has been cut.
  */
 static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		       struct apfs_setattr *attr, struct apfs_inode_attr *out)
@@ -317,15 +392,26 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 	bool progressed = false;
 	int err;
 
-	err = apfs_zero_tail(inode, min(newsize, oldsize), max(newsize, oldsize));
-	if (err)
-		return err;
+	if (newsize > oldsize) {
+		err = apfs_zero_tail(inode, oldsize, newsize);
+		if (err)
+			return err;
+	}
 	if (newsize < oldsize) {
+		/*
+		 * No writeback may start between the wait and the new length: it
+		 * would record the old one after the engine has cut the file.
+		 * Nor before the engine has agreed: it would drop the dirty data
+		 * past the new length, which a refusal brings back.
+		 */
+		mutex_lock(&APFS_I(inode)->wb_lock);
 		err = filemap_fdatawait_range(inode->i_mapping,
 					      round_down(newsize, bs),
 					      oldsize - 1);
-		if (err)
+		if (err) {
+			mutex_unlock(&APFS_I(inode)->wb_lock);
 			return err;
+		}
 		i_size_write(inode, newsize);
 	}
 	attr->valid |= APFS_SET_SIZE;
@@ -334,6 +420,11 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 		err = apfs_retry_nospc(inode->i_sb,
 				       apfs_engine_setattr(engine, inode->i_ino,
 							   attr, out));
+		if (!progressed && newsize < oldsize) {
+			if (err && err != -EAGAIN)
+				i_size_write(inode, oldsize);
+			mutex_unlock(&APFS_I(inode)->wb_lock);
+		}
 		if (!err || err == -EAGAIN) {
 			progressed = true;
 			atomic64_inc_return(&APFS_I(inode)->extent_seq);
@@ -351,13 +442,17 @@ static int apfs_resize(struct inode *inode, struct iattr *iattr,
 					      round_up(newsize, bs), U64_MAX);
 		mutex_unlock(&APFS_I(inode)->wb_lock);
 	}
-	if (err) {
-		if (!progressed && newsize < oldsize)
-			i_size_write(inode, oldsize);
+	if (err)
 		return err;
-	}
 	if (newsize >= oldsize)
 		truncate_setsize(inode, newsize);
+	else
+		/*
+		 * Not sooner, as a refusal brings these bytes back. The file is
+		 * cut now, so a failure here is none of the caller's: whatever
+		 * makes the file longer clears the tail first, or drops it.
+		 */
+		apfs_zero_tail(inode, newsize, oldsize);
 	return 0;
 }
 
@@ -479,6 +574,11 @@ int apfs_setattr(apfs_idmap_t *idmap, struct dentry *dentry,
 				  !IS_ALIGNED(min(iattr->ia_size, oldsize),
 					      i_blocksize(inode));
 
+		/*
+		 * Clearing the tail dirties data. Before the invalidate lock,
+		 * which a write's source buffer may fault on.
+		 */
+		guard(percpu_read)(&APFS_SB(inode->i_sb)->dirty_write_sem);
 		if (tail_write ||
 		    (iattr->ia_size &&
 		     (READ_ONCE(APFS_I(inode)->flags) & APFS_INODE_COMPRESSED))) {

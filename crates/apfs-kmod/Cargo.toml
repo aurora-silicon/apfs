@@ -17,7 +17,8 @@ doctest = false
 bench = false
 
 [features]
-# Off in distribution builds until the on-disk layout has hardware coverage.
+# Enabled by default; requires explicit -o rw,experiment,own_keys at mount.
+default = ["own-keys"]
 own-keys = []
 
 [dependencies]

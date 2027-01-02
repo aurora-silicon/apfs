@@ -10,6 +10,34 @@ use std::sync::Arc;
 use apfuse_core::volume_select::{VolumeSelector, parse_uuid};
 use apfuse_fs::{Container, Device};
 
+struct ContainerSource {
+    dev: Arc<dyn Device>,
+    tier2: Option<Arc<dyn Device>>,
+}
+
+impl ContainerSource {
+    fn open(&self) -> apfuse_core::Result<Container> {
+        match &self.tier2 {
+            Some(t2) => apfuse_fs::keybag::open_fusion(Arc::clone(&self.dev), Arc::clone(t2)),
+            None => apfuse_fs::keybag::open(Arc::clone(&self.dev)),
+        }
+    }
+
+    fn open_selected(
+        &self,
+        selector: VolumeSelector,
+    ) -> apfuse_core::Result<(Container, usize)> {
+        match &self.tier2 {
+            Some(t2) => apfuse_fs::keybag::open_selected_fusion(
+                Arc::clone(&self.dev),
+                Arc::clone(t2),
+                selector,
+            ),
+            None => apfuse_fs::keybag::open_selected(Arc::clone(&self.dev), selector),
+        }
+    }
+}
+
 struct VolumeTarget {
     device: Arc<dyn Device>,
     selector: VolumeSelector,
@@ -33,6 +61,8 @@ fn usage() -> ExitCode {
          --password=<pass>     unlock an encrypted container\n  \
          --password_file=<p>   read it from a file, or from stdin as `-`\n  \
          --partition=<N>       select GPT entry N in a regular disk image (1-based)\n  \
+         --tier2=<image>       secondary (tier-2) device/image of a Fusion container (read-only)\n  \
+         --tier2-partition=<N> select GPT entry N in --tier2 (1-based)\n  \
          --volume_uuid=<uuid>  identify the APFS volume (may also pin a slot)\n  \
          --volume=<slot>       select an APFS volume slot for volume operations\n  \
          dump <image>          walk every filesystem tree record\n  \
@@ -61,9 +91,9 @@ fn usage() -> ExitCode {
          snapshot list <image>            what the volume has been frozen as\n  \
          snapshot create <name> <image>   freeze the volume under a name\n  \
          snapshot delete <name> <image>   let a snapshot go\n  \
-         format [--name=N] [--role=R] [--case-sensitive] [--block-size=B] [--blocks=N] [--max-volumes=M] [--uuid=U] <image>\n  \
+         format [--name=N] [--role=R] [--case-sensitive] [--block-size=B] [--blocks=N] [--max-volumes=M] [--uuid=U] [--force] <image>\n  \
          volume create <name> [--role=R] [--group=U|--group-with=S|U] [--case-sensitive] [--reserve=N] [--quota=N] [--uuid=U] <image>\n  \
-         volume delete (--volume=SLOT|--volume_uuid=UUID) <image>\n  \
+         volume delete (--volume=SLOT|--volume_uuid=UUID) [--force] <image>\n  \
          resize <blocks> <image>          grow or shrink a container to <blocks> blocks\n"
     );
     ExitCode::from(2)
@@ -157,6 +187,11 @@ fn main() -> ExitCode {
             "under" => cmd == "walk" && value.is_some(),
             "snapshot" | "seal_sha256" => cmd == "cat" && value.is_some_and(|s| !s.is_empty()),
             "partition" => cmd != "xart-map" && value.is_some(),
+            "tier2" | "tier2-partition" => {
+                !writable
+                    && !matches!(cmd.as_str(), "xart-map" | "bench" | "snapshot")
+                    && value.is_some_and(|s| !s.is_empty())
+            }
             "volume" | "volume_uuid" => volume_command && value.is_some(),
             "password" | "password_file" => value.is_some(),
             "block-size" | "blocks" | "max-volumes" | "name" => {
@@ -168,6 +203,11 @@ fn main() -> ExitCode {
             }
             "case-sensitive" => {
                 (cmd == "format" || (cmd == "volume" && volume_subcmd == Some("create")))
+                    && value.is_none()
+            }
+            "force" => {
+                (cmd == "format"
+                    || (cmd == "volume" && matches!(volume_subcmd, Some("delete" | "rm"))))
                     && value.is_none()
             }
             "group" | "group-with" | "reserve" | "quota" => {
@@ -251,6 +291,17 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    let tier2_partition = match flag_value("tier2-partition") {
+        Some(value) => match value.parse::<std::num::NonZeroU32>() {
+            Ok(n) => Some(n.get()),
+            Err(_) => return usage(),
+        },
+        None => None,
+    };
+    let tier2_path = flag_value("tier2");
+    if tier2_partition.is_some() && tier2_path.is_none() {
+        return usage();
+    }
     let dev = match apfuse_fs::partition::open_target(
         std::path::Path::new(&path),
         !writable,
@@ -261,6 +312,24 @@ fn main() -> ExitCode {
             eprintln!("apfuse: {path}: {e}");
             return ExitCode::FAILURE;
         }
+    };
+    let tier2 = match tier2_path {
+        Some(ref t2) => match apfuse_fs::partition::open_target(
+            std::path::Path::new(t2),
+            true,
+            tier2_partition,
+        ) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("apfuse: {t2}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let source = ContainerSource {
+        dev: Arc::clone(&dev),
+        tier2: tier2.clone(),
     };
 
     let target_volume = VolumeTarget {
@@ -292,23 +361,24 @@ fn main() -> ExitCode {
     }
 
     let result = match cmd.as_str() {
-        "info" => info(dev),
+        "info" => info(&source),
         "xart-map" => xart_map(dev, &path),
-        "dump" => dump(dev, (slot.is_some() || uuid.is_some()).then_some(selector)),
-        "hashes" => hashes(dev),
-        "verify" => verify(dev),
+        "dump" => dump(&source, (slot.is_some() || uuid.is_some()).then_some(selector)),
+        "hashes" => hashes(&source),
+        "verify" => verify(&source),
         "walk" => walk::walk(
             dev,
             walk::Options {
+                tier2,
                 selector,
                 xattrs: !has("no-xattrs"),
                 content: !has("no-content"),
                 under: flag_value("under"),
             },
         ),
-        "omap" => omap(dev),
-        "keybag" => keybag(dev, (positional.len() == 2).then(|| positional[0].clone())),
-        "space" if has("check-allocation") => Container::open(dev).and_then(|cx| {
+        "omap" => omap(&source),
+        "keybag" => keybag(&source, (positional.len() == 2).then(|| positional[0].clone())),
+        "space" if has("check-allocation") => source.open().and_then(|cx| {
             let chunks = apfuse_fs::allocator::Allocator::check_allocation(&cx)?;
             println!(
                 "allocation maps verified: {chunks} chunks at checkpoint {}",
@@ -316,7 +386,7 @@ fn main() -> ExitCode {
             );
             Ok(())
         }),
-        "space" => space(dev),
+        "space" => space(&source),
         "commit" => commit(dev),
         "create" | "mkdir" => {
             let (Some(mode), Some(target)) = (positional.first(), positional.get(1)) else {
@@ -401,7 +471,7 @@ fn main() -> ExitCode {
                 max_file_systems,
                 initial_volume,
             };
-            format_cmd(dev, opts)
+            format_cmd(dev, opts, has("force"))
         }
         "volume" => match volume_subcmd {
             Some("create") => {
@@ -461,7 +531,7 @@ fn main() -> ExitCode {
                 if slot.is_none() && uuid.is_none() {
                     return usage();
                 }
-                volume_delete_cmd(dev, selector)
+                volume_delete_cmd(dev, selector, has("force"))
             }
             _ => return usage(),
         },
@@ -500,7 +570,7 @@ fn main() -> ExitCode {
             let Some(target) = positional.first() else {
                 return usage();
             };
-            cat(dev, target.clone(), selector, snapshot.as_deref(), pin)
+            cat(&source, target.clone(), selector, snapshot.as_deref(), pin)
         }
         "truncate" => {
             let (Some(size), Some(target)) = (positional.first(), positional.get(1)) else {
@@ -645,12 +715,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn info(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
-    let cx = apfuse_fs::keybag::open(dev)?;
+fn info(source: &ContainerSource) -> apfuse_core::Result<()> {
+    let cx = source.open()?;
     let sb = cx.superblock();
     println!("container");
     println!("  block size   {}", cx.block_size());
     println!("  blocks       {}", sb.block_count.get());
+    if sb.is_fusion() {
+        println!("  fusion uuid  {}", fmt_uuid(&sb.fusion_uuid));
+        println!("  tier2 blocks {}", cx.tier2_block_count());
+        println!("  fusion mt    {}", sb.fusion_mt_oid.get());
+        println!("  fusion wbc   {}", sb.fusion_wbc_oid.get());
+        println!("  redirects    {}", cx.fusion_redirect_count());
+    }
     println!("  uuid         {}", fmt_uuid(&sb.uuid));
     println!("  xid          {}", cx.xid());
     println!("  features     {:#x}", sb.features.get());
@@ -948,19 +1025,19 @@ fn xart_map(dev: Arc<dyn Device>, source: &str) -> apfuse_core::Result<()> {
     Ok(())
 }
 
-fn dump(dev: Arc<dyn Device>, selected: Option<VolumeSelector>) -> apfuse_core::Result<()> {
+fn dump(source: &ContainerSource, selected: Option<VolumeSelector>) -> apfuse_core::Result<()> {
     use apfuse_core::jrec::{self, RecType};
     use apfuse_core::pod;
     use apfuse_fs::Volume;
 
     let (cx, volumes) = match selected {
         Some(selector) => {
-            let (cx, slot) = apfuse_fs::keybag::open_selected(dev, selector)?;
+            let (cx, slot) = source.open_selected(selector)?;
             let oid = cx.volume_oid(slot)?;
             (cx, vec![(slot, oid)])
         }
         None => {
-            let cx = apfuse_fs::keybag::open(dev)?;
+            let cx = source.open()?;
             let slots = cx.volume_slots();
             (cx, slots)
         }
@@ -1244,10 +1321,10 @@ fn uuid_string(uuid: &[u8; 16]) -> String {
 }
 
 /// Show what an encrypted container keeps in its keybags.
-fn keybag(dev: Arc<dyn Device>, password: Option<String>) -> apfuse_core::Result<()> {
+fn keybag(source: &ContainerSource, password: Option<String>) -> apfuse_core::Result<()> {
     use apfuse_fs::keybag::{Keybag, tag};
 
-    let cx = apfuse_fs::keybag::open(dev)?;
+    let cx = source.open()?;
     let sb = cx.superblock();
     let range = sb.keylocker;
     if range.block_count.get() == 0 {
@@ -1382,7 +1459,7 @@ fn write_file(
 
 /// Print a file's contents.
 fn cat(
-    dev: Arc<dyn Device>,
+    source: &ContainerSource,
     path: String,
     selector: VolumeSelector,
     snapshot: Option<&str>,
@@ -1390,7 +1467,7 @@ fn cat(
 ) -> apfuse_core::Result<()> {
     use std::io::Write;
 
-    let (cx, volume) = apfuse_fs::keybag::open_selected(dev, selector)?;
+    let (cx, volume) = source.open_selected(selector)?;
     let volume_oid = cx.volume_oid(volume)?;
     let vol = match snapshot {
         Some(name) => {
@@ -1443,11 +1520,11 @@ fn cat(
 
 /// Report the container's allocation state, cross-checking the summary counts
 /// against the chunk table and the bitmaps themselves.
-fn space(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
+fn space(source: &ContainerSource) -> apfuse_core::Result<()> {
     use apfuse_core::spaceman::{SD_MAIN, SD_TIER2};
     use apfuse_fs::space::SpaceMap;
 
-    let cx = apfuse_fs::keybag::open(dev)?;
+    let cx = source.open()?;
     let sm = cx.spaceman()?;
     println!("space manager");
     println!("  block size       {}", sm.block_size.get());
@@ -1513,13 +1590,13 @@ fn space(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
 }
 
 /// Dump object map entries, which is where a wrong tree descent shows up first.
-fn omap(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
+fn omap(source: &ContainerSource) -> apfuse_core::Result<()> {
     use apfuse_core::omap::{OmapKey, OmapVal};
     use apfuse_core::pod;
     use apfuse_fs::container::TreeCtx;
     use apfuse_fs::tree::{ChildKind, Tree};
 
-    let cx = apfuse_fs::keybag::open(dev)?;
+    let cx = source.open()?;
     let mut maps = vec![("container".to_string(), cx.omap().clone())];
     for (slot, oid) in cx.volume_slots() {
         match apfuse_fs::Volume::superblock_of(&cx, oid, cx.xid())
@@ -1678,12 +1755,12 @@ fn check_rebuild(
 
 /// Recompute everything this driver derives and compare it with what macOS
 /// wrote. A clean run means the two agree on every record in the image.
-fn verify(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
+fn verify(source: &ContainerSource) -> apfuse_core::Result<()> {
     use apfuse_core::jrec::{self, RecType};
     use apfuse_core::unicode;
     use apfuse_fs::Volume;
 
-    let cx = apfuse_fs::keybag::open(dev)?;
+    let cx = source.open()?;
     let mut failures = 0usize;
     for (slot, oid) in cx.volume_slots() {
         let vol = Volume::open(&cx, oid)?;
@@ -1736,12 +1813,12 @@ fn verify(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
 
 /// Emit `hash<TAB>hex-name` for every directory entry, for offline analysis of
 /// the name hashing rules against what macOS actually wrote.
-fn hashes(dev: Arc<dyn Device>) -> apfuse_core::Result<()> {
+fn hashes(source: &ContainerSource) -> apfuse_core::Result<()> {
     use apfuse_core::jrec::{self, RecType};
     use apfuse_fs::Volume;
     use std::fmt::Write as _;
 
-    let cx = apfuse_fs::keybag::open(dev)?;
+    let cx = source.open()?;
     for (_, oid) in cx.volume_slots() {
         let vol = Volume::open(&cx, oid)?;
         if !vol.superblock().has_hashed_drec() {
@@ -1849,10 +1926,39 @@ fn snapshot_delete(target: VolumeTarget, name: String) -> apfuse_core::Result<()
     Ok(())
 }
 
+/// What the start of a device already holds, if anything.
+///
+/// Partition tables, volume headers and file systems all keep something in the
+/// first 128 KiB, the furthest being the btrfs superblock at 64 KiB.
+fn contents(dev: &dyn Device) -> apfuse_core::Result<Option<&'static str>> {
+    let len = dev.size().unwrap_or(0).min(128 * 1024) as usize;
+    let mut head = vec![0u8; len];
+    dev.read_at(0, &mut head)
+        .map_err(|_| apfuse_core::Error::Io)?;
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    Ok(if at(32, b"NXSB") {
+        Some("an APFS container")
+    } else if at(512, b"EFI PART") || at(4096, b"EFI PART") {
+        Some("a partition table")
+    } else if head.iter().any(|&b| b != 0) {
+        Some("data")
+    } else {
+        None
+    })
+}
+
 fn format_cmd(
     dev: Arc<dyn Device>,
     opts: apfuse_fs::manage::FormatOptions,
+    force: bool,
 ) -> apfuse_core::Result<()> {
+    if !force && let Some(what) = contents(&*dev)? {
+        eprintln!(
+            "apfuse: this device already holds {what}, and formatting it would destroy that; \
+             pass --force if that is what you want"
+        );
+        return Err(apfuse_core::Error::Exists);
+    }
     let cx = apfuse_fs::manage::format_container(dev, opts)?;
     println!(
         "formatted container {} ({} blocks of {} bytes, {} volumes)",
@@ -1882,11 +1988,41 @@ fn volume_create_cmd(
     Ok(())
 }
 
-fn volume_delete_cmd(dev: Arc<dyn Device>, selector: VolumeSelector) -> apfuse_core::Result<()> {
+fn volume_delete_cmd(
+    dev: Arc<dyn Device>,
+    selector: VolumeSelector,
+    force: bool,
+) -> apfuse_core::Result<()> {
+    use apfuse_core::volume_select::LookupError;
     let cx = Arc::new(apfuse_fs::keybag::open(dev)?);
+    let (slot, _) = selector
+        .resolve(cx.superblock(), |slot, _| {
+            Ok(apfuse_fs::Volume::superblock_in_slot(&cx, slot)?.vol_uuid)
+        })
+        .map_err(|e| match e {
+            LookupError::NotFound => apfuse_core::Error::NotFound,
+            LookupError::DuplicateUuid => apfuse_core::Error::Malformed("duplicate volume UUID"),
+            LookupError::Read(err) => err,
+        })?;
+    let sb = apfuse_fs::Volume::superblock_in_slot(&cx, slot)?;
+    let what = format!(
+        "volume {} (slot={slot}, uuid={}, role={})",
+        String::from_utf8_lossy(sb.name()),
+        fmt_uuid(&sb.vol_uuid),
+        sb.role().label(),
+    );
+    // macOS gives its system volumes a role or puts them in a volume group. It
+    // doesn't start without some of them, and a slot number is easy to mistype.
+    if !force && (sb.role() != apfuse_core::volume::VolumeRole::NONE || sb.group_id().is_some()) {
+        eprintln!(
+            "apfuse: {what} may belong to macOS, and deleting it would destroy it; \
+             pass --force if that is what you want"
+        );
+        return Err(apfuse_core::Error::NotPermitted);
+    }
     let next = apfuse_fs::manage::delete_volume(&cx, selector)?;
     println!(
-        "deleted volume at xid {} ({} volumes remaining)",
+        "deleted {what} at xid {} ({} volumes remaining)",
         next.xid(),
         next.volume_slots().len(),
     );
@@ -1957,6 +2093,50 @@ mod tests {
     }
 
     #[test]
+    fn format_leaves_a_device_that_holds_something_alone() {
+        let apfs = {
+            let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 4 << 20])));
+            format_cmd(
+                Arc::clone(&dev) as Arc<dyn Device>,
+                FormatOptions::default(),
+                false,
+            )
+            .expect("an empty device is formatted");
+            dev.0.lock().unwrap().clone()
+        };
+        let with = |offset: usize, magic: &[u8]| {
+            let mut image = vec![0u8; 4 << 20];
+            image[offset..offset + magic.len()].copy_from_slice(magic);
+            image
+        };
+        for (what, image) in [
+            ("an APFS container", apfs),
+            ("a partition table", with(512, b"EFI PART")),
+            ("a partition table", with(4096, b"EFI PART")),
+            ("data", with(0, b"LUKS\xba\xbe")),
+            ("data", with(1080, &[0x53, 0xef])),
+            ("data", with(65600, b"_BHRfS_M")),
+        ] {
+            let dev = Arc::new(MemDev(Mutex::new(image.clone())));
+            assert_eq!(contents(&*dev).expect("readable"), Some(what));
+            assert_eq!(
+                format_cmd(
+                    Arc::clone(&dev) as Arc<dyn Device>,
+                    FormatOptions::default(),
+                    false
+                ),
+                Err(apfuse_core::Error::Exists),
+                "{what}"
+            );
+            assert!(
+                *dev.0.lock().unwrap() == image,
+                "{what}: a refusal writes nothing"
+            );
+            format_cmd(dev, FormatOptions::default(), true).expect("--force formats it");
+        }
+    }
+
+    #[test]
     fn bench_zero_volume_container_returns_not_found_without_panic() {
         let dev = Arc::new(MemDev(Mutex::new(vec![0u8; 4 * 1024 * 1024])));
         format_container(
@@ -2002,8 +2182,12 @@ mod tests {
             .expect("create file");
         session.sync().expect("sync");
 
+        let source = ContainerSource {
+            dev: Arc::clone(&dev) as Arc<dyn Device>,
+            tier2: None,
+        };
         let cat_err = cat(
-            Arc::clone(&dev) as Arc<dyn Device>,
+            &source,
             "/".into(),
             VolumeSelector::default(),
             None,
@@ -2015,6 +2199,7 @@ mod tests {
         let walk_err = walk::walk(
             Arc::clone(&dev) as Arc<dyn Device>,
             walk::Options {
+                tier2: None,
                 selector: VolumeSelector::default(),
                 xattrs: false,
                 content: false,
@@ -2132,5 +2317,37 @@ mod tests {
             xart_map(Arc::clone(&dev) as Arc<dyn Device>, "/dev/loop0").is_err(),
             "xart_map must reject physical extents shared in extentref_tree"
         );
+    }
+
+    #[test]
+    fn deleting_a_macos_volume_needs_force() {
+        let dev = || {
+            let mem: Arc<dyn Device> = Arc::new(MemDev(Mutex::new(vec![0; 64 << 20])));
+            let plain = VolumeOptions::new("Plain");
+            let opts = FormatOptions {
+                initial_volume: Some(plain),
+                max_file_systems: Some(4),
+                ..FormatOptions::default()
+            };
+            let cx = format_container(Arc::clone(&mem), opts).unwrap();
+            let mut boot = VolumeOptions::new("Preboot");
+            boot.role = apfuse_core::volume::VolumeRole::PREBOOT;
+            let (_, cx) = apfuse_fs::manage::create_volume(&cx, boot).unwrap();
+            let mut grouped = VolumeOptions::new("Grouped");
+            grouped.volume_group_id = Some([7; 16]);
+            apfuse_fs::manage::create_volume(&cx, grouped).unwrap();
+            mem
+        };
+        let slots = |mem: &Arc<dyn Device>| Container::open(Arc::clone(mem)).unwrap().volume_slots().len();
+        let at = |slot| VolumeSelector { slot: Some(slot), uuid: None };
+        let mem = dev();
+        for slot in [1, 2] {
+            let err = volume_delete_cmd(Arc::clone(&mem), at(slot), false).unwrap_err();
+            assert!(matches!(err, apfuse_core::Error::NotPermitted), "{err}");
+        }
+        assert_eq!(slots(&mem), 3);
+        volume_delete_cmd(Arc::clone(&mem), at(0), false).unwrap();
+        volume_delete_cmd(Arc::clone(&mem), at(1), true).unwrap();
+        assert_eq!(slots(&mem), 1);
     }
 }

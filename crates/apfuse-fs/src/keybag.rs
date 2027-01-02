@@ -227,10 +227,14 @@ impl Keybag {
                 found: header.version.get() as u32,
             });
         }
-        let end = (header.bytes.get() as usize)
-            .checked_add(size_of::<LockerHeader>())
-            .filter(|&e| e <= buf.len())
-            .ok_or(Error::Malformed("keybag runs past its blocks"))?;
+        // macOS counts the locker's own header in `bytes`. A bag that leaves it
+        // out is read as well, so the end may be one header further on, but
+        // never past the blocks.
+        let bytes = header.bytes.get() as usize;
+        if bytes > buf.len() {
+            return Err(Error::Malformed("keybag runs past its blocks"));
+        }
+        let end = (bytes + size_of::<LockerHeader>()).min(buf.len());
         let body = &buf[..end];
         let max_entries = (end - size_of::<LockerHeader>()) / size_of::<EntryHeader>();
         let count = header.keys.get() as usize;
@@ -715,6 +719,16 @@ pub fn open(dev: crate::sync::Arc<dyn crate::Device>) -> Result<Container> {
     Ok(cx)
 }
 
+/// Open a two-tier Fusion container, unlocking it if a password has been set.
+pub fn open_fusion(
+    dev_a: crate::sync::Arc<dyn crate::Device>,
+    dev_b: crate::sync::Arc<dyn crate::Device>,
+) -> Result<Container> {
+    let mut cx = Container::open_fusion(dev_a, dev_b)?;
+    unlock_configured(&mut cx, None)?;
+    Ok(cx)
+}
+
 pub fn open_volume(dev: crate::sync::Arc<dyn crate::Device>, slot: usize) -> Result<Container> {
     let selector = apfuse_core::volume_select::VolumeSelector {
         slot: Some(slot),
@@ -729,8 +743,23 @@ pub fn open_selected(
     dev: crate::sync::Arc<dyn crate::Device>,
     selector: apfuse_core::volume_select::VolumeSelector,
 ) -> Result<(Container, usize)> {
+    select_and_unlock(Container::open(dev)?, selector)
+}
+
+/// Resolve the volume on a two-tier Fusion container before unlocking it.
+pub fn open_selected_fusion(
+    dev_a: crate::sync::Arc<dyn crate::Device>,
+    dev_b: crate::sync::Arc<dyn crate::Device>,
+    selector: apfuse_core::volume_select::VolumeSelector,
+) -> Result<(Container, usize)> {
+    select_and_unlock(Container::open_fusion(dev_a, dev_b)?, selector)
+}
+
+fn select_and_unlock(
+    mut cx: Container,
+    selector: apfuse_core::volume_select::VolumeSelector,
+) -> Result<(Container, usize)> {
     use apfuse_core::volume_select::LookupError;
-    let mut cx = Container::open(dev)?;
     let (slot, oid) = selector
         .resolve(cx.superblock(), |slot, _| {
             crate::Volume::superblock_in_slot(&cx, slot).map(|sb| sb.vol_uuid)
@@ -890,6 +919,30 @@ mod tests {
         assert_eq!(Keybag::from_blocks(&block, BS).unwrap().entries.len(), 2);
         block[100] ^= 1;
         assert!(Keybag::from_blocks(&block, BS).is_err());
+    }
+
+    #[test]
+    fn a_keybag_that_fills_its_block_is_read() {
+        let head = size_of::<ObjPhys>() + size_of::<LockerHeader>() + size_of::<EntryHeader>();
+        let entry = Entry {
+            uuid: VOLUME,
+            tag: tag::VOLUME_KEY,
+            data: vec![7; BS - head],
+        };
+        let full = Keybag { entries: vec![entry] }
+            .encode(OBJECT_TYPE_KEYBAG, 1, 1, BS)
+            .unwrap();
+        assert_eq!(full.len(), BS);
+        let read = Keybag::from_blocks(&full, BS).unwrap();
+        assert_eq!(read.entries[0].data.len(), BS - head);
+
+        // One byte more than the block holds is still refused.
+        let mut past = full;
+        let bytes = size_of::<ObjPhys>() + 4;
+        let too_many = (BS - size_of::<ObjPhys>() + 1) as u32;
+        past[bytes..bytes + 4].copy_from_slice(&too_many.to_le_bytes());
+        apfuse_core::checksum::seal(&mut past);
+        assert!(Keybag::from_blocks(&past, BS).is_err());
     }
 
     #[test]

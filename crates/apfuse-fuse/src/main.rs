@@ -33,6 +33,8 @@ fn usage() -> ExitCode {
          experiment         allow writing an encrypted volume\n  \
          allow_other        let other users reach the mount\n  \
          partition=N        select GPT entry N in a regular disk image (1-based)\n  \
+         tier2=<path>       secondary (tier-2) store of a Fusion container (read-only)\n  \
+         tier2_partition=N  select GPT entry N in tier2 (1-based)\n  \
          volume_uuid=UUID   identify the APFS volume (may also pin a slot)\n  \
          volume=N           mount the volume in container slot N\n  \
          seal_sha256=HEX    require this sealed catalog root and mount read-only\n  \
@@ -93,6 +95,8 @@ fn main() -> ExitCode {
     let mut volume = None;
     let mut uuid = None;
     let mut partition = None;
+    let mut tier2 = None;
+    let mut tier2_partition = None;
     let mut snapshot = None;
     for option in options.split(',') {
         let (key, value) = option.split_once('=').unwrap_or((option, ""));
@@ -102,6 +106,19 @@ fn main() -> ExitCode {
                     return usage();
                 };
                 if partition.replace(n.get()).is_some() {
+                    return usage();
+                }
+            }
+            "tier2" => {
+                if value.is_empty() || tier2.replace(value.to_string()).is_some() {
+                    return usage();
+                }
+            }
+            "tier2_partition" => {
+                let Ok(n) = value.parse::<std::num::NonZeroU32>() else {
+                    return usage();
+                };
+                if tier2_partition.replace(n.get()).is_some() {
                     return usage();
                 }
             }
@@ -174,12 +191,23 @@ fn main() -> ExitCode {
             }
         }
     }
-    let mut read_only = has("ro") || snapshot.is_some() || pin.is_some();
+    if (tier2_partition.is_some() && tier2.is_none()) || (tier2.is_some() && has("rw")) {
+        return usage();
+    }
+    let mut read_only = has("ro") || snapshot.is_some() || pin.is_some() || tier2.is_some();
     let open = |read_only: bool| -> Result<mount::Mount, (String, Option<&'static str>)> {
         let dev = apfuse_fs::partition::open_target(Path::new(&device), read_only, partition)
             .map_err(|e| (e.to_string(), None))?;
-        mount::Mount::open_at(
+        let tier2_dev = match tier2.as_deref() {
+            Some(p) => Some(
+                apfuse_fs::partition::open_target(Path::new(p), true, tier2_partition)
+                    .map_err(|e| (e.to_string(), None))?,
+            ),
+            None => None,
+        };
+        mount::Mount::open_at_with_tier2(
             dev,
+            tier2_dev,
             selector.clone(),
             read_only,
             has("experiment"),
@@ -322,8 +350,7 @@ fn main() -> ExitCode {
         if !read_only {
             mounted
                 .session
-                .reap_orphans()
-                .and_then(|_| mounted.session.unmount())
+                .finish()
                 .map_err(std::io::Error::other)?;
         }
         match failure {

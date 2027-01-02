@@ -172,6 +172,52 @@ fn clean_up<E: Enclave>(
     }
 }
 
+/// After the enclave declined the commit: removes the new generation and
+/// resets the transaction (outside the spent one), and says how that went.
+///
+/// An error reply alone does not prove the nonce stayed. Removing the new
+/// generation after it moved would strand every group, so that is left alone
+/// unless the nonce in force still is `blessed`.
+fn undo_declined<E: Enclave>(
+    sep: &mut E,
+    isc: &mut Isc,
+    undo: &[String],
+    blessed: &[u8; 48],
+    why: &str,
+) -> Error {
+    let now = sep
+        .exchange(&bootpolicy::read(Read::BlessedLocal))
+        .and_then(|r| digest(&r));
+    if !matches!(&now, Ok(n) if n == blessed) {
+        return Error::Verify(format!(
+            "the enclave declined the commit ({why}), but the nonce in force changed or cannot be \
+             read: do not reboot; leave iSCPreboot as it is"
+        ));
+    }
+    let files = isc.remove(undo);
+    let reset = bootpolicy::reset_local(b"")
+        .and_then(|r| sep.exchange(&r))
+        .and_then(|r| body(&r));
+    match (files, reset) {
+        (Ok(()), Ok(_)) => Error::Refused(format!(
+            "the enclave declined the commit ({why}); nothing changed"
+        )),
+        (f, r) => Error::Verify(format!(
+            "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
+            if f.is_ok() {
+                "removed"
+            } else {
+                "NOT removed, remove it by hand"
+            },
+            if r.is_ok() {
+                "reset"
+            } else {
+                "NOT reset, reset it before anything else"
+            },
+        )),
+    }
+}
+
 /// Run the steps up to `phase`. `log` gets one line per step, with no nonce,
 /// key or identifier values.
 pub fn run<E: Enclave>(
@@ -186,8 +232,12 @@ pub fn run<E: Enclave>(
     let blessed = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
     let bl = hex_upper(&blessed);
     let listing = isc.listing()?;
-    if listing.contains_key(&inp.vgid) {
-        refuse!("the stub's volume group already has LocalPolicy files on iSCPreboot");
+    // Files for any other nonce are not in force. A run that was interrupted
+    // before its commit leaves some, and must not block the next one.
+    if listing.get(&inp.vgid).is_some_and(|g| g.contains_key(&bl)) {
+        refuse!(
+            "the stub's volume group already has a LocalPolicy on iSCPreboot for the nonce in force"
+        );
     }
     let mut old: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, gens) in &listing {
@@ -333,7 +383,9 @@ pub fn run<E: Enclave>(
         }
     }
     files.push((iscp::path(&inp.vgid, &ph, Part::Recovery), fresh.clone()));
-    // One transaction: if it fails, nothing of it landed.
+    // One transaction: all of the files land, or none. An error does not say
+    // which, because the result is checked after it landed. Files left that way
+    // are for a nonce that is never in force, and the next run passes over them.
     let undo = t!(isc.write_new(&files));
     let checked = (|| -> Result<()> {
         for (path, bytes) in &files {
@@ -390,30 +442,7 @@ pub fn run<E: Enclave>(
     match txn.commit() {
         Ok(()) => {}
         Err(Error::Refused(why)) => {
-            // A definite no: nothing moved. Undo the files and the
-            // transaction (a reset sent outside the spent transaction).
-            let files = isc.remove(&undo);
-            let reset = bootpolicy::reset_local(b"")
-                .and_then(|r| sep.exchange(&r))
-                .and_then(|r| body(&r));
-            return Err(match (files, reset) {
-                (Ok(()), Ok(_)) => Error::Refused(format!(
-                    "the enclave declined the commit ({why}); nothing changed"
-                )),
-                (f, r) => Error::Verify(format!(
-                    "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
-                    if f.is_ok() {
-                        "removed"
-                    } else {
-                        "NOT removed, remove it by hand"
-                    },
-                    if r.is_ok() {
-                        "reset"
-                    } else {
-                        "NOT reset, reset it before anything else"
-                    },
-                )),
-            });
+            return Err(undo_declined(sep, isc, &undo, &blessed, &why));
         }
         Err(e) => {
             return Err(Error::Verify(format!(
@@ -951,28 +980,7 @@ where
     match txn.commit() {
         Ok(()) => {}
         Err(Error::Refused(why)) => {
-            let files = isc.remove(&undo);
-            let reset = bootpolicy::reset_local(b"")
-                .and_then(|r| sep.exchange(&r))
-                .and_then(|r| body(&r));
-            return Err(match (files, reset) {
-                (Ok(()), Ok(_)) => Error::Refused(format!(
-                    "the enclave declined the commit ({why}); nothing changed"
-                )),
-                (f, r) => Error::Verify(format!(
-                    "the enclave declined the commit ({why}); new generation {}; nonce transaction {}",
-                    if f.is_ok() {
-                        "removed"
-                    } else {
-                        "NOT removed, remove it by hand"
-                    },
-                    if r.is_ok() {
-                        "reset"
-                    } else {
-                        "NOT reset, reset it before anything else"
-                    },
-                )),
-            });
+            return Err(undo_declined(sep, isc, &undo, &blessed, &why));
         }
         Err(e) => {
             return Err(Error::Verify(format!(
@@ -1067,6 +1075,8 @@ mod tests {
         owner: bool,
         ops: Vec<u32>,
         decline_commit: bool,
+        /// Commit, then answer that it was declined.
+        commit_and_decline: bool,
         refuse_reset: bool,
         committed: bool,
         fail_after_commit: bool,
@@ -1117,7 +1127,7 @@ mod tests {
                 0x03 => {
                     self.blessed = self.proposed.take().unwrap();
                     self.committed = true;
-                    reply(0, &[])
+                    reply(if self.commit_and_decline { 11 } else { 0 }, &[])
                 }
                 0x52 => {
                     let policy = [b'R', b':', self.blessed, b':', 0x22];
@@ -1178,6 +1188,7 @@ mod tests {
             owner: false,
             ops: vec![],
             decline_commit: false,
+            commit_and_decline: false,
             refuse_reset: false,
             committed: false,
             fail_after_commit: false,
@@ -1410,6 +1421,37 @@ mod tests {
     }
 
     #[test]
+    fn a_declined_commit_that_moved_the_nonce_keeps_the_files() {
+        let path = isc_image("decline-moved");
+        for unreadable in [false, true] {
+            let mut sep = fake();
+            sep.commit_and_decline = true;
+            sep.fail_after_commit = unreadable;
+            let e = run(
+                &mut sep,
+                &mut open(&path),
+                &inputs(),
+                Phase::Commit,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&e, Error::Verify(m) if m.contains("do not reboot")),
+                "{e}"
+            );
+            // The nonce in force may name the new generation: it has to stay,
+            // for the existing group and for the new one.
+            let all = generations(&path);
+            assert!(all.contains(&(uuid_text(&GROUP), 2)), "{all:?}");
+            assert!(all.contains(&(uuid_text(&NEW), 1)), "{all:?}");
+            assert_ne!(sep.ops.last(), Some(&0x04), "nothing is reset");
+            std::fs::remove_file(&path).unwrap();
+            isc_image("decline-moved");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn a_refused_reset_is_a_failure() {
         let path = isc_image("reset");
         for phase in [Phase::Txn, Phase::Write] {
@@ -1480,6 +1522,27 @@ mod tests {
         let mut inp = inputs();
         inp.vgid = GROUP;
         assert!(run(&mut sep, &mut open(&path), &inp, Phase::Plan, &mut |_| {}).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn files_of_an_interrupted_run_do_not_block_the_next_one() {
+        let path = isc_image("policy-leftover");
+        let left = iscp::path(&NEW, &hex_upper(&[9u8; 48]), Part::Recovery);
+        open(&path)
+            .write_new(&[(left.clone(), b"left over".to_vec())])
+            .unwrap();
+        let mut sep = fake();
+        let mut go = |phase| run(&mut sep, &mut open(&path), &inputs(), phase, &mut |_| {});
+        go(Phase::Plan).unwrap();
+        go(Phase::Commit).unwrap();
+        // The new policy is in force, and the file left over is as it was.
+        let parts = &open(&path).listing().unwrap()[&NEW];
+        assert_eq!(parts.len(), 2);
+        assert!(parts[&hex_upper(&[2u8; 48])].contains(&Part::Recovery));
+        assert_eq!(open(&path).read(&left).unwrap(), b"left over");
+        // Now there is one for the nonce in force, so another run is refused.
+        assert!(matches!(go(Phase::Plan), Err(Error::Refused(_))));
         std::fs::remove_file(path).unwrap();
     }
 

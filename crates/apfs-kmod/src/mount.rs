@@ -15,6 +15,7 @@ use apfuse_core::volume_select::{LookupError, VolumeSelector};
 use apfuse_core::{Error, Result};
 use apfuse_fs::allocator::Allocator;
 use apfuse_fs::session::Session;
+use apfuse_fs::write::check_no_revert;
 use apfuse_fs::{Container, Volume, snapshot};
 
 use crate::crypto::{self, Cipher};
@@ -128,7 +129,7 @@ impl Engine {
             let sb = Volume::superblock_in_slot(&cx, slot)?;
             let why = if snapshot.is_some() {
                 Some("a snapshot cannot be written")
-            } else if sb.unsupported_incompat() & !apfuse_core::volume::incompat::RESERVED_40 != 0 {
+            } else if sb.unsupported_incompat() != 0 {
                 // Unreadable even read-only; let open_session return EOPNOTSUPP.
                 None
             } else if sb.is_sealed() {
@@ -143,10 +144,16 @@ impl Engine {
                 Some("a Fusion container cannot be written")
             } else if sb.unsupported_rocompat() != 0 {
                 Some("the volume carries an unsupported read-only-compatible feature")
-            } else if sb.unsupported_incompat() == apfuse_core::volume::incompat::RESERVED_40 {
-                Some("it carries macOS 27's incompatible feature 0x40, which is not understood for writing")
+            } else if !sb.valid_key_upgrade_layout() {
+                Some("the volume's key-upgrade feature layout is not supported for writing")
             } else {
-                None
+                match check_no_revert(&cx, &sb) {
+                    Ok(()) => None,
+                    Err(Error::Unsupported { .. }) => {
+                        Some("macOS has yet to revert it to a snapshot, which would discard what is written")
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             };
             if let Some(why) = why {
                 crate::kwarn!("apfs: volume {slot} mounted read-only: {why}");

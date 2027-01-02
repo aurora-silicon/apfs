@@ -247,6 +247,9 @@ impl VolumeWriter {
     #[cfg(feature = "rw")]
     pub fn create_snapshot(&mut self, txn: &mut Transaction, name: &[u8]) -> Result<Xid> {
         txn.select_volume_space(&self.sb)?;
+        if !self.sb.valid_key_upgrade_layout() {
+            return Err(Error::Malformed("invalid key-upgrade tree layout"));
+        }
         if name.is_empty() || name.len() > 255 || name.contains(&0) {
             return Err(Error::Invalid("snapshot name"));
         }
@@ -262,6 +265,17 @@ impl VolumeWriter {
         }
 
         self.check_catalog_ids(1, true)?;
+        // A volume with a physical key-upgrade rolling tree (`incompat 0x40`)
+        // cannot share that tree through the object map: deep-copy every node
+        // into new physical blocks. The frozen snapshot superblock retains the
+        // original root while the live volume takes the newly allocated copy.
+        let kept_key_upgrade = self.sb.key_upgrade_tree_oid.get();
+        let fresh_key_upgrade = if kept_key_upgrade != 0 {
+            Some(self.deep_copy_key_upgrade_tree(txn, kept_key_upgrade as Paddr)?)
+        } else {
+            None
+        };
+
         // The snapshot keeps the extent reference tree it froze and the volume
         // starts an empty one. From here the volume's tree records only what
         // has changed since: a reference gained is a record of one, a
@@ -290,6 +304,7 @@ impl VolumeWriter {
         frozen.snap_meta_tree_oid = U64::new(0);
         frozen.snap_meta_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
         frozen.snap_meta_ext_oid = U64::new(0);
+        frozen.key_upgrade_tree_oid = U64::new(kept_key_upgrade);
         frozen.o = ObjPhys {
             cksum: U64::new(0),
             oid: U64::new(sblock_oid),
@@ -302,6 +317,9 @@ impl VolumeWriter {
         // Not counted against the volume: the block belongs to the snapshot,
         // and apfs_fs_alloc_count is what the volume itself holds. The tree
         // handed over is not deducted either — macOS keeps counting it.
+        if let Some(new_ku) = fresh_key_upgrade {
+            self.sb.key_upgrade_tree_oid = U64::new(new_ku as u64);
+        }
 
         let now = crate::ops::now();
         let value = metadata_value(kept_extentref, sblock_oid, now, now, inum, 0, name);
@@ -471,6 +489,15 @@ fn omap_snapshot_entry(xid: Xid) -> ([u8; 8], [u8; 16]) {
 }
 
 #[cfg(feature = "rw")]
+#[derive(Clone, Copy)]
+struct SnapshotSuperblockInfo {
+    root_tree_oid: Oid,
+    key_upgrade_tree_oid: u64,
+    has_key_upgrade_tree: bool,
+    valid_key_upgrade_layout: bool,
+}
+
+#[cfg(feature = "rw")]
 impl VolumeWriter {
     #[cfg(feature = "rw")]
     /// Let a snapshot go.
@@ -481,12 +508,71 @@ impl VolumeWriter {
     /// stays, which is what the merge below works out.
     pub fn delete_snapshot(&mut self, txn: &mut Transaction, name: &[u8]) -> Result<()> {
         txn.select_volume_space(&self.sb)?;
+        if !self.sb.valid_key_upgrade_layout() {
+            return Err(Error::Malformed("invalid key-upgrade tree layout"));
+        }
         let all = self.snapshots_here(txn)?;
         let Some(at) = all.iter().position(|s| s.name == name) else {
             return Err(Error::NotFound);
         };
+        // macOS may have stopped halfway through joining a deleted snapshot's
+        // extent counts to its neighbour's. Joining them again could count a
+        // release twice and free blocks still in use, and the flag does not say
+        // which neighbour it was, so macOS has to finish first.
+        let merging = apfuse_core::jrec::snap_meta_flag::MERGE_IN_PROGRESS;
+        if let Some(s) = all.iter().find(|s| s.flags & merging != 0) {
+            return Err(Error::Unsupported {
+                feature: "unfinished snapshot merge",
+                bits: s.flags.into(),
+            });
+        }
         let target = all[at].clone();
         let next = all.get(at + 1).cloned();
+
+        // Validate the snapshot's frozen superblock and collect any physical
+        // key-upgrade tree nodes it owns before mutating any volume state.
+        let target_sb = self.snapshot_superblock_info(txn, &target)?;
+        if !target_sb.valid_key_upgrade_layout
+            || target_sb.has_key_upgrade_tree != self.sb.has_key_upgrade_tree()
+        {
+            return Err(Error::Malformed("invalid snapshot key-upgrade tree layout"));
+        }
+        let target_ku_nodes = {
+            let root = target_sb.key_upgrade_tree_oid as Paddr;
+            if root != 0 {
+                let (_, nodes) = crate::write::key_upgrade_tree_nodes(root, |at| txn.read(at))?;
+                let mut protected = alloc::collections::BTreeSet::new();
+                let live_ku = self.sb.key_upgrade_tree_oid.get() as Paddr;
+                if live_ku != 0 {
+                    let (_, live_nodes) =
+                        crate::write::key_upgrade_tree_nodes(live_ku, |at| txn.read(at))?;
+                    protected.extend(live_nodes);
+                }
+                for s in &all {
+                    if s.xid == target.xid {
+                        continue;
+                    }
+                    let other_sb = self.snapshot_superblock_info(txn, s)?;
+                    if !other_sb.valid_key_upgrade_layout
+                        || other_sb.has_key_upgrade_tree != self.sb.has_key_upgrade_tree()
+                    {
+                        return Err(Error::Malformed("invalid snapshot key-upgrade tree layout"));
+                    }
+                    let other_ku = other_sb.key_upgrade_tree_oid as Paddr;
+                    if other_ku != 0 {
+                        let (_, other_nodes) =
+                            crate::write::key_upgrade_tree_nodes(other_ku, |at| txn.read(at))?;
+                        protected.extend(other_nodes);
+                    }
+                }
+                if nodes.iter().any(|n| protected.contains(n)) {
+                    return Err(Error::Malformed("snapshot shares key-upgrade tree node"));
+                }
+                nodes
+            } else {
+                Vec::new()
+            }
+        };
 
         // Snapshots hold their extent counts as a chain: the oldest holds them
         // outright, each later one holds what changed since the one before,
@@ -560,6 +646,12 @@ impl VolumeWriter {
         let remaining: Vec<Xid> = all.iter().filter(|s| s.xid != xid).map(|s| s.xid).collect();
         self.forget_snapshot_records(txn, xid, name, remaining.last().copied())?;
         self.release_snapshot_mappings(txn, &all, &target, &remaining)?;
+        if !target_ku_nodes.is_empty() {
+            for &at in target_ku_nodes.iter().rev() {
+                txn.free_owned(at, 1, self.volume_oid)?;
+            }
+            self.note_owned_blocks(-(target_ku_nodes.len() as i64))?;
+        }
         txn.free_owned(target.sblock_oid as Paddr, 1, self.volume_oid)?;
 
         self.sb.num_snapshots = U64::new(self.sb.num_snapshots.get().saturating_sub(1));
@@ -722,14 +814,28 @@ impl VolumeWriter {
     }
 
     #[cfg(feature = "rw")]
-    fn snapshot_catalog_root(&self, txn: &Transaction, snap: &Snapshot) -> Result<Oid> {
+    fn snapshot_superblock_info(
+        &self,
+        txn: &Transaction,
+        snap: &Snapshot,
+    ) -> Result<SnapshotSuperblockInfo> {
         let block = txn.read(snap.sblock_oid as Paddr)?;
-        let sb = pod::get::<apfuse_core::volume::ApfsSuperblock>(&block)
+        let sb = pod::read::<apfuse_core::volume::ApfsSuperblock>(&block)
             .ok_or(Error::Malformed("short frozen volume superblock"))?;
         if !sb.is_snapshot_of(&self.sb, snap.sblock_oid, snap.xid) {
             return Err(Error::Malformed("invalid frozen volume superblock"));
         }
-        Ok(sb.root_tree_oid.get())
+        Ok(SnapshotSuperblockInfo {
+            root_tree_oid: sb.root_tree_oid.get(),
+            key_upgrade_tree_oid: sb.key_upgrade_tree_oid.get(),
+            has_key_upgrade_tree: sb.has_key_upgrade_tree(),
+            valid_key_upgrade_layout: sb.valid_key_upgrade_layout(),
+        })
+    }
+
+    #[cfg(feature = "rw")]
+    fn snapshot_catalog_root(&self, txn: &Transaction, snap: &Snapshot) -> Result<Oid> {
+        Ok(self.snapshot_superblock_info(txn, snap)?.root_tree_oid)
     }
 
     #[cfg(feature = "rw")]
@@ -948,8 +1054,8 @@ mod tests {
         assert_eq!(xids, [1, 2]);
     }
 
-    #[test]
-    fn delete_snapshot_preserves_successor_flags() {
+    /// A volume with snapshots `s1`, `s2` and `s3`, and `flags` set on `flagged`.
+    fn session_with_flagged_snapshot(flagged: &[u8], want_flags: u32) -> crate::session::Session {
         use crate::manage::{FormatOptions, VolumeOptions, format_container};
         use crate::session::{Edit as SessionEdit, Session};
 
@@ -991,56 +1097,89 @@ mod tests {
         session
             .create_snapshot(b"s2")
             .expect("create s2");
+        session
+            .create_snapshot(b"s3")
+            .expect("create s3");
 
-        // Stamp non-zero flags (e.g. PENDING_DATALESS = 0x1 | custom bit) onto s2's metadata.
-        let want_flags: u32 = 0x0000_0003;
-        let find_s2 = || {
+        let find = || {
             session
                 .snapshots()
                 .expect("list snapshots")
                 .into_iter()
-                .find(|s| s.name == b"s2")
-                .expect("s2 present")
+                .find(|s| s.name == flagged)
+                .expect("snapshot present")
         };
-        let s2 = find_s2();
+        let s = find();
         session
             .change(SessionEdit::Metadata, |w, txn| {
                 let value = metadata_value(
-                    s2.extentref_tree_oid,
-                    s2.sblock_oid,
-                    s2.create_time,
-                    s2.change_time,
-                    s2.inum,
+                    s.extentref_tree_oid,
+                    s.sblock_oid,
+                    s.create_time,
+                    s.change_time,
+                    s.inum,
                     want_flags,
-                    &s2.name,
+                    &s.name,
                 );
                 let (root, owned) = crate::write::edit_physical_tree(
                     txn,
                     w.volume_oid,
                     w.sb.snap_meta_tree_oid.get(),
                     ObjType::SNAPMETATREE,
-                    &metadata_key(s2.xid),
+                    &metadata_key(s.xid),
                     crate::btree_write::Edit::Put(&value),
-                    snap_cmp(s2.xid, RecType::SNAP_METADATA, &[]),
+                    snap_cmp(s.xid, RecType::SNAP_METADATA, &[]),
                 )?;
                 w.note_owned_blocks(owned)?;
                 w.sb.snap_meta_tree_oid = U64::new(root);
                 Ok(())
             })
-            .expect("stamp flags on s2");
+            .expect("stamp flags");
         session.sync().expect("sync flags");
-        assert_eq!(find_s2().flags, want_flags);
+        assert_eq!(find().flags, want_flags);
+        session
+    }
+
+    fn snapshot_flags(session: &crate::session::Session) -> Vec<(Vec<u8>, u32)> {
+        let all = session.snapshots().expect("list snapshots");
+        all.into_iter().map(|s| (s.name, s.flags)).collect()
+    }
+
+    #[test]
+    fn delete_snapshot_preserves_successor_flags() {
+        // PENDING_DATALESS and a bit this driver has no name for.
+        let want_flags = 0x0000_0005;
+        let session = session_with_flagged_snapshot(b"s2", want_flags);
 
         // Deleting s1 rewrites s2's metadata record to adopt the merged extentref tree;
         // s2's flags must survive untouched.
         session
             .delete_snapshot(b"s1")
             .expect("delete s1");
-        let after = find_s2();
         assert_eq!(
-            after.flags, want_flags,
+            snapshot_flags(&session),
+            [(b"s2".to_vec(), want_flags), (b"s3".to_vec(), 0)],
             "deleting older snapshot must preserve successor snapshot flags"
         );
+    }
+
+    #[test]
+    fn delete_snapshot_refuses_an_unfinished_merge() {
+        let merging = apfuse_core::jrec::snap_meta_flag::MERGE_IN_PROGRESS;
+        for flagged in [&b"s1"[..], b"s2", b"s3"] {
+            let session = session_with_flagged_snapshot(flagged, merging);
+            let before = snapshot_flags(&session);
+            for name in [&b"s1"[..], b"s2", b"s3"] {
+                let refused = session.delete_snapshot(name);
+                assert!(
+                    matches!(refused, Err(Error::Unsupported { .. })),
+                    "{flagged:?} is being merged, deleting {name:?}: {refused:?}"
+                );
+            }
+            assert_eq!(snapshot_flags(&session), before);
+            // A refusal costs nothing else: the volume can still be written.
+            session.create_snapshot(b"s4").expect("session still works");
+        }
     }
 
     #[test]

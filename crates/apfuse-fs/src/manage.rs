@@ -841,6 +841,7 @@ fn create_volume_with(
             peer_sb.volume_group_id
         } else {
             crate::write::check_volume_write_features(&peer_sb)?;
+            crate::write::check_no_revert(cx, &peer_sb)?;
             let gid = peer_sb.vol_uuid;
             if gid == [0u8; 16] {
                 return Err(Error::Malformed("peer volume has zero UUID"));
@@ -884,6 +885,16 @@ fn create_volume_with(
                 _ => existing.volume_group_id,
             };
             if existing_gid == volume_group_id && existing.role() == opts.role {
+                return Err(Error::Exists);
+            }
+        }
+    }
+
+    // Two volumes with one UUID could no longer be told apart by it, and their
+    // keys are kept under it. Only a UUID the caller chose can be in use.
+    if let Some(uuid) = opts.uuid {
+        for (existing_slot, _) in cx.volume_slots() {
+            if Volume::superblock_in_slot(cx, existing_slot)?.vol_uuid == uuid {
                 return Err(Error::Exists);
             }
         }
@@ -1369,12 +1380,13 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
     if sb.num_snapshots.get() != 0 {
         return Err(Error::NotPermitted);
     }
-    if sb.er_state_oid.get() != 0 || sb.revert_to_xid.get() != 0 {
+    if sb.er_state_oid.get() != 0 {
         return Err(Error::Unsupported {
-            feature: "deleting volume with active encryption roll or revert",
+            feature: "deleting volume with active encryption roll",
             bits: 0,
         });
     }
+    crate::write::check_no_revert(cx, &sb)?;
     let bs = cx.block_size() as u64;
     let total_blocks = cx.block_count();
 
@@ -1483,6 +1495,22 @@ pub fn delete_volume(cx: &Arc<Container>, selector: VolumeSelector) -> Result<Ar
         for node_paddr in crate::write::physical_tree_nodes(snapmeta_root, |at| {
             cx.read_checked(at, ObjType::INVALID)
         })? {
+            add_run(node_paddr as u64, 1)?;
+        }
+    }
+
+    // Per-file-key upgrade rolling tree (physical, present on `incompat 0x40` volumes).
+    let key_upgrade_root = sb.key_upgrade_tree_oid.get() as Paddr;
+    if key_upgrade_root != 0 {
+        let (_, nodes) = crate::write::key_upgrade_tree_nodes(key_upgrade_root, |at| {
+            let expected = if at == key_upgrade_root {
+                ObjType::BTREE
+            } else {
+                ObjType::BTREE_NODE
+            };
+            cx.read_checked(at, expected)
+        })?;
+        for node_paddr in nodes {
             add_run(node_paddr as u64, 1)?;
         }
     }
@@ -1628,6 +1656,13 @@ pub fn resize_container(cx: &Arc<Container>, new_block_count: u64) -> Result<Arc
         return Err(Error::Invalid("container size exceeds device size"));
     }
     if new_block_count == cx.block_count() {
+        // An earlier resize may have stopped before its copy to block zero.
+        let zero = cx.fetch(0)?;
+        if pod::read::<NxSuperblock>(&zero)
+            .is_none_or(|sb| sb.block_count.get() != new_block_count)
+        {
+            cx.record_clean_unmount()?;
+        }
         return Ok(Arc::clone(cx));
     }
 
@@ -1920,6 +1955,209 @@ mod tests {
             cx = next;
         }
         cx
+    }
+
+    fn container_with_checkpoints() -> (Arc<MemDev>, apfuse_core::object::Xid) {
+        let dev = MemDev::new(64 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let newest = push_commits(cx, 2).xid();
+        (dev, newest)
+    }
+
+    #[test]
+    fn torn_block_zero_does_not_hide_intact_checkpoints() {
+        // The first sector says where the checkpoints are, so any other one
+        // can be from an older write, or be damaged.
+        for sector in 1..8 {
+            let (dev, newest) = container_with_checkpoints();
+            for byte in &mut dev.data.lock().unwrap()[sector * 512..(sector + 1) * 512] {
+                *byte ^= 0xa5;
+            }
+            let cx = Container::open(dev.clone() as Arc<dyn Device>)
+                .unwrap_or_else(|e| panic!("sector {sector}: {e:?}"));
+            assert_eq!(cx.xid(), newest);
+
+            // The next unmount repairs it, from the checkpoint.
+            cx.record_clean_unmount().expect("rewrite block zero");
+            let image = dev.snapshot();
+            assert!(checksum::verify(&image[..4096]), "sector {sector}");
+            let cx = Container::open(dev as Arc<dyn Device>).expect("repaired");
+            assert_eq!(cx.xid(), newest);
+        }
+    }
+
+    #[test]
+    fn torn_block_zero_is_not_believed_about_anything_else() {
+        let refused = |change: &dyn Fn(&mut NxSuperblock), seal: bool| {
+            let (dev, _) = container_with_checkpoints();
+            {
+                let mut image = dev.data.lock().unwrap();
+                let mut sb = *pod::read::<NxSuperblock>(&image[..4096]).unwrap();
+                change(&mut sb);
+                let bytes = pod::as_bytes(&sb);
+                image[..bytes.len()].copy_from_slice(bytes);
+                if seal {
+                    checksum::seal(&mut image[..4096]);
+                }
+            }
+            Container::open(dev as Arc<dyn Device>).err()
+        };
+        // Another container's identifier, a ring somewhere else, and a size
+        // the device does not have.
+        let damages: [&dyn Fn(&mut NxSuperblock); 3] = [
+            &|sb| sb.uuid[3] ^= 1,
+            &|sb| sb.xp_desc_base = (sb.xp_desc_base.get() + 1).into(),
+            &|sb| sb.block_count = u64::MAX.into(),
+        ];
+        for (i, damage) in damages.iter().enumerate() {
+            assert!(
+                matches!(refused(damage, false), Some(Error::Checksum { paddr: 0 })),
+                "damage {i}"
+            );
+            // With a right checksum it says what is wrong instead.
+            assert!(
+                matches!(refused(damage, true), Some(Error::Malformed(_))),
+                "damage {i}, sealed"
+            );
+        }
+    }
+
+    /// Pages of a large device that were written; the rest read as zeros.
+    struct SparseDev {
+        size: u64,
+        pages: Mutex<std::collections::HashMap<u64, Box<[u8; 4096]>>>,
+    }
+
+    impl Device for SparseDev {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                match pages.get(&(at / 4096)) {
+                    Some(page) => buf[done..done + n].copy_from_slice(&page[from..from + n]),
+                    None => buf[done..done + n].fill(0),
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            let mut pages = self.pages.lock().unwrap();
+            let mut done = 0;
+            while done < buf.len() {
+                let at = offset + done as u64;
+                let from = (at % 4096) as usize;
+                let n = (4096 - from).min(buf.len() - done);
+                let page = pages.entry(at / 4096).or_insert_with(|| Box::new([0; 4096]));
+                page[from..from + n].copy_from_slice(&buf[done..done + n]);
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> Option<u64> {
+            Some(self.size)
+        }
+    }
+
+    #[test]
+    fn create_volume_refuses_a_uuid_in_use() {
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let with_uuid = |name: &str, uuid| {
+            let mut opts = VolumeOptions::new(name);
+            opts.uuid = Some(uuid);
+            opts
+        };
+        let cx = format_container(
+            Arc::clone(&dev) as Arc<dyn Device>,
+            FormatOptions {
+                max_file_systems: Some(4),
+                initial_volume: Some(with_uuid("First", [7; 16])),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+
+        let before = dev.snapshot();
+        let refused = create_volume(&cx, with_uuid("Second", [7; 16]));
+        assert!(matches!(refused, Err(Error::Exists)));
+        assert!(dev.snapshot() == before, "a refusal writes nothing");
+
+        // The first volume can still be named by its UUID.
+        let (_, cx) = create_volume(&cx, with_uuid("Second", [8; 16])).expect("a free UUID");
+        let by_uuid = VolumeSelector {
+            slot: None,
+            uuid: Some([7; 16]),
+        };
+        assert_eq!(resolve_slot(&cx, by_uuid).expect("still unique").0, 0);
+    }
+
+    #[test]
+    fn mass_free_across_chunks_stays_within_the_pool_queue() {
+        // 48 GB: 358 chunks, and one node for the internal pool's queue.
+        let dev = Arc::new(SparseDev {
+            size: 48_000_000_000,
+            pages: Mutex::new(Default::default()),
+        });
+        let mut cx = format_container(dev.clone() as Arc<dyn Device>, FormatOptions::default())
+            .expect("format");
+        let sm = cx.spaceman().expect("spaceman");
+        assert_eq!(sm.fq[SFQ_IP].tree_node_limit.get(), 1);
+        let per_chunk = u64::from(sm.blocks_per_chunk.get());
+
+        // Fill every whole chunk but the first, in order, so that neighbours
+        // have neighbouring bitmap blocks.
+        let mut txn = cx.begin().expect("begin fill");
+        let starts: Vec<Paddr> = (1..cx.block_count() / per_chunk)
+            .map(|_| txn.alloc_data(per_chunk).expect("a whole chunk"))
+            .collect();
+        assert_eq!(starts.len(), 356);
+        cx = txn.commit().expect("commit fill").1;
+
+        // One block from every other chunk, then one from each of the rest.
+        for odd in [0, 1] {
+            let mut txn = cx.begin().expect("begin free");
+            for &at in starts.iter().skip(odd).step_by(2) {
+                txn.free(at, 1).expect("free");
+            }
+            cx = txn.commit().expect("commit free").1;
+        }
+
+        // Reclaiming them retires 178 separate bitmap blocks in each of two
+        // consecutive checkpoints. A failure repeats after a reopen.
+        for i in 0..20 {
+            let txn = cx.begin().expect("begin empty");
+            cx = match txn.commit() {
+                Ok((_, next)) => next,
+                Err(first) => {
+                    let again = Container::open(dev.clone() as Arc<dyn Device>)
+                        .map(Arc::new)
+                        .and_then(|cx| cx.begin())
+                        .and_then(|txn| txn.commit())
+                        .map(|(xid, _)| xid);
+                    panic!("empty commit {i}: {first:?}; after a reopen: {again:?}");
+                }
+            };
+        }
+        let cx = Arc::new(Container::open(dev as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.spaceman().unwrap().fq[SFQ_MAIN].count.get(), 0);
+        check_invariants(&cx);
+        push_commits(cx, 1);
     }
 
     /// Stands in for a key the enclave holds: XOR under a key byte and the
@@ -3279,10 +3517,95 @@ mod tests {
     }
 
     #[test]
+    fn delete_volume_reclaims_key_upgrade_tree_blocks() {
+        use apfuse_core::btree::{BtreeNodeHeader, NLoc, btnode};
+
+        let dev = MemDev::new(16 * 1024 * 1024);
+        let cx = format_container(
+            dev.clone(),
+            FormatOptions {
+                max_file_systems: Some(3),
+                initial_volume: Some(VolumeOptions::new("Keep")),
+                ..FormatOptions::default()
+            },
+        )
+        .unwrap();
+        let (oid, cx) = create_volume(&cx, VolumeOptions::new("Hybrid")).unwrap();
+        let bs = cx.block_size() as usize;
+        let mut txn = cx.begin().unwrap();
+        let ku_root = txn.alloc(1).unwrap();
+        let mut block = txn.take_block();
+        let xid = txn.xid();
+        let hdr = BtreeNodeHeader {
+            o: ObjPhys {
+                cksum: U64::new(0),
+                oid: U64::new(ku_root as u64),
+                xid: U64::new(xid),
+                ty: U32::new(Storage::PHYSICAL | ObjType::BTREE.0),
+                subtype: U32::new(ObjType::KEY_UPGRADE_TREE.0),
+            },
+            flags: U16::new(btnode::ROOT | btnode::LEAF | btnode::FIXED_KV_SIZE),
+            level: U16::new(0),
+            nkeys: U32::new(0),
+            table_space: NLoc {
+                off: U16::new(0),
+                len: U16::new(32),
+            },
+            free_space: NLoc {
+                off: U16::new(0),
+                len: U16::new((bs - 56 - 32 - 40) as u16),
+            },
+            key_free_list: NLoc::default(),
+            val_free_list: NLoc::default(),
+        };
+        block[..56].copy_from_slice(pod::as_bytes(&hdr));
+        let info = BtreeInfo {
+            fixed: BtreeInfoFixed {
+                flags: U32::new(tree_flag::PHYSICAL),
+                node_size: U32::new(bs as u32),
+                key_size: U32::new(8),
+                val_size: U32::new(24),
+            },
+            longest_key: U32::new(0),
+            longest_val: U32::new(0),
+            key_count: U64::new(0),
+            node_count: U64::new(1),
+        };
+        block[bs - 40..].copy_from_slice(pod::as_bytes(&info));
+        checksum::seal(&mut block);
+        txn.stage(ku_root, block).unwrap();
+        let (_, cx) = txn.commit().unwrap();
+        cx.record_clean_unmount().unwrap();
+
+        let sb_paddr = cx.resolve(cx.omap(), oid).unwrap() as usize;
+        let mut image = dev.snapshot();
+        let sb_blk = &mut image[sb_paddr * bs..(sb_paddr + 1) * bs];
+        let sb = pod::read_mut::<ApfsSuperblock>(sb_blk).unwrap();
+        sb.incompatible_features = U64::new(sb.incompatible_features.get() | vol_incompat::KEY_UPGRADE_TREE);
+        sb.fs_flags = U64::new(
+            (sb.fs_flags.get() & !fs_flag::CRYPTO_FLAGS)
+                | fs_flag::HYBRID_PFK
+                | fs_flag::ALWAYS_CHECK_EXTENTREF,
+        );
+        sb.key_upgrade_tree_type = U32::new(Storage::PHYSICAL | ObjType::BTREE.0);
+        sb.key_upgrade_tree_oid = U64::new(ku_root as u64);
+        sb.fs_alloc_count = U64::new(sb.fs_alloc_count.get() + 1);
+        checksum::seal(sb_blk);
+
+        let dev = MemDev::from_bytes(image);
+        let cx = Arc::new(Container::open(dev.clone()).unwrap());
+        assert!(is_block_allocated(&cx, ku_root as u64));
+        let next = delete_volume(&cx, slot_sel(1)).unwrap();
+        let next = push_commits(next, 6);
+        assert!(!is_block_allocated(&next, ku_root as u64));
+        check_invariants(&next);
+    }
+
+    #[test]
     fn delete_volume_refuses_unsupported_features() {
         for (incompat, rocompat, locked) in [
-            (vol_incompat::RESERVED_40, 0, true),
             (0x80, 0, true),
+            (0x100, 0, true),
             (0, 1, false),
         ] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, locked);
@@ -3294,7 +3617,7 @@ mod tests {
 
     #[test]
     fn group_with_refuses_to_rewrite_unsupported_peer() {
-        for (incompat, rocompat) in [(vol_incompat::RESERVED_40, 0), (0, 1)] {
+        for (incompat, rocompat) in [(0x80, 0), (0, 1)] {
             let (dev, cx) = unsupported_volume(incompat, rocompat, false);
             let mut opts = VolumeOptions::new("New");
             opts.group_with = Some(slot_sel(1));
@@ -3570,5 +3893,67 @@ mod tests {
         let cx = resize_container(&cx, 49_152).expect("grow 64 MiB -> 192 MiB");
         assert_eq!(cx.superblock().max_file_systems.get(), 5);
         check_invariants(&cx);
+    }
+
+    /// Fails writes to block zero while armed; everything else reaches `inner`.
+    struct FailBlockZero {
+        inner: Arc<MemDev>,
+        armed: core::sync::atomic::AtomicBool,
+    }
+
+    impl Device for FailBlockZero {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+            if offset == 0 && self.armed.load(core::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected block zero failure"));
+            }
+            self.inner.write_at(offset, buf)
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+        fn size(&self) -> Option<u64> {
+            self.inner.size()
+        }
+    }
+
+    #[test]
+    fn repeated_shrink_repairs_block_zero() {
+        const OLD: u64 = 16384;
+        const NEW: u64 = 12288;
+        let mem = MemDev::new(OLD as usize * 4096);
+        let dev = Arc::new(FailBlockZero {
+            inner: Arc::clone(&mem),
+            armed: core::sync::atomic::AtomicBool::new(false),
+        });
+        let cx = format_container(
+            dev.clone() as Arc<dyn Device>,
+            FormatOptions {
+                initial_volume: Some(VolumeOptions::new("Main")),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let cx = push_commits(cx, 6);
+
+        // The checkpoint lands, the copy to block zero does not.
+        dev.armed.store(true, core::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(resize_container(&cx, NEW), Err(Error::Io)));
+        drop(cx);
+        dev.armed.store(false, core::sync::atomic::Ordering::SeqCst);
+
+        // The user runs the same command again and is told it worked.
+        let cx = Arc::new(Container::open(dev.clone() as Arc<dyn Device>).expect("reopen"));
+        assert_eq!(cx.block_count(), NEW, "the ring already has the new size");
+        drop(resize_container(&cx, NEW).expect("retry"));
+        drop(cx);
+
+        // Then the partition is cut to match.
+        mem.data.lock().unwrap().truncate(NEW as usize * 4096);
+        let cx = Container::open(mem.clone() as Arc<dyn Device>)
+            .expect("container opens on the shrunk partition");
+        assert_eq!(cx.block_count(), NEW);
     }
 }

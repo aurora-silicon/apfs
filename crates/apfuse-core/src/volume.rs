@@ -103,13 +103,15 @@ pub mod incompat {
     pub const INCOMPLETE_RESTORE: u64 = 0x10;
     /// Volume carries integrity metadata and a hashed filesystem tree.
     pub const SEALED_VOLUME: u64 = 0x20;
-    pub const RESERVED_40: u64 = 0x40;
+    /// Volume owns a physical per-file-key upgrade rolling B-tree (`key_upgrade_tree_oid`).
+    pub const KEY_UPGRADE_TREE: u64 = 0x40;
     pub const SUPPORTED: u64 = CASE_INSENSITIVE
         | DATALESS_SNAPS
         | ENC_ROLLED
         | NORMALIZATION_INSENSITIVE
         | INCOMPLETE_RESTORE
-        | SEALED_VOLUME;
+        | SEALED_VOLUME
+        | KEY_UPGRADE_TREE;
 }
 
 pub mod fs_flag {
@@ -122,8 +124,11 @@ pub mod fs_flag {
     pub const RUN_SPILLOVER_CLEANER: u64 = 0x20;
     pub const ALWAYS_CHECK_EXTENTREF: u64 = 0x40;
     pub const RESERVED_80: u64 = 0x80;
-    pub const RESERVED_100: u64 = 0x100;
-    pub const CRYPTO_FLAGS: u64 = UNENCRYPTED | ONEKEY;
+    /// Hybrid volume-key and scalable per-file-key encryption mode.
+    pub const HYBRID_PFK: u64 = 0x100;
+    /// Volume is marked bootable.
+    pub const BOOTABLE: u64 = 0x200;
+    pub const CRYPTO_FLAGS: u64 = UNENCRYPTED | ONEKEY | HYBRID_PFK;
 }
 
 /// The purpose macOS assigns to a volume.
@@ -218,8 +223,8 @@ pub struct ApfsSuperblock {
     pub integrity_meta_oid: U64,
     pub fext_tree_oid: U64,
     pub fext_tree_type: U32,
-    pub reserved_type: U32,
-    pub reserved_oid: U64,
+    pub key_upgrade_tree_type: U32,
+    pub key_upgrade_tree_oid: U64,
 }
 on_disk!(ApfsSuperblock, 1056, 8);
 crate::assert_no_padding!(
@@ -271,8 +276,8 @@ crate::assert_no_padding!(
         integrity_meta_oid,
         fext_tree_oid,
         fext_tree_type,
-        reserved_type,
-        reserved_oid,
+        key_upgrade_tree_type,
+        key_upgrade_tree_oid,
     ]
 );
 
@@ -378,11 +383,52 @@ impl ApfsSuperblock {
         self.incompatible_features.get() & incompat::SEALED_VOLUME != 0
     }
 
+    #[inline]
+    pub fn has_key_upgrade_tree(&self) -> bool {
+        self.incompatible_features.get() & incompat::KEY_UPGRADE_TREE != 0
+    }
+
+    #[inline]
+    pub fn is_hybrid_pfk(&self) -> bool {
+        (self.fs_flags.get() & fs_flag::CRYPTO_FLAGS) == fs_flag::HYBRID_PFK
+    }
+
+    /// At most one bit of the 3-bit encryption mode (`UNENCRYPTED`, `ONEKEY`,
+    /// `HYBRID_PFK`) may be set.
+    #[inline]
+    pub fn valid_crypto_flags(&self) -> bool {
+        (self.fs_flags.get() & fs_flag::CRYPTO_FLAGS).count_ones() <= 1
+    }
+
+    /// Whether the volume's encryption mode and key-upgrade-tree fields satisfy
+    /// the on-disk coupling invariants.
+    pub fn valid_key_upgrade_layout(&self) -> bool {
+        use crate::object::{ObjType, Storage};
+
+        if !self.valid_crypto_flags() {
+            return false;
+        }
+        // Compact-footprint mode (`rocompat & 0x2`) allows `HYBRID_PFK`
+        // without creating a key-upgrade tree.
+        let compact = self.readonly_compatible_features.get() & 0x2 != 0;
+        if !compact && self.is_hybrid_pfk() != self.has_key_upgrade_tree() {
+            return false;
+        }
+        if self.has_key_upgrade_tree() {
+            let ty = self.key_upgrade_tree_type.get();
+            self.key_upgrade_tree_oid.get() != 0
+                && (ty & Storage::MASK) == Storage::PHYSICAL
+                && (ty & ObjType::MASK) == ObjType::BTREE.0
+        } else {
+            self.key_upgrade_tree_oid.get() == 0
+        }
+    }
+
     /// Whether this is the superblock that snapshot `xid` of the volume `live`
     /// froze at block `physical`. A snapshot is read with the live volume's
     /// keys, so both have to be encrypted, or not, in the same way.
     pub fn is_snapshot_of(&self, live: &Self, physical: u64, xid: u64) -> bool {
-        let keys = |sb: &Self| sb.is_encrypted().then(|| sb.fs_flags.get() & fs_flag::ONEKEY);
+        let keys = |sb: &Self| sb.fs_flags.get() & fs_flag::CRYPTO_FLAGS;
         self.is_valid_magic()
             && self.o.kind() == crate::object::ObjType::FS
             && self.o.storage().is_physical()

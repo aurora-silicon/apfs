@@ -2,8 +2,10 @@
 
 ## In the Rust-engine module
 
-Status (2026-11-25): **reads; writes to volumes with one key; writes to
-volumes with a key for each file, not yet tried on hardware.**
+Status (2026-12-30): **reads (including FileVault passphrase and
+`apple_sep.keystore_only=1`); writes to volumes with one key; volume-key and
+experimental per-file-key (`APFS_OWN_KEYS=1`) writes validated on Apple silicon
+hardware against macOS 27.2.1 `fsck_apfs`.**
 
 - Volumes protected by a passphrase alone are read and written in KVM and
   agree with the userspace engine file for file (`encrypted-suite.sh`,
@@ -16,11 +18,17 @@ volumes with a key for each file, not yet tried on hardware.**
   passphrase, as a FileVault volume should, and was left alone.
 - A volume with a key for each file, which is how FileVault keeps a Data
   volume on Apple silicon, can be mounted for writing with `-o experiment`
-  (without it, it mounts read-only), unless macOS 27 made it: macOS 27 sets
-  incompatible feature 0x40, which the write path does not understand yet,
-  so such a volume mounts read-only. By default new regular files
+  (without it, it mounts read-only), including modern hybrid per-file-key
+  volumes carrying `fs_flags 0x100` and `incompat 0x40` (the physical
+  key-upgrade rolling B-tree at superblock `+0x418`). The writer validates the
+  `0x40`/`0x100` coupling and key-upgrade tree header at open, preserves the
+  physical tree and extended superblock fields across checkpoints, refuses
+  mutating inodes actively marked `KEY_UPGRADE_IN_PROGRESS` (`0x00800000`), and
+  deep-copies/reclaims the physical key-upgrade tree on snapshot creation and
+  deletion. By default new regular files
   are created as protection class C and written under the volume key
-  (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`), and the module logs that it does so
+  (`FEXT_CRYPTO_FLAG`, `CRYPTO_SW_ID`, `PROT_CLASS_EXPLICIT` clear), and the
+  module logs that it does so
   (`crates/apfuse-fs/src/ops.rs`, `crates/apfs-kmod/src/mount.rs`).
   Extended attributes too large to keep inline are written under the volume
   key as well. Cloning
@@ -29,9 +37,19 @@ volumes with a key for each file, not yet tried on hardware.**
   on where they sit in the file; volume-key extents clone normally.
   `crates/apfuse-fs/tests/file_keys.rs` holds all of this against a
   software stand-in for the enclave that ciphers by key and DUN, so a block
-  under the wrong key or tweak reads back as noise. None of it has run on
-  hardware: the only volumes with a key for each file on our Macs are ones
-  they boot from.
+  under the wrong key or tweak reads back as noise. On a MacBook Air M2 (J413,
+  System Firmware `20457.41.3`), both volume-key writes (`-o rw,experiment`)
+  and experimental per-file-key writes (`APFS_OWN_KEYS=1`,
+  `-o rw,experiment,own_keys` with the `apple_sep` `"volume_uuid"` fix in
+  `aurora-silicon/linux#8962`) have been validated on a disposable macOS 27.2.1
+  (`26B131`) SEP-encrypted hybrid volume (`incompat 0x41`, `fs_flags 0x100`),
+  passing cold Linux remount, `apfuse space --check-allocation`, offline macOS
+  27.2.1 `fsck_apfs -n -x` (exit code 0), and bit-for-bit macOS read-back of
+  all files and extended attributes with xART unchanged. On the same hardware,
+  `apple_sep.keystore_only=1` read-only mounts decrypted both a passwordless
+  SEP volume (macOS Class C/D per-file keys) and a FileVault passphrase volume
+  (`--passphrase-fd`) bit-for-bit with xART writes disabled and raw xART
+  digests unchanged (`aurora-silicon/apfs#116`).
 
 ### Experimental file key creation
 
@@ -41,9 +59,9 @@ It requires `rw,experiment,own_keys` together, a writable live encrypted
 volume with `ONEKEY` clear, a unique nonzero volume UUID, 4096-byte blocks
 and SEP-backed keys. An unsupported request fails before orphan recovery.
 Shared mounts must agree on the policy and remounts cannot enable it.
-Incompatible feature `0x40` still prevents writes.
 
-Each new regular file gets an empty stream, a stream reference and a
+Each new regular file gets an empty stream, a stream reference,
+`PROT_CLASS_EXPLICIT` (required on `0x100` volumes for classes 3, 4 and 7) and a
 `CRYPTO_STATE` under its inode ID in one transaction. The key returned by
 `apfs_sep_new_file_key` is discarded after wrapping. The first I/O unwraps the
 stored record through the normal read path. This lets a failed create reuse
@@ -51,14 +69,16 @@ the same ID without reusing a cached key. Key creation or attribute failure
 aborts the entire operation. Existing files and streamed xattrs keep their
 usual policy. Own-key extents use logical block numbers as tweaks.
 
-**This layout still needs macOS validation.** Before any hardware write,
-compare a macOS-created empty keyed file and its first extent on an isolated
-disposable container. Check the inode ID, stream records, class C without
-`PROT_CLASS_EXPLICIT`, version 6.0, zero cpflags, metadata OS version,
-revision 1 and the descriptor and extent reference counts. Validate
-synchronous I/O and page-cache writeback, a cold reopen from each OS,
-content hashes and offline filesystem checks before considering wider use.
-A revert cannot remove records already written to disk.
+**macOS 27.2.1 hardware validation:** validated on a MacBook Air M2 (J413,
+System Firmware `20457.41.3`) with `aurora-silicon/linux#8962` against a
+disposable macOS `27.2.1` (`26B131`) hybrid volume (`incompat 0x41`,
+`fs_flags 0x100`): empty, buffered, `O_DIRECT`, sparse, overwrite + truncate,
+same-offset `FICLONERANGE`, hardlink, symlink, rename, and inline + 16 KiB
+out-of-line xattrs all passed cold Linux remount,
+`apfuse space --check-allocation`, offline macOS `fsck_apfs -n -x` (exit code
+0, 0 errors/warnings), and bit-for-bit macOS read-back with xART unchanged.
+Wider validation across additional macOS versions and Apple silicon generations
+is still welcome; a revert cannot remove records already written to disk.
 
 ### Who decides what
 
@@ -132,10 +152,10 @@ state of each file with its own key, so a file since deleted from the live
 volume still opens.
 
 The unlock follows the live superblock. A frozen superblock that differs from
-it in whether the volume is encrypted, or in whether it has one key
-(`ONEKEY`), is refused as malformed. While the live volume has an encryption
-rolling state its snapshots are refused, as the volume is. Mounting a snapshot
-through the Secure Enclave has not been tried on hardware yet.
+it in its encryption mode (`UNENCRYPTED`, `ONEKEY`, or `HYBRID_PFK`), is
+refused as malformed. While the live volume has an encryption rolling state its
+snapshots are refused, as the volume is. Mounting a snapshot through the Secure
+Enclave has not been tried on hardware yet.
 
 ### Writing
 

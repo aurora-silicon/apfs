@@ -235,6 +235,19 @@ impl<V: View> Reader<V> {
         &self,
         dir: u64,
         from: Cookie,
+        f: impl FnMut(&[u8], &DrecVal<'_>, Cookie) -> bool,
+    ) -> Result<()> {
+        self.readdir_after(dir, from, None, f)
+    }
+
+    /// [`Reader::readdir`] for a caller that still has the name `from` was
+    /// handed out with. The scan then resumes after that name, so entries
+    /// removed since cannot make it step over ones it has not reported.
+    pub fn readdir_after(
+        &self,
+        dir: u64,
+        from: Cookie,
+        after: Option<&[u8]>,
         mut f: impl FnMut(&[u8], &DrecVal<'_>, Cookie) -> bool,
     ) -> Result<()> {
         let hashed = self.superblock().has_hashed_drec();
@@ -257,7 +270,7 @@ impl<V: View> Reader<V> {
             let n = prefix.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
             tree.seek_ge(keys::dir_rec_plain(
                 dir,
-                &prefix[..n],
+                after.unwrap_or(&prefix[..n]),
                 self.superblock().is_case_insensitive(),
             ))?
         };
@@ -292,10 +305,16 @@ impl<V: View> Reader<V> {
             if skipping {
                 // The scan resumes on the cookie's own entry, which the caller
                 // has already seen; skip up to and including it.
-                if group < resume_group || (group == resume_group && dup <= resume_dup) {
+                let seen = after.map_or(dup <= resume_dup, |name| dk.name <= name);
+                if group < resume_group || (group == resume_group && seen) {
                     resumed_here = true;
                 } else {
                     skipping = false;
+                    if after.is_some() && group == resume_group {
+                        // Keep counting from the cookie, so that cookies go on
+                        // increasing whatever was removed before this entry.
+                        dup = resume_dup + 1;
+                    }
                 }
             }
 
@@ -433,6 +452,96 @@ mod tests {
         fn flush(&self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Remove every entry a listing reports before asking for the next batch,
+    /// and return the names it reached.
+    fn list_and_remove(case_sensitive: bool, names: &[String], batch: usize) -> Vec<String> {
+        let dev = crate::sync::Arc::new(Mem(std::sync::Mutex::new(vec![0u8; 16 * 1024 * 1024])));
+        let mut volume = VolumeOptions::new("ListRemove");
+        volume.case_sensitive = case_sensitive;
+        let cx = format_container(
+            dev as crate::sync::Arc<dyn crate::device::Device>,
+            FormatOptions {
+                initial_volume: Some(volume),
+                ..FormatOptions::default()
+            },
+        )
+        .expect("format");
+        let vol_oid = cx.volume_slots()[0].1;
+        let session = Session::open(cx, vol_oid, None, false).expect("open");
+        let file = crate::ops::NewFile {
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+        };
+        session
+            .change(SessionEdit::Namespace, |w, txn| {
+                for name in names {
+                    w.create(txn, ROOT_DIR, name.as_bytes(), file)?;
+                }
+                Ok(())
+            })
+            .expect("create files");
+
+        let mut reached: Vec<String> = Vec::new();
+        let mut cookie = Cookie::START;
+        loop {
+            let start = reached.len();
+            let last = reached.last().cloned();
+            session
+                .read()
+                .volume()
+                .readdir_after(
+                    ROOT_DIR,
+                    cookie,
+                    last.as_ref().map(|name| name.as_bytes()),
+                    |name, _, next| {
+                        assert!(next > cookie, "cookies must increase");
+                        cookie = next;
+                        reached.push(String::from_utf8(name.to_vec()).unwrap());
+                        reached.len() - start < batch
+                    },
+                )
+                .expect("readdir");
+            if reached.len() == start {
+                return reached;
+            }
+            session
+                .change(SessionEdit::Unlink, |w, txn| {
+                    for name in &reached[start..] {
+                        w.unlink(txn, ROOT_DIR, name.as_bytes())?;
+                    }
+                    Ok(())
+                })
+                .expect("unlink");
+        }
+    }
+
+    #[test]
+    fn listing_survives_removal_of_names_sharing_a_prefix() {
+        let names: Vec<String> = (0..100).map(|i| format!("file-{i:03}")).collect();
+        assert_eq!(list_and_remove(true, &names, 10), names);
+    }
+
+    #[test]
+    fn listing_survives_removal_of_names_sharing_a_hash() {
+        let mut by_hash = alloc::collections::BTreeMap::new();
+        let pair = (0u32..)
+            .find_map(|i| {
+                let name = format!("file-{i}");
+                let hash = unicode::name_hash(name.as_bytes(), true).unwrap();
+                by_hash
+                    .insert(hash, name.clone())
+                    .map(|other| [other, name])
+            })
+            .unwrap();
+        let mut reached = list_and_remove(false, &pair, 1);
+        reached.sort();
+        let mut pair = pair.to_vec();
+        pair.sort();
+        assert_eq!(reached, pair);
     }
 
     #[test]

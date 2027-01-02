@@ -58,7 +58,8 @@ struct apfs_ioctl_snap_list {
  * When either room is too small nothing is copied and the call fails with
  * EOVERFLOW, the needed lengths written back. A volume, group or user this
  * container does not hold, or a volume no password protects, is ENOKEY,
- * whichever it was. flags and reserved must be 0.
+ * whichever it was. Any other error says the records could not be read, not
+ * that there are none. flags and reserved must be 0.
  */
 #define APFS_OWNER_RECORD_MAX	4096U
 

@@ -269,24 +269,31 @@ pub unsafe extern "C" fn apfs_engine_lookup(
 
 /// List directory `dir` from `cookie`, zero for the beginning.
 ///
-/// The cookie handed out with an entry resumes the listing after it, however
-/// long afterwards: it records where the entry sorts rather than where it
-/// stood.
+/// The cookie handed out with an entry resumes the listing after it. `after`
+/// is the name of that entry, or null if the caller no longer has it: the
+/// cookie alone counts the entries sorting alike, and so can miss some once
+/// others of them are removed.
 ///
 /// # Safety
-/// `engine` is open, and `emit` is safe to call with `ctx`.
+/// `engine` is open, `after` holds `after_len` bytes unless it is null, and
+/// `emit` is safe to call with `ctx`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_engine_readdir(
     engine: *const Engine,
     dir: u64,
     cookie: u64,
+    after: *const u8,
+    after_len: usize,
     emit: DirentFn,
     ctx: *mut c_void,
 ) -> i32 {
     // SAFETY: per the contract above.
     let engine = unsafe { &*engine };
+    let after = (!after.is_null())
+        // SAFETY: per the contract above.
+        .then(|| unsafe { core::slice::from_raw_parts(after, after_len) });
     let held = engine.session.read();
-    let listed = held.volume().readdir(dir, Cookie(cookie), |name, val, next| {
+    let listed = held.volume().readdir_after(dir, Cookie(cookie), after, |name, val, next| {
         // SAFETY: the name is valid for the call; per the contract above.
         unsafe {
             emit(

@@ -15,6 +15,7 @@
 #include <linux/cleanup.h>
 #include <linux/fs.h>
 #include <linux/mutex.h>
+#include <linux/percpu-rwsem.h>
 #include <linux/rwsem.h>
 #include <linux/sched/mm.h>
 #include <linux/spinlock.h>
@@ -78,6 +79,14 @@ struct apfs_sb_info {
 	atomic_t swapfiles;
 	/* Background reaps and idle flushes are paused while frozen or RO. */
 	bool quiesced;
+	/*
+	 * Held shared by whatever may dirty data, exclusively while a snapshot
+	 * is taken: writes and truncation below the inode lock, page faults
+	 * below mmap_lock. Two locks, taken in this order, because a write may
+	 * fault on its source buffer and so wait for mmap_lock.
+	 */
+	struct percpu_rw_semaphore dirty_write_sem;
+	struct percpu_rw_semaphore dirty_fault_sem;
 	/* Quiesces in-place writeback and direct I/O across snapshot creation. */
 	struct rw_semaphore snap_rwsem;
 	atomic_t inflight_wb;
@@ -199,6 +208,7 @@ int apfs_zero_tail(struct inode *inode, loff_t from, loff_t to);
 void apfs_hold_readers(struct inode *inode);
 void apfs_release_readers(struct inode *inode);
 void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr);
+void apfs_after_compress(struct inode *inode, const struct apfs_inode_attr *attr);
 int apfs_make_writable(struct inode *inode);
 int apfs_fsync(struct file *file, loff_t start, loff_t end, int datasync);
 void apfs_end_io(struct work_struct *work);

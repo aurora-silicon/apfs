@@ -863,6 +863,26 @@ void apfs_after_expand(struct inode *inode, const struct apfs_inode_attr *attr)
 }
 
 /*
+ * The engine compressed the file into decmpfs form: route future page reads
+ * through the engine decoder and require expansion before any future write.
+ * Called with the readers held off.
+ */
+void apfs_after_compress(struct inode *inode, const struct apfs_inode_attr *attr)
+{
+	struct apfs_inode_info *ai = APFS_I(inode);
+
+	if (!(attr->flags & APFS_INODE_COMPRESSED))
+		return;
+	if (ai->reader) {
+		scoped_guard(apfs_nofs)
+			apfs_engine_reader_close(ai->reader);
+		ai->reader = NULL;
+	}
+	inode->i_mapping->a_ops = &apfs_copy_aops;
+	WRITE_ONCE(ai->writable, false);
+}
+
+/*
  * Ready a file for the page cache to write: the engine expands one macOS
  * compressed, and gives one sharing a data stream with a clone a stream of
  * its own. Nothing makes a file need either again, so it is asked once for
@@ -1213,10 +1233,13 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	if (apfs_can_direct_io(inode)) {
 		file_accessed(iocb->ki_filp);
 		inode_lock_shared(inode);
-		ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
-				   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+		if (apfs_can_direct_io(inode)) {
+			ret = iomap_dio_rw(iocb, to, apfs_iomap_next, NULL,
+					   IOMAP_DIO_FORCE_WAIT, NULL, 0);
+			inode_unlock_shared(inode);
+			return ret;
+		}
 		inode_unlock_shared(inode);
-		return ret;
 	}
 	/* Encrypted, compressed or sealed: flush dirty data and read cached. */
 	ret = filemap_write_and_wait_range(inode->i_mapping, iocb->ki_pos,
@@ -1229,6 +1252,7 @@ static ssize_t apfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	bool direct = !!(iocb->ki_flags & IOCB_DIRECT);
 	bool dio_done = false;
 	loff_t start_pos;
@@ -1237,6 +1261,7 @@ static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		return -EAGAIN;
 	inode_lock(inode);
+	percpu_down_read(&sbi->dirty_write_sem);
 	ret = generic_write_checks(iocb, from);
 	if (ret <= 0)
 		goto out;
@@ -1279,6 +1304,7 @@ static ssize_t apfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					      end >> PAGE_SHIFT);
 	}
 out:
+	percpu_up_read(&sbi->dirty_write_sem);
 	inode_unlock(inode);
 	if (ret > 0 && !dio_done)
 		ret = generic_write_sync(iocb, ret);
@@ -1297,6 +1323,7 @@ static int apfs_file_open(struct inode *inode, struct file *file)
 static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct apfs_sb_info *sbi = APFS_SB(inode->i_sb);
 	struct folio *folio = page_folio(vmf->page);
 	struct apfs_resv_hold hold;
 	loff_t pos, size, rlen = 0;
@@ -1306,6 +1333,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 
 	sb_start_pagefault(inode->i_sb);
 	file_update_time(vmf->vma->vm_file);
+	percpu_down_read(&sbi->dirty_fault_sem);
 	filemap_invalidate_lock_shared(inode->i_mapping);
 	if (unlikely(atomic_read(&APFS_I(inode)->remapping))) {
 		filemap_invalidate_unlock_shared(inode->i_mapping);
@@ -1331,6 +1359,7 @@ static vm_fault_t apfs_page_mkwrite(struct vm_fault *vmf)
 		filemap_invalidate_unlock(inode->i_mapping);
 	else
 		filemap_invalidate_unlock_shared(inode->i_mapping);
+	percpu_up_read(&sbi->dirty_fault_sem);
 	sb_end_pagefault(inode->i_sb);
 	return ret;
 }
@@ -1390,6 +1419,7 @@ static long apfs_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	struct address_space *mapping = inode->i_mapping;
 	struct apfs_inode_attr attr;
 	struct timespec64 now;
+	pgoff_t tail;
 	int err;
 
 	if (mode & ~(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
@@ -1409,13 +1439,31 @@ static long apfs_fallocate(struct file *file, int mode, loff_t pos, loff_t len)
 	err = filemap_write_and_wait(mapping);
 	if (err)
 		goto out;
+	/*
+	 * The engine clears the tail of the last block on the disk before the
+	 * file grows over it. The page cache may still hold what was there.
+	 */
+	tail = i_size_read(inode) >> PAGE_SHIFT;
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && pos + len > i_size_read(inode)) {
+		err = invalidate_inode_pages2_range(mapping, tail, tail);
+		if (err)
+			goto out;
+	}
 	now = current_time(inode);
 	err = apfs_retry_nospc(inode->i_sb,
 			       apfs_engine_fallocate(APFS_ENGINE(inode),
 						     inode->i_ino, mode, pos, len,
 						     apfs_time(now), &attr));
-	if (err)
+	if (err) {
+		/* Whole blocks may be gone already: read the range again. */
+		if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)) {
+			atomic64_inc_return(&APFS_I(inode)->extent_seq);
+			invalidate_inode_pages2_range(mapping, pos >> PAGE_SHIFT,
+						      (pos + len - 1) >> PAGE_SHIFT);
+			apfs_changed(inode->i_sb);
+		}
 		goto out;
+	}
 	atomic64_inc_return(&APFS_I(inode)->extent_seq);
 	if (mode & (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE))
 		truncate_pagecache_range(inode, pos, pos + len - 1);
@@ -1472,7 +1520,8 @@ static loff_t apfs_remap_file_range(struct file *src_file, loff_t src_pos,
 			goto out;
 	}
 	rounding = max_t(loff_t, i_blocksize(dst), PAGE_SIZE);
-	start = round_down(dst_pos, rounding);
+	/* From the old end of the file, whose tail the engine clears. */
+	start = round_down(min(dst_pos, i_size_read(dst)), rounding);
 	end = round_up(dst_pos + len, rounding) - 1;
 	first = start >> PAGE_SHIFT;
 	last = end >> PAGE_SHIFT;
