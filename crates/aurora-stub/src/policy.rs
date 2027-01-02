@@ -27,13 +27,15 @@
 
 use std::collections::BTreeMap;
 
+use crate::boot;
 use crate::bootpolicy::{
     self, NonceTransaction, OWNER_MARKER, RECOVERY_MODE, Read, SECURITY_FULL, Transport, check,
     create_main, create_paired, created_policy, paired, parse_reply, resign, resigned_policy,
     verify_pairing,
 };
 use crate::error::{Error, Result, refuse};
-use crate::hash::hex_upper;
+use crate::hash::{hex, hex_upper, sha256};
+use crate::image4::{Img4, Manifest};
 use crate::iscp::{self, APTICKET, Isc, Part};
 
 /// How far a run goes.
@@ -216,6 +218,100 @@ fn undo_declined<E: Enclave>(
             },
         )),
     }
+}
+
+/// What a run left that was cut off after it announced its commit: the policy
+/// files for its nonce, of every group. Refuses unless the enclave shows that
+/// the commit did not happen: the nonce in force is not the proposed one, and
+/// the stub still has its policy pair for it, naming `old_boot`, the boot
+/// directory from before the upgrade. Another system may have moved the nonce
+/// on after a commit that got through. Writes nothing.
+pub fn uncommitted<T: Transport>(
+    sep: &mut T,
+    isc: &Isc,
+    vgid: &[u8; 16],
+    proposed_sha256: Option<&str>,
+    old_boot: &str,
+) -> Result<Vec<String>> {
+    let Some(proposed) = proposed_sha256 else {
+        refuse!("the upgrade record does not name the new policy, keep the upgrade records");
+    };
+    let blessed = digest(&sep.exchange(&bootpolicy::read(Read::BlessedLocal))?)?;
+    if hex(&sha256(&blessed)).eq_ignore_ascii_case(proposed) {
+        refuse!(
+            "the new policy is in force, so the upgrade can no longer be rolled back. \
+             Do not restore old policies. Keep the upgrade records"
+        );
+    }
+    let listing = isc.listing()?;
+    if !listing
+        .get(vgid)
+        .and_then(|g| g.get(&hex_upper(&blessed)))
+        .is_some_and(|p| p.contains(&Part::Main) && p.contains(&Part::Recovery))
+    {
+        refuse!(
+            "the stub has no policy for the nonce in force. Keep the fallback selected and the \
+             upgrade records"
+        );
+    }
+    for part in [Part::Main, Part::Recovery] {
+        let bytes = isc.read(&iscp::path(vgid, &hex_upper(&blessed), part))?;
+        let manifest = Manifest::parse(Img4::parse(&bytes)?.im4m)?;
+        if old_boot.is_empty()
+            || boot::policy_hash(&manifest, "nsih").as_deref() != Some(old_boot)
+        {
+            refuse!(
+                "the policy in force is not for the startup files from before the upgrade, so the \
+                 new one may have been in force. Do not restore old policies. Keep the upgrade records"
+            );
+        }
+    }
+    let mut left = Vec::new();
+    for (vg, generations) in &listing {
+        for (stem, parts) in generations {
+            if nonce_of(stem).is_some_and(|n| hex(&sha256(&n)).eq_ignore_ascii_case(proposed)) {
+                left.extend(parts.iter().map(|p| iscp::path(vg, stem, *p)));
+            }
+        }
+    }
+    Ok(left)
+}
+
+/// Abandon the proposal `uncommitted` judged, if the enclave still holds one,
+/// and remove the files it found. The nonce in force must not move meanwhile.
+pub fn drop_uncommitted<T: Transport>(
+    sep: &mut T,
+    isc: &mut Isc,
+    left: &[String],
+) -> Result<()> {
+    let mut read = |what| sep.exchange(&bootpolicy::read(what)).and_then(|r| digest(&r));
+    let blessed = read(Read::BlessedLocal)?;
+    // A restart ends a proposal, and a reset without one may be an error.
+    let pending = !matches!(read(Read::ProposedLocal), Ok(p) if p == blessed);
+    let reset = if pending {
+        bootpolicy::reset_local(b"")
+            .and_then(|r| sep.exchange(&r))
+            .and_then(|r| body(&r).map(drop))
+    } else {
+        Ok(())
+    };
+    let mut read = |what| sep.exchange(&bootpolicy::read(what)).and_then(|r| digest(&r));
+    if read(Read::BlessedLocal)? != blessed {
+        return Err(Error::Verify("the nonce in force changed, leave iSCPreboot as it is".into()));
+    }
+    if let Err(e) = reset
+        && matches!(read(Read::ProposedLocal), Ok(p) if p != blessed)
+    {
+        refuse!("the enclave keeps the interrupted proposal ({e}), restart the Mac and try again");
+    }
+    isc.remove(left)
+}
+
+fn nonce_of(stem: &str) -> Option<Vec<u8>> {
+    (0..stem.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(stem.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 /// Run the steps up to `phase`. `log` gets one line per step, with no nonce,
@@ -685,7 +781,7 @@ where
     F: FnOnce([u8; 48]) -> Result<Vec<u8>>,
 {
     Ok(
-        run_main_full_with_hook(sep, isc, inp, phase, personalize, |_, _| Ok(()), log)?
+        run_main_full_with_hook(sep, isc, inp, phase, false, personalize, |_, _| Ok(()), log)?
             .map(|o| o.manifest),
     )
 }
@@ -700,11 +796,15 @@ where
 /// staging journal and record the final digest while the SEP transaction is
 /// still 100% reversible via `0x04 reset`. If `before_commit` returns `Err`,
 /// nothing is written to `iSCPreboot` and the SEP transaction is reset cleanly.
+///
+/// `replace` allows a group that already has a policy for the nonce in force:
+/// it stays beside the new generation, so the group starts until the commit.
 pub fn run_main_full_with_hook<E, F, B>(
     sep: &mut E,
     isc: &mut Isc,
     inp: &Inputs<'_>,
     phase: Phase,
+    replace: bool,
     personalize: F,
     before_commit: B,
     log: &mut dyn FnMut(&str),
@@ -722,7 +822,7 @@ where
     let mut old: BTreeMap<[u8; 16], Pair> = BTreeMap::new();
     for (vg, generations) in &listing {
         if *vg == inp.vgid {
-            if generations.contains_key(&bh) {
+            if !replace && generations.contains_key(&bh) {
                 refuse!(
                     "this stub's volume group already has a LocalPolicy on iSCPreboot for the nonce in force"
                 );
@@ -1637,6 +1737,7 @@ mod tests {
             &mut isc,
             &inputs(),
             Phase::Commit,
+            false,
             |p| {
                 assert_eq!(p, [2u8; 48]);
                 Ok(b"snuf-im4m".to_vec())
@@ -1671,6 +1772,7 @@ mod tests {
             &mut open(&path),
             &inputs(),
             Phase::Commit,
+            false,
             |_| Ok(b"snuf-im4m".to_vec()),
             |_, _| Err(Error::Refused("staged boot verification failed".into())),
             &mut |_| {},

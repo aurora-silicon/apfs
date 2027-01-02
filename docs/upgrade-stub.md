@@ -214,14 +214,17 @@ On an Apple Silicon Mac booted into Linux, `upgrade-stub --commit` executes:
    - If the target stub is the current NVRAM startup default, temporarily swaps
      the NVRAM default to the verified `--fallback` volume (recording the exact
      original `system:boot-volume` string in the state file).
-   - Retires the entire target `<vgid>/LocalPolicy` directory to
-     `<vgid>/LocalPolicy.before-upgrade`, bringing the group into the no-live-policy
-     state proven on J616s (`traces/installer/20261207-j616s-p10-group/`).
    - Uses the Mac owner password collected before backup (no-echo `/dev/tty`
      in automatic mode, zeroized on drop) and runs `aurora-stub policy` (`Phase::Commit`) through `/dev/sep-pnon` to
      prepare Full main and Recovery policies for the target. The pre-commit
      hook checks the restitched boot files before committing the pair. Earlier
      recovery-only upgrade records retain their original verification rules.
+   - Keeps the old policies in `<vgid>/LocalPolicy` until the commit, beside the
+     new pair, so the stub still has the policy in force if power is lost before
+     it. After the commit the old ones move to `<vgid>/LocalPolicy.before-upgrade`.
+     `--two-trip` moves the whole directory there first, which brings the group
+     into the no-live-policy state proven on J616s
+     (`traces/installer/20261207-j616s-p10-group/`).
    - Selects the target for Recovery unless `--fallback-default` was requested.
      Before displaying the picker instructions it checks the volume group in
      NVRAM, the name from `aurora-bless --get-boot` and the starred volume in
@@ -302,7 +305,8 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 | --- | --- | --- |
 | Preflight refusal | Not needed | Nothing written to disk or NVRAM. |
 | Failure or cancel before SEP commit (including `--two-trip` before Recovery, or definite SEP refusal) | Allowed (verified) | Verifies the recorded pre-upgrade digest (`source_sha256`), exact staged journal digest (`staged_journal_sha256`), and current NVRAM startup selection (refusing to overwrite a third-party default change or roll back with a missing/altered journal). Restores `LocalPolicy.before-upgrade` -> `LocalPolicy`, rolls back all journaled stub transactions, re-verifies the restored baseline digest before restoring the original NVRAM default, and removes the state file. Pre-commit unwind uses the exact same checks as `--rollback`. |
-| Commit outcome unknown or post-commit check failed (`policy-commit-sent` or `policy-commit-ambiguous`) | **Refused** | **Do not reboot or restore old policies.** Keep the upgrade record and journal. Check policy status before proceeding. |
+| Power lost or program killed after the boot files were rewritten, before the commit was confirmed (`policy-retired`, `policy-commit-sent`) | Allowed if the commit did not happen (verified) | For `policy-commit-sent`, `--rollback` asks the Secure Enclave. If the old policy is still in force and the stub still has it, the policies written for the unused nonce are removed and the normal rollback runs. If the new policy is in force, it refuses. Without `--commit` it only reports the answer. |
+| Commit outcome unknown or post-commit check failed (`policy-commit-ambiguous`) | **Refused** | **Do not reboot or restore old policies.** Keep the upgrade record and journal. Check policy status before proceeding. |
 | Commit confirmed but startup handoff incomplete (`policy-committed`) | **Refused** | Check the actual startup selection against the intended default before rebooting. Keep the records and do not repeat the commit. |
 | One-trip handoff recorded (`ready-for-recovery`) | **Refused** | Check the installation markers with `--status`. The saved phase can stay the same after Finish Installation runs. |
 
