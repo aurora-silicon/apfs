@@ -23,7 +23,34 @@
 #define PASSWORD_ATTEMPTS 3
 #define READY_RETRIES 120
 #define READY_RETRY_NS 250000000L
-#define SYSTEMD_ASK_PASSWORD "/usr/bin/systemd-ask-password"
+
+static const char *find_systemd_ask_password(void)
+{
+	static const char *const paths[] = {
+		"/usr/bin/systemd-ask-password",
+		"/bin/systemd-ask-password",
+		"/run/current-system/sw/bin/systemd-ask-password",
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		if (access(paths[i], X_OK) == 0)
+			return paths[i];
+	}
+	return NULL;
+}
+
+static bool is_userspace_option(const char *option)
+{
+	return !strcmp(option, "defaults") || !strcmp(option, "remount") ||
+	       !strcmp(option, "auto") || !strcmp(option, "noauto") ||
+	       !strcmp(option, "nofail") || !strcmp(option, "fail") ||
+	       !strcmp(option, "_netdev") || !strcmp(option, "user") ||
+	       !strcmp(option, "nouser") || !strcmp(option, "users") ||
+	       !strcmp(option, "owner") || !strcmp(option, "group") ||
+	       !strcmp(option, "async") || !strcmp(option, "seclabel") ||
+	       !strncmp(option, "x-", 2) || !strncmp(option, "comment=", 8);
+}
 
 static int syscall_fsopen(const char *name, unsigned int flags)
 {
@@ -93,7 +120,7 @@ static int configure_options(int fsfd, const char *options,
 	     option = strtok_r(NULL, ",", &save)) {
 		char *value = strchr(option, '=');
 
-		if (!strcmp(option, "defaults") || !strcmp(option, "remount"))
+		if (is_userspace_option(option))
 			continue;
 		if (!strcmp(option, "rw")) {
 			*attr_set &= ~MOUNT_ATTR_RDONLY;
@@ -428,7 +455,7 @@ unlock:
 	return -1;
 }
 
-static int read_passphrase_systemd(const char *source,
+static int read_passphrase_systemd(const char *ask_password, const char *source,
 				   char password[PASSWORD_MAX + 1],
 				   size_t *length)
 {
@@ -479,7 +506,7 @@ static int read_passphrase_systemd(const char *source,
 		}
 		if (fds[0] != STDIN_FILENO && fds[0] != STDOUT_FILENO)
 			close(fds[0]);
-		execv(SYSTEMD_ASK_PASSWORD, argv);
+		execv(ask_password, argv);
 		_exit(127);
 	}
 	close(fds[1]);
@@ -543,13 +570,15 @@ unlock:
 static int read_passphrase(const char *source, char password[PASSWORD_MAX + 1],
 			   size_t *length)
 {
+	const char *ask_password;
+
 	if (read_passphrase_tty("/dev/tty", password, length) == 0)
 		return 0;
 	if (errno != ENXIO)
 		return -1;
-	if (access("/run/systemd/system", F_OK) == 0 &&
-	    access(SYSTEMD_ASK_PASSWORD, X_OK) == 0)
-		return read_passphrase_systemd(source, password, length);
+	ask_password = find_systemd_ask_password();
+	if (access("/run/systemd/system", F_OK) == 0 && ask_password)
+		return read_passphrase_systemd(ask_password, source, password, length);
 	return read_passphrase_tty("/dev/console", password, length);
 }
 
@@ -661,7 +690,19 @@ int main(int argc, char **argv)
 	source = argv[1];
 	target = argv[2];
 	for (i = 3; i < argc; i++) {
-		if (!strcmp(argv[i], "-o")) {
+		if (!strcmp(argv[i], "-r")) {
+			if (append_options(&options, "ro") < 0) {
+				fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
+				free(options);
+				return 1;
+			}
+		} else if (!strcmp(argv[i], "-w")) {
+			if (append_options(&options, "rw") < 0) {
+				fprintf(stderr, "mount.apfs: %s\n", strerror(errno));
+				free(options);
+				return 1;
+			}
+		} else if (!strcmp(argv[i], "-o")) {
 			if (i + 1 >= argc) {
 				fprintf(stderr, "mount.apfs: -o requires an argument\n");
 				free(options);

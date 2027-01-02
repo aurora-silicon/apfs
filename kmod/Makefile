@@ -14,6 +14,7 @@ CARGO ?= cargo
 DESTDIR ?=
 SBINDIR ?= /sbin
 INITCPIODIR ?= /usr/lib/initcpio
+DRACUTDIR ?= /usr/lib/dracut/modules.d/90apfs
 
 ifeq ($(APFS_OWN_KEYS),0)
 ENGINE_FEATURES := --no-default-features
@@ -42,16 +43,21 @@ modules: engine
 mount.apfs: mount.apfs.c
 	$(CC) -O2 -Wall -Wextra -Werror -o $@ $<
 
-install: all
+install-mount: mount.apfs
 	install -D -m 0755 mount.apfs $(DESTDIR)$(SBINDIR)/mount.apfs
+
+install: all install-mount
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules_install INSTALL_MOD_PATH=$(DESTDIR)
 
 install-initcpio:
 	install -D -m 0644 initcpio/install/apfs $(DESTDIR)$(INITCPIODIR)/install/apfs
 	install -D -m 0644 initcpio/hooks/apfs $(DESTDIR)$(INITCPIODIR)/hooks/apfs
 
+install-dracut:
+	install -D -m 0755 dracut/90apfs/module-setup.sh $(DESTDIR)$(DRACUTDIR)/module-setup.sh
+
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 	$(RM) mount.apfs libapfs_kmod.a
 
-.PHONY: all engine modules install install-initcpio clean
+.PHONY: all engine modules install-mount install install-initcpio install-dracut clean
