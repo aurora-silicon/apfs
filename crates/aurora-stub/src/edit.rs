@@ -300,6 +300,13 @@ pub fn settle(stub: &mut Stub, role: Role, need: u64) -> Result<()> {
     Ok(())
 }
 
+/// As [`settle`]. If waiting alone never frees `need`, wait for the part of it
+/// that `movable` bytes, which the caller can take out next, don't cover.
+pub fn settle_beside(stub: &mut Stub, role: Role, need: u64, movable: u64) -> Result<()> {
+    settle(stub, role, need)?;
+    settle(stub, role, need.saturating_sub(movable))
+}
+
 fn apply_now(
     stub: &mut Stub,
     role: Role,
