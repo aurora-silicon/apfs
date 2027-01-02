@@ -1382,6 +1382,49 @@ fn status_selection<S: StartupControl>(
     check_selection(st, startup)
 }
 
+/// Only explain the first tracked save, after the ordinary rollback checks.
+/// A temporary copy never participates in the decision to allow rollback.
+fn unpublished_first_journal(
+    state: &UpgradeState,
+    journal: &crate::journal::Journal,
+) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let expected = state.staging_after.as_deref()?;
+    if state.phase != Phase::BackedUp
+        || state.staging_before.is_some()
+        || !journal.is_empty()
+        || !matches!(fs::symlink_metadata(journal.path()), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+
+    // This optional diagnostic must not block cancellation on unusual files
+    // or read an arbitrarily large file at the temporary path.
+    const LIMIT: u64 = 1 << 20;
+    let tmp = journal.temporary_path();
+    if !fs::symlink_metadata(&tmp).ok()?.is_file() {
+        return None;
+    }
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&tmp)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > LIMIT || hex(&sha256(&bytes)) != expected {
+        return None;
+    }
+    Some(format!(
+        "The first journal was never published. Its temporary copy at {} stays in place.",
+        tmp.display()
+    ))
+}
+
 fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()> {
     let s = Session::open(
         Options {
@@ -1498,6 +1541,11 @@ fn status_with_startup<S: StartupControl>(args: &Args, startup: &S) -> Result<()
                 yes(st.policy_commit_ambiguous)
             );
             println!("  rollback safe:   {}", yes(selection.is_ok()));
+            if selection.is_ok()
+                && let Some(note) = unpublished_first_journal(&st, &s.journal)
+            {
+                println!("  {note}");
+            }
             if interrupted.is_some() || (st.policy_mode == PolicyMode::TwoTrip
                 && matches!(st.phase, Phase::PolicyRetired | Phase::ReadyForRecovery))
             {
@@ -2286,6 +2334,9 @@ pub fn run_rollback<S: StartupControl>(args: &Args, startup: &mut S) -> Result<(
         say!("  restored original NVRAM startup default");
     }
     check_completion()?;
+    if let Some(note) = unpublished_first_journal(st, &planned) {
+        say!("  {note}");
+    }
     fs::remove_file(&state_path)?;
     say!("upgrade-stub rollback complete. Original startup files and policies verified.");
     if !stage1_only {
@@ -7815,6 +7866,96 @@ mv -f "$system_dir/System/Library/CoreServices/SystemVersion"{-disabled,}".plist
             "AUDIT {case} refused={refused} state_kept={saved} startup_untouched={unchanged} policy_untouched={policy} armed={armed} staged={staged}"
         );
         assert!(refused && saved && unchanged && policy && armed && staged);
+    }
+
+    #[test]
+    fn rollback_reports_unpublished_first_journal() {
+        let env = build_env("first-journal", "27.2", false);
+        let mut args = base_upgrade_args(&env);
+        args.policy_mode = PolicyMode::TwoTrip;
+        let mut startup = MockStartup::new(env.vgid, "Fallback", SIBLING_VGID);
+        let original = startup.current_raw.clone();
+        let record = args.state_path.as_ref().unwrap();
+        let journal = args.journal.as_ref().unwrap();
+        let tmp = journal.with_extension("journal.tmp");
+        let mut session = Session::open(
+            Options {
+                device: args.device.clone(),
+                container: args.container,
+                journal: args.journal.clone(),
+                isc: Some(args.isc.clone()),
+                commit: false,
+            },
+            false,
+        )
+        .unwrap();
+        let mut state = new_upgrade_state(
+            &args,
+            &session.stub,
+            args.firmware.clone(),
+            original.clone(),
+            source_digest(&session).unwrap(),
+            hex(&sha256(b"stage1")),
+            None,
+        );
+        state.phase = Phase::BackedUp;
+        state.save(record).unwrap();
+        let mut progress =
+            StageProgress::attach(record, &state, &session.journal, env.vgid).unwrap();
+
+        // Cut the first save between recording both possible digests and rename.
+        session.journal.baseline = Some(session.baseline().unwrap());
+        session.journal.steps.push(crate::journal::Step {
+            name: "bundle".into(),
+            role: Role::System,
+            volume: session.stub.vol(Role::System).uuid,
+            xid: None,
+            ops: vec![],
+        });
+        let bytes = session.journal.encode_prefix(1);
+        fs::write(&tmp, &bytes).unwrap();
+        progress
+            .before_publish(journal, Some(bytes.as_bytes()))
+            .unwrap();
+        drop(session);
+
+        let empty = crate::journal::Journal::load(journal, env.container_uuid).unwrap();
+        let saved = UpgradeState::load(record, &env.container_uuid, &env.vgid)
+            .unwrap()
+            .unwrap();
+        let note = unpublished_first_journal(&saved, &empty).unwrap();
+        assert!(note.contains("never published") && note.contains("upgrade.journal.tmp"));
+        assert!(unpublished_first_journal(&state, &empty).is_none());
+        let mut later = saved.clone();
+        later.staging_before = later.staging_after.clone();
+        assert!(unpublished_first_journal(&later, &empty).is_none());
+        fs::rename(&tmp, journal).unwrap();
+        fs::write(&tmp, &bytes).unwrap();
+        assert!(unpublished_first_journal(&saved, &empty).is_none());
+        fs::remove_file(journal).unwrap();
+        fs::write(&tmp, b"unrelated").unwrap();
+        assert!(unpublished_first_journal(&saved, &empty).is_none());
+        assert_eq!(fs::read(&tmp).unwrap(), b"unrelated");
+        fs::remove_file(&tmp).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        assert!(unpublished_first_journal(&saved, &empty).is_none());
+        fs::remove_dir(&tmp).unwrap();
+        fs::write(&tmp, &bytes).unwrap();
+
+        args.commit = false;
+        args.action = Action::Status;
+        status_with_startup(&args, &startup).unwrap();
+        args.action = Action::Rollback;
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(record.exists() && !journal.exists());
+        args.commit = true;
+        run_rollback(&args, &mut startup).unwrap();
+        assert!(!record.exists() && !journal.exists());
+        assert_eq!(startup.current_raw, original);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), bytes);
+        // A temporary record alone can never authorize another cancellation.
+        assert!(run_rollback(&args, &mut startup).is_err());
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), bytes);
     }
 
     #[test]
