@@ -19,6 +19,11 @@ container from nothing on Linux — **without booting macOS or running `bless`**
    `m1n1`/`aura`, `step2.sh`, and recovery app bundle) and verifies the
    entire container end to end before returning.
 
+A personalized container can still lack its recovery app. For example,
+staging just `boot.bin` creates the bundle directory. If the launch files
+are incomplete, `create` reports the problem in place of enrollment steps.
+Complete the app and run `aurora-stub inspect` before selecting the stub.
+
 For updating Stage 1 or OS firmware on an existing stub, see
 [docs/stub-updates.md](stub-updates.md).
 

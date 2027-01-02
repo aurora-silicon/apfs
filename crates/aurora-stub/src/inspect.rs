@@ -2,7 +2,7 @@
 //! `inspect`: report the stub's state, reading only.
 
 use crate::boot::{self, short};
-use crate::error::{Result, refuse};
+use crate::error::{Error, Result, refuse};
 use crate::hash::{hex, hex_upper, sha256, sha384};
 use crate::m1n1;
 use crate::plist;
@@ -14,12 +14,18 @@ fn yes(b: bool) -> &'static str {
     if b { "yes" } else { "NO" }
 }
 
-/// Report the stub, then fail if a Mac would not boot it: a stub on a
-/// partition whose Data volume is unencrypted (iBoot does not use such a
-/// volume group; Startup Options crashed on one). An image file is a
-/// rehearsal and only gets the note.
+/// Finish the report before refusing an incomplete armed app or unencrypted
+/// Data volume on a partition. Image rehearsals keep the diagnostics.
 pub fn run(s: &Session, partition: bool) -> Result<()> {
-    report(s)?;
+    let sys = SystemState::read(&s.stub)?;
+    let launcher = match sys.markers() {
+        Markers::Armed => sys.check_launcher(&s.stub),
+        _ => Ok(()),
+    };
+    report(s, &sys, launcher.as_ref().err())?;
+    if partition {
+        launcher?;
+    }
     if !s.stub.vol(Role::Data).encrypted {
         if partition {
             println!("bootable: NO (the Data volume is unencrypted; iBoot will not boot this volume group)");
@@ -30,7 +36,7 @@ pub fn run(s: &Session, partition: bool) -> Result<()> {
     Ok(())
 }
 
-fn report(s: &Session) -> Result<()> {
+fn report(s: &Session, sys: &SystemState, app_error: Option<&Error>) -> Result<()> {
     let stub = &s.stub;
     let vgid = stub.vgid_text();
     println!(
@@ -71,7 +77,6 @@ fn report(s: &Session) -> Result<()> {
         );
     }
 
-    let sys = SystemState::read(stub)?;
     let preboot_active = boot::active(stub, Role::Preboot)?;
     let policy_coih = s
         .isc
@@ -81,6 +86,9 @@ fn report(s: &Session) -> Result<()> {
     let state = match (sys.markers(), &enrolled, &preboot_active) {
         (Markers::Inconsistent, _, _) => {
             "INCONSISTENT (marker pairs disagree; nothing will write)"
+        }
+        (Markers::Armed, _, _) if app_error.is_some() => {
+            "incomplete: armed with an invalid recovery app"
         }
         (Markers::Armed, None, Some(_)) => {
             "armed: personalized boot directories ready; awaiting 1TR Finish Installation"
@@ -120,12 +128,17 @@ fn report(s: &Session) -> Result<()> {
     println!(
         "  app:             {} {}",
         sys.app.as_deref().unwrap_or("none"),
-        if sys.app_exists {
+        if app_error.is_some() {
+            "(incomplete)"
+        } else if sys.app_exists {
             "(present)"
         } else {
             "(MISSING)"
         }
     );
+    if let Some(err) = app_error {
+        println!("  app problem:     {err}");
+    }
     if let Some(b) = &sys.boot_bin {
         describe_object("boot.bin", b);
     }
