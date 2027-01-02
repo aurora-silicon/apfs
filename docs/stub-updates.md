@@ -146,7 +146,12 @@ again. Release matching does not verify the contents of a separate disk
 image or replace hardware qualification. Finalization takes neither option.
 
 1. Dry run, reading only what it needs from the IPSW (a file, or an https
-   URL read with range requests through `curl`):
+   URL read with range requests through `curl`). Remote reads require
+   curl with `%header{content-range}` support and a server that returns
+   the requested byte range with a consistent total size. Stalled reads
+   time out via `--speed-time` and each piece has a slow-line ceiling
+   scaled to its size. If the server ignores ranges or curl cannot
+   report them, download the IPSW separately and pass its local path.
 
    ```sh
    sudo aurora-stub update-firmware --dry-run --device /dev/nvme0n1p3 \
