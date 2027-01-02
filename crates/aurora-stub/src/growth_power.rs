@@ -35,6 +35,13 @@ fn is_explicit_battery_free_dt_chassis(raw: &str) -> bool {
     )
 }
 
+pub fn is_external_power_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD" | "USB_PD_DRP"
+    )
+}
+
 pub fn read_supply(path: &Path) -> io::Result<String> {
     let text = fs::read_to_string(path)?;
     let value = text.trim_matches([' ', '\t', '\r', '\n']);
@@ -143,8 +150,7 @@ pub fn check_growth_power_in(root: &Path, require_battery: bool) -> Result<()> {
                 }
                 min_battery = Some(min_battery.map_or(cap, |cur| cur.min(cap)));
             }
-            "Mains" | "USB" | "USB_DCP" | "USB_CDP" | "USB_ACA" | "USB_C" | "USB_PD"
-            | "USB_PD_DRP" => {
+            kind if is_external_power_type(kind) => {
                 has_mains |= kind == "Mains";
                 if optional(&p.join("online"))
                     .map_err(unreadable)?
