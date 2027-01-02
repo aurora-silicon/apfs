@@ -1049,6 +1049,45 @@ where
     }
 }
 
+// This command runs on a single thread. A terminal interrupt reaches both
+// cryptsetup and its parent. Keep the parent alive to audit the mapping
+// and restore the original Btrfs length on refusal. Caught dispositions
+// reset on exec, so cryptsetup still receives terminal signals normally.
+static PROMPT_INTERRUPTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn prompt_interrupted(_: libc::c_int) {
+    PROMPT_INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+struct PromptSignal(libc::c_int, libc::sigaction);
+
+impl PromptSignal {
+    fn catch(signal: libc::c_int) -> std::io::Result<Self> {
+        // SAFETY: both structures are writable and initialized, the mask is
+        // empty and the handler only performs a lock-free atomic store.
+        unsafe {
+            let mut handler: libc::sigaction = std::mem::zeroed();
+            let mut prior = std::mem::zeroed();
+            handler.sa_sigaction = prompt_interrupted as *const () as libc::sighandler_t;
+            handler.sa_flags = libc::SA_RESTART;
+            if libc::sigemptyset(&mut handler.sa_mask) != 0
+                || libc::sigaction(signal, &handler, &mut prior) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self(signal, prior))
+        }
+    }
+}
+
+impl Drop for PromptSignal {
+    fn drop(&mut self) {
+        // SAFETY: restore the action saved by sigaction for this same signal.
+        unsafe { libc::sigaction(self.0, &self.1, std::ptr::null_mut()) };
+    }
+}
+
 fn resize_crypt_mapping_with_policy(
     mapper_name: &str,
     target_sectors_512: u64,
@@ -1112,7 +1151,16 @@ fn resize_crypt_mapping_with_policy(
                 cmd.stdin(Stdio::from(tty));
             }
             cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+            use std::sync::atomic::Ordering;
+            PROMPT_INTERRUPTED.store(false, Ordering::SeqCst);
+            let interrupt = PromptSignal::catch(libc::SIGINT).map_err(|e| e.to_string())?;
+            let hangup = PromptSignal::catch(libc::SIGHUP).map_err(|e| e.to_string())?;
             let st = cmd.status().map_err(|e| e.to_string())?;
+            drop(hangup);
+            drop(interrupt);
+            if PROMPT_INTERRUPTED.load(Ordering::SeqCst) {
+                return Err("local authentication interrupted".into());
+            }
             if st.success() {
                 Ok(())
             } else {

@@ -6,7 +6,7 @@ Exercises `aurora-stub shrink-root` end-to-end across:
   - LUKS2 + btrfs-in-LUKS: key location dm-crypt vs keyring, 512B vs 4096B sectors
   - Auth behaviour: try non-interactive first, --token-only (refusal without token
     and success with enrolled luks2-keyring token), and ONE local PTY passphrase
-    prompt fallback (both success and cancel/wrong-passphrase -> GPT untouched)
+    prompt fallback (success, EOF, foreground Ctrl-C and terminal hangup)
   - systemd-cryptsetup / initramfs-opened root (512B and 4K sectors)
   - Clean refusals (zero disk writes): LVM (raw PV and LVM-on-LUKS),
     detached LUKS2 header, LUKS1, mounted ext4
@@ -200,7 +200,7 @@ def read_part_prefix_sha(part_dev: str, length: int) -> str:
     return h.hexdigest()
 
 
-def run_with_pty(argv, *, passphrase_reply: bytes | None, env=None, timeout=120):
+def run_with_pty(argv, *, passphrase_reply: bytes | None, cancel="eof", env=None, timeout=120):
     """Run argv attached to a real controlling PTY, count passphrase prompts, and reply once."""
     master_fd, slave_fd = pty.openpty()
     prompt_count = 0
@@ -257,8 +257,17 @@ def run_with_pty(argv, *, passphrase_reply: bytes | None, env=None, timeout=120)
                             time.sleep(0.01)
                         time.sleep(0.02)
                         if passphrase_reply is None:
-                            # Cancel via EOF (Ctrl-D).
-                            os.write(master_fd, b"\x04")
+                            attrs = termios.tcgetattr(master_fd)
+                            if attrs[3] & termios.ECHO or os.tcgetpgrp(master_fd) != proc.pid:
+                                raise AssertionError("not at a foreground, no-echo prompt")
+                            if cancel == "hangup":
+                                os.close(master_fd)
+                                master_fd = None
+                                break
+                            if cancel == "interrupt" and not attrs[3] & termios.ISIG:
+                                raise AssertionError("foreground interrupts disabled")
+                            index = termios.VINTR if cancel == "interrupt" else termios.VEOF
+                            os.write(master_fd, attrs[6][index])
                         else:
                             os.write(master_fd, passphrase_reply + b"\n")
             if proc.poll() is not None:
@@ -275,8 +284,11 @@ def run_with_pty(argv, *, passphrase_reply: bytes | None, env=None, timeout=120)
                         break
                     captured.extend(c2)
                 break
+        # A closed PTY can precede the parent's mapping audit and rollback.
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     finally:
-        os.close(master_fd)
+        if master_fd is not None:
+            os.close(master_fd)
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=15)
@@ -427,6 +439,15 @@ def open_luks2(env: LoopEnv, part: str, mapper: str, mode: str, keyfile: Path | 
         raise ValueError(f"unknown open mode {mode}")
 
 
+def mounted_lengths(mp: Path, mdev: str) -> tuple[int, int]:
+    show = run_cmd(["btrfs", "filesystem", "show", "--raw", str(mp)]).stdout
+    sizes = re.findall(rb"devid\s+\d+\s+size\s+(\d+)", show)
+    if len(sizes) != 1:
+        raise AssertionError("expected one Btrfs device")
+    mapping = run_cmd(["blockdev", "--getsize64", mdev]).stdout
+    return int(sizes[0]), int(mapping)
+
+
 def cold_reopen_and_verify_luks2(
     env: LoopEnv,
     img: Path,
@@ -438,6 +459,7 @@ def cold_reopen_and_verify_luks2(
     payload_offset: int,
     expected_sums: dict[str, str],
     keyfile: Path | None = None,
+    expected_lengths: tuple[int, int] | None = None,
 ):
     """Simulate a cold reboot: detach loop, verify dual GPT, reattach, unlock, btrfs check, verify SHA-256."""
     verify_dual_gpt_image(img, sector_size, expected_part_bytes)
@@ -452,6 +474,10 @@ def cold_reopen_and_verify_luks2(
     mp = env.case_dir / "verify_mnt"
     env.mount_fs(mdev, mp, "btrfs")
     verify_payload(mp, expected_sums)
+    if expected_lengths is not None:
+        actual = mounted_lengths(mp, mdev)
+        if actual != expected_lengths:
+            raise AssertionError(f"reopened lengths {actual}, expected {expected_lengths}")
     env.umount_fs(mp)
     run_cmd(["cryptsetup", "close", mapper])
     env.crypts.remove(mapper)
@@ -472,6 +498,7 @@ def case_luks2_shrink(
     open_mode: str,
     auth_mode: str,
     power_cut: str | None = None,
+    initial_fs_mib: int | None = None,
 ) -> CaseResult:
     t0 = time.monotonic()
     env = LoopEnv(case_dir, name)
@@ -479,6 +506,8 @@ def case_luks2_shrink(
     mapper = f"aurmat_{name.replace('-', '_')}_{os.getpid()}"[:48]
     keyfile = case_dir / "test.key"
     key_loc = "?"
+    cancel = {"pty-cancel": "eof", "pty-interrupt": "interrupt", "pty-hangup": "hangup"}.get(auth_mode)
+    refusal = auth_mode == "token-only-refuse" or bool(cancel)
     auth_used = "none"
     try:
         create_gpt_disk(img, sector_size)
@@ -518,15 +547,14 @@ def case_luks2_shrink(
         mp = case_dir / "mnt"
         env.mount_fs(mdev, mp, "btrfs")
         expected_sums = populate_payload(mp)
-        def mounted_lengths():
-            show = run_cmd(["btrfs", "filesystem", "show", "--raw", str(mp)]).stdout
-            sizes = re.findall(rb"devid\s+\d+\s+size\s+(\d+)", show)
-            if len(sizes) != 1:
-                raise AssertionError("expected one Btrfs device")
-            mapping = run_cmd(["blockdev", "--getsize64", mdev]).stdout
-            return int(sizes[0]), int(mapping)
-
-        lengths_before = mounted_lengths()
+        if initial_fs_mib is not None:
+            run_cmd(["btrfs", "filesystem", "resize", f"{initial_fs_mib}M", str(mp)])
+            run_cmd(["btrfs", "filesystem", "sync", str(mp)])
+        lengths_before = mounted_lengths(mp, mdev)
+        if cancel and lengths_before[0] <= PART_TARGET_MIB * MIB - payload_offset:
+            raise AssertionError(f"test requires a shrinkable filesystem {lengths_before}")
+        if initial_fs_mib is not None and lengths_before[0] != initial_fs_mib * MIB:
+            raise AssertionError(f"unexpected initial filesystem size {lengths_before}")
         gpt_before = read_gpt_snapshot(img, sector_size)
 
         cmd = [
@@ -545,9 +573,9 @@ def case_luks2_shrink(
             sub_env["AURORA_STUB_SHRINK_FAULT_AT"] = power_cut
             sub_env["AURORA_STUB_SHRINK_FAULT_MODE"] = "sigkill"
 
-        if auth_mode in ("pty-prompt", "pty-cancel", "auto-pty"):
-            reply = None if auth_mode == "pty-cancel" else TEST_PASSPHRASE.encode()
-            rc, out, prompts = run_with_pty(cmd, passphrase_reply=reply, env=sub_env)
+        if cancel or auth_mode in ("pty-prompt", "auto-pty"):
+            reply = None if cancel else TEST_PASSPHRASE.encode()
+            rc, out, prompts = run_with_pty(cmd, passphrase_reply=reply, cancel=cancel, env=sub_env)
         else:
             p = run_cmd(cmd, check=False, env=sub_env)
             rc = p.returncode
@@ -591,16 +619,14 @@ def case_luks2_shrink(
                 time.monotonic() - t0, detail,
             )
 
-        if auth_mode in ("token-only-refuse", "pty-cancel"):
+        if refusal:
             if rc == 0:
                 raise AssertionError(f"expected clean refusal for {auth_mode}, but succeeded:\n{out}")
-            if auth_mode == "pty-cancel" and prompts != 1:
+            if cancel and prompts != 1:
                 raise AssertionError(f"expected exactly 1 prompt on cancel, got {prompts}\n{out}")
             if auth_mode == "token-only-refuse" and prompts != 0:
                 raise AssertionError(f"expected 0 prompts with --token-only, got {prompts}\n{out}")
-            lengths_after = mounted_lengths()
-            if lengths_after != lengths_before:
-                raise AssertionError(f"refused resize changed lengths {lengths_before} -> {lengths_after}")
+            lengths_after = mounted_lengths(mp, mdev)
             gpt_after = read_gpt_snapshot(img, sector_size)
             if gpt_after != gpt_before:
                 raise AssertionError("GPT modified on refused auth")
@@ -611,13 +637,17 @@ def case_luks2_shrink(
             cold_reopen_and_verify_luks2(
                 env, img, sector_size, mapper, open_mode,
                 PART_ORIG_MIB * MIB, hdr_sha_before, payload_offset, expected_sums,
-                keyfile=keyfile,
+                keyfile=keyfile, expected_lengths=lengths_after,
             )
+            if lengths_after != lengths_before:
+                raise AssertionError(f"rc={rc} changed lengths {lengths_before} -> {lengths_after} after reopen")
+            if cancel and rc != 1:
+                raise AssertionError(f"expected controlled refusal, got rc={rc}")
             return CaseResult(
                 name, "loop", f"luks2-btrfs ({open_mode})", sector_size, key_loc,
-                f"refused (prompts={prompts})", "none", "refuse-clean", "PASS",
+                f"refused (prompts={prompts}, rc={rc})", "none", "refuse-clean", "PASS",
                 time.monotonic() - t0,
-                "GPT byte-identical; cold reopen + btrfs check + payload/header SHA OK",
+                f"restored {lengths_before} bytes; GPT byte-identical, reopen, btrfs check and hashes OK",
             )
 
         # Normal shrink success expected.
@@ -650,7 +680,7 @@ def case_luks2_shrink(
     except Exception as e:
         return CaseResult(
             name, "loop", f"luks2-btrfs ({open_mode})", sector_size, key_loc,
-            auth_used, power_cut or "none", "pass", "FAIL",
+            auth_used, power_cut or "none", "refuse-clean" if refusal else "pass", "FAIL",
             time.monotonic() - t0, str(e).splitlines()[0][:180],
         )
     finally:
@@ -1519,6 +1549,16 @@ def main() -> int:
                 ("luks2-keyring-4k-token-only-refuse", lambda d: case_luks2_shrink(aurora_stub, d, name="luks2-keyring-4k-token-only-refuse", sector_size=4096, open_mode="keyring", auth_mode="token-only-refuse")),
                 ("luks2-keyring-4k-token-enrolled", lambda d: case_luks2_shrink(aurora_stub, d, name="luks2-keyring-4k-token-enrolled", sector_size=4096, open_mode="keyring", auth_mode="token-enrolled")),
                 ("luks2-keyring-4k-prompt-cancel", lambda d: case_luks2_shrink(aurora_stub, d, name="luks2-keyring-4k-prompt-cancel", sector_size=4096, open_mode="keyring", auth_mode="pty-cancel")),
+                # A refusal must restore the filesystem length, even if smaller than the mapping.
+                *[
+                    (name, lambda d, n=name, a=action, size=initial: case_luks2_shrink(
+                        aurora_stub, d, name=n, sector_size=4096, open_mode="keyring",
+                        auth_mode=f"pty-{a}", initial_fs_mib=size,
+                    ))
+                    for action in ("interrupt", "hangup")
+                    for initial in (None, 460)
+                    for name in [f"luks2-keyring-4k-{action}-{initial or 'full'}"]
+                ],
                 # 3. systemd-cryptsetup / initramfs-opened root (512B and 4K)
                 ("luks2-systemd-cryptsetup-512", lambda d: case_luks2_shrink(aurora_stub, d, name="luks2-systemd-cryptsetup-512", sector_size=512, open_mode="systemd-cryptsetup", auth_mode="auto-pty")),
                 ("luks2-systemd-cryptsetup-4k", lambda d: case_luks2_shrink(aurora_stub, d, name="luks2-systemd-cryptsetup-4k", sector_size=4096, open_mode="systemd-cryptsetup", auth_mode="auto-pty")),
