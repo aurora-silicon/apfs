@@ -300,7 +300,8 @@ carries `crates/aurora-stub/data/qualified-firmware.json` (`schema_version: 1`):
 
 | State / failure point | Rollback (`--rollback --commit`) | What happens |
 | --- | --- | --- |
-| Preflight refusal | Not needed | Nothing written to disk or NVRAM. |
+| Refusal before saving state | Not needed | No transaction was recorded. |
+| Backup failure with saved `preflight` state | Allowed after checks | Keep the record and any partial files. Staging has not begun. |
 | Failure or cancel before SEP commit (including `--two-trip` before Recovery, or definite SEP refusal) | Allowed (verified) | Verifies the recorded pre-upgrade digest (`source_sha256`), exact staged journal digest (`staged_journal_sha256`), and current NVRAM startup selection (refusing to overwrite a third-party default change or roll back with a missing/altered journal). Restores `LocalPolicy.before-upgrade` -> `LocalPolicy`, rolls back all journaled stub transactions, re-verifies the restored baseline digest before restoring the original NVRAM default, and removes the state file. Pre-commit unwind uses the exact same checks as `--rollback`. |
 | Commit outcome unknown or post-commit check failed (`policy-commit-sent` or `policy-commit-ambiguous`) | **Refused** | **Do not reboot or restore old policies.** Keep the upgrade record and journal. Check policy status before proceeding. |
 | Commit confirmed but startup handoff incomplete (`policy-committed`) | **Refused** | Check the actual startup selection against the intended default before rebooting. Keep the records and do not repeat the commit. |
@@ -318,6 +319,14 @@ same stub.
   `--verify`. Keep the records and backups until verification succeeds.
 - **Inconsistent** — Keep the upgrade records and check the stub before
   rebooting.
+
+If backup creation fails after confirmation, the saved `preflight` record
+blocks another upgrade even if the backup directory is empty. Keep any files
+in that directory and treat the set as unverified. Use the original device,
+container, iSC, state and journal options for `--status` and then `--rollback`
+without `--commit`. If the checks pass and the plan matches the expected
+target, run `--rollback --commit` with those same options. Resolve the backup
+failure and retry with a fresh `--backup-dir`.
 
 ## Companion submodes
 
