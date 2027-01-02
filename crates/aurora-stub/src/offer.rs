@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result, refuse};
 use crate::m1n1;
+use crate::qualify::{self, QualificationTable};
 use crate::session::Session;
 use crate::stage1_release::parse_aura_version;
 use crate::stub::Role;
@@ -25,6 +26,7 @@ pub const OFFERED_FIRMWARE: &str = "27.2";
 pub const OFFERED_AURA: &str = "v1.0.0b23";
 
 const DEFAULT_CHOSEN: &str = "/proc/device-tree/chosen";
+const DEFAULT_COMPATIBLE: &str = "/proc/device-tree/compatible";
 const DEFAULT_CHANNEL_FILE: &str = "/etc/aurora/channel";
 const DEFAULT_SYSTEM_STATE_DIR: &str = "/var/lib/aurora-stub";
 const DEFAULT_ESP_DIR: &str = "/boot/efi";
@@ -37,6 +39,10 @@ pub struct Args {
     pub defer_days: Option<Option<u64>>,
     pub clear_defer: bool,
     pub chosen_dir: Option<PathBuf>,
+    pub compatible_path: Option<PathBuf>,
+    pub qualified_data: Option<PathBuf>,
+    pub soc: Option<String>,
+    pub board: Option<String>,
     pub esp: Option<PathBuf>,
     pub channel_file: Option<PathBuf>,
     pub state_dir: Option<PathBuf>,
@@ -79,6 +85,7 @@ pub fn check_stage1(s: &Session) -> Result<Stage1Check> {
 pub enum OfferState {
     Unsupported,
     UpToDate,
+    Unqualified,
     BlockedSysfw,
     Deferred,
     AvailableFull,
@@ -92,6 +99,7 @@ impl OfferState {
         match self {
             Self::Unsupported => "unsupported",
             Self::UpToDate => "up-to-date",
+            Self::Unqualified => "unqualified",
             Self::BlockedSysfw => "blocked-sysfw",
             Self::Deferred => "deferred",
             Self::AvailableFull => "available",
@@ -115,6 +123,7 @@ pub struct Report {
     pub layout: &'static str,
     pub defer_until: Option<u64>,
     pub stage1_check: Stage1Check,
+    pub qualification_target: Option<String>,
 }
 
 impl Report {
@@ -274,6 +283,49 @@ fn is_aura_at_least_offered(ver: Option<&str>) -> bool {
         .is_some_and(|got| got >= want)
 }
 
+fn resolve_offer_soc_board(args: &Args) -> Option<(String, String)> {
+    let compatible = args
+        .compatible_path
+        .clone()
+        .or_else(|| {
+            args.chosen_dir
+                .as_deref()
+                .and_then(Path::parent)
+                .map(|parent| parent.join("compatible"))
+        })
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_COMPATIBLE));
+    let dt = fs::read(&compatible)
+        .ok()
+        .and_then(|bytes| qualify::soc_board_from_compatible(&bytes));
+    let soc = args
+        .soc
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .or_else(|| dt.as_ref().map(|(s, _)| s.clone()))?;
+    let board = args
+        .board
+        .as_deref()
+        .map(|b| b.trim().to_ascii_lowercase())
+        .filter(|b| !b.is_empty())
+        .or_else(|| dt.map(|(_, b)| b))?;
+    Some((soc, board))
+}
+
+/// Never offer `upgrade-stub` where the qualification table would refuse it.
+/// Fails closed if the host identity or qualification table cannot be verified.
+fn stub_upgrade_qualified(args: &Args) -> (bool, Option<String>) {
+    let Some((soc, board)) = resolve_offer_soc_board(args) else {
+        return (false, None);
+    };
+    let target = format!("{soc}/{board}");
+    let Ok(table) = QualificationTable::load(args.qualified_data.as_deref()) else {
+        return (false, Some(target));
+    };
+    let eval = table.evaluate(&soc, &board, OFFERED_FIRMWARE, None);
+    (eval.qualified, Some(target))
+}
+
 pub fn evaluate(args: &Args, now: u64) -> Report {
     let chosen = args
         .chosen_dir
@@ -345,6 +397,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            qualification_target: None,
         };
     }
 
@@ -369,7 +422,32 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            qualification_target: None,
         };
+    }
+
+    // Never advertise `upgrade-stub` (including after a macOS update) unless
+    // this Mac is qualified for the offered firmware in the qualification table.
+    let mut qualification_target = None;
+    if !os_ok {
+        let (qualified, target) = stub_upgrade_qualified(args);
+        qualification_target = target;
+        if !qualified {
+            return Report {
+                state: OfferState::Unqualified,
+                os_fw,
+                system_fw,
+                stage1_ver,
+                stage2_ver,
+                stage2_trial_pending,
+                stage2_trial_spent,
+                channel,
+                layout,
+                defer_until: None,
+                stage1_check: Stage1Check::NotChecked,
+                qualification_target,
+            };
+        }
     }
 
     // Check deferral before BlockedSysfw and Available* so every reminder can be
@@ -388,6 +466,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until,
             stage1_check: Stage1Check::NotChecked,
+            qualification_target,
         };
     }
 
@@ -411,6 +490,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
             layout,
             defer_until: None,
             stage1_check: Stage1Check::NotChecked,
+            qualification_target,
         };
     }
 
@@ -433,6 +513,7 @@ pub fn evaluate(args: &Args, now: u64) -> Report {
         layout,
         defer_until: None,
         stage1_check: Stage1Check::NotChecked,
+        qualification_target,
     }
 }
 
@@ -466,6 +547,12 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
             ),
             format!("offered: macOS {OFFERED_FIRMWARE} + Aura {OFFERED_AURA} (beta pair)"),
         ];
+        if r.state == OfferState::Unqualified {
+            let target = r.qualification_target.as_deref().unwrap_or("unknown");
+            lines.push(format!(
+                "qualification: {target} -> {OFFERED_FIRMWARE} not qualified"
+            ));
+        }
         if let Some(until) = r.defer_until {
             lines.push(if until == u64::MAX {
                 "deferred: until cleared".to_string()
@@ -478,7 +565,10 @@ pub fn format_offer(r: &Report, status_only: bool) -> Option<String> {
 
     let vflag = version_flag(&r.channel);
     match r.state {
-        OfferState::Unsupported | OfferState::UpToDate | OfferState::Deferred => None,
+        OfferState::Unsupported
+        | OfferState::UpToDate
+        | OfferState::Unqualified
+        | OfferState::Deferred => None,
         OfferState::BlockedSysfw => Some(format!(
             "Aurora Linux boot upgrade to macOS {OFFERED_FIRMWARE} + Aura {OFFERED_AURA} (beta pair) is waiting on system firmware.\n\
              This Mac's system firmware is {} (needs at least {OFFERED_FIRMWARE}). Update macOS first, then run:\n\
@@ -664,6 +754,14 @@ pub fn run(args: &Args) -> Result<()> {
                 report.stage2_ver.as_deref().unwrap_or(OFFERED_AURA),
                 OFFERED_AURA
             ),
+            OfferState::Unqualified => match report.qualification_target.as_deref() {
+                Some(target) => println!(
+                    "No in-place macOS {OFFERED_FIRMWARE} boot stub upgrade is qualified for {target} yet."
+                ),
+                None => println!(
+                    "No in-place macOS {OFFERED_FIRMWARE} boot stub upgrade is qualified for this Mac yet."
+                ),
+            },
             OfferState::Deferred => println!(
                 "Aurora upgrade reminder is deferred. Run `aurora-stub offer --clear-defer` to show it again."
             ),
@@ -707,6 +805,40 @@ mod tests {
         }
     }
 
+    fn write_compatible(dir: &Path, soc: &str, board: &str) -> PathBuf {
+        let path = dir.join("compatible");
+        let bytes = format!("apple,{board}\0apple,{soc}\0apple,arm-platform\0");
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn write_qualified_table(dir: &Path, soc: &str, board: &str) -> PathBuf {
+        let path = dir.join("qualified.json");
+        let json = format!(
+            r#"{{
+  "schema_version": 1,
+  "expected_blocks": ["gpu"],
+  "expected_checks": ["boot"],
+  "rows": [
+    {{
+      "soc": "{soc}",
+      "board": "{board}",
+      "firmware": "27.2",
+      "build": "26B123",
+      "kernel_sha": "deadbeef",
+      "aura_sha": "cafebabe",
+      "fwabi": {{ "gpu": "merged" }},
+      "hardware": {{ "boot": "pass" }},
+      "evidence": ["test://qualified"],
+      "qualified": true
+    }}
+  ]
+}}"#
+        );
+        fs::write(&path, json).unwrap();
+        path
+    }
+
     #[test]
     fn offers_full_upgrade_for_asahi_13_5_and_never_uses_convert_wording() {
         let tmp = Tmp::new("asahi");
@@ -723,10 +855,13 @@ mod tests {
                 ("asahi,m1n1-stage1-version", "v1.4.14"),
             ],
         );
+        write_compatible(&tmp.0, "t6040", "j614s");
+        let table = write_qualified_table(&tmp.0, "t6040", "j614s");
         let chan = tmp.0.join("channel");
         fs::write(&chan, "beta\n").unwrap();
         let args = Args {
             chosen_dir: Some(chosen),
+            qualified_data: Some(table),
             esp: Some(esp),
             channel_file: Some(chan),
             state_dir: Some(tmp.0.join("state")),
@@ -886,8 +1021,11 @@ mod tests {
                 ("aurora,system-fw-version", "26.6.2"),
             ],
         );
+        write_compatible(&tmp.0, "t6040", "j614s");
+        let table = write_qualified_table(&tmp.0, "t6040", "j614s");
         let mut args = Args {
             chosen_dir: Some(chosen.clone()),
+            qualified_data: Some(table),
             esp: Some(tmp.0.join("esp")),
             channel_file: Some(tmp.0.join("missing-chan")),
             state_dir: Some(state.clone()),
@@ -940,5 +1078,65 @@ mod tests {
         assert_eq!(r.state, OfferState::Unsupported);
         assert!(format_offer(&r, false).is_none());
         run(&args).unwrap();
+    }
+
+    #[test]
+    fn unqualified_host_never_offers_upgrade_stub() {
+        let tmp = Tmp::new("unqualified");
+        let chosen = tmp.0.join("chosen");
+        write_chosen(
+            &chosen,
+            &[
+                ("apfs-preboot-uuid", "11111111-2222-3333-4444-555555555555"),
+                ("asahi,os-fw-version", "13.5"),
+                ("asahi,system-fw-version", "27.2"),
+                ("asahi,m1n1-stage1-version", "v1.4.14"),
+            ],
+        );
+
+        // 1. Missing compatible file fails closed to Unqualified (silent).
+        let args_no_compat = Args {
+            chosen_dir: Some(chosen.clone()),
+            esp: Some(tmp.0.join("esp")),
+            channel_file: Some(tmp.0.join("missing-chan")),
+            state_dir: Some(tmp.0.join("state")),
+            quiet: true,
+            ..Default::default()
+        };
+        let r = evaluate(&args_no_compat, 1_800_000_000);
+        assert_eq!(r.state, OfferState::Unqualified);
+        assert!(format_offer(&r, false).is_none());
+        let status = format_offer(&r, true).unwrap();
+        assert!(status.contains("offer: unqualified"), "{status}");
+        assert!(status.contains("qualification: unknown -> 27.2 not qualified"), "{status}");
+
+        // 2. Built-in table with real boards (M1 Air, M2 Pro, M4 Pro) stays silent
+        //    both when system firmware is 27.2 and when system firmware is older.
+        for (soc, board) in [("t8103", "j313"), ("t6020", "j414s"), ("t6040", "j614s")] {
+            write_compatible(&tmp.0, soc, board);
+            for sys_fw in ["27.2", "26.6.2"] {
+                write_chosen(&chosen, &[("asahi,system-fw-version", sys_fw)]);
+                let r = evaluate(&args_no_compat, 1_800_000_000);
+                assert_eq!(r.state, OfferState::Unqualified, "{soc}/{board} sys={sys_fw}");
+                assert!(format_offer(&r, false).is_none());
+                let status = format_offer(&r, true).unwrap();
+                assert!(
+                    status.contains(&format!("qualification: {soc}/{board} -> 27.2 not qualified")),
+                    "{status}"
+                );
+            }
+        }
+
+        // 3. A table that qualifies one board does not qualify a sibling board.
+        write_compatible(&tmp.0, "t6040", "j616s");
+        let table = write_qualified_table(&tmp.0, "t6040", "j614s");
+        let args_other = Args {
+            qualified_data: Some(table),
+            ..args_no_compat
+        };
+        assert_eq!(
+            evaluate(&args_other, 1_800_000_000).state,
+            OfferState::Unqualified
+        );
     }
 }
