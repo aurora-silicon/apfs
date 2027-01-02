@@ -4641,6 +4641,21 @@ mod tests {
         assert_eq!(links(&s), links_before);
         assert!(s.journal.is_empty());
 
+        // A deleted file's space is queued at first. Waiting frees it even if
+        // that is only enough with what the caller moves out next.
+        let extra = "extra".to_string();
+        let write = Op::Write { path: extra.clone(), content: Content::Bytes(vec![1; 8 << 20]), mode: 0o644 };
+        for op in [write, Op::Remove { path: extra }] {
+            crate::edit::apply(&mut s.stub, Role::Recovery, &[op], |_| Ok(())).unwrap();
+        }
+        let (free, queued) = (s.stub.free_bytes().unwrap(), s.stub.queued_bytes().unwrap());
+        assert!(queued >= 8 << 20, "{queued} bytes queued");
+        let (need, movable) = (free + queued + (1 << 20), 4 << 20);
+        crate::edit::settle(&mut s.stub, Role::Recovery, need).unwrap();
+        assert_eq!(s.stub.free_bytes().unwrap(), free);
+        crate::edit::settle_beside(&mut s.stub, Role::Recovery, need, movable).unwrap();
+        assert!(s.stub.free_bytes().unwrap() + movable >= need);
+
         // The other way: once the new system has started, only the links to
         // the image that is gone are removed.
         let aside = tmp.0.join("second");

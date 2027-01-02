@@ -1782,10 +1782,16 @@ fn stage(
     let need = needed(&plan, block)
         + stage1_bytes
         + personalized.as_ref().map_or(0, |p| p.needed_bytes(block));
-    if plan.compress && args.mode == Mode::Stage && s.commit {
-        crate::edit::settle(&mut s.stub, Role::Recovery, need + headroom)?;
+    let old_image = if plan.compress { image_stored(&s.stub)? } else { 0 };
+    let writes = args.mode == Mode::Stage && s.commit;
+    if plan.compress && writes {
+        // After a rollback most of the free space is still queued.
+        crate::edit::settle_beside(&mut s.stub, Role::Recovery, need + headroom, old_image)?;
     }
     let mut free = s.stub.free_bytes()?;
+    if plan.compress && !writes {
+        free += s.stub.queued_bytes()?;
+    }
     println!(
         "  space: {} MB needed, {} MB free, {} MB must remain",
         need >> 20,
@@ -1797,11 +1803,10 @@ fn stage(
     }
     let mut set_aside = false;
     if plan.compress && free < need + headroom {
-        let old = image_stored(&s.stub)?;
-        if free + old >= need + headroom {
+        if free + old_image >= need + headroom {
             println!(
                 "  the installed Recovery image ({} MB) moves into the backup to make room",
-                old >> 20
+                old_image >> 20
             );
             if let Some(dir) = &keep_in {
                 set_image_aside(s, dir)?;
@@ -1809,7 +1814,7 @@ fn stage(
                 free = s.stub.free_bytes()?;
                 println!("  space: {} MB free now", free >> 20);
             } else {
-                free += old;
+                free += old_image;
             }
             set_aside = true;
         }
