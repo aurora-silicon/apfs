@@ -374,7 +374,11 @@ Keep this integration confined to a separately bootable recovery image.
 Its kernel, initramfs and boot chain must remain readable even when the
 target ESP, boot filesystem and encrypted root are in transit.
 
-Package the hook as `/usr/lib/initcpio/install/aurora-relocate` and add
+`make -C crates/aurora-stub install` (and `install-beta` / `install-image`)
+stages the helper at `/usr/lib/aurora/aurora-relocate-initramfs.sh` (`0755`)
+and the hook at `/usr/lib/initcpio/install/aurora-relocate` (`0644`).
+Installing these files does not edit `mkinitcpio.conf` or activate recovery on
+a normal OS image. To opt in on an independent recovery image, add
 `aurora-relocate` after `base` and `systemd` in the recovery preset's
 `HOOKS`. Keep the image's usual storage and unlock hooks, including
 `sd-encrypt` where applicable. Set `AURORA_RELOCATE_DISK` in the build
@@ -400,9 +404,10 @@ A failed disk wait or replay requests `emergency.target`. The hook stages
 `systemctl` and adds an optional pre-start message to the distribution's
 `emergency.service`. It appears only if `aurora-relocate.service` failed.
 The root account can be locked in the initramfs. No login is required to
-read the message. Leave the affected volumes offline. Check that the
-intended disk is available, connect AC and charge laptops above 50%.
-Retry from the same independent recovery image after correcting the
+read the message. The notice warns that pressing Enter or continuing from
+a locked emergency prompt can exit emergency mode and retry partition writes.
+Leave the affected volumes offline. Check that the intended disk is
+available, connect AC and charge laptops above 50%. Retry from the same independent recovery image after correcting the
 failure. If the disk ID is wrong, correct the image configuration first.
 Do not start another move or remove the journal.
 
