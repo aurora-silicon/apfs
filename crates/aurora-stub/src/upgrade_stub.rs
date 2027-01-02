@@ -882,6 +882,7 @@ pub struct Args {
     pub grow_target_mb: u64,
     pub skip_power_check: bool,
     pub poweroff: bool,
+    pub share_stats: bool,
     /// Test-only knob to avoid repeatedly hashing 272 MiB synthetic stub images
     /// in unoptimized debug builds for tests that focus on SEP/rollback/verify
     /// transitions (backup copy + read-back SHA-256 is tested directly).
@@ -941,6 +942,7 @@ impl Default for Args {
             grow_target_mb: DEFAULT_GROW_TARGET_MB,
             skip_power_check: false,
             poweroff: false,
+            share_stats: false,
             #[cfg(test)]
             skip_container_backup_for_test: false,
         }
@@ -2551,7 +2553,7 @@ where
         startup.check_name(&stub_name)?;
     }
     let need_default_swap = current_default == vgid;
-    let resolve = |paired: &[[u8; 16]]| args.peers.as_ref().map(|peers| {
+    let resolve = |startup: &S, paired: &[[u8; 16]]| args.peers.as_ref().map(|peers| {
         let plan = crate::upgrade_source::resolve(
             peers, args, paired, vgid, &stub_name, current_default,
         )?;
@@ -2563,7 +2565,7 @@ where
             if need_default_swap { "temporary startup selection" } else { "current default" });
         Ok::<_, Error>(plan)
     }).transpose();
-    let automatic = resolve(&other_complete)?;
+    let automatic = resolve(startup, &other_complete)?;
     let fallback = automatic.as_ref().map(|p| p.fallback.as_str()).or(args.fallback.as_deref());
     if need_default_swap && fallback.is_none() {
         refuse!(
@@ -2587,6 +2589,21 @@ where
     ))? {
         refuse!("stub upgrade cancelled");
     }
+    let mut stats_session = if args.commit {
+        crate::stats::StubStatsSession::prepare(
+            &state_path,
+            &board,
+            &installed_rel.version,
+            &args.firmware,
+            args.policy_mode,
+            args.interactive,
+            args.share_stats,
+        )
+    } else {
+        crate::stats::StubStatsSession::disabled()
+    };
+    let mut stats_reason = crate::stats::Reason::Stage1Source;
+    let upgrade_outcome: Result<Option<UpgradeState>> = (|| {
     // Every new upgrade includes a verified channel release or an explicit override.
     let (staged_boot_obj, staged_sha, staged_version, input_sha) =
         prepare_stage1_replacement(&ro, &sys, args)?;
@@ -2720,11 +2737,13 @@ where
         )?;
         media.stage(&mut dry_session, staged_boot_obj)?;
         println!("plan only: nothing was written without --commit.");
-        return Ok(());
+        return Ok(None);
     }
 
+    stats_reason = crate::stats::Reason::PowerCheck;
     // Media preparation and owner interaction can each outlast a charger connection.
     require_power()?;
+    stats_reason = crate::stats::Reason::OwnerMissing;
     // Collect owner password in memory BEFORE writing to disk if a SEP commit
     // mode is selected, so a bad fd or canceled TTY prompt leaves disk untouched!
     let mut owner_files = None;
@@ -2784,6 +2803,7 @@ where
     state.save(&state_path)?;
 
     // ---- 2. Verified backups (iSCPreboot, stub container, optional GPT) ----
+    stats_reason = crate::stats::Reason::BackupFailed;
     #[cfg(test)]
     let skip_dev_backup = args.skip_container_backup_for_test;
     #[cfg(not(test))]
@@ -2823,15 +2843,18 @@ where
     verify_before_staging(false)?;
     // ---- 3. Optional in-place container growth (after verified backup!) ----
     if needs_grow {
+        stats_reason = crate::stats::Reason::GrowFailed;
         grow_stub_in_place(
             &args.device,
             args.disk.as_deref(),
             container_uuid,
             grow_target_bytes,
         )?;
+        stats_reason = crate::stats::Reason::PowerCheck;
         verify_before_staging(true)?;
     }
 
+    stats_reason = crate::stats::Reason::StagingFailed;
     // ---- 4. Journal missing or stale owner records on the stub only. ----
     if !missing_owner_files.is_empty() && owner_files.is_none()
         && let (Some(cont), Some(mnt)) = (&args.owner_container, &args.owner_mount)
@@ -2905,7 +2928,7 @@ where
     if let Some(plan) = &automatic {
         // Recheck selection, name and policy after the potentially lengthy media writes.
         let recheck = (|| -> Result<()> {
-            if resolve(&paired_groups()?)?.as_ref() != Some(plan)
+            if resolve(startup, &paired_groups()?)?.as_ref() != Some(plan)
                 || startup.read_boot_volume_raw()? != original_boot_raw
             {
                 refuse!("owner or startup selection changed while staging. Keep the upgrade records");
@@ -3002,6 +3025,7 @@ where
     // ---- 7. Retire entire target LocalPolicy directory ----
     // Record retirement intent BEFORE renaming so an interrupted or lost reply
     // still informs unwind/rollback to check live iSCPreboot state safely.
+    stats_reason = crate::stats::Reason::PolicyRetire;
     say!("Retiring old LocalPolicy directory for {vgid_str} -> LocalPolicy.before-upgrade ...");
     state.retired_policy = true;
     state.phase = Phase::PolicyRetired;
@@ -3012,6 +3036,7 @@ where
     }
 
     // ---- 8. Linux SEP policy commit (Full main+recovery or legacy recovery-only) ----
+    stats_reason = crate::stats::Reason::PolicyCommit;
     if args.policy_mode == PolicyMode::FullMainAndRecovery {
         let sep = enclave.as_deref_mut().expect("checked in preflight");
         let (pw, unlock, volume_key) = owner_auth.as_ref().expect("checked in preflight");
@@ -3331,7 +3356,19 @@ where
     state.phase = Phase::ReadyForRecovery;
     state.save(&state_path)?;
 
-    finish_handoff(&state, args)
+    Ok(Some(state))
+    })();
+    match upgrade_outcome {
+        Ok(Some(state)) => {
+            stats_session.send_finished();
+            finish_handoff(&state, args)
+        }
+        Ok(None) => Ok(()),
+        Err(err) => {
+            stats_session.send_failed(crate::stats::classify_error(stats_reason, &err));
+            Err(err)
+        }
+    }
 }
 
 fn finish_handoff(state: &UpgradeState, args: &Args) -> Result<()> {
